@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=20" />
+  <link rel="stylesheet" href="/static/app.css?v=21" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=20" defer></script>
+  <script src="/static/app.js?v=21" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -267,7 +267,7 @@
             </div>
 
             <div class="tb-kline-inds" id="klineIndWrap">
-              <span class="v-sep"></span>
+              <span class="v-sep tb-lead-sep"></span>
 
               <div class="tb-group">
                 <span class="tb-label">主图</span>
@@ -283,7 +283,6 @@
             </div>
 
             <div class="tb-intraday-meta hidden" id="intradayToolbarMeta">
-              <span class="v-sep"></span>
               <span class="tb-range-meta mono" id="intradayInfoText">当日实时分时 · 蓝线现价 / 黄线均价</span>
               <button class="tb-reset" id="btnRefreshIntraday" type="button" title="立即刷新实时分时">刷新</button>
             </div>

@@ -227,6 +227,7 @@ def test_charts_resample_indicators_and_formatters():
     ):
         assert col in kdf_all.columns and kdf_all[col].dropna().size > 50
 
+    assert charts._fmt_amount(1.09e12) == "1.09 万亿"
     assert charts._fmt_amount(2.5e8) == "2.50 亿"
     assert charts._fmt_amount(3.2e4) == "3 万"
     assert charts._fmt_volume(1.5e6) == "1.50 M"

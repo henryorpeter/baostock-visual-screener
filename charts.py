@@ -149,6 +149,8 @@ def _resample_kline(frame, interval, already_resampled=False):
 def _fmt_amount(amount):
     if pd.isna(amount) or amount <= 0:
         return "—"
+    if amount >= 1e12:
+        return f"{amount / 1e12:.2f} 万亿"
     if amount >= 1e8:
         return f"{amount / 1e8:.2f} 亿"
     if amount >= 1e4:

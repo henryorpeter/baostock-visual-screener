@@ -56,6 +56,7 @@
     paneSubMap: [],
     klineReqSeq: 0,
     klineUseScanRange: false,
+    isFullZoom: false,
 
     // Sync & index polling
     syncTimer: null,
@@ -81,6 +82,35 @@
     return Math.round(v).toString();
   };
   const pctClass = (v) => (v === null || v === undefined ? "" : Number(v) >= 0 ? "up" : "down");
+  const shortCode = (c) => (c && c.includes(".") ? c.split(".").pop() : (c || ""));
+  const shortStrat = (s) => String(s || "").replace(/策略$/, "");
+
+  const PREFS_KEY = "kr_prefs_v1";
+  function loadSavedPrefs() {
+    try {
+      const raw = localStorage.getItem(PREFS_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+  function savePrefs() {
+    try {
+      localStorage.setItem(
+        PREFS_KEY,
+        JSON.stringify({
+          overlays: Array.from(state.overlays),
+          subs: Array.from(state.subs),
+          interval: state.interval,
+          excludeSt: state.excludeSt,
+          excludeGem: state.excludeGem,
+          compactSubs: state.compactSubs,
+        })
+      );
+    } catch (_) {
+      // ignore storage quota / privacy mode
+    }
+  }
 
   function fmtLocalDate(dt) {
     const y = dt.getFullYear();
@@ -134,8 +164,19 @@
           sepHover: "rgba(246, 70, 93, 0.35)",
           up: "#f6465d",
           down: "#0ecb81",
-          upAlpha: "rgba(246, 70, 93, 0.45)",
-          downAlpha: "rgba(14, 203, 129, 0.45)",
+          upAlpha: "rgba(246, 70, 93, 0.52)",
+          downAlpha: "rgba(14, 203, 129, 0.52)",
+          gold: "#f0b90b",
+          cyan: "#38bdf8",
+          purple: "#e879f9",
+          slate: "#94a3b8",
+          orange: "#fb923c",
+          blue: "#60a5fa",
+          amber: "#f59e0b",
+          teal: "#22d3ee",
+          pink: "#f472b6",
+          violet: "#a78bfa",
+          indigo: "#8b5cf6",
         }
       : {
           bg: "#ffffff",
@@ -148,8 +189,19 @@
           sepHover: "rgba(225, 29, 72, 0.3)",
           up: "#e11d48",
           down: "#059669",
-          upAlpha: "rgba(225, 29, 72, 0.40)",
-          downAlpha: "rgba(5, 150, 105, 0.40)",
+          upAlpha: "rgba(225, 29, 72, 0.58)",
+          downAlpha: "rgba(5, 150, 105, 0.58)",
+          gold: "#b45309",
+          cyan: "#0284c7",
+          purple: "#9333ea",
+          slate: "#475569",
+          orange: "#c2410c",
+          blue: "#2563eb",
+          amber: "#b45309",
+          teal: "#0e7490",
+          pink: "#be185d",
+          violet: "#6d28d9",
+          indigo: "#5b21b6",
         };
   }
 
@@ -219,6 +271,36 @@
       state.activeGroup = firstGroup;
       if (firstGroup && data.strategy_groups[firstGroup]) {
         state.selectedStrategies = new Set(data.strategy_groups[firstGroup].items);
+      }
+
+      // Restore saved user chart & filter preferences
+      const prefs = loadSavedPrefs();
+      if (prefs) {
+        const validOv = new Set(data.main_overlays || []);
+        const validSub = new Set(data.sub_indicators || []);
+        if (Array.isArray(prefs.overlays)) {
+          state.overlays = new Set(prefs.overlays.filter((k) => validOv.has(k)));
+        }
+        if (Array.isArray(prefs.subs)) {
+          state.subs = new Set(prefs.subs.filter((k) => validSub.has(k)));
+        }
+        if (["分时", "日线", "周线", "月线"].includes(prefs.interval)) {
+          state.interval = prefs.interval;
+          $("intervalGroup").querySelectorAll(".tb-btn").forEach((b) => {
+            b.classList.toggle("active", b.dataset.interval === state.interval);
+          });
+        }
+        if (typeof prefs.excludeSt === "boolean") {
+          state.excludeSt = prefs.excludeSt;
+          $("toggleExcludeSt").classList.toggle("active", state.excludeSt);
+        }
+        if (typeof prefs.excludeGem === "boolean") {
+          state.excludeGem = prefs.excludeGem;
+          $("toggleExcludeGem").classList.toggle("active", state.excludeGem);
+        }
+        if (typeof prefs.compactSubs === "boolean") {
+          state.compactSubs = prefs.compactSubs;
+        }
       }
 
       setWatchlist(data.watchlist || []);
@@ -357,10 +439,12 @@
     $("toggleExcludeSt").addEventListener("click", () => {
       state.excludeSt = !state.excludeSt;
       $("toggleExcludeSt").classList.toggle("active", state.excludeSt);
+      savePrefs();
     });
     $("toggleExcludeGem").addEventListener("click", () => {
       state.excludeGem = !state.excludeGem;
       $("toggleExcludeGem").classList.toggle("active", state.excludeGem);
+      savePrefs();
     });
 
     // Date range presets（按本地日历计算，避免 UTC+8 偏移 1 天及隔夜停留在昨天）
@@ -397,6 +481,7 @@
       const btn = e.target.closest(".tb-btn");
       if (!btn || btn.dataset.interval === state.interval) return;
       state.interval = btn.dataset.interval;
+      savePrefs();
       $("intervalGroup").querySelectorAll(".tb-btn").forEach((b) => {
         b.classList.toggle("active", b === btn);
       });
@@ -417,11 +502,32 @@
     });
 
     $("btnResetZoom").addEventListener("click", () => {
-      if (state.chart) state.chart.timeScale().fitContent();
+      if (!state.chart) return;
+      const bars = state.klineData?.bars || [];
+      const defaultSpan = state.interval === "月线" ? 140 : 110;
+      const btn = $("btnResetZoom");
+      if (!state.isFullZoom) {
+        state.chart.timeScale().fitContent();
+        state.isFullZoom = true;
+        btn.textContent = "近景";
+        btn.classList.add("active");
+        btn.title = "切回近 110 根默认视图";
+      } else {
+        if (bars.length > defaultSpan + 5) {
+          state.chart.timeScale().setVisibleLogicalRange({ from: bars.length - defaultSpan, to: bars.length + 4 });
+        } else {
+          state.chart.timeScale().fitContent();
+        }
+        state.isFullZoom = false;
+        btn.textContent = "全景";
+        btn.classList.remove("active");
+        btn.title = "自适应查看全部历史 K 线";
+      }
     });
 
     $("btnToggleSubLayout").addEventListener("click", () => {
       state.compactSubs = !state.compactSubs;
+      savePrefs();
       if (state.klineData) renderChart(state.klineData);
     });
 
@@ -445,6 +551,7 @@
       const key = btn.dataset.closeSub;
       if (!key || !state.subs.has(key)) return;
       state.subs.delete(key);
+      savePrefs();
       const chip = $("subChips").querySelector(`.ind-chip[data-sub="${CSS.escape(key)}"]`);
       if (chip) chip.classList.remove("active");
       if (state.klineData) renderChart(state.klineData);
@@ -1036,18 +1143,26 @@
       ? `<span class="sr-res-badge">×${r.count}</span>`
       : "";
     const subText = isWl
-      ? `${escHtml(r.code)} ${r.date ? "· " + escHtml(r.date.slice(5)) : ""}`
+      ? `${escHtml(shortCode(r.code))} ${r.date ? "· " + escHtml(r.date.slice(5)) : ""}`
       : state.dockMode === "agg"
-        ? `${escHtml(r.code)} · ${escHtml((r.strategies || [])[0] || "")}`
-        : `${escHtml(r.code)} · ${escHtml(r.strategy || "")}`;
+        ? `${escHtml(shortCode(r.code))} · ${escHtml(shortStrat((r.strategies || [])[0]))}`
+        : `${escHtml(shortCode(r.code))} · ${escHtml(shortStrat(r.strategy))}`;
+    const tipStrats = isWl
+      ? r.code
+      : state.dockMode === "agg"
+        ? (r.strategies || []).join(" / ")
+        : (r.strategy || "");
+    const rowTitle = `${r.name} (${r.code})${tipStrats && !isWl ? " · " + tipStrats : ""}`;
     const sparkHtml = isWl
       ? `<button class="row-wl-del" data-del-wl="${escHtml(r.code)}" type="button" title="移出自选池">×</button>`
       : renderSparkline(r.spark, r.pctChg);
     const turnTxt = r.turn !== null && r.turn !== undefined ? `${fmtNum(r.turn, 1)}%` : "--";
-    const amtTxt = r.amount_yi !== null && r.amount_yi !== undefined ? `${fmtNum(r.amount_yi, 1)}亿` : "--";
+    const amtTxt = r.amount_yi !== null && r.amount_yi !== undefined
+      ? (r.amount_yi >= 10000 ? `${(r.amount_yi / 10000).toFixed(2)}万亿` : `${fmtNum(r.amount_yi, 1)}亿`)
+      : "--";
 
     return `
-      <div class="stock-row${active}" data-idx="${idx}" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}">
+      <div class="stock-row${active}" data-idx="${idx}" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}" title="${escHtml(rowTitle)}">
         <div class="sr-main">
           <div class="sr-top">
             <span class="sr-name">${escHtml(r.name)}</span>
@@ -1215,6 +1330,7 @@
       const k = btn.dataset.ov;
       if (state.overlays.has(k)) state.overlays.delete(k);
       else state.overlays.add(k);
+      savePrefs();
       btn.classList.toggle("active", state.overlays.has(k));
       if (state.klineData) renderChart(state.klineData);
     });
@@ -1229,6 +1345,7 @@
       const k = btn.dataset.sub;
       if (state.subs.has(k)) state.subs.delete(k);
       else state.subs.add(k);
+      savePrefs();
       btn.classList.toggle("active", state.subs.has(k));
       if (state.klineData) renderChart(state.klineData);
     });
@@ -1272,7 +1389,8 @@
     $("chartStage").classList.remove("hidden");
     syncToolbarModeUI();
 
-    // Highlight active row without re-rendering whole dock DOM
+    // Highlight active row & topbar Shanghai Index pill
+    $("shIndexBtn")?.classList.toggle("active", code === "sh.000001");
     $("dockList").querySelectorAll(".stock-row").forEach((el) => {
       el.classList.toggle("active", el.dataset.code === code);
     });
@@ -1377,12 +1495,13 @@
 
   function renderIntradayLegendBar(ctx, pt) {
     if (!pt || !ctx) return;
+    const p = chartPalette();
     const cls = pt.price >= ctx.prevClose ? "up" : "down";
     const avgPct = ctx.prevClose ? ((pt.avg / ctx.prevClose - 1) * 100) : 0;
     $("crosshairLegend").innerHTML = [
       `<span class="lg-item"><strong>${escHtml(ctx.date)} ${escHtml(pt.hhmm)}</strong></span>`,
       `<span class="lg-item" style="color:${ctx.lineColor}">现价 <strong class="${cls}">${fmtNum(pt.price, 2)} (${fmtPct(pt.pct)})</strong></span>`,
-      `<span class="lg-item" style="color:#f0b90b">均价 ${fmtNum(pt.avg, 2)} (${fmtPct(avgPct)})</span>`,
+      `<span class="lg-item" style="color:${p.gold}">均价 ${fmtNum(pt.avg, 2)} (${fmtPct(avgPct)})</span>`,
       `<span class="lg-item"><span class="lg-k">分时量</span> ${fmtVol(pt.vol)}股</span>`,
     ].join("");
     const volBadge = $("subpaneLegends").querySelector(".pane-legend-vals");
@@ -1544,7 +1663,7 @@
     ctx.avgSeries = chart.addSeries(
       LightweightCharts.LineSeries,
       {
-        color: "#f0b90b",
+        color: p.gold,
         lineWidth: 1.3,
         priceLineVisible: false,
         lastValueVisible: false,
@@ -1708,6 +1827,8 @@
       const extra = aggHit.strategies.length > 1 ? ` +${aggHit.strategies.length - 1}` : "";
       const tip = aggHit.strategies.join(" / ");
       tagsHost.innerHTML = `<span class="hit-tag" title="${escHtml(tip)}">${escHtml(first)}${extra}</span>`;
+    } else if (data.code === "sh.000001") {
+      tagsHost.innerHTML = `<span class="hit-tag index-ctx-tag">大盘指数</span>`;
     } else {
       tagsHost.innerHTML = "";
     }
@@ -1861,35 +1982,35 @@
     );
 
     if (state.overlays.has("MA")) {
-      addLine(0, lineData(bars, "ma5"), "#f0b90b");
-      addLine(0, lineData(bars, "ma10"), "#38bdf8");
-      addLine(0, lineData(bars, "ma20"), "#e879f9");
-      addLine(0, lineData(bars, "ma30"), "#94a3b8", { width: 1 });
+      addLine(0, lineData(bars, "ma5"), p.gold);
+      addLine(0, lineData(bars, "ma10"), p.cyan);
+      addLine(0, lineData(bars, "ma20"), p.purple);
+      addLine(0, lineData(bars, "ma30"), p.slate, { width: 1 });
     }
     if (state.overlays.has("EMA")) {
-      addLine(0, lineData(bars, "ema12"), "#fb923c");
-      addLine(0, lineData(bars, "ema26"), "#60a5fa");
-      addLine(0, lineData(bars, "ema60"), "#94a3b8", { width: 1, style: LightweightCharts.LineStyle.Dashed });
+      addLine(0, lineData(bars, "ema12"), p.orange);
+      addLine(0, lineData(bars, "ema26"), p.blue);
+      addLine(0, lineData(bars, "ema60"), p.slate, { width: 1, style: LightweightCharts.LineStyle.Dashed });
     }
     if (state.overlays.has("BOLL")) {
-      addLine(0, lineData(bars, "boll_up"), "#f59e0b", { width: 1.2 });
-      addLine(0, lineData(bars, "boll_mid"), "#94a3b8", { width: 1, style: LightweightCharts.LineStyle.Dashed });
-      addLine(0, lineData(bars, "boll_dn"), "#38bdf8", { width: 1.2 });
+      addLine(0, lineData(bars, "boll_up"), p.amber, { width: 1.2 });
+      addLine(0, lineData(bars, "boll_mid"), p.slate, { width: 1, style: LightweightCharts.LineStyle.Dashed });
+      addLine(0, lineData(bars, "boll_dn"), p.cyan, { width: 1.2 });
     }
     if (state.overlays.has("BBI")) {
-      addLine(0, lineData(bars, "bbi"), "#22d3ee", { width: 1.6 });
+      addLine(0, lineData(bars, "bbi"), p.teal, { width: 1.6 });
     }
     if (state.overlays.has("SAR")) {
-      addLine(0, lineData(bars, "sar"), "#f472b6", {
+      addLine(0, lineData(bars, "sar"), p.pink, {
         lineVisible: false,
         pointMarkersVisible: true,
         pointMarkersRadius: 2,
       });
     }
     if (state.overlays.has("KC")) {
-      addLine(0, lineData(bars, "kc_up"), "#a78bfa", { width: 1.1 });
-      addLine(0, lineData(bars, "kc_mid"), "#8b5cf6", { width: 1, style: LightweightCharts.LineStyle.Dashed });
-      addLine(0, lineData(bars, "kc_dn"), "#a78bfa", { width: 1.1 });
+      addLine(0, lineData(bars, "kc_up"), p.violet, { width: 1.1 });
+      addLine(0, lineData(bars, "kc_mid"), p.indigo, { width: 1, style: LightweightCharts.LineStyle.Dashed });
+      addLine(0, lineData(bars, "kc_dn"), p.violet, { width: 1.1 });
     }
 
     // ===== PANES 1..N: ACTIVE SUB-INDICATORS =====
@@ -1911,8 +2032,8 @@
             color: b.close >= b.open ? p.upAlpha : p.downAlpha,
           }))
         );
-        addLine(paneIdx, lineData(bars, "vol_ma5"), "#f0b90b", { width: 1, priceFormat: { type: "volume" } });
-        addLine(paneIdx, lineData(bars, "vol_ma10"), "#38bdf8", { width: 1, priceFormat: { type: "volume" } });
+        addLine(paneIdx, lineData(bars, "vol_ma5"), p.gold, { width: 1, priceFormat: { type: "volume" } });
+        addLine(paneIdx, lineData(bars, "vol_ma10"), p.cyan, { width: 1, priceFormat: { type: "volume" } });
       } else if (subKey === "MACD") {
         const macdHist = chart.addSeries(
           LightweightCharts.HistogramSeries,
@@ -1928,30 +2049,30 @@
               color: b.macd_hist >= 0 ? p.up : p.down,
             }))
         );
-        addLine(paneIdx, lineData(bars, "dif"), "#f0b90b", { width: 1.2, priceFormat: { type: "price", precision: 3, minMove: 0.001 } });
-        addLine(paneIdx, lineData(bars, "dea"), "#38bdf8", { width: 1.2, priceFormat: { type: "price", precision: 3, minMove: 0.001 } });
+        addLine(paneIdx, lineData(bars, "dif"), p.gold, { width: 1.2, priceFormat: { type: "price", precision: 3, minMove: 0.001 } });
+        addLine(paneIdx, lineData(bars, "dea"), p.cyan, { width: 1.2, priceFormat: { type: "price", precision: 3, minMove: 0.001 } });
       } else if (subKey === "KDJ") {
-        const sk = addLine(paneIdx, lineData(bars, "kdj_k"), "#f0b90b", { width: 1.2 });
-        addLine(paneIdx, lineData(bars, "kdj_d"), "#38bdf8", { width: 1.2 });
-        addLine(paneIdx, lineData(bars, "kdj_j"), "#e879f9", { width: 1.2 });
+        const sk = addLine(paneIdx, lineData(bars, "kdj_k"), p.gold, { width: 1.2 });
+        addLine(paneIdx, lineData(bars, "kdj_d"), p.cyan, { width: 1.2 });
+        addLine(paneIdx, lineData(bars, "kdj_j"), p.purple, { width: 1.2 });
         addRefLines(sk, [20, 80]);
       } else if (subKey === "RSI") {
-        const sr = addLine(paneIdx, lineData(bars, "rsi6"), "#f0b90b", { width: 1.2 });
-        addLine(paneIdx, lineData(bars, "rsi12"), "#38bdf8", { width: 1.2 });
-        addLine(paneIdx, lineData(bars, "rsi24"), "#e879f9", { width: 1.1 });
+        const sr = addLine(paneIdx, lineData(bars, "rsi6"), p.gold, { width: 1.2 });
+        addLine(paneIdx, lineData(bars, "rsi12"), p.cyan, { width: 1.2 });
+        addLine(paneIdx, lineData(bars, "rsi24"), p.purple, { width: 1.1 });
         addRefLines(sr, [30, 70]);
       } else if (subKey === "WR") {
-        const sw = addLine(paneIdx, lineData(bars, "wr10"), "#f0b90b", { width: 1.2 });
-        addLine(paneIdx, lineData(bars, "wr6"), "#38bdf8", { width: 1.2 });
+        const sw = addLine(paneIdx, lineData(bars, "wr10"), p.gold, { width: 1.2 });
+        addLine(paneIdx, lineData(bars, "wr6"), p.cyan, { width: 1.2 });
         addRefLines(sw, [20, 80]);
       } else if (subKey === "CCI") {
-        const sc = addLine(paneIdx, lineData(bars, "cci"), "#22d3ee", { width: 1.3 });
+        const sc = addLine(paneIdx, lineData(bars, "cci"), p.teal, { width: 1.3 });
         addRefLines(sc, [-100, 100]);
       } else if (subKey === "OBV") {
-        addLine(paneIdx, lineData(bars, "obv"), "#38bdf8", { width: 1.3, priceFormat: { type: "volume" } });
-        addLine(paneIdx, lineData(bars, "obv_ma30"), "#f0b90b", { width: 1.1, priceFormat: { type: "volume" } });
+        addLine(paneIdx, lineData(bars, "obv"), p.cyan, { width: 1.3, priceFormat: { type: "volume" } });
+        addLine(paneIdx, lineData(bars, "obv_ma30"), p.gold, { width: 1.1, priceFormat: { type: "volume" } });
       } else if (subKey === "ATR") {
-        addLine(paneIdx, lineData(bars, "atr14"), "#fb923c", { width: 1.3, priceFormat: { type: "price", precision: 3, minMove: 0.001 } });
+        addLine(paneIdx, lineData(bars, "atr14"), p.orange, { width: 1.3, priceFormat: { type: "price", precision: 3, minMove: 0.001 } });
       }
     });
 
@@ -1959,12 +2080,24 @@
     state.paneSubMap = paneSubMap;
     applyPaneHeights(totalH);
 
-    // Default visible window: 日线/周线默认展示近 110 根（左拖或滚轮可看全部多年历史），月线直接展示近 120 月/全景
+    // Default visible window: 日线/周线默认展示近 110 根（左拖或滚轮可看全部多年历史），月线直接展示近 140 月/全景
     const defaultSpan = state.interval === "月线" ? 140 : 110;
+    const zoomBtn = $("btnResetZoom");
     if (bars.length > defaultSpan + 5) {
       chart.timeScale().setVisibleLogicalRange({ from: bars.length - defaultSpan, to: bars.length + 4 });
+      state.isFullZoom = false;
+      if (zoomBtn) {
+        zoomBtn.textContent = "全景";
+        zoomBtn.classList.remove("active");
+        zoomBtn.title = "自适应查看全部历史 K 线";
+      }
     } else {
       chart.timeScale().fitContent();
+      state.isFullZoom = false;
+      if (zoomBtn) {
+        zoomBtn.textContent = "全景";
+        zoomBtn.classList.remove("active");
+      }
     }
 
     // Create subpane floating legends & update for latest bar
@@ -2057,35 +2190,36 @@
       `<span class="lg-item"><span class="lg-k">收</span><span class="${cls}">${fmtNum(bar.close, 2)} (${fmtPct(chg)})</span></span>`,
     ];
 
+    const p = chartPalette();
     if (state.overlays.has("MA")) {
       parts.push(
-        `<span class="lg-item" style="color:#f0b90b">MA5 ${fmtNum(bar.ma5, 2)}</span>`,
-        `<span class="lg-item" style="color:#38bdf8">MA10 ${fmtNum(bar.ma10, 2)}</span>`,
-        `<span class="lg-item" style="color:#e879f9">MA20 ${fmtNum(bar.ma20, 2)}</span>`
+        `<span class="lg-item" style="color:${p.gold}">MA5 ${fmtNum(bar.ma5, 2)}</span>`,
+        `<span class="lg-item" style="color:${p.cyan}">MA10 ${fmtNum(bar.ma10, 2)}</span>`,
+        `<span class="lg-item" style="color:${p.purple}">MA20 ${fmtNum(bar.ma20, 2)}</span>`
       );
     }
     if (state.overlays.has("EMA")) {
       parts.push(
-        `<span class="lg-item" style="color:#fb923c">EMA12 ${fmtNum(bar.ema12, 2)}</span>`,
-        `<span class="lg-item" style="color:#60a5fa">EMA26 ${fmtNum(bar.ema26, 2)}</span>`
+        `<span class="lg-item" style="color:${p.orange}">EMA12 ${fmtNum(bar.ema12, 2)}</span>`,
+        `<span class="lg-item" style="color:${p.blue}">EMA26 ${fmtNum(bar.ema26, 2)}</span>`
       );
     }
     if (state.overlays.has("BOLL")) {
       parts.push(
-        `<span class="lg-item" style="color:#f59e0b">UP ${fmtNum(bar.boll_up, 2)}</span>`,
-        `<span class="lg-item" style="color:#94a3b8">MID ${fmtNum(bar.boll_mid, 2)}</span>`,
-        `<span class="lg-item" style="color:#38bdf8">DN ${fmtNum(bar.boll_dn, 2)}</span>`
+        `<span class="lg-item" style="color:${p.amber}">UP ${fmtNum(bar.boll_up, 2)}</span>`,
+        `<span class="lg-item" style="color:${p.slate}">MID ${fmtNum(bar.boll_mid, 2)}</span>`,
+        `<span class="lg-item" style="color:${p.cyan}">DN ${fmtNum(bar.boll_dn, 2)}</span>`
       );
     }
     if (state.overlays.has("BBI")) {
-      parts.push(`<span class="lg-item" style="color:#22d3ee">BBI ${fmtNum(bar.bbi, 2)}</span>`);
+      parts.push(`<span class="lg-item" style="color:${p.teal}">BBI ${fmtNum(bar.bbi, 2)}</span>`);
     }
     if (state.overlays.has("SAR")) {
-      parts.push(`<span class="lg-item" style="color:#f472b6">SAR ${fmtNum(bar.sar, 2)}</span>`);
+      parts.push(`<span class="lg-item" style="color:${p.pink}">SAR ${fmtNum(bar.sar, 2)}</span>`);
     }
     if (state.overlays.has("KC")) {
       parts.push(
-        `<span class="lg-item" style="color:#a78bfa">KC ${fmtNum(bar.kc_up, 2)}/${fmtNum(bar.kc_dn, 2)}</span>`
+        `<span class="lg-item" style="color:${p.violet}">KC ${fmtNum(bar.kc_up, 2)}/${fmtNum(bar.kc_dn, 2)}</span>`
       );
     }
     $("crosshairLegend").innerHTML = parts.join("");
@@ -2114,23 +2248,24 @@
   }
 
   function formatSubLegend(key, b) {
+    const p = chartPalette();
     switch (key) {
       case "VOL":
-        return `<span>VOL ${fmtVol(b.volume)}</span><span style="color:#f0b90b">MA5 ${fmtVol(b.vol_ma5)}</span><span style="color:#38bdf8">MA10 ${fmtVol(b.vol_ma10)}</span>`;
+        return `<span>VOL ${fmtVol(b.volume)}</span><span style="color:${p.gold}">MA5 ${fmtVol(b.vol_ma5)}</span><span style="color:${p.cyan}">MA10 ${fmtVol(b.vol_ma10)}</span>`;
       case "MACD":
-        return `<span>MACD(12,26,9)</span><span style="color:#f0b90b">DIF ${fmtNum(b.dif, 3)}</span><span style="color:#38bdf8">DEA ${fmtNum(b.dea, 3)}</span><span class="${pctClass(b.macd_hist)}">BAR ${fmtNum(b.macd_hist, 3)}</span>`;
+        return `<span>MACD(12,26,9)</span><span style="color:${p.gold}">DIF ${fmtNum(b.dif, 3)}</span><span style="color:${p.cyan}">DEA ${fmtNum(b.dea, 3)}</span><span class="${pctClass(b.macd_hist)}">BAR ${fmtNum(b.macd_hist, 3)}</span>`;
       case "KDJ":
-        return `<span>KDJ(9,3,3)</span><span style="color:#f0b90b">K ${fmtNum(b.kdj_k, 1)}</span><span style="color:#38bdf8">D ${fmtNum(b.kdj_d, 1)}</span><span style="color:#e879f9">J ${fmtNum(b.kdj_j, 1)}</span>`;
+        return `<span>KDJ(9,3,3)</span><span style="color:${p.gold}">K ${fmtNum(b.kdj_k, 1)}</span><span style="color:${p.cyan}">D ${fmtNum(b.kdj_d, 1)}</span><span style="color:${p.purple}">J ${fmtNum(b.kdj_j, 1)}</span>`;
       case "RSI":
-        return `<span>RSI</span><span style="color:#f0b90b">6:${fmtNum(b.rsi6, 1)}</span><span style="color:#38bdf8">12:${fmtNum(b.rsi12, 1)}</span><span style="color:#e879f9">24:${fmtNum(b.rsi24, 1)}</span>`;
+        return `<span>RSI</span><span style="color:${p.gold}">6:${fmtNum(b.rsi6, 1)}</span><span style="color:${p.cyan}">12:${fmtNum(b.rsi12, 1)}</span><span style="color:${p.purple}">24:${fmtNum(b.rsi24, 1)}</span>`;
       case "WR":
-        return `<span>WR</span><span style="color:#f0b90b">10:${fmtNum(b.wr10, 1)}</span><span style="color:#38bdf8">6:${fmtNum(b.wr6, 1)}</span>`;
+        return `<span>WR</span><span style="color:${p.gold}">10:${fmtNum(b.wr10, 1)}</span><span style="color:${p.cyan}">6:${fmtNum(b.wr6, 1)}</span>`;
       case "CCI":
-        return `<span style="color:#22d3ee">CCI(14) ${fmtNum(b.cci, 1)}</span>`;
+        return `<span style="color:${p.teal}">CCI(14) ${fmtNum(b.cci, 1)}</span>`;
       case "OBV":
-        return `<span style="color:#38bdf8">OBV ${fmtVol(b.obv)}</span><span style="color:#f0b90b">MA30 ${fmtVol(b.obv_ma30)}</span>`;
+        return `<span style="color:${p.cyan}">OBV ${fmtVol(b.obv)}</span><span style="color:${p.gold}">MA30 ${fmtVol(b.obv_ma30)}</span>`;
       case "ATR":
-        return `<span style="color:#fb923c">ATR(14) ${fmtNum(b.atr14, 3)}</span>`;
+        return `<span style="color:${p.orange}">ATR(14) ${fmtNum(b.atr14, 3)}</span>`;
       default:
         return escHtml(key);
     }
@@ -2267,7 +2402,9 @@
       }
       state.shIndexLastPrice = data.price;
 
-      const amtTxt = data.amount_yi !== null && data.amount_yi !== undefined ? ` · 额 ${fmtNum(data.amount_yi, 1)}亿` : "";
+      const amtTxt = data.amount_yi !== null && data.amount_yi !== undefined
+        ? (data.amount_yi >= 10000 ? ` · 额 ${(data.amount_yi / 10000).toFixed(2)}万亿` : ` · 额 ${fmtNum(data.amount_yi, 1)}亿`)
+        : "";
       const timeTxt = data.quote_time ? ` · ${data.is_live ? "盘中" : "收盘"} ${data.quote_time}` : "";
       btn.title = `${data.name} ${fmtNum(data.price, 2)} (${chgTxt} / ${fmtPct(data.pctChg)}) · 开 ${fmtNum(data.open, 2)} 高 ${fmtNum(data.high, 2)} 低 ${fmtNum(data.low, 2)}${amtTxt}${timeTxt} · 点击看盘`;
       nextDelay = data.is_live ? 5000 : 60000;
@@ -2321,8 +2458,11 @@
       if (autoSync.sync_time) $("autoSyncTime").value = autoSync.sync_time;
 
       const rawRatio = autoSync.ratio ?? autoSync.progress ?? 0;
-      const pct = Math.max(0, Math.min(100, Math.round(rawRatio * 100)));
-      $("syncProgressBar").style.width = `${pct}%`;
+      const upToDate = !autoSync.running && !autoSync.error && /已是最新|已自动更新/.test(autoSync.today_status || "");
+      const pct = upToDate && rawRatio === 0 ? 100 : Math.max(0, Math.min(100, Math.round(rawRatio * 100)));
+      const barEl = $("syncProgressBar");
+      barEl.style.width = `${pct}%`;
+      barEl.classList.toggle("done", upToDate && pct === 100);
       $("syncProgressText").textContent = `${pct}%`;
       $("syncPhaseText").textContent = autoSync.running
         ? (autoSync.text || "正在同步...")
