@@ -745,3 +745,47 @@ def test_sync_history_http_day_key_and_autosync_failure_guard(isolated_db, monke
     mgr = sync.AutoSyncManager()
     mgr._execute_sync(trigger_label="测试")
     assert db._setting_get("auto_sync_last_date", "") == ""
+
+
+def test_sh_index_quote_and_api(monkeypatch):
+    import json
+    import web_server
+
+    parts = [""] * 40
+    parts[1] = "上证指数"
+    parts[3] = "3650.20"
+    parts[4] = "3606.49"
+    parts[5] = "3600.54"
+    parts[30] = datetime.now().strftime("%Y%m%d") + "112500"
+    parts[31] = "43.71"
+    parts[32] = "1.21"
+    parts[33] = "3653.84"
+    parts[34] = "3592.51"
+    parts[37] = "68185187"
+    mock_body = f'v_sh000001="{"~".join(parts)}";'
+
+    class _MockResp:
+        text = mock_body
+        encoding = "gbk"
+        def raise_for_status(self): pass
+
+    class _MockSession:
+        def get(self, *a, **k): return _MockResp()
+
+    sync._INDEX_CACHE.clear()
+    sync._INDEX_OFFLINE_UNTIL = 0.0
+    monkeypatch.setattr(sync, "_http_session", lambda: _MockSession())
+
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/index")
+    assert st == 200
+    idx = json.loads(raw)
+    assert idx["available"] is True and idx["name"] == "上证指数"
+    assert idx["price"] == 3650.2 and idx["change"] == 43.71 and idx["pctChg"] == 1.21
+    assert idx["amount_yi"] == 6818.52
+
+    # 离线兜底：返回 200 + available=False，前端静默隐藏不报错
+    sync._INDEX_CACHE.clear()
+    sync._INDEX_OFFLINE_UNTIL = 0.0
+    monkeypatch.setattr(sync, "fetch_index_quote", lambda *a, **k: None)
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/index")
+    assert st == 200 and json.loads(raw)["available"] is False

@@ -536,6 +536,81 @@ def fetch_intraday_minute(code):
     return res
 
 
+_INDEX_LOCK = threading.Lock()
+_INDEX_CACHE = {}
+_INDEX_OFFLINE_UNTIL = 0.0
+_INDEX_TTL = 3.0
+
+
+def fetch_index_quote(code="sh.000001"):
+    """按需拉取大盘指数（默认上证指数 sh.000001）实时快照，3 秒内存缓存，失败返回 None。"""
+    global _INDEX_OFFLINE_UNTIL
+    if not isinstance(code, str) or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
+        return None
+    market, symbol = code.split(".", 1)
+    sym = f"{market}{symbol}"
+
+    now = time.monotonic()
+    with _INDEX_LOCK:
+        cached = _INDEX_CACHE.get(code)
+        if cached is not None and (now - cached[0]) < _INDEX_TTL:
+            return cached[1]
+        if now < _INDEX_OFFLINE_UNTIL:
+            return None
+
+    try:
+        resp = _http_session().get(f"https://qt.gtimg.cn/q={sym}", timeout=4)
+        resp.raise_for_status()
+        resp.encoding = "gbk"
+        match = re.search(rf'v_{sym}="([^"]*)"', resp.text)
+        if not match:
+            return None
+        parts = match.group(1).split("~")
+        if len(parts) < 38:
+            return None
+        price = float(parts[3])
+        prev_close = float(parts[4])
+        open_p = float(parts[5])
+        change = float(parts[31])
+        pct_chg = float(parts[32])
+        high_p = float(parts[33])
+        low_p = float(parts[34])
+        amt_wan = float(parts[37]) if parts[37] else 0.0
+    except Exception:
+        with _INDEX_LOCK:
+            _INDEX_OFFLINE_UNTIL = time.monotonic() + 20.0
+        return None
+
+    if not (np.isfinite(price) and price > 0):
+        return None
+    raw_ts = parts[30].strip() if len(parts) > 30 else ""
+    trade_date = f"{raw_ts[:4]}-{raw_ts[4:6]}-{raw_ts[6:8]}" if len(raw_ts) >= 8 and raw_ts[:8].isdigit() else date.today().strftime("%Y-%m-%d")
+    quote_time = f"{raw_ts[8:10]}:{raw_ts[10:12]}:{raw_ts[12:14]}" if len(raw_ts) >= 14 and raw_ts[:14].isdigit() else ""
+    now_dt = datetime.now()
+    hm = now_dt.strftime("%H:%M")
+    is_live = (trade_date == now_dt.strftime("%Y-%m-%d")) and (now_dt.weekday() < 5) and ("09:15" <= hm <= "15:05")
+
+    res = {
+        "available": True,
+        "code": code,
+        "name": (parts[1].strip() or "上证指数"),
+        "price": round(price, 2),
+        "prev_close": round(prev_close, 2),
+        "open": round(open_p, 2),
+        "high": round(high_p, 2),
+        "low": round(low_p, 2),
+        "change": round(change, 2),
+        "pctChg": round(pct_chg, 2),
+        "amount_yi": round(amt_wan / 10000.0, 2) if amt_wan > 0 else None,
+        "date": trade_date,
+        "quote_time": quote_time,
+        "is_live": is_live,
+    }
+    with _INDEX_LOCK:
+        _INDEX_CACHE[code] = (now, res)
+    return res
+
+
 def _history_eastmoney(code, start, end, name=""):
     """东方财富前复权日线接口：返回含换手率、成交额的完整日线（所有板块成交量均以手为单位）。"""
     market, symbol = code.split(".")

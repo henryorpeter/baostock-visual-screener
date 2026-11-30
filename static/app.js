@@ -56,8 +56,10 @@
     klineReqSeq: 0,
     klineUseScanRange: false,
 
-    // Sync polling
+    // Sync & index polling
     syncTimer: null,
+    shIndexTimer: null,
+    shIndexLastPrice: null,
     searchTimer: null,
     searchSeq: 0,
     resizeRaf: 0,
@@ -230,6 +232,7 @@
       if (data.auto_sync && data.auto_sync.running) {
         startSyncPolling();
       }
+      startShIndexPolling();
     } catch (err) {
       showToast("初始化失败：" + err.message, true);
     }
@@ -277,6 +280,15 @@
     $("navTabs").addEventListener("click", (e) => {
       const btn = e.target.closest(".nav-tab");
       if (btn) switchView(btn.dataset.view);
+    });
+
+    $("shIndexBtn").addEventListener("click", () => {
+      switchView("terminal");
+      openStock("sh.000001", "上证指数", { useScanRange: false });
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) refreshShIndex();
     });
 
     // Global Search
@@ -2166,6 +2178,65 @@
     } catch (err) {
       showToast(err.message, true);
     }
+  }
+
+  // ==================== TOPBAR LIVE SHANGHAI INDEX ====================
+  function scheduleShIndex(delayMs) {
+    if (state.shIndexTimer) clearTimeout(state.shIndexTimer);
+    state.shIndexTimer = setTimeout(() => {
+      if (!document.hidden) refreshShIndex();
+      else scheduleShIndex(delayMs);
+    }, delayMs);
+  }
+
+  async function refreshShIndex() {
+    let nextDelay = 60000;
+    try {
+      const data = await apiJson("/api/index");
+      const btn = $("shIndexBtn");
+      if (!data || !data.available) {
+        scheduleShIndex(60000);
+        return;
+      }
+      btn.classList.remove("hidden");
+      const cls = pctClass(data.pctChg);
+      const chgNum = Number(data.change);
+      const chgTxt = Number.isNaN(chgNum) ? "--" : `${chgNum > 0 ? "+" : ""}${chgNum.toFixed(2)}`;
+
+      const priceEl = $("shIndexPrice");
+      const chgEl = $("shIndexChg");
+      const pctEl = $("shIndexPct");
+      priceEl.textContent = fmtNum(data.price, 2);
+      priceEl.className = `index-price mono ${cls}`;
+      chgEl.textContent = chgTxt;
+      chgEl.className = `index-chg mono ${cls}`;
+      pctEl.textContent = fmtPct(data.pctChg);
+      pctEl.className = `index-pct mono ${cls}`;
+
+      const dotEl = $("shIndexDot");
+      dotEl.classList.toggle("hidden", !data.is_live);
+      dotEl.classList.toggle("down-dot", cls === "down");
+
+      if (state.shIndexLastPrice !== null && data.price !== state.shIndexLastPrice) {
+        const flashCls = data.price > state.shIndexLastPrice ? "tick-up" : "tick-down";
+        btn.classList.remove("tick-up", "tick-down");
+        void btn.offsetWidth;
+        btn.classList.add(flashCls);
+      }
+      state.shIndexLastPrice = data.price;
+
+      const amtTxt = data.amount_yi !== null && data.amount_yi !== undefined ? ` · 额 ${fmtNum(data.amount_yi, 1)}亿` : "";
+      const timeTxt = data.quote_time ? ` · ${data.is_live ? "盘中" : "收盘"} ${data.quote_time}` : "";
+      btn.title = `${data.name} ${fmtNum(data.price, 2)} (${chgTxt} / ${fmtPct(data.pctChg)}) · 开 ${fmtNum(data.open, 2)} 高 ${fmtNum(data.high, 2)} 低 ${fmtNum(data.low, 2)}${amtTxt}${timeTxt} · 点击看盘`;
+      nextDelay = data.is_live ? 5000 : 60000;
+    } catch (_) {
+      nextDelay = 30000;
+    }
+    scheduleShIndex(nextDelay);
+  }
+
+  function startShIndexPolling() {
+    refreshShIndex();
   }
 
   // ==================== SYNC & CACHE VIEW ====================

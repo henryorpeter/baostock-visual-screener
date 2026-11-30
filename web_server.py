@@ -528,6 +528,8 @@ async def api_kline(request):
     # 名称查询
     name_map = dict(_get_universe_cached())
     name = name_map.get(code, code)
+    if name == code and code == "sh.000001":
+        name = "上证指数"
 
     local_last_date = pd.Timestamp(local_frame.iloc[-1].date).strftime("%Y-%m-%d") if not local_frame.empty else ""
     ext_last_date = pd.Timestamp(ext_frame.iloc[-1].date).strftime("%Y-%m-%d") if (use_ext and ext_frame is not None and not ext_frame.empty) else ""
@@ -679,6 +681,14 @@ async def api_intraday(request):
     })
 
 
+async def api_market_index(_request):
+    """返回上证指数 (sh.000001) 实时行情摘要，供顶栏常驻实时跳动展示。"""
+    data = await asyncio.to_thread(sync.fetch_index_quote, "sh.000001")
+    if data is None:
+        return JSONResponse({"available": False, "code": "sh.000001", "name": "上证指数"})
+    return JSONResponse(data)
+
+
 async def api_watchlist_list(_request):
     return JSONResponse({"items": _watchlist_with_quotes()})
 
@@ -799,6 +809,7 @@ routes = [
     Route("/api/screen/stream", api_screen_stream, methods=["POST"]),
     Route("/api/kline/{code:path}", api_kline),
     Route("/api/intraday/{code:path}", api_intraday),
+    Route("/api/index", api_market_index),
     Route("/api/watchlist", api_watchlist_list, methods=["GET"]),
     Route("/api/watchlist", api_watchlist_add, methods=["POST"]),
     Route("/api/watchlist/{code:path}", api_watchlist_delete, methods=["DELETE"]),

@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=18" />
+  <link rel="stylesheet" href="/static/app.css?v=19" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=18" defer></script>
+  <script src="/static/app.js?v=19" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -29,6 +29,14 @@
         <button class="nav-tab" data-view="strategies" type="button">策略矩阵</button>
         <button class="nav-tab" data-view="cache" type="button">数据缓存</button>
       </nav>
+
+      <button class="index-ticker hidden" id="shIndexBtn" type="button" title="点击查看上证指数分时 / K线">
+        <span class="index-dot hidden" id="shIndexDot" aria-hidden="true"></span>
+        <span class="index-name">上证指数</span>
+        <span class="index-price mono" id="shIndexPrice">--</span>
+        <span class="index-chg mono" id="shIndexChg">--</span>
+        <span class="index-pct mono" id="shIndexPct">--</span>
+      </button>
     </div>
 
     <div class="topbar-right">
