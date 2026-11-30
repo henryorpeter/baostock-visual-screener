@@ -450,6 +450,7 @@ def fetch_intraday_minute(code):
     raw_mins = mnode.get("data") or []
     points = []
     prev_cum_shares = 0.0
+    weighted_px_sum = 0.0
     for row in raw_mins:
         parts = str(row).split()
         if len(parts) < 3:
@@ -468,11 +469,17 @@ def fetch_intraday_minute(code):
         cum_shares = cum_vol_raw * vol_mult
         bar_vol = max(0.0, cum_shares - prev_cum_shares)
         prev_cum_shares = cum_shares
+        weighted_px_sum += px * bar_vol
         avg_px = px
         if cum_amt is not None and cum_shares > 0:
             cand = cum_amt / cum_shares
             if 0.5 * px <= cand <= 2.0 * px:
                 avg_px = cand
+            elif prev_cum_shares > 0:
+                # 大盘指数（如 sh.000001）的 cum_amt/cum_shares 是全市场平均股价而非指数点位，改用成交量加权点位算分时均线
+                avg_px = weighted_px_sum / prev_cum_shares
+        elif prev_cum_shares > 0:
+            avg_px = weighted_px_sum / prev_cum_shares
         pct_pt = ((px / prev_close) - 1.0) * 100.0 if prev_close and prev_close > 0 else 0.0
         points.append({
             "hhmm": f"{hhmm_raw[:2]}:{hhmm_raw[2:]}",

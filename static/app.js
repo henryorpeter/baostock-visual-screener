@@ -36,6 +36,7 @@
     dockQuery: "",
     dockSort: "resonance",
     visibleRows: [],
+    dockRenderLimit: 120,
 
     // Active stock & chart
     currentCode: null,
@@ -507,6 +508,25 @@
     $("dockSearchInput").addEventListener("input", (e) => {
       state.dockQuery = e.target.value.trim().toLowerCase();
       renderDockList();
+    });
+    $("dockSearchInput").addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && $("dockSearchInput").value) {
+        e.stopPropagation();
+        $("dockSearchInput").value = "";
+        state.dockQuery = "";
+        renderDockList();
+      }
+    });
+
+    // 右侧榜单滚动到底部时无缝增量加载下一批，避免上千个 SVG 一次性阻塞主线程
+    $("dockList").addEventListener("scroll", () => {
+      const listEl = $("dockList");
+      if (
+        state.dockRenderLimit < state.visibleRows.length &&
+        listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 160
+      ) {
+        appendMoreDockRows();
+      }
     });
 
     // Export dropdown actions
@@ -1010,9 +1030,61 @@
     return rows;
   }
 
+  function buildDockRowHtml(r, idx, isWl) {
+    const active = r.code === state.currentCode ? " active" : "";
+    const badge = !isWl && state.dockMode === "agg" && r.count > 1
+      ? `<span class="sr-res-badge">×${r.count}</span>`
+      : "";
+    const subText = isWl
+      ? `${escHtml(r.code)} ${r.date ? "· " + escHtml(r.date.slice(5)) : ""}`
+      : state.dockMode === "agg"
+        ? `${escHtml(r.code)} · ${escHtml((r.strategies || [])[0] || "")}`
+        : `${escHtml(r.code)} · ${escHtml(r.strategy || "")}`;
+    const sparkHtml = isWl
+      ? `<button class="row-wl-del" data-del-wl="${escHtml(r.code)}" type="button" title="移出自选池">×</button>`
+      : renderSparkline(r.spark, r.pctChg);
+    const turnTxt = r.turn !== null && r.turn !== undefined ? `${fmtNum(r.turn, 1)}%` : "--";
+    const amtTxt = r.amount_yi !== null && r.amount_yi !== undefined ? `${fmtNum(r.amount_yi, 1)}亿` : "--";
+
+    return `
+      <div class="stock-row${active}" data-idx="${idx}" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}">
+        <div class="sr-main">
+          <div class="sr-top">
+            <span class="sr-name">${escHtml(r.name)}</span>
+            ${badge}
+          </div>
+          <div class="sr-sub mono">${subText}</div>
+        </div>
+        <div class="sr-spark">${sparkHtml}</div>
+        <div class="sr-num">
+          <div class="sr-price mono ${pctClass(r.pctChg)}">${fmtNum(r.close, 2)}</div>
+          <div class="sr-pct mono ${pctClass(r.pctChg)}">${fmtPct(r.pctChg)}</div>
+        </div>
+        <div class="sr-num">
+          <div class="sr-meta-top mono">${turnTxt}</div>
+          <div class="sr-meta-bot mono">${amtTxt}</div>
+        </div>
+      </div>`;
+  }
+
+  function appendMoreDockRows(targetCount) {
+    const listEl = $("dockList");
+    const isWl = state.dockTab === "watchlist";
+    const prevLimit = state.dockRenderLimit;
+    const nextLimit = Math.min(state.visibleRows.length, targetCount || prevLimit + 120);
+    if (nextLimit <= prevLimit) return;
+    const html = state.visibleRows
+      .slice(prevLimit, nextLimit)
+      .map((r, offset) => buildDockRowHtml(r, prevLimit + offset, isWl))
+      .join("");
+    state.dockRenderLimit = nextLimit;
+    listEl.insertAdjacentHTML("beforeend", html);
+  }
+
   function renderDockList() {
     const listEl = $("dockList");
     state.visibleRows = computeVisibleRows();
+    state.dockRenderLimit = 120;
 
     if (!state.visibleRows.length) {
       if (state.dockTab === "watchlist") {
@@ -1027,43 +1099,10 @@
 
     const isWl = state.dockTab === "watchlist";
     listEl.innerHTML = state.visibleRows
-      .map((r, idx) => {
-        const active = r.code === state.currentCode ? " active" : "";
-        const badge = !isWl && state.dockMode === "agg" && r.count > 1
-          ? `<span class="sr-res-badge">×${r.count}</span>`
-          : "";
-        const subText = isWl
-          ? `${escHtml(r.code)} ${r.date ? "· " + escHtml(r.date.slice(5)) : ""}`
-          : state.dockMode === "agg"
-            ? `${escHtml(r.code)} · ${escHtml((r.strategies || [])[0] || "")}`
-            : `${escHtml(r.code)} · ${escHtml(r.strategy || "")}`;
-        const sparkHtml = isWl
-          ? `<button class="row-wl-del" data-del-wl="${escHtml(r.code)}" type="button" title="移出自选池">×</button>`
-          : renderSparkline(r.spark, r.pctChg);
-        const turnTxt = r.turn !== null && r.turn !== undefined ? `${fmtNum(r.turn, 1)}%` : "--";
-        const amtTxt = r.amount_yi !== null && r.amount_yi !== undefined ? `${fmtNum(r.amount_yi, 1)}亿` : "--";
-
-        return `
-          <div class="stock-row${active}" data-idx="${idx}" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}">
-            <div class="sr-main">
-              <div class="sr-top">
-                <span class="sr-name">${escHtml(r.name)}</span>
-                ${badge}
-              </div>
-              <div class="sr-sub mono">${subText}</div>
-            </div>
-            <div class="sr-spark">${sparkHtml}</div>
-            <div class="sr-num">
-              <div class="sr-price mono ${pctClass(r.pctChg)}">${fmtNum(r.close, 2)}</div>
-              <div class="sr-pct mono ${pctClass(r.pctChg)}">${fmtPct(r.pctChg)}</div>
-            </div>
-            <div class="sr-num">
-              <div class="sr-meta-top mono">${turnTxt}</div>
-              <div class="sr-meta-bot mono">${amtTxt}</div>
-            </div>
-          </div>`;
-      })
+      .slice(0, state.dockRenderLimit)
+      .map((r, idx) => buildDockRowHtml(r, idx, isWl))
       .join("");
+    listEl.scrollTop = 0;
 
     listEl.onclick = (e) => {
       const delBtn = e.target.closest("[data-del-wl]");
@@ -1085,6 +1124,9 @@
     let nextIdx = idx < 0 ? 0 : idx + delta;
     if (nextIdx < 0) nextIdx = state.visibleRows.length - 1;
     if (nextIdx >= state.visibleRows.length) nextIdx = 0;
+    if (nextIdx >= state.dockRenderLimit) {
+      appendMoreDockRows(nextIdx + 60);
+    }
     const target = state.visibleRows[nextIdx];
     openStock(target.code, target.name, { useScanRange: state.dockTab === "signals" });
     const rowEl = $("dockList").querySelector(`.stock-row[data-idx="${nextIdx}"]`);

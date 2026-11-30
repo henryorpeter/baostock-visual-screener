@@ -783,6 +783,14 @@ def test_sh_index_quote_and_api(monkeypatch):
     assert idx["price"] == 3650.2 and idx["change"] == 43.71 and idx["pctChg"] == 1.21
     assert idx["amount_yi"] == 6818.52
 
+    # 指数加入自选池时自动通过 fetch_index_quote 补齐点位与成交额
+    db.watchlist_add("sh.000001", "上证指数")
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/watchlist")
+    assert st == 200
+    wl_idx = [x for x in json.loads(raw)["items"] if x["code"] == "sh.000001"]
+    assert len(wl_idx) == 1 and wl_idx[0]["close"] == 3650.2 and wl_idx[0]["amount_yi"] == 6818.52
+    db.watchlist_remove("sh.000001")
+
     # 离线兜底：返回 200 + available=False，前端静默隐藏不报错
     sync._INDEX_CACHE.clear()
     sync._INDEX_OFFLINE_UNTIL = 0.0

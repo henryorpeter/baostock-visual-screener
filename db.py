@@ -17,7 +17,7 @@ AUTO_SYNC_TIMES = ["15:15", "15:30", "15:35", "16:00", "17:00", "18:00", "20:00"
 _INIT_LOCK = threading.Lock()
 _CACHE_INIT_PATH = None
 _STATUS_LOCK = threading.Lock()
-_STATUS_CACHE = {"ts": 0.0, "data": None}
+_STATUS_CACHE = {"ts": 0.0, "data": None, "ver": None, "ver_ts": 0.0}
 
 
 @contextmanager
@@ -39,6 +39,8 @@ def _invalidate_status_cache():
     with _STATUS_LOCK:
         _STATUS_CACHE["ts"] = 0.0
         _STATUS_CACHE["data"] = None
+        _STATUS_CACHE["ver"] = None
+        _STATUS_CACHE["ver_ts"] = 0.0
 
 
 def _init_cache():
@@ -78,6 +80,7 @@ def _setting_set(key, value):
     _init_cache()
     with connect(timeout=30) as conn:
         conn.execute("INSERT OR REPLACE INTO app_settings(key, value) VALUES (?, ?)", (key, str(value)))
+    _invalidate_status_cache()
 
 
 def get_auto_sync_config():
@@ -204,10 +207,18 @@ def cache_universe_load():
 
 
 def _cache_version():
+    now = time.monotonic()
+    with _STATUS_LOCK:
+        if _STATUS_CACHE["ver"] is not None and (now - _STATUS_CACHE["ver_ts"]) < 10.0:
+            return _STATUS_CACHE["ver"]
     _init_cache()
     with connect(timeout=30) as conn:
         rows, newest = conn.execute("SELECT COUNT(*), COALESCE(MAX(date), '') FROM daily").fetchone()
         rev_row = conn.execute("SELECT value FROM app_settings WHERE key='cache_rev'").fetchone()
-    return int(rows or 0), str(newest or ""), (rev_row[0] if rev_row else "0")
+    ver = (int(rows or 0), str(newest or ""), (rev_row[0] if rev_row else "0"))
+    with _STATUS_LOCK:
+        _STATUS_CACHE["ver"] = ver
+        _STATUS_CACHE["ver_ts"] = now
+    return ver
 
 

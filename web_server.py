@@ -167,6 +167,14 @@ def _watchlist_with_quotes():
     for code, name, added_at in rows:
         dt_s, cl, pct, trn, amt = latest_map.get(code, (None, None, None, None, None))
         amt_num = _clean_num(amt)
+        amt_yi = round(amt_num / 1e8, 2) if amt_num is not None else None
+        if dt_s is None and code == "sh.000001":
+            idx_q = sync.fetch_index_quote(code)
+            if idx_q and idx_q.get("available"):
+                dt_s = idx_q.get("date")
+                cl = idx_q.get("price")
+                pct = idx_q.get("pctChg")
+                amt_yi = idx_q.get("amount_yi")
         out.append({
             "code": code,
             "name": name,
@@ -174,7 +182,7 @@ def _watchlist_with_quotes():
             "close": _clean_num(cl, 2),
             "pctChg": _clean_num(pct, 2),
             "turn": _clean_num(trn, 2),
-            "amount_yi": round(amt_num / 1e8, 2) if amt_num is not None else None,
+            "amount_yi": amt_yi,
             "added_at": added_at,
         })
     return out
@@ -249,8 +257,8 @@ def _run_screen_core(body, emit=None):
     if not strategies:
         return None, ("请至少选择 1 套选股策略", 400)
 
-    # 留空时不限最低涨幅，确保「上升趋势跌停反包」与「涨停洗盘策略」等可正常命中
-    min_change, err_msg = _parse_finite_float(body.get("min_change"), -35.0, -35.0, 35.0, "min_change")
+    # 默认最低涨幅 0%（红盘过滤），engine.screen 内部对「上升趋势跌停反包」与「涨停洗盘策略」自动豁免 0% 限制
+    min_change, err_msg = _parse_finite_float(body.get("min_change"), 0.0, -35.0, 35.0, "min_change")
     if err_msg:
         return None, (err_msg, 400)
     max_turn, err_msg = _parse_finite_float(body.get("max_turn"), 100.0, 0.0, 100.0, "max_turn")
@@ -313,35 +321,44 @@ def _run_screen_core(body, emit=None):
 
     if not result_df.empty:
         hit_strategies = list(result_df["策略"].unique())
+        agg_map = {}
         for r in result_df.to_dict("records"):
             code = r["代码"]
             strat = r["策略"]
+            close_v = _clean_num(r.get("收盘"), 2)
+            pct_v = _clean_num(r.get("涨跌幅%"), 2)
+            turn_v = _clean_num(r.get("换手率%"), 2)
+            amt_v = _clean_num(r.get("成交额(亿)"), 2)
+            sp = sparks.get(code, [])
             signals.append({
                 "strategy": strat,
                 "group": engine.STRATEGY_TO_GROUP.get(strat, ""),
                 "code": code,
                 "name": r["名称"],
-                "close": _clean_num(r.get("收盘"), 2),
-                "pctChg": _clean_num(r.get("涨跌幅%"), 2),
-                "turn": _clean_num(r.get("换手率%"), 2),
-                "amount_yi": _clean_num(r.get("成交额(亿)"), 2),
+                "close": close_v,
+                "pctChg": pct_v,
+                "turn": turn_v,
+                "amount_yi": amt_v,
                 "reason": r.get("信号说明", ""),
-                "spark": sparks.get(code, []),
+                "spark": sp,
             })
-        for code, grp in result_df.groupby("代码", sort=False):
-            first = grp.iloc[0]
-            strats = grp["策略"].unique().tolist()
-            aggregated.append({
-                "code": code,
-                "name": first["名称"],
-                "count": len(strats),
-                "strategies": strats,
-                "close": _clean_num(first["收盘"], 2),
-                "pctChg": _clean_num(first["涨跌幅%"], 2),
-                "turn": _clean_num(first["换手率%"], 2),
-                "amount_yi": _clean_num(first["成交额(亿)"], 2) if "成交额(亿)" in first else None,
-                "spark": sparks.get(code, []),
-            })
+            entry = agg_map.get(code)
+            if entry is None:
+                agg_map[code] = {
+                    "code": code,
+                    "name": r["名称"],
+                    "count": 1,
+                    "strategies": [strat],
+                    "close": close_v,
+                    "pctChg": pct_v,
+                    "turn": turn_v,
+                    "amount_yi": amt_v,
+                    "spark": sp,
+                }
+            elif strat not in entry["strategies"]:
+                entry["strategies"].append(strat)
+                entry["count"] = len(entry["strategies"])
+        aggregated = list(agg_map.values())
         aggregated.sort(key=lambda x: (x["count"], x["pctChg"] if x["pctChg"] is not None else -999.0), reverse=True)
 
         if db_newest and end_str < db_newest:
@@ -564,7 +581,14 @@ async def api_kline(request):
         latest_amt = getattr(latest, "amount", None)
         latest_vol = latest.volume
         if latest_amt is None or (isinstance(latest_amt, float) and math.isnan(latest_amt)):
-            latest_amt = float(latest.close) * float(latest.volume)
+            if code == "sh.000001":
+                idx_q = await asyncio.to_thread(sync.fetch_index_quote, code)
+                if idx_q and idx_q.get("date") == ticker_date and idx_q.get("amount_yi"):
+                    latest_amt = float(idx_q["amount_yi"]) * 1e8
+                else:
+                    latest_amt = None
+            else:
+                latest_amt = float(latest.close) * float(latest.volume)
         is_live = False
         quote_time = ""
 

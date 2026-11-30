@@ -12,6 +12,8 @@ import db
 
 _ARRAY_CACHE_LOCK = threading.Lock()
 _ARRAY_CACHE = OrderedDict()
+_FEAT_CACHE = {}
+_PULLBACK_STRATEGIES = frozenset(("上升趋势跌停反包", "涨停洗盘策略"))
 
 
 def load_market_arrays(start, end, db_rows, db_newest, db_rev="0"):
@@ -24,6 +26,7 @@ def load_market_arrays(start, end, db_rows, db_newest, db_rev="0"):
             return cached
     data = _load_market_arrays_raw(start, end)
     with _ARRAY_CACHE_LOCK:
+        _FEAT_CACHE.clear()
         _ARRAY_CACHE[key] = data
         _ARRAY_CACHE.move_to_end(key)
         while len(_ARRAY_CACHE) > 3:
@@ -323,7 +326,10 @@ def _eval_strategies_np(feat, strategies, limit_pct=9.5):
         elif name == "启明星策略":
             ok = (
                 c[-3] < o[-3]
+                and c[-3] < ma10[-3]
                 and abs(c[-2] - o[-2]) < (o[-3] - c[-3]) * 0.5
+                and c[-1] > o[-1]
+                and c[-1] > c[-2]
                 and c[-1] > (o[-3] + c[-3]) / 2.0
             )
         elif name == "多金叉共振":
@@ -432,6 +438,8 @@ def screen(
     stats = {"ready": 0, "missing": 0, "short": 0, "filtered": 0}
     window_start_str = pd.Timestamp(window_start).strftime("%Y-%m-%d") if window_start is not None else None
     non_rps = [s for s in strategies if s != "RPS强势突破"]
+    bull_strats = [s for s in non_rps if s not in _PULLBACK_STRATEGIES]
+    pullback_strats = [s for s in non_rps if s in _PULLBACK_STRATEGIES]
     need_rps = "RPS强势突破" in strategies
     min_amt_yuan = float(min_amount) * 1e8 if min_amount and min_amount > 0 else 0.0
 
@@ -495,12 +503,14 @@ def screen(
                             rps_pool[code] = (name, c, h, last_close, last_turn, last_pct, last_amt)
                         turn_ok = np.isnan(last_turn) or (min_turn <= last_turn <= max_turn)
                         pct_ok = (not np.isnan(last_pct)) and (last_pct >= min_change)
+                        pullback_pct_ok = (not np.isnan(last_pct)) and (min_change == 0.0 or last_pct >= min_change)
                         amt_ok = (min_amt_yuan <= 0.0) or ((not np.isnan(last_amt)) and last_amt >= min_amt_yuan)
-                        if non_rps and pct_ok and turn_ok and amt_ok:
+                        active_strats = (bull_strats if pct_ok else []) + (pullback_strats if pullback_pct_ok else [])
+                        if active_strats and turn_ok and amt_ok:
                             feat = _fast_indicators_np(o, h, l, c, v, amt, pct)
                             if feat is not None:
                                 lim = _limit_pct_threshold(code)
-                                for strategy, reason in _eval_strategies_np(feat, non_rps, limit_pct=lim):
+                                for strategy, reason in _eval_strategies_np(feat, active_strats, limit_pct=lim):
                                     _record_spark(code, c)
                                     _append_row(strategy, code, name, last_close, last_pct, last_turn, last_amt, reason)
             else:
@@ -522,12 +532,20 @@ def screen(
                         rps_pool[code] = (name, c, h, last_close, last_turn, last_pct, last_amt)
                     turn_ok = np.isnan(last_turn) or (min_turn <= last_turn <= max_turn)
                     pct_ok = (not np.isnan(last_pct)) and (last_pct >= min_change)
+                    pullback_pct_ok = (not np.isnan(last_pct)) and (min_change == 0.0 or last_pct >= min_change)
                     amt_ok = (min_amt_yuan <= 0.0) or ((not np.isnan(last_amt)) and last_amt >= min_amt_yuan)
-                    if non_rps and pct_ok and turn_ok and amt_ok:
-                        feat = _fast_indicators_np(o, h, l, c, v, amt, pct)
+                    active_strats = (bull_strats if pct_ok else []) + (pullback_strats if pullback_pct_ok else [])
+                    if active_strats and turn_ok and amt_ok:
+                        f_key = (code, id(c), n_bars, last_close)
+                        feat = _FEAT_CACHE.get(f_key)
+                        if feat is None and f_key not in _FEAT_CACHE:
+                            feat = _fast_indicators_np(o, h, l, c, v, amt, pct)
+                            if len(_FEAT_CACHE) > 12000:
+                                _FEAT_CACHE.clear()
+                            _FEAT_CACHE[f_key] = feat
                         if feat is not None:
                             lim = _limit_pct_threshold(code)
-                            for strategy, reason in _eval_strategies_np(feat, non_rps, limit_pct=lim):
+                            for strategy, reason in _eval_strategies_np(feat, active_strats, limit_pct=lim):
                                 _record_spark(code, c)
                                 _append_row(strategy, code, name, last_close, last_pct, last_turn, last_amt, reason)
 
