@@ -306,97 +306,96 @@ def _eval_strategies_np(feat, strategies, limit_pct=9.5):
     for name in strategies:
         ok = False
         if name == "底部趋势拐点":
-            ok = rsi[-1] < 38 and c[-1] > o[-1] and macd[-1] > macd[-2] and v[-1] > vol_ma5[-1]
+            ok = rsi[-1] < 32 and pct[-1] >= 2.0 and c[-1] > o[-1] and macd[-1] > macd[-2] and v[-1] > vol_ma5[-1]
         elif name == "涨停回马枪策略":
-            if recent_limit is None:
-                ret = np.nan_to_num(pct, nan=0.0)
-                recent_limit = bool((ret[-11:-1] >= limit_pct).any())
-            ok = recent_limit and c[-1] > o[-1] and c[-1] > ma5[-1] and v[-1] < vol_ma20[-1]
+            if c[-1] > o[-1] and c[-1] > ma5[-1] and v[-1] < vol_ma20[-1]:
+                if recent_limit is None:
+                    ret = np.nan_to_num(pct, nan=0.0)
+                    recent_limit = bool((ret[-11:-1] >= limit_pct).any())
+                ok = recent_limit
         elif name == "涨停横盘策略":
-            if recent_limit is None:
-                ret = np.nan_to_num(pct, nan=0.0)
-                recent_limit = bool((ret[-11:-1] >= limit_pct).any())
-            ok = (
-                recent_limit
-                and len(c) >= 6
-                and c[-1] > 0
-                and (np.std(c[-5:], ddof=1) / c[-1] < 0.04)
-                and c[-1] > np.nanmax(h[-6:-1])
-            )
+            if len(c) >= 6 and c[-1] > 0:
+                if recent_limit is None:
+                    ret = np.nan_to_num(pct, nan=0.0)
+                    recent_limit = bool((ret[-11:-1] >= limit_pct).any())
+                ok = (
+                    recent_limit
+                    and (np.std(c[-5:], ddof=1) / c[-1] < 0.04)
+                    and c[-1] > np.nanmax(h[-6:-1])
+                )
         elif name == "启明星策略":
             ok = (
-                c[-3] < o[-3]
-                and c[-3] < ma10[-3]
-                and abs(c[-2] - o[-2]) < (o[-3] - c[-3]) * 0.5
-                and c[-1] > o[-1]
+                c[-1] > o[-1]
                 and c[-1] > c[-2]
+                and c[-3] < o[-3]
+                and c[-3] < ma10[-3]
+                and (o[-3] - c[-3]) > c[-3] * 0.025
+                and (c[-1] - o[-1]) > o[-1] * 0.02
+                and abs(c[-2] - o[-2]) < (o[-3] - c[-3]) * 0.45
                 and c[-1] > (o[-3] + c[-3]) / 2.0
             )
         elif name == "多金叉共振":
             if cross_ma is None:
                 cross_ma = bool(ma5[-2] <= ma10[-2] and ma5[-1] > ma10[-1])
-            if cross_macd is None:
-                cross_macd = bool(macd[-2] <= sig[-2] and macd[-1] > sig[-1])
-            if cross_kdj is None:
-                cross_kdj = bool(k_arr[-2] <= d_arr[-2] and k_arr[-1] > d_arr[-1])
-            ok = cross_ma and cross_macd and cross_kdj
+            if cross_ma:
+                if cross_macd is None:
+                    cross_macd = bool(macd[-2] <= sig[-2] and macd[-1] > sig[-1])
+                if cross_macd:
+                    if cross_kdj is None:
+                        cross_kdj = bool(k_arr[-2] <= d_arr[-2] and k_arr[-1] > d_arr[-1])
+                    ok = cross_kdj
         elif name == "金三角策略":
             # 均线价托初成：MA5>MA10>MA20 当日成型（前一日尚未完成多头排列）且放量收阳
             ok = (
-                ma5[-1] > ma10[-1] > ma20[-1]
-                and (ma5[-2] <= ma10[-2] or ma10[-2] <= ma20[-2])
-                and c[-1] > o[-1]
+                c[-1] > o[-1]
                 and v[-1] > vol_ma5[-1]
+                and ma5[-1] > ma10[-1] > ma20[-1]
+                and (ma5[-2] <= ma10[-2] or ma10[-2] <= ma20[-2])
             )
         elif name == "多方炮策略":
-            ok = c[-3] > o[-3] and c[-2] < o[-2] and c[-1] > o[-1] and c[-1] > c[-3]
+            ok = c[-1] > o[-1] and c[-2] < o[-2] and c[-3] > o[-3] and c[-1] > c[-3]
         elif name == "阻力位突破策略":
-            ok = h[-21:-1].size > 0 and c[-1] > np.nanmax(h[-21:-1]) and v[-1] > vol_ma20[-1] * 1.5
+            ok = v[-1] > vol_ma20[-1] * 1.5 and h[-21:-1].size > 0 and c[-1] > np.nanmax(h[-21:-1])
         elif name == "强势洗盘弱转强":
             ok = c[-1] > o[-1] and c[-1] > h[-2] and c[-2] < o[-2] and ma5[-1] > ma20[-1]
         elif name == "趋势加速拐点":
-            ok = ma5[-1] > ma5[-2] > ma5[-3] and pct[-1] > 3 and v[-1] > vol_ma20[-1] * 1.3
+            ok = pct[-1] > 3 and v[-1] > vol_ma20[-1] * 1.3 and ma5[-1] > ma5[-2] > ma5[-3]
         elif name == "仙人指路策略":
-            ok = (h[-1] - max(o[-1], c[-1])) > abs(c[-1] - o[-1]) * 1.8 and c[-1] > ma20[-1]
+            ok = c[-1] > ma20[-1] and (h[-1] - max(o[-1], c[-1])) > abs(c[-1] - o[-1]) * 1.8
         elif name == "W底策略":
-            ok = (
-                c[-1] > 0
-                and l[-10:-5].size > 0
-                and l[-5:-1].size > 0
-                and h[-10:-1].size > 0
-                and abs(np.nanmin(l[-10:-5]) - np.nanmin(l[-5:-1])) / c[-1] < 0.04
-                and c[-1] > np.nanmax(h[-10:-1])
-            )
+            if c[-1] > 0 and h[-10:-1].size > 0 and c[-1] > np.nanmax(h[-10:-1]):
+                ok = (
+                    l[-10:-5].size > 0
+                    and l[-5:-1].size > 0
+                    and abs(np.nanmin(l[-10:-5]) - np.nanmin(l[-5:-1])) / c[-1] < 0.04
+                )
         elif name == "趋势起点策略":
-            if cross_ma is None:
-                cross_ma = bool(ma5[-2] <= ma10[-2] and ma5[-1] > ma10[-1])
-            ok = cross_ma and ma20[-1] > ma20[-2]
+            if ma20[-1] > ma20[-2]:
+                if cross_ma is None:
+                    cross_ma = bool(ma5[-2] <= ma10[-2] and ma5[-1] > ma10[-1])
+                ok = cross_ma
         elif name == "2560战法":
             ok = c[-1] > ma25[-1] and v[-1] > vol_ma5[-1] > vol_ma20[-1]
         elif name == "金叉不绿策略":
-            if cross_ma is None:
-                cross_ma = bool(ma5[-2] <= ma10[-2] and ma5[-1] > ma10[-1])
-            ok = cross_ma and c[-1] >= o[-1]
+            if c[-1] >= o[-1]:
+                if cross_ma is None:
+                    cross_ma = bool(ma5[-2] <= ma10[-2] and ma5[-1] > ma10[-1])
+                ok = cross_ma
         elif name == "海龟突破策略":
             ok = (
-                h[-21:-1].size > 0
-                and c[-1] > np.nanmax(h[-21:-1])
-                and amt[-1] > 100_000_000
+                amt[-1] > 100_000_000
                 and c[-1] > o[-1]
                 and c[-1] > c[-2]
+                and h[-21:-1].size > 0
+                and c[-1] > np.nanmax(h[-21:-1])
             )
         elif name == "高旗形整理策略":
-            min_l40 = np.nanmin(l[-40:]) if l[-40:].size > 0 else np.nan
-            min_l10 = np.nanmin(l[-10:]) if l[-10:].size > 0 else np.nan
-            ok = (
-                min_l40 > 0
-                and min_l10 > 0
-                and v[-21:-1].size > 0
-                and np.nanmax(h[-40:]) / min_l40 > 1.6
-                and np.nanmax(h[-10:]) / min_l10 < 1.15
-                and min_l10 >= np.nanmax(h[-40:]) * 0.8
-                and v[-1] < np.nanmean(v[-21:-1]) * 0.6
-            )
+            if v[-21:-1].size > 0 and v[-1] < np.nanmean(v[-21:-1]) * 0.6:
+                min_l10 = np.nanmin(l[-10:]) if l[-10:].size > 0 else np.nan
+                if min_l10 > 0 and np.nanmax(h[-10:]) / min_l10 < 1.15:
+                    min_l40 = np.nanmin(l[-40:]) if l[-40:].size > 0 else np.nan
+                    max_h40 = np.nanmax(h[-40:]) if h[-40:].size > 0 else np.nan
+                    ok = min_l40 > 0 and max_h40 / min_l40 > 1.6 and min_l10 >= max_h40 * 0.8
         elif name == "涨停洗盘策略":
             ok = c[-2] >= c[-3] * lim_up_ratio and c[-1] < o[-1] and v[-1] > v[-2] * 2 and l[-1] >= c[-2]
         elif name == "上升趋势跌停反包":
@@ -572,12 +571,13 @@ def screen(
             })
             ranks = returns.rank(pct=True) * 100.0 if not returns.empty else pd.Series(dtype=float)
             for code, rank in ranks.items():
+                if rank < 90:
+                    continue
                 name, c, h, last_close, last_turn, last_pct, last_amt = rps_pool[code]
-                breakout = last_close >= float(np.nanmax(h[-120:])) * 0.9
                 turn_ok = np.isnan(last_turn) or (min_turn <= last_turn <= max_turn)
                 pct_ok = (not np.isnan(last_pct)) and (last_pct >= min_change)
                 amt_ok = (min_amt_yuan <= 0.0) or ((not np.isnan(last_amt)) and last_amt >= min_amt_yuan)
-                if rank >= 90 and breakout and pct_ok and turn_ok and amt_ok:
+                if pct_ok and turn_ok and amt_ok and last_close >= float(np.nanmax(h[-120:])) * 0.9:
                     _record_spark(code, c)
                     _append_row(
                         "RPS强势突破", code, name, last_close, last_pct, last_turn, last_amt,
