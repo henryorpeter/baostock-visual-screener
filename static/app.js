@@ -73,6 +73,7 @@
     radarView: "alerts",
     radarTagFilter: "ALL",
     radarSettingsOpen: false,
+    radarListSig: "",
     radarStats: null,
     radar: {
       enabled: false,
@@ -124,6 +125,7 @@
           excludeSt: state.excludeSt,
           excludeGem: state.excludeGem,
           compactSubs: state.compactSubs,
+          radarSound: state.radarSound,
         })
       );
     } catch (_) {
@@ -320,6 +322,14 @@
         if (typeof prefs.compactSubs === "boolean") {
           state.compactSubs = prefs.compactSubs;
         }
+        if (typeof prefs.radarSound === "boolean") {
+          state.radarSound = prefs.radarSound;
+          const sBtn = $("btnRadarSound");
+          if (sBtn) {
+            sBtn.classList.toggle("active", state.radarSound);
+            sBtn.textContent = state.radarSound ? "已开声" : "静音";
+          }
+        }
       }
 
       setWatchlist(data.watchlist || []);
@@ -460,6 +470,7 @@
       state.excludeSt = !state.excludeSt;
       $("toggleExcludeSt").classList.toggle("active", state.excludeSt);
       savePrefs();
+      if (state.radar.enabled) updateRadarConfig({ exclude_st: state.excludeSt });
     });
     $("toggleExcludeGem").addEventListener("click", () => {
       state.excludeGem = !state.excludeGem;
@@ -636,6 +647,7 @@
     });
     $("btnRadarSound").addEventListener("click", () => {
       state.radarSound = !state.radarSound;
+      savePrefs();
       const btn = $("btnRadarSound");
       btn.classList.toggle("active", state.radarSound);
       btn.textContent = state.radarSound ? "已开声" : "静音";
@@ -645,7 +657,7 @@
       state.radarView = state.radarView === "stats" ? "alerts" : "stats";
       $("btnRadarStats").classList.toggle("active", state.radarView === "stats");
       if (state.radarView === "stats") loadRadarStats();
-      else renderRadarPanel();
+      else renderRadarPanel(true);
     });
     $("btnRadarGear").addEventListener("click", () => {
       state.radarSettingsOpen = !state.radarSettingsOpen;
@@ -734,11 +746,15 @@
         $("globalSearchInput").select();
       } else if (e.key === "Escape") {
         closeAllPopovers();
-      } else if (!inInput && state.view === "terminal" && state.visibleRows.length > 0) {
-        if (e.key === "ArrowDown") {
+      } else if (!inInput && state.view === "terminal") {
+        const hasStepList =
+          state.dockTab === "radar" && state.radarView === "alerts"
+            ? visibleRadarAlerts().length > 0
+            : state.visibleRows.length > 0;
+        if (hasStepList && e.key === "ArrowDown") {
           e.preventDefault();
           stepStock(1);
-        } else if (e.key === "ArrowUp") {
+        } else if (hasStepList && e.key === "ArrowUp") {
           e.preventDefault();
           stepStock(-1);
         }
@@ -1319,6 +1335,19 @@
   }
 
   function stepStock(delta) {
+    if (state.dockTab === "radar" && state.radarView === "alerts") {
+      const list = visibleRadarAlerts();
+      if (!list.length) return;
+      const idx = list.findIndex((r) => r.code === state.currentCode);
+      let nextIdx = idx < 0 ? 0 : idx + delta;
+      if (nextIdx < 0) nextIdx = list.length - 1;
+      if (nextIdx >= list.length) nextIdx = 0;
+      const target = list[nextIdx];
+      openStock(target.code, target.name, { useScanRange: false });
+      const cardEl = $("radarAlertList")?.querySelector(`.radar-item[data-code="${target.code}"]`);
+      if (cardEl) cardEl.scrollIntoView({ block: "nearest" });
+      return;
+    }
     if (!state.visibleRows.length) return;
     const idx = state.visibleRows.findIndex((r) => r.code === state.currentCode);
     let nextIdx = idx < 0 ? 0 : idx + delta;
@@ -1479,6 +1508,9 @@
     $("dockList").querySelectorAll(".stock-row").forEach((el) => {
       el.classList.toggle("active", el.dataset.code === code);
     });
+    $("radarAlertList")?.querySelectorAll(".radar-item").forEach((el) => {
+      el.classList.toggle("active", el.dataset.code === code);
+    });
     updateWatchlistStarUI();
     loadStockProfile(code);
     if (state.interval === "分时") {
@@ -1502,7 +1534,7 @@
     const regHtml = profile.region ? `<span class="profile-region" title="所属地域">${escHtml(profile.region)}</span>` : "";
     const concepts = profile.concepts || [];
     const themes = profile.themes || [];
-    const inlineList = concepts.slice(0, 7);
+    const inlineList = concepts.slice(0, 5);
     const extraCount = Math.max(0, concepts.length - inlineList.length);
     const hasDetails = extraCount > 0 || themes.length > 0;
     const sepHtml = indHtml && inlineList.length ? `<span class="profile-sep"></span>` : "";
@@ -2607,11 +2639,16 @@
   }
 
   // ==================== INTRADAY DUAL-MODE RADAR ====================
+  let radarAudioCtx = null;
   function playRadarBeep() {
     try {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return;
-      const ctx = new AudioCtx();
+      if (!radarAudioCtx || radarAudioCtx.state === "closed") {
+        radarAudioCtx = new AudioCtx();
+      }
+      if (radarAudioCtx.state === "suspended") radarAudioCtx.resume();
+      const ctx = radarAudioCtx;
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = "sine";
@@ -2736,7 +2773,7 @@
       showToast(err.message, true);
       state.radarStats = [];
     }
-    renderRadarPanel();
+    renderRadarPanel(true);
   }
 
   function renderRadarStats(host) {
@@ -2803,7 +2840,12 @@
     return parts.join(" · ");
   }
 
-  function renderRadarPanel() {
+  function visibleRadarAlerts() {
+    const grouped = groupRadarAlerts(state.radar?.alerts || []);
+    return state.radarTagFilter === "ALL" ? grouped : grouped.filter((a) => a.tag === state.radarTagFilter);
+  }
+
+  function renderRadarPanel(forceList = false) {
     const r = state.radar;
     const toggleBtn = $("btnRadarToggle");
     toggleBtn.classList.toggle("running", Boolean(r.enabled));
@@ -2821,8 +2863,12 @@
     const host = $("radarAlertList");
     if (state.radarView === "stats") {
       filterBar.classList.add("hidden");
-      renderRadarStats(host);
-      host.onclick = null;
+      const statsSig = `stats|${state.radarStats === null ? "loading" : state.radarStats.length}`;
+      if (forceList || statsSig !== state.radarListSig) {
+        state.radarListSig = statsSig;
+        renderRadarStats(host);
+        host.onclick = null;
+      }
       return;
     }
     filterBar.classList.remove("hidden");
@@ -2840,6 +2886,18 @@
     });
 
     const visible = state.radarTagFilter === "ALL" ? grouped : grouped.filter((a) => a.tag === state.radarTagFilter);
+    const listSig = `alerts|${state.radarTagFilter}|${r.enabled ? 1 : 0}|${grouped.length}|${visible
+      .map((a) => `${a.id}:${a.count}`)
+      .join(",")}`;
+    // 无新增异动且筛选未变时跳过整块 DOM 重建，避免 2 秒心跳打断鼠标悬停与点击
+    if (!forceList && listSig === state.radarListSig) {
+      host.querySelectorAll(".radar-item").forEach((el) => {
+        el.classList.toggle("active", el.dataset.code === state.currentCode);
+      });
+      return;
+    }
+    state.radarListSig = listSig;
+
     if (!visible.length) {
       host.innerHTML = grouped.length
         ? `<div class="dock-empty">当前分类暂无信号，可切回「全部」查看</div>`

@@ -968,6 +968,14 @@ def _fetch_tencent_snapshots(codes, progress=None, progress_range=(0.05, 0.55)):
     snapshots = {}
     total_batches = max(1, len(batches))
     p_start, p_end = progress_range
+    if len(batches) == 1:
+        try:
+            snapshots.update(_fetch_batch(batches[0]))
+        except Exception:
+            pass
+        if progress is not None:
+            progress.progress(p_end, text=f"批量行情截面 1/1 批（共 {len(snapshots):,} 只）")
+        return snapshots
     with ThreadPoolExecutor(max_workers=8) as pool:
         futures = [pool.submit(_fetch_batch, b) for b in batches]
         for idx, future in enumerate(as_completed(futures), 1):
@@ -1521,12 +1529,30 @@ class IntradayRadar:
         self._fail_streak = 0
         self._status_text = "已关闭（默认不占后台资源）"
         self._seq = 0
-        self._history = {}       # code -> deque[(mono, price, pct, amount, outer, inner, quote_ts)]
+        self._active_day = ""
+        self._in_session = False
+        self._history = {}       # code -> deque[(mono, price, pct, amount, outer, inner, quote_ts, bid_strong)]
         self._cooldown = {}      # code -> (last_alert_mono, priority)
         self._alerts = deque(maxlen=120)
-        self._tracking = {}      # uid -> {"code", "t0", "done"}
+        self._tracking = {}      # uid -> {"code", "t0", "done", "pclose_px", "pclose_at", "pclose_dirty"}
         self._track_by_code = {}  # code -> [uid]
         self._thread = None
+
+    def _flush_pending_pclose(self):
+        """将内存中尚未落盘的最新尾盘价批量刷入复盘表，供休市/停用雷达前调用。"""
+        updates = []
+        with self._lock:
+            for uid, info in self._tracking.items():
+                dirty = info.get("pclose_dirty")
+                if dirty is not None and dirty != info.get("pclose_px"):
+                    updates.append((uid, "pclose", dirty))
+                    info["pclose_px"] = dirty
+                    info["pclose_dirty"] = None
+        if updates:
+            try:
+                db.radar_log_update(updates)
+            except Exception:
+                pass
 
     def _ensure_thread(self):
         if self._thread is None or not self._thread.is_alive():
@@ -1557,6 +1583,8 @@ class IntradayRadar:
                 self._history.clear()
                 self._rounds = 0
             should_run = self._enabled
+        if not should_run:
+            self._flush_pending_pclose()
         if should_run:
             self._ensure_thread()
         self._wake.set()
@@ -1592,6 +1620,15 @@ class IntradayRadar:
         track_updates = []
 
         with self._lock:
+            if self._active_day and today_str != self._active_day:
+                # 跨交易日自动清零旧状态，避免隔夜挂机把昨日旧预警与窗口混入今日
+                self._history.clear()
+                self._cooldown.clear()
+                self._alerts.clear()
+                self._tracking.clear()
+                self._track_by_code.clear()
+                self._rounds = 0
+            self._active_day = today_str
             self._rounds += 1
             min_delta_yuan = float(self._min_delta_wan) * 10000.0
             exclude_st = self._exclude_st
@@ -1619,7 +1656,16 @@ class IntradayRadar:
                         if elapsed - secs <= 90.0:
                             track_updates.append((uid, key, round(price, 3)))
                     if near_close:
-                        track_updates.append((uid, "pclose", round(price, 3)))
+                        px_r = round(price, 3)
+                        info["pclose_dirty"] = px_r
+                        # 尾盘写库节流：同一信号至少间隔 60 秒且价格变化时才落盘，14:57 休市再统一刷最终价
+                        if px_r != info.get("pclose_px") and (
+                            info.get("pclose_at", 0.0) == 0.0 or (now_mono - info["pclose_at"]) >= 60.0
+                        ):
+                            track_updates.append((uid, "pclose", px_r))
+                            info["pclose_px"] = px_r
+                            info["pclose_at"] = now_mono
+                            info["pclose_dirty"] = None
 
                 name = snap.get("name") or code
                 if exclude_st and "ST" in name.upper():
@@ -1757,7 +1803,10 @@ class IntradayRadar:
                     "detail": f"{_radar_win_label(win_s)}+{d_pct_show:.2f}% · 主动买{net_wan:,}万 · 主买{abr_pct}% · 距涨停{dist_txt}",
                 }
                 new_alerts.append(alert)
-                self._tracking[uid] = {"code": code, "t0": now_mono, "done": set()}
+                self._tracking[uid] = {
+                    "code": code, "t0": now_mono, "done": set(),
+                    "pclose_px": None, "pclose_at": 0.0, "pclose_dirty": None,
+                }
                 self._track_by_code.setdefault(code, []).append(uid)
 
             for uid in [u for u, i in self._tracking.items() if now_mono - i["t0"] > _RADAR_TRACK_TTL]:
@@ -1793,11 +1842,26 @@ class IntradayRadar:
 
             now_dt = datetime.now()
             if not _is_radar_trading_time(now_dt):
+                self._flush_pending_pclose()
+                today_s = now_dt.strftime("%Y-%m-%d")
                 with self._lock:
+                    if self._in_session:
+                        # 离开连续竞价（11:30 午休或 14:57 收盘）清空滑动窗口，确保午后/次日干净建基线
+                        self._history.clear()
+                        self._rounds = 0
+                        self._in_session = False
+                    if self._active_day and today_s != self._active_day:
+                        self._alerts.clear()
+                        self._cooldown.clear()
+                        self._tracking.clear()
+                        self._track_by_code.clear()
+                        self._active_day = ""
                     self._status_text = "非盘中时段（09:33~11:30 / 13:00~14:57 自动监测）"
                     self._error = ""
                 self._wake.wait(timeout=15.0)
                 continue
+            with self._lock:
+                self._in_session = True
 
             targets = self._resolve_targets()
             with self._lock:
@@ -1879,6 +1943,7 @@ def get_radar_singleton():
 
 _PROFILE_CACHE = {}
 _PROFILE_LOCK = threading.Lock()
+_PROFILE_OFFLINE_UNTIL = 0.0
 _PROFILE_VENDOR_WORDS = ("东方财富", "同花顺", "腾讯", "新浪", "百度")
 _PROFILE_NON_IND_WORDS = ("板块", "重仓", "减仓", "增仓", "新进", "风格", "盘股", "权重", "新高", "趋势股", "亏损", "首亏", "风险", "回购")
 _PROFILE_NON_REGION_WORDS = ("科创", "创业", "主板", "概念", "ST", "北交")
@@ -1944,10 +2009,12 @@ def _parse_stock_profile(code, payload):
 
 
 def fetch_stock_profile(code, force=False):
-    """获取个股所属行业、地域与核心概念（内存 + SQLite 7 天缓存，失败静默返回 available=False）。"""
+    """获取个股所属行业、地域与核心概念（内存 + SQLite 7 天缓存，断网冷却 30 秒防阻塞）。"""
+    global _PROFILE_OFFLINE_UNTIL
     empty = {"available": False, "code": code, "industries": [], "region": "", "concepts": [], "themes": []}
     if not code or code == "sh.000001" or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
         return empty
+    now = time.monotonic()
     if not force:
         with _PROFILE_LOCK:
             cached = _PROFILE_CACHE.get(code)
@@ -1960,6 +2027,9 @@ def fetch_stock_profile(code, force=False):
                     _PROFILE_CACHE.clear()
                 _PROFILE_CACHE[code] = stored
             return stored
+        with _PROFILE_LOCK:
+            if now < _PROFILE_OFFLINE_UNTIL:
+                return empty
 
     market, num = code.split(".", 1)
     sec_code = f"{market.upper()}{num}"
@@ -1968,11 +2038,13 @@ def fetch_stock_profile(code, force=False):
             "https://emweb.securities.eastmoney.com/PC_HSF10/CoreConception/PageAjax",
             {"code": sec_code},
             "https://emweb.securities.eastmoney.com/",
-            timeout=5,
-            retries=2,
+            timeout=4,
+            retries=1,
         )
         profile = _parse_stock_profile(code, payload)
     except Exception:
+        with _PROFILE_LOCK:
+            _PROFILE_OFFLINE_UNTIL = time.monotonic() + 30.0
         profile = None
 
     if not profile:

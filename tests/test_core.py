@@ -987,3 +987,58 @@ def test_stock_profile_parse_cache_and_api(isolated_db, monkeypatch):
     assert st == 200 and json.loads(raw_idx)["available"] is False
     st, _, _ = _asgi_call(web_server.web_app, "GET", "/api/profile/bad_code")
     assert st == 400
+
+    # 4. 离线冷却保护：接口异常后 30 秒内快速返回 available=False，不反复阻塞网络
+    sync._PROFILE_CACHE.clear()
+    sync._PROFILE_OFFLINE_UNTIL = 0.0
+    fail_calls = {"n": 0}
+
+    def _boom(*a, **k):
+        fail_calls["n"] += 1
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(sync, "_https_json", _boom)
+    assert sync.fetch_stock_profile("sz.000001")["available"] is False
+    assert sync.fetch_stock_profile("sz.000002")["available"] is False
+    assert fail_calls["n"] == 1
+    sync._PROFILE_OFFLINE_UNTIL = 0.0
+
+
+def test_radar_day_rollover_and_pclose_write_throttle(isolated_db, monkeypatch):
+    radar = sync.IntradayRadar()
+    day1 = datetime(2026, 12, 1, 14, 51, 0)
+    day2 = datetime(2026, 12, 2, 9, 35, 0)
+    writes = []
+    orig_update = db.radar_log_update
+
+    def _spy_update(updates):
+        writes.append(list(updates))
+        return orig_update(updates)
+
+    monkeypatch.setattr(db, "radar_log_update", _spy_update)
+
+    def _mk(d_str, px, pct, amt_wan, outer, inner, ts):
+        return {"sz.002501": {
+            "date": d_str, "code": "sz.002501", "name": "节流测试", "close": px, "high": px, "pctChg": pct,
+            "amount": amt_wan * 1e4, "volume": amt_wan * 1e4 / 9.9,
+            "outer_vol": outer, "inner_vol": inner, "limit_up": 11.0,
+            "quote_ts": ts, "is_delisted": False,
+        }}
+
+    # 尾盘 14:51 触发急速拉升
+    radar._process_snapshots(_mk("2026-12-01", 10.0, 1.0, 5000, 1_000_000, 1_000_000, "t1"), 100.0, day1)
+    radar._process_snapshots(_mk("2026-12-01", 10.05, 1.5, 5300, 1_100_000, 1_050_000, "t2"), 120.0, day1)
+    a3 = radar._process_snapshots(_mk("2026-12-01", 10.22, 3.2, 7200, 1_750_000, 1_150_000, "t3"), 150.0, day1)
+    assert len(a3) == 1 and len(radar._alerts) == 1
+
+    # 14:51 后连续 3 帧（间隔 10 秒）仅首次落盘 pclose，其余被 60 秒节流缓冲在内存，休市 flush 补写最新价
+    radar._process_snapshots(_mk("2026-12-01", 10.25, 3.5, 7400, 1_800_000, 1_180_000, "t4"), 160.0, day1)
+    radar._process_snapshots(_mk("2026-12-01", 10.28, 3.8, 7600, 1_850_000, 1_200_000, "t5"), 170.0, day1)
+    radar._process_snapshots(_mk("2026-12-01", 10.31, 4.1, 7800, 1_900_000, 1_220_000, "t6"), 180.0, day1)
+    assert len(writes) == 1 and writes[0][0][2] == 10.25
+    radar._flush_pending_pclose()
+    assert len(writes) == 2 and writes[1][0][2] == 10.31
+
+    # 跨交易日自动清零旧预警、历史窗口与冷却
+    radar._process_snapshots(_mk("2026-12-02", 10.40, 0.9, 1000, 200_000, 150_000, "d2_1"), 5000.0, day2)
+    assert len(radar._alerts) == 0 and len(radar._cooldown) == 0 and len(radar._history["sz.002501"]) == 1

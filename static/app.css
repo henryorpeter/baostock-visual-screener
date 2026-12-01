@@ -1374,8 +1374,13 @@ body {
   align-items: center;
   gap: 5px;
   min-width: 0;
-  overflow: hidden;
+  overflow-x: auto;
+  scrollbar-width: none;
   flex: 1;
+}
+
+.profile-concepts::-webkit-scrollbar {
+  display: none;
 }
 
 .profile-chip {
