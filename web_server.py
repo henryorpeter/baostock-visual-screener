@@ -770,6 +770,54 @@ async def api_sync_config(request):
     return JSONResponse({"ok": True, "auto_sync": mgr.snapshot()})
 
 
+async def api_radar_status(_request):
+    radar = sync.get_radar_singleton()
+    return JSONResponse(radar.snapshot())
+
+
+async def api_radar_config(request):
+    body, body_err = await _read_json_dict(request)
+    if body_err is not None:
+        return JSONResponse({"error": body_err[0]}, status_code=body_err[1])
+    enabled = body.get("enabled")
+    if enabled is not None:
+        enabled = bool(enabled)
+    scope = body.get("scope")
+    if scope is not None:
+        scope = str(scope).strip().lower()
+        if scope not in ("focus", "all"):
+            return JSONResponse({"error": "无效的雷达监控模式（仅支持 focus / all）"}, status_code=400)
+    min_delta_wan = None
+    if "min_delta_wan" in body and body.get("min_delta_wan") is not None:
+        min_delta_wan, err_msg = _parse_bounded_int(body.get("min_delta_wan"), 1000, 100, 50000, "min_delta_wan")
+        if err_msg:
+            return JSONResponse({"error": err_msg}, status_code=400)
+    exclude_st = body.get("exclude_st")
+    if exclude_st is not None:
+        exclude_st = bool(exclude_st)
+    focus_codes = None
+    if "focus_codes" in body and body.get("focus_codes") is not None:
+        raw_fc = body.get("focus_codes")
+        if not isinstance(raw_fc, list):
+            return JSONResponse({"error": "focus_codes 必须为数组"}, status_code=400)
+        focus_codes = [c for c in raw_fc[:300] if _valid_code(c)]
+
+    radar = sync.get_radar_singleton()
+    snap = radar.configure(
+        enabled=enabled,
+        scope=scope,
+        min_delta_wan=min_delta_wan,
+        exclude_st=exclude_st,
+        focus_codes=focus_codes,
+    )
+    return JSONResponse({"ok": True, "radar": snap})
+
+
+async def api_radar_clear(_request):
+    radar = sync.get_radar_singleton()
+    return JSONResponse({"ok": True, "radar": radar.clear_alerts()})
+
+
 async def api_export(request):
     body, body_err = await _read_json_dict(request)
     if body_err is not None:
@@ -840,6 +888,9 @@ routes = [
     Route("/api/sync/start", api_sync_start, methods=["POST"]),
     Route("/api/sync/status", api_sync_status, methods=["GET"]),
     Route("/api/sync/config", api_sync_config, methods=["POST"]),
+    Route("/api/radar/status", api_radar_status, methods=["GET"]),
+    Route("/api/radar/config", api_radar_config, methods=["POST"]),
+    Route("/api/radar/clear", api_radar_clear, methods=["POST"]),
     Route("/api/export", api_export, methods=["POST"]),
     Mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static"),
 ]

@@ -58,10 +58,20 @@
     klineUseScanRange: false,
     isFullZoom: false,
 
-    // Sync & index polling
+    // Sync, index & radar polling
     syncTimer: null,
     shIndexTimer: null,
     shIndexLastPrice: null,
+    radarTimer: null,
+    radarSound: false,
+    radarLastAlertId: 0,
+    radar: {
+      enabled: false,
+      scope: "focus",
+      min_delta_wan: 1000,
+      status_text: "已关闭（默认不占后台资源）",
+      alerts: [],
+    },
     searchTimer: null,
     searchSeq: 0,
     resizeRaf: 0,
@@ -316,6 +326,7 @@
         startSyncPolling();
       }
       startShIndexPolling();
+      refreshRadarStatus(true);
     } catch (err) {
       showToast("初始化失败：" + err.message, true);
     }
@@ -590,6 +601,44 @@
       state.dockTab = "watchlist";
       updateDockTabsUI();
       renderDockList();
+    });
+    $("dockTabRadar").addEventListener("click", () => {
+      state.dockTab = "radar";
+      updateDockTabsUI();
+      renderRadarPanel();
+      refreshRadarStatus(true);
+    });
+
+    // Intraday Dual-Mode Radar controls
+    $("btnRadarToggle").addEventListener("click", () => {
+      const nextEnabled = !state.radar.enabled;
+      updateRadarConfig({ enabled: nextEnabled });
+    });
+    $("radarScopeFocus").addEventListener("click", () => {
+      if (state.radar.scope === "focus") return;
+      updateRadarConfig({ scope: "focus" });
+    });
+    $("radarScopeAll").addEventListener("click", () => {
+      if (state.radar.scope === "all") return;
+      updateRadarConfig({ scope: "all" });
+    });
+    $("radarMinDelta").addEventListener("change", (e) => {
+      updateRadarConfig({ min_delta_wan: Number(e.target.value) || 1000 });
+    });
+    $("btnRadarSound").addEventListener("click", () => {
+      state.radarSound = !state.radarSound;
+      const btn = $("btnRadarSound");
+      btn.classList.toggle("active", state.radarSound);
+      btn.textContent = state.radarSound ? "已开声" : "静音";
+      if (state.radarSound) playRadarBeep();
+    });
+    $("btnRadarClear").addEventListener("click", async () => {
+      try {
+        const res = await apiJson("/api/radar/clear", { method: "POST" });
+        if (res.radar) applyRadarState(res.radar, true);
+      } catch (err) {
+        showToast(err.message, true);
+      }
     });
 
     $("modeAggBtn").addEventListener("click", () => {
@@ -1010,6 +1059,9 @@
       renderDockSummary();
       renderForwardReturns();
       renderDockList();
+      if (state.radar.enabled && state.radar.scope === "focus") {
+        syncRadarFocusCodes();
+      }
 
       if (state.visibleRows.length > 0) {
         const first = state.visibleRows[0];
@@ -1086,12 +1138,19 @@
   function updateDockTabsUI() {
     $("dockTabSignals").classList.toggle("active", state.dockTab === "signals");
     $("dockTabWatchlist").classList.toggle("active", state.dockTab === "watchlist");
+    $("dockTabRadar").classList.toggle("active", state.dockTab === "radar");
     $("badgeSignals").textContent = String(state.aggregated.length);
     $("badgeWatchlist").textContent = String(state.watchlist.length);
+    $("badgeRadar").textContent = String((state.radar.alerts || []).length);
 
     const isSig = state.dockTab === "signals";
+    const isRadar = state.dockTab === "radar";
     $("dockFilterBar").classList.toggle("hidden", !isSig);
+    $("dockSearchRow").classList.toggle("hidden", isRadar);
     $("dockSummary").classList.toggle("hidden", !isSig || !state.scanStats);
+    $("dockListCols").classList.toggle("hidden", isRadar);
+    $("dockList").classList.toggle("hidden", isRadar);
+    $("radarPanel").classList.toggle("hidden", !isRadar);
     if (!isSig) {
       $("dockStrategyFilter").classList.add("hidden");
     } else if (state.hitStrategies.length > 1) {
@@ -2416,6 +2475,177 @@
 
   function startShIndexPolling() {
     refreshShIndex();
+  }
+
+  // ==================== INTRADAY DUAL-MODE RADAR ====================
+  function playRadarBeep() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(880, ctx.currentTime);
+      osc.frequency.setValueAtTime(1175, ctx.currentTime + 0.08);
+      gain.gain.setValueAtTime(0.06, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.23);
+    } catch (_) {
+      // ignore autoplay restriction
+    }
+  }
+
+  function currentFocusCodes() {
+    const aggCodes = (state.aggregated || []).map((r) => r.code);
+    const wlCodes = (state.watchlist || []).map((r) => r.code);
+    return Array.from(new Set([...wlCodes, ...aggCodes])).slice(0, 300);
+  }
+
+  async function syncRadarFocusCodes() {
+    try {
+      await apiJson("/api/radar/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ focus_codes: currentFocusCodes() }),
+      });
+    } catch (_) {
+      // ignore transient sync errors
+    }
+  }
+
+  async function updateRadarConfig(patch) {
+    try {
+      const payload = { ...patch, exclude_st: state.excludeSt };
+      if ((patch.scope || state.radar.scope) === "focus") {
+        payload.focus_codes = currentFocusCodes();
+      }
+      const res = await apiJson("/api/radar/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.radar) {
+        applyRadarState(res.radar, true);
+        if (patch.enabled === true) {
+          showToast(res.radar.scope === "focus" ? "已开启精准盯盘雷达（4秒/轮）" : "已开启全市场异动雷达（9秒/轮）");
+        } else if (patch.enabled === false) {
+          showToast("已关闭盘中异动雷达");
+        }
+      }
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  function stopRadarPolling() {
+    if (state.radarTimer) {
+      clearInterval(state.radarTimer);
+      state.radarTimer = null;
+    }
+  }
+
+  function startRadarPolling() {
+    if (state.radarTimer) return;
+    state.radarTimer = setInterval(() => {
+      if (!document.hidden && state.radar.enabled) {
+        refreshRadarStatus(false);
+      }
+    }, 3500);
+  }
+
+  async function refreshRadarStatus(silent = false) {
+    try {
+      const snap = await apiJson("/api/radar/status");
+      applyRadarState(snap, silent);
+    } catch (_) {
+      // ignore transient poll error
+    }
+  }
+
+  function applyRadarState(snap, silent = false) {
+    if (!snap) return;
+    const alerts = snap.alerts || [];
+    const maxId = alerts.length ? Math.max(...alerts.map((a) => a.id || 0)) : 0;
+    if (!silent && state.radar.enabled && maxId > state.radarLastAlertId && state.radarLastAlertId > 0) {
+      if (state.radarSound) playRadarBeep();
+      const top = alerts[0];
+      if (top) showToast(`异动：${top.name} ${top.tag} (${top.detail})`);
+    }
+    if (maxId > state.radarLastAlertId || alerts.length === 0) {
+      state.radarLastAlertId = maxId;
+    }
+    state.radar = snap;
+    $("badgeRadar").textContent = String(alerts.length);
+    $("radarTabDot").classList.toggle("hidden", !snap.enabled);
+
+    if (snap.enabled) startRadarPolling();
+    else stopRadarPolling();
+
+    renderRadarPanel();
+  }
+
+  function renderRadarPanel() {
+    const r = state.radar;
+    const toggleBtn = $("btnRadarToggle");
+    toggleBtn.classList.toggle("running", Boolean(r.enabled));
+    toggleBtn.textContent = r.enabled ? "停止监测" : "开启雷达";
+    $("radarScopeFocus").classList.toggle("active", r.scope !== "all");
+    $("radarScopeAll").classList.toggle("active", r.scope === "all");
+    if (r.min_delta_wan) $("radarMinDelta").value = String(r.min_delta_wan);
+
+    const statusBar = $("radarStatusBar");
+    statusBar.classList.toggle("live", Boolean(r.enabled));
+    const pollSuffix = r.enabled && r.last_poll ? ` · ${r.last_poll}` : "";
+    statusBar.textContent = (r.status_text || "已关闭（默认不占后台资源）") + pollSuffix;
+
+    const host = $("radarAlertList");
+    const alerts = r.alerts || [];
+    if (!alerts.length) {
+      host.innerHTML = r.enabled
+        ? `<div class="dock-empty">雷达运行中，暂未触发异动<br/>检测到放量点火 / 急速拉升 / 冲板扫货将自动推送</div>`
+        : `<div class="dock-empty">盘中异动雷达默认关闭<br/>推荐先选股或收藏自选，再点上方「开启雷达」<br/>精准盯盘 4秒/轮 · 全市场 9秒/轮</div>`;
+      return;
+    }
+
+    host.innerHTML = alerts
+      .map((a) => {
+        const active = a.code === state.currentCode ? " active" : "";
+        const cls = pctClass(a.pctChg);
+        const lvlCls = a.level === "high" ? "lvl-high" : a.level === "mid" ? "lvl-mid" : "lvl-low";
+        return `
+          <div class="radar-item${active}" data-code="${escHtml(a.code)}" data-name="${escHtml(a.name)}" title="点击立即打开 ${escHtml(a.name)} 实时分时图">
+            <div class="radar-item-top">
+              <div class="radar-item-left">
+                <span class="sr-name">${escHtml(a.name)}</span>
+                <span class="radar-tag ${lvlCls}">${escHtml(a.tag)}</span>
+              </div>
+              <span class="radar-time mono">${escHtml(a.time)}</span>
+            </div>
+            <div class="radar-item-bot">
+              <span class="radar-detail mono">${escHtml(a.detail)}</span>
+              <span class="radar-px mono ${cls}">${fmtNum(a.price, 2)} ${fmtPct(a.pctChg)}</span>
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    host.onclick = (e) => {
+      const card = e.target.closest(".radar-item");
+      if (!card) return;
+      // 点开异动股时自动切到「分时」直接看盘中拉升波形
+      if (state.interval !== "分时") {
+        state.interval = "分时";
+        $("intervalGroup").querySelectorAll(".tb-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.interval === "分时");
+        });
+        syncToolbarModeUI();
+      }
+      openStock(card.dataset.code, card.dataset.name, { useScanRange: false });
+    };
   }
 
   // ==================== SYNC & CACHE VIEW ====================

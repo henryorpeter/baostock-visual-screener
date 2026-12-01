@@ -798,3 +798,54 @@ def test_sh_index_quote_and_api(monkeypatch):
     monkeypatch.setattr(sync, "fetch_index_quote", lambda *a, **k: None)
     st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/index")
     assert st == 200 and json.loads(raw)["available"] is False
+
+
+def test_intraday_radar_detection_cooldown_and_api(isolated_db, monkeypatch):
+    import json
+    import web_server
+
+    radar = sync.IntradayRadar()
+    # 默认必须关闭，不主动占后台资源
+    snap0 = radar.snapshot()
+    assert snap0["enabled"] is False and snap0["scope"] == "focus" and snap0["alerts"] == []
+
+    today = datetime(2026, 12, 1, 10, 15, 0)
+    today_s = today.strftime("%Y-%m-%d")
+
+    def _mk(code, name, px, pct, amt_wan, bid=8000, ask=2000):
+        return {
+            code: {
+                "date": today_s, "code": code, "name": name,
+                "close": px, "pctChg": pct, "amount": amt_wan * 10000.0,
+                "bid_vol": bid, "ask_vol": ask, "is_delisted": False,
+            }
+        }
+
+    # 第 1、2 轮建立基线，不得误报
+    assert radar._process_snapshots(_mk("sz.002361", "神剑股份", 8.00, 1.0, 5000), now_mono=100.0, now_dt=today) == []
+    assert radar._process_snapshots(_mk("sz.002361", "神剑股份", 8.05, 1.6, 5300), now_mono=120.0, now_dt=today) == []
+
+    # 第 3 轮 30 秒内骤拉 +2.1% 且净增成交额 1800 万 -> 触发「急速拉升」
+    alerts = radar._process_snapshots(_mk("sz.002361", "神剑股份", 8.22, 3.7, 7100), now_mono=150.0, now_dt=today)
+    assert len(alerts) == 1 and alerts[0]["tag"] == "急速拉升" and alerts[0]["d_amt_wan"] >= 1800
+
+    # 3 分钟冷却期内同级别不再重复刷屏
+    assert radar._process_snapshots(_mk("sz.002361", "神剑股份", 8.25, 4.1, 8600), now_mono=170.0, now_dt=today) == []
+
+    # 升级为「冲板扫货」(>8.2%) 时突破冷却立即推送
+    rush = radar._process_snapshots(_mk("sz.002361", "神剑股份", 8.68, 8.9, 10500), now_mono=185.0, now_dt=today)
+    assert len(rush) == 1 and rush[0]["tag"] == "冲板扫货"
+
+    # Web API 端点校验（status / config / clear + 非法模式拦截）
+    monkeypatch.setattr(sync, "_RADAR_SINGLETON", radar)
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/radar/status")
+    assert st == 200 and len(json.loads(raw)["alerts"]) == 2
+    st, _, _ = _asgi_call(web_server.web_app, "POST", "/api/radar/config", json_body={"scope": "invalid"})
+    assert st == 400
+    st, _, raw = _asgi_call(
+        web_server.web_app, "POST", "/api/radar/config",
+        json_body={"enabled": False, "scope": "all", "min_delta_wan": 2000},
+    )
+    assert st == 200 and json.loads(raw)["radar"]["scope"] == "all" and json.loads(raw)["radar"]["min_delta_wan"] == 2000
+    st, _, raw = _asgi_call(web_server.web_app, "POST", "/api/radar/clear")
+    assert st == 200 and json.loads(raw)["radar"]["alerts"] == []

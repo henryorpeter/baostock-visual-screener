@@ -1977,6 +1977,186 @@ body {
   line-height: 1.7;
 }
 
+/* ==================== INTRADAY RADAR PANEL ==================== */
+.radar-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--up);
+  animation: idx-pulse 1.5s ease-in-out infinite;
+}
+
+.radar-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.radar-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px 5px;
+}
+
+.radar-toggle-btn {
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 4px;
+  border: 1px solid var(--up-border);
+  background: var(--up-soft);
+  color: var(--up);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.radar-toggle-btn:hover {
+  background: var(--up);
+  color: #ffffff;
+}
+
+.radar-toggle-btn.running {
+  background: var(--up);
+  color: #ffffff;
+  border-color: var(--up);
+}
+
+.radar-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 10px 7px;
+  border-bottom: 1px solid var(--border);
+}
+
+.radar-thresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.radar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.radar-actions .btn-mini.active {
+  border-color: var(--up-border);
+  background: var(--up-soft);
+  color: var(--up);
+}
+
+.radar-status-bar {
+  padding: 5px 10px;
+  font-size: 11px;
+  color: var(--text-muted);
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.radar-status-bar.live {
+  color: var(--text-secondary);
+}
+
+.radar-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.radar-item {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  border-left: 2px solid transparent;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.radar-item:hover {
+  background: var(--bg-hover);
+}
+
+.radar-item.active {
+  background: var(--bg-active);
+  border-left-color: var(--up);
+}
+
+.radar-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.radar-item-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.radar-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 3px;
+  white-space: nowrap;
+}
+
+.radar-tag.lvl-high {
+  background: rgba(246, 70, 93, 0.22);
+  color: var(--up);
+  border: 1px solid var(--up-border);
+}
+
+.radar-tag.lvl-mid {
+  background: var(--up-soft);
+  color: var(--up);
+}
+
+.radar-tag.lvl-low {
+  background: rgba(240, 185, 11, 0.16);
+  color: var(--gold);
+}
+
+.radar-time {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.radar-item-bot {
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.radar-detail {
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.radar-px {
+  flex-shrink: 0;
+  font-weight: 600;
+}
+
 /* ==================== SECONDARY PAGES (MATRIX & CACHE) ==================== */
 .page-wrap {
   flex: 1;

@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=21" />
+  <link rel="stylesheet" href="/static/app.css?v=22" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=21" defer></script>
+  <script src="/static/app.js?v=22" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -342,6 +342,11 @@
               <span>自选池</span>
               <span class="dock-badge" id="badgeWatchlist">0</span>
             </button>
+            <button class="dock-tab" id="dockTabRadar" type="button" title="盘中大资金与急速拉升双模式监测雷达（默认关闭）">
+              <span class="radar-tab-dot hidden" id="radarTabDot" aria-hidden="true"></span>
+              <span>异动</span>
+              <span class="dock-badge" id="badgeRadar">0</span>
+            </button>
           </div>
 
           <div class="popover-anchor">
@@ -376,7 +381,7 @@
 
         <div class="dock-summary hidden" id="dockSummary"></div>
 
-        <div class="list-cols">
+        <div class="list-cols" id="dockListCols">
           <span>股票</span>
           <span class="col-spark">20日走势</span>
           <span class="col-right">现价 / 涨幅</span>
@@ -384,6 +389,34 @@
         </div>
 
         <div class="dock-list" id="dockList"></div>
+
+        <!-- Intraday Surge & Large-Order Dual-Mode Radar Panel (Default OFF) -->
+        <div class="radar-panel hidden" id="radarPanel">
+          <div class="radar-bar">
+            <button class="radar-toggle-btn" id="btnRadarToggle" type="button">开启雷达</button>
+            <div class="seg-mini" title="精准盯盘：盯自选池+当前选股池（4秒/轮）；全市场：巡检全A股（9秒/轮）">
+              <button class="seg-btn active" id="radarScopeFocus" type="button">精准盯盘</button>
+              <button class="seg-btn" id="radarScopeAll" type="button">全市场</button>
+            </div>
+          </div>
+          <div class="radar-subbar">
+            <label class="radar-thresh">
+              <span>大资金≥</span>
+              <select class="dock-select" id="radarMinDelta">
+                <option value="500">500万</option>
+                <option value="1000" selected>1000万</option>
+                <option value="2000">2000万</option>
+                <option value="5000">5000万</option>
+              </select>
+            </label>
+            <div class="radar-actions">
+              <button class="btn-mini" id="btnRadarSound" type="button" title="新异动提示音开关">静音</button>
+              <button class="btn-mini" id="btnRadarClear" type="button" title="清空当前异动记录">清空</button>
+            </div>
+          </div>
+          <div class="radar-status-bar" id="radarStatusBar">已关闭（默认不占后台资源）</div>
+          <div class="radar-list" id="radarAlertList"></div>
+        </div>
       </aside>
     </div>
   </main>
