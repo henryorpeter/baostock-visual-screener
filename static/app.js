@@ -65,6 +65,9 @@
     radarTimer: null,
     radarSound: false,
     radarLastAlertId: 0,
+    radarInit: false,
+    radarView: "alerts",
+    radarStats: null,
     radar: {
       enabled: false,
       scope: "focus",
@@ -631,6 +634,12 @@
       btn.classList.toggle("active", state.radarSound);
       btn.textContent = state.radarSound ? "已开声" : "静音";
       if (state.radarSound) playRadarBeep();
+    });
+    $("btnRadarStats").addEventListener("click", () => {
+      state.radarView = state.radarView === "stats" ? "alerts" : "stats";
+      $("btnRadarStats").classList.toggle("active", state.radarView === "stats");
+      if (state.radarView === "stats") loadRadarStats();
+      else renderRadarPanel();
     });
     $("btnRadarClear").addEventListener("click", async () => {
       try {
@@ -2550,16 +2559,18 @@
 
   function startRadarPolling() {
     if (state.radarTimer) return;
+    // 2 秒增量拉取（仅返回比已知 id 更新的异动），新信号最迟 2 秒内出现在界面
     state.radarTimer = setInterval(() => {
       if (!document.hidden && state.radar.enabled) {
         refreshRadarStatus(false);
       }
-    }, 3500);
+    }, 2000);
   }
 
   async function refreshRadarStatus(silent = false) {
     try {
-      const snap = await apiJson("/api/radar/status");
+      const url = state.radarInit ? `/api/radar/status?since=${state.radarLastAlertId}` : "/api/radar/status";
+      const snap = await apiJson(url);
       applyRadarState(snap, silent);
     } catch (_) {
       // ignore transient poll error
@@ -2568,24 +2579,79 @@
 
   function applyRadarState(snap, silent = false) {
     if (!snap) return;
-    const alerts = snap.alerts || [];
-    const maxId = alerts.length ? Math.max(...alerts.map((a) => a.id || 0)) : 0;
-    if (!silent && state.radar.enabled && maxId > state.radarLastAlertId && state.radarLastAlertId > 0) {
+    const known = state.radar.alerts || [];
+    const incoming = snap.alerts || [];
+    let merged;
+    let fresh;
+    if (snap.incremental) {
+      const seen = new Set(known.map((a) => a.id));
+      fresh = incoming.filter((a) => !seen.has(a.id));
+      merged = [...fresh, ...known].slice(0, 120);
+    } else {
+      fresh = incoming.filter((a) => a.id > state.radarLastAlertId);
+      merged = incoming;
+    }
+    if (!silent && state.radarInit && snap.enabled && fresh.length) {
       if (state.radarSound) playRadarBeep();
-      const top = alerts[0];
-      if (top) showToast(`异动：${top.name} ${top.tag} (${top.detail})`);
+      const top = fresh[0];
+      showToast(`异动：${top.name} ${top.tag}（${top.detail}）`);
     }
-    if (maxId > state.radarLastAlertId || alerts.length === 0) {
-      state.radarLastAlertId = maxId;
-    }
-    state.radar = snap;
-    $("badgeRadar").textContent = String(alerts.length);
+    state.radarLastAlertId = snap.max_id ?? (merged.length ? Math.max(...merged.map((a) => a.id)) : 0);
+    state.radarInit = true;
+    state.radar = { ...snap, alerts: merged };
+    $("badgeRadar").textContent = String(merged.length);
     $("radarTabDot").classList.toggle("hidden", !snap.enabled);
 
     if (snap.enabled) startRadarPolling();
     else stopRadarPolling();
 
     renderRadarPanel();
+  }
+
+  async function loadRadarStats() {
+    try {
+      const res = await apiJson("/api/radar/stats?days=30");
+      state.radarStats = res.stats || [];
+    } catch (err) {
+      showToast(err.message, true);
+      state.radarStats = [];
+    }
+    renderRadarPanel();
+  }
+
+  function renderRadarStats(host) {
+    const rows = state.radarStats;
+    if (rows === null) {
+      host.innerHTML = `<div class="dock-empty">复盘统计加载中…</div>`;
+      return;
+    }
+    if (!rows.length) {
+      host.innerHTML = `<div class="dock-empty">暂无复盘数据<br/>开启雷达出现异动后，系统自动记录触发价<br/>并跟踪 5 / 15 / 30 分钟及尾盘表现</div>`;
+      return;
+    }
+    const cell = (h) =>
+      h && h.n
+        ? `<span class="${pctClass(h.avg)}">${fmtPct(h.avg)}</span><small>${Number(h.win).toFixed(0)}% · ${h.n}</small>`
+        : `<span class="muted">--</span>`;
+    const body = rows
+      .map(
+        (r) => `
+        <tr>
+          <td class="rs-tag">${escHtml(r.tag)}</td>
+          <td class="num">${r.n}</td>
+          <td class="num">${cell(r.p5)}</td>
+          <td class="num">${cell(r.p15)}</td>
+          <td class="num">${cell(r.p30)}</td>
+          <td class="num">${cell(r.pclose)}</td>
+        </tr>`
+      )
+      .join("");
+    host.innerHTML = `
+      <table class="radar-stats">
+        <thead><tr><th>信号</th><th>样本</th><th>5分</th><th>15分</th><th>30分</th><th>尾盘</th></tr></thead>
+        <tbody>${body}</tbody>
+      </table>
+      <div class="radar-stats-note">每格：平均涨幅（相对触发价）与「胜率 · 有效样本数」，统计近 30 日。<br/>样本数 &lt; 30 时仅供参考；「尾盘」为 14:57 前最后一帧价，约等于收盘价。</div>`;
   }
 
   function renderRadarPanel() {
@@ -2603,11 +2669,16 @@
     statusBar.textContent = (r.status_text || "已关闭（默认不占后台资源）") + pollSuffix;
 
     const host = $("radarAlertList");
+    if (state.radarView === "stats") {
+      renderRadarStats(host);
+      host.onclick = null;
+      return;
+    }
     const alerts = r.alerts || [];
     if (!alerts.length) {
       host.innerHTML = r.enabled
-        ? `<div class="dock-empty">雷达运行中，暂未触发异动<br/>检测到放量点火 / 急速拉升 / 冲板扫货将自动推送</div>`
-        : `<div class="dock-empty">盘中异动雷达默认关闭<br/>推荐先选股或收藏自选，再点上方「开启雷达」<br/>精准盯盘 4秒/轮 · 全市场 9秒/轮</div>`;
+        ? `<div class="dock-empty">雷达运行中，暂未触发异动<br/>检测到放量点火 / 急速拉升 / 冲板扫货将自动推送<br/>（已自动排除封板股、冲高回落与未站上均价的信号）</div>`
+        : `<div class="dock-empty">盘中异动雷达默认关闭<br/>推荐先选股或收藏自选，再点上方「开启雷达」<br/>精准盯盘 3秒/轮 · 全市场 8秒/轮</div>`;
       return;
     }
 

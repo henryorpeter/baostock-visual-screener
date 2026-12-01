@@ -800,7 +800,7 @@ def test_sh_index_quote_and_api(monkeypatch):
     assert st == 200 and json.loads(raw)["available"] is False
 
 
-def test_intraday_radar_detection_cooldown_and_api(isolated_db, monkeypatch):
+def test_intraday_radar_active_flow_limit_filter_dedupe_and_ledger(isolated_db, monkeypatch):
     import json
     import web_server
 
@@ -809,37 +809,75 @@ def test_intraday_radar_detection_cooldown_and_api(isolated_db, monkeypatch):
     snap0 = radar.snapshot()
     assert snap0["enabled"] is False and snap0["scope"] == "focus" and snap0["alerts"] == []
 
-    today = datetime(2026, 12, 1, 10, 15, 0)
-    today_s = today.strftime("%Y-%m-%d")
+    # 精确涨停价缺失时按板块比例兜底
+    assert sync._calc_limit_up("sz.300750", "宁德", {"prev_close": 100.0}) == 120.0
+    assert sync._calc_limit_up("sh.600519", "茅台", {"prev_close": 100.0}) == 110.0
+    assert sync._calc_limit_up("sh.600001", "*ST测试", {"prev_close": 100.0}) == 105.0
 
-    def _mk(code, name, px, pct, amt_wan, bid=8000, ask=2000):
-        return {
-            code: {
-                "date": today_s, "code": code, "name": name,
-                "close": px, "pctChg": pct, "amount": amt_wan * 10000.0,
-                "bid_vol": bid, "ask_vol": ask, "is_delisted": False,
-            }
-        }
+    now = datetime.now().replace(hour=10, minute=15, second=0, microsecond=0)
+    day = now.strftime("%Y-%m-%d")
 
-    # 第 1、2 轮建立基线，不得误报
-    assert radar._process_snapshots(_mk("sz.002361", "神剑股份", 8.00, 1.0, 5000), now_mono=100.0, now_dt=today) == []
-    assert radar._process_snapshots(_mk("sz.002361", "神剑股份", 8.05, 1.6, 5300), now_mono=120.0, now_dt=today) == []
+    def _mk(code, name, px, pct, amt_wan, outer, inner, ts, limit_up=8.77, vwap=7.9):
+        return {code: {
+            "date": day, "code": code, "name": name, "close": px, "pctChg": pct,
+            "amount": amt_wan * 1e4, "volume": amt_wan * 1e4 / vwap,
+            "outer_vol": outer, "inner_vol": inner, "limit_up": limit_up,
+            "quote_ts": ts, "is_delisted": False,
+        }}
 
-    # 第 3 轮 30 秒内骤拉 +2.1% 且净增成交额 1800 万 -> 触发「急速拉升」
-    alerts = radar._process_snapshots(_mk("sz.002361", "神剑股份", 8.22, 3.7, 7100), now_mono=150.0, now_dt=today)
-    assert len(alerts) == 1 and alerts[0]["tag"] == "急速拉升" and alerts[0]["d_amt_wan"] >= 1800
+    A = ("sz.002361", "神剑股份")
+    # 前两个不同行情帧只建基线，不得误报
+    assert radar._process_snapshots(_mk(*A, 8.00, 1.0, 5000, 10_000_000, 10_000_000, "t1"), 100.0, now) == []
+    assert radar._process_snapshots(_mk(*A, 8.05, 1.6, 5300, 10_100_000, 10_150_000, "t2"), 120.0, now) == []
+
+    # 第 3 帧：50 秒内 +2.7%、净增成交额 2100 万、主买占比 78% -> 急速拉升，并带距涨停与主动买入净额
+    a3 = radar._process_snapshots(_mk(*A, 8.22, 3.7, 7100, 10_700_000, 10_200_000, "t3"), 150.0, now)
+    assert len(a3) == 1 and a3[0]["tag"] == "急速拉升"
+    assert a3[0]["abr"] >= 55 and a3[0]["buy_net_wan"] > 0 and a3[0]["dist_limit"] > 0
+
+    # 行情时间戳未变化的重复帧必须丢弃，不污染窗口
+    assert radar._process_snapshots(_mk(*A, 8.40, 5.0, 9000, 11_000_000, 10_200_000, "t3"), 155.0, now) == []
+    assert len(radar._history["sz.002361"]) == 3
 
     # 3 分钟冷却期内同级别不再重复刷屏
-    assert radar._process_snapshots(_mk("sz.002361", "神剑股份", 8.25, 4.1, 8600), now_mono=170.0, now_dt=today) == []
+    assert radar._process_snapshots(_mk(*A, 8.25, 4.1, 8600, 10_900_000, 10_250_000, "t4"), 170.0, now) == []
 
-    # 升级为「冲板扫货」(>8.2%) 时突破冷却立即推送
-    rush = radar._process_snapshots(_mk("sz.002361", "神剑股份", 8.68, 8.9, 10500), now_mono=185.0, now_dt=today)
-    assert len(rush) == 1 and rush[0]["tag"] == "冲板扫货"
+    # 升级为冲板扫货时穿透冷却立即推送，且距涨停精确
+    a5 = radar._process_snapshots(_mk(*A, 8.68, 8.9, 10500, 11_500_000, 10_300_000, "t5"), 185.0, now)
+    assert len(a5) == 1 and a5[0]["tag"] == "冲板扫货" and abs(a5[0]["dist_limit"] - 1.04) < 0.05
 
-    # Web API 端点校验（status / config / clear + 非法模式拦截）
+    # 被动抬价（主动卖盘占优）不得报警：价格与成交额都够，但主买占比仅 10%
+    B = ("sz.002362", "被动抬价股")
+    assert radar._process_snapshots(_mk(*B, 8.00, 1.0, 5000, 10_000_000, 10_000_000, "b1"), 100.0, now) == []
+    assert radar._process_snapshots(_mk(*B, 8.05, 1.6, 5300, 10_010_000, 10_100_000, "b2"), 120.0, now) == []
+    assert radar._process_snapshots(_mk(*B, 8.30, 4.2, 7500, 10_100_000, 10_900_000, "b3"), 150.0, now) == []
+
+    # 已封板（价格达到精确涨停价）买不进，不得推送
+    C = ("sz.002363", "已封板股")
+    assert radar._process_snapshots(_mk(*C, 8.00, 1.0, 5000, 10_000_000, 10_000_000, "c1"), 100.0, now) == []
+    assert radar._process_snapshots(_mk(*C, 8.30, 4.6, 6500, 10_500_000, 10_050_000, "c2"), 120.0, now) == []
+    assert radar._process_snapshots(_mk(*C, 8.77, 10.0, 9500, 11_500_000, 10_100_000, "c3"), 150.0, now) == []
+
+    # 复盘跟踪：A 的首条信号满 5 分钟后记录价格（此帧已封板，仅回填不再推送）
+    assert radar._process_snapshots(_mk(*A, 8.77, 10.0, 13000, 12_000_000, 10_400_000, "t7"), 460.0, now) == []
+    stats = {s["tag"]: s for s in db.radar_log_stats(30)}
+    assert stats["急速拉升"]["n"] == 1 and stats["急速拉升"]["p5"]["n"] == 1
+    assert abs(stats["急速拉升"]["p5"]["avg"] - (8.77 / 8.22 - 1) * 100) < 0.05
+    assert stats["冲板扫货"]["n"] == 1 and stats["冲板扫货"]["p5"]["n"] == 0
+
+    # Web API：全量 / 增量 / 非法参数 / 复盘统计 / 配置 / 清空
     monkeypatch.setattr(sync, "_RADAR_SINGLETON", radar)
     st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/radar/status")
-    assert st == 200 and len(json.loads(raw)["alerts"]) == 2
+    full = json.loads(raw)
+    assert st == 200 and len(full["alerts"]) == 2 and full["incremental"] is False
+    first_id = min(a["id"] for a in full["alerts"])
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/radar/status", f"since={first_id}")
+    inc = json.loads(raw)
+    assert inc["incremental"] is True and len(inc["alerts"]) == 1 and inc["alerts"][0]["id"] > first_id
+    st, _, _ = _asgi_call(web_server.web_app, "GET", "/api/radar/status", "since=abc")
+    assert st == 400
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/radar/stats", "days=30")
+    assert st == 200 and {s["tag"] for s in json.loads(raw)["stats"]} == {"急速拉升", "冲板扫货"}
     st, _, _ = _asgi_call(web_server.web_app, "POST", "/api/radar/config", json_body={"scope": "invalid"})
     assert st == 400
     st, _, raw = _asgi_call(

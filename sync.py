@@ -916,6 +916,18 @@ def _fetch_tencent_snapshots(codes, progress=None, progress_range=(0.05, 0.55)):
             code = f"{symbol[:2]}.{symbol_num}"
             status_flag = parts[40].strip() if len(parts) > 40 else ""
             is_delisted = (status_flag == "D") or (len(parts) > 48 and parts[47] == "-1" and parts[48] == "-1")
+            vol_mult_q = 1.0 if symbol_num.startswith(("688", "689")) else 100.0
+            try:
+                outer_vol = max(0.0, float(parts[7])) * vol_mult_q  # 外盘：主动买入成交量
+                inner_vol = max(0.0, float(parts[8])) * vol_mult_q  # 内盘：主动卖出成交量
+            except (IndexError, ValueError):
+                outer_vol = inner_vol = 0.0
+            try:
+                limit_up = float(parts[47])
+                if limit_up <= 0:
+                    limit_up = 0.0
+            except (IndexError, ValueError):
+                limit_up = 0.0
             bid_vol = 0.0
             ask_vol = 0.0
             for idx_b in (10, 12, 14, 16, 18):
@@ -946,6 +958,10 @@ def _fetch_tencent_snapshots(codes, progress=None, progress_range=(0.05, 0.55)):
                 "is_delisted": is_delisted,
                 "bid_vol": bid_vol,
                 "ask_vol": ask_vol,
+                "outer_vol": outer_vol,
+                "inner_vol": inner_vol,
+                "limit_up": limit_up,
+                "quote_ts": ts,
             }
         return parsed
 
@@ -1435,6 +1451,11 @@ def get_sync_manager_singleton():
 # ==================== 盘中大单与拉升异动雷达（默认关闭 · 双模式） ====================
 
 _RADAR_TAG_PRIORITY = {"放量点火": 1, "急速拉升": 2, "冲板扫货": 3}
+_RADAR_FOCUS_INTERVAL = 3.0   # 与行情源约 3 秒刷新节拍对齐
+_RADAR_ALL_INTERVAL = 8.0     # 全市场约 18 批并发请求，8 秒一轮兼顾速度与防限流
+_RADAR_HORIZONS = (("p5", 300.0), ("p15", 900.0), ("p30", 1800.0))
+_RADAR_MAX_RETRACE_PCT = 0.4  # 距窗口内最高价回落超过 0.4% 视为冲高回落，不报
+_RADAR_TRACK_TTL = 21600.0
 
 
 def _is_radar_trading_time(now=None):
@@ -1446,8 +1467,44 @@ def _is_radar_trading_time(now=None):
     return ("09:33" <= hm <= "11:30") or ("13:00" <= hm <= "14:57")
 
 
+def _radar_win_label(seconds):
+    if seconds < 50:
+        return f"{int(round(seconds))}秒"
+    return f"{max(1, int(round(seconds / 60.0)))}分"
+
+
+def _calc_limit_up(code, name, snap):
+    """优先使用行情自带的精确涨停价，缺失时按板块涨跌幅比例兜底计算。"""
+    limit_up = float(snap.get("limit_up") or 0.0)
+    if limit_up > 0:
+        return limit_up
+    prev_close = float(snap.get("prev_close") or 0.0)
+    if prev_close <= 0:
+        return 0.0
+    if code.startswith(("sh.688", "sh.689", "sz.300", "sz.301")):
+        ratio = 0.20
+    elif "ST" in str(name).upper():
+        ratio = 0.05
+    else:
+        ratio = 0.10
+    return round(prev_close * (1.0 + ratio), 2)
+
+
+def _active_flow(outer, inner, base, price):
+    """窗口内主动买卖：返回 (主买占比, 主动买入净额[元])。外盘=主动买入，内盘=主动卖出。"""
+    d_out = max(0.0, outer - base[4])
+    d_in = max(0.0, inner - base[5])
+    total = d_out + d_in
+    ratio = (d_out / total) if total > 0 else None
+    return ratio, (d_out - d_in) * price
+
+
 class IntradayRadar:
-    """盘中大资金异动与急速拉升双模式雷达：默认关闭，支持「精准盯盘(4s)」与「全市场(9s)」。"""
+    """盘中大资金异动与急速拉升双模式雷达：默认关闭，支持「精准盯盘(3s)」与「全市场(8s)」。
+
+    判定依据：行情快照的累计成交额、外盘/内盘（主动买卖）增量、精确涨停价与均价，
+    并把每条信号写入复盘表，跟踪 5/15/30 分钟及尾盘表现用于校准阈值。
+    """
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -1456,7 +1513,7 @@ class IntradayRadar:
         self._scope = "focus"  # "focus" (自选+选股池) | "all" (全市场)
         self._min_delta_wan = 1000
         self._exclude_st = True
-        self._focus_codes = []  # 用户前端同步来的当前选股池代码
+        self._focus_codes = []
         self._monitored_count = 0
         self._rounds = 0
         self._last_poll = ""
@@ -1464,9 +1521,11 @@ class IntradayRadar:
         self._fail_streak = 0
         self._status_text = "已关闭（默认不占后台资源）"
         self._seq = 0
-        self._history = {}      # code -> deque[(ts, price, pct, amount, bid_ratio)]
-        self._cooldown = {}     # code -> (last_alert_ts, priority)
+        self._history = {}       # code -> deque[(mono, price, pct, amount, outer, inner, quote_ts)]
+        self._cooldown = {}      # code -> (last_alert_mono, priority)
         self._alerts = deque(maxlen=120)
+        self._tracking = {}      # uid -> {"code", "t0", "done"}
+        self._track_by_code = {}  # code -> [uid]
         self._thread = None
 
     def _ensure_thread(self):
@@ -1491,14 +1550,9 @@ class IntradayRadar:
                 if new_en != self._enabled:
                     self._enabled = new_en
                     reset_hist = True
-                    if not new_en:
-                        self._status_text = "已关闭（默认不占后台资源）"
-                        self._error = ""
-                        self._fail_streak = 0
-                    else:
-                        self._status_text = "正在建立盘中基线…"
-                        self._error = ""
-                        self._fail_streak = 0
+                    self._error = ""
+                    self._fail_streak = 0
+                    self._status_text = "正在建立盘中基线…" if new_en else "已关闭（默认不占后台资源）"
             if reset_hist:
                 self._history.clear()
                 self._rounds = 0
@@ -1518,106 +1572,135 @@ class IntradayRadar:
         with self._lock:
             scope = self._scope
             focus_codes = list(self._focus_codes)
+            tracked = list(self._track_by_code.keys())
         if scope == "focus":
-            wl_codes = [r[0] for r in db.watchlist_load() if re.fullmatch(r"(?:sh|sz)\.\d{6}", r[0]) and r[0] != "sh.000001"]
-            merged = list(dict.fromkeys(wl_codes + [c for c in focus_codes if re.fullmatch(r"(?:sh|sz)\.\d{6}", c) and c != "sh.000001"]))
-            return merged[:300]
+            wl_codes = [r[0] for r in db.watchlist_load()]
+            merged = wl_codes + focus_codes + tracked
+            valid = [c for c in dict.fromkeys(merged) if re.fullmatch(r"(?:sh|sz)\.\d{6}", c) and c != "sh.000001"]
+            return valid[:400]
         universe = db.cache_universe_load()
         return [c for c, _ in universe if re.fullmatch(r"(?:sh|sz)\.\d{6}", c)]
 
     def _process_snapshots(self, snaps, now_mono=None, now_dt=None):
-        """纯内存滑动窗口增量检测（供后台轮询及单元测试直接调用）。"""
+        """纯内存滑动窗口增量检测（供后台轮询及单元测试直接调用），返回本轮新异动列表。"""
         now_mono = time.monotonic() if now_mono is None else float(now_mono)
         now_dt = now_dt or datetime.now()
         time_str = now_dt.strftime("%H:%M:%S")
         today_str = now_dt.strftime("%Y-%m-%d")
+        near_close = now_dt.strftime("%H:%M") >= "14:50"
+        new_alerts = []
+        track_updates = []
 
         with self._lock:
             self._rounds += 1
-            cur_round = self._rounds
             min_delta_yuan = float(self._min_delta_wan) * 10000.0
             exclude_st = self._exclude_st
-            new_alerts = []
 
             for code, snap in snaps.items():
                 if snap.get("is_delisted") or snap.get("date") != today_str:
-                    continue
-                name = snap.get("name") or code
-                if exclude_st and "ST" in name.upper():
                     continue
                 price = float(snap.get("close") or 0.0)
                 pct = float(snap.get("pctChg") or 0.0)
                 amt = float(snap.get("amount") or 0.0)
                 if price <= 0 or amt <= 0:
                     continue
-                bid_v = float(snap.get("bid_vol") or 0.0)
-                ask_v = float(snap.get("ask_vol") or 0.0)
-                bid_ratio = (bid_v / (bid_v + ask_v)) if (bid_v + ask_v) > 0 else 0.5
+
+                # 复盘跟踪：到达 5/15/30 分钟节点记录价格；超出节点 90 秒（如跨午休）则作废，不记错误周期
+                for uid in self._track_by_code.get(code, ()):
+                    info = self._tracking.get(uid)
+                    if info is None:
+                        continue
+                    elapsed = now_mono - info["t0"]
+                    for key, secs in _RADAR_HORIZONS:
+                        if key in info["done"] or elapsed < secs:
+                            continue
+                        info["done"].add(key)
+                        if elapsed - secs <= 90.0:
+                            track_updates.append((uid, key, round(price, 3)))
+                    if near_close:
+                        track_updates.append((uid, "pclose", round(price, 3)))
+
+                name = snap.get("name") or code
+                if exclude_st and "ST" in name.upper():
+                    continue
+
+                qts = str(snap.get("quote_ts") or "")
+                outer = float(snap.get("outer_vol") or 0.0)
+                inner = float(snap.get("inner_vol") or 0.0)
 
                 hist = self._history.get(code)
                 if hist is None:
-                    hist = deque(maxlen=25)
+                    hist = deque(maxlen=80)
                     self._history[code] = hist
+                if hist and qts and hist[-1][6] == qts:
+                    continue  # 行情源尚未刷新的重复帧，不参与增量计算
                 prev_price = hist[-1][1] if hist else price
-                hist.append((now_mono, price, pct, amt, bid_ratio))
+                hist.append((now_mono, price, pct, amt, outer, inner, qts))
 
-                # 前 2 轮只建立基线，第 3 轮起才做增量检测，避免冷启动误报
-                if cur_round < 3 or len(hist) < 3:
+                # 该股至少累计 3 个不同行情帧才开始做增量判定，避免冷启动误报
+                if len(hist) < 3:
                     continue
 
-                # 取 ~60 秒内基准与 ~180 秒内基准
-                base_1m = hist[0]
-                base_3m = hist[0]
+                base_1m = base_3m = hist[0]
                 for item in hist:
-                    age = now_mono - item[0]
-                    if age <= 190.0:
+                    if now_mono - item[0] <= 190.0:
                         base_3m = item
                         break
                 for item in hist:
-                    age = now_mono - item[0]
-                    if age <= 65.0:
+                    if now_mono - item[0] <= 65.0:
                         base_1m = item
                         break
-
                 dt_1m = max(1.0, now_mono - base_1m[0])
                 dt_3m = max(1.0, now_mono - base_3m[0])
+                if dt_3m < 15.0:
+                    continue
+
+                # 可买性：已封板（含一字板）的股票买不进，不推送
+                limit_up = _calc_limit_up(code, name, snap)
+                if limit_up > 0 and price >= limit_up - 0.001:
+                    continue
+                dist_limit = ((limit_up / price - 1.0) * 100.0) if limit_up > 0 else None
+
+                # 防冲高回落：距近 3 分钟最高价回落不超过 0.4%
+                hi_3m = max(it[1] for it in hist if now_mono - it[0] <= 190.0)
+                if hi_3m > 0 and (hi_3m - price) / hi_3m * 100.0 > _RADAR_MAX_RETRACE_PCT:
+                    continue
+                # 须站上当日分时均价（累计成交额 / 累计成交量）
+                vol = float(snap.get("volume") or 0.0)
+                vwap = (amt / vol) if vol > 0 else 0.0
+                if vwap > 0 and price < vwap * 0.999:
+                    continue
+                if price < prev_price:
+                    continue
+
                 d_pct_1m = pct - base_1m[2]
                 d_pct_3m = pct - base_3m[2]
                 d_amt_1m = max(0.0, amt - base_1m[3])
                 d_amt_3m = max(0.0, amt - base_3m[3])
-
-                # 对比前段成交速率，计算瞬时放量倍数
-                prior_amt = max(0.0, base_1m[3] - base_3m[3])
-                prior_dt = max(1.0, base_1m[0] - base_3m[0])
-                rate_now = d_amt_1m / dt_1m
-                rate_prior = prior_amt / prior_dt
-                burst_ratio = (rate_now / rate_prior) if (prior_dt >= 10.0 and rate_prior > 1000.0) else 1.0
+                abr_1m, net_1m = _active_flow(outer, inner, base_1m, price)
+                abr_3m, net_3m = _active_flow(outer, inner, base_3m, price)
 
                 is_20cm = code.startswith(("sh.688", "sh.689", "sz.300", "sz.301"))
                 rush_lo = 16.5 if is_20cm else 8.2
                 rush_hi = 19.9 if is_20cm else 9.9
 
-                tag = None
-                level = "low"
-                d_pct_show = d_pct_3m
-                d_amt_show = d_amt_3m
-                win_label = f"{max(1, int(round(dt_3m / 60.0)))}分" if dt_3m >= 45 else f"{int(round(dt_3m))}秒"
+                tag, level = None, "low"
+                d_pct_show, d_amt_show, net_show, abr_show, win_s = d_pct_3m, d_amt_3m, net_3m, abr_3m, dt_3m
 
-                if rush_lo <= pct < rush_hi and d_pct_1m >= 1.2 and d_amt_1m >= min_delta_yuan and price >= prev_price:
+                if (
+                    rush_lo <= pct < rush_hi and d_pct_1m >= 1.2 and d_amt_1m >= min_delta_yuan
+                    and abr_1m is not None and abr_1m >= 0.50
+                ):
                     tag, level = "冲板扫货", "high"
-                    d_pct_show, d_amt_show = d_pct_1m, d_amt_1m
-                    win_label = f"{int(round(dt_1m))}秒" if dt_1m < 50 else "1分"
-                elif (d_pct_1m >= 1.5 or d_pct_3m >= 2.5) and max(d_amt_1m, d_amt_3m) >= min_delta_yuan and price >= prev_price:
+                    d_pct_show, d_amt_show, net_show, abr_show, win_s = d_pct_1m, d_amt_1m, net_1m, abr_1m, dt_1m
+                elif d_pct_1m >= 1.5 and d_amt_1m >= min_delta_yuan and abr_1m is not None and abr_1m >= 0.55:
                     tag, level = "急速拉升", "mid"
-                    if d_pct_1m >= 1.5 and d_amt_1m >= min_delta_yuan:
-                        d_pct_show, d_amt_show = d_pct_1m, d_amt_1m
-                        win_label = f"{int(round(dt_1m))}秒" if dt_1m < 50 else "1分"
+                    d_pct_show, d_amt_show, net_show, abr_show, win_s = d_pct_1m, d_amt_1m, net_1m, abr_1m, dt_1m
+                elif d_pct_3m >= 2.5 and d_amt_3m >= min_delta_yuan and abr_3m is not None and abr_3m >= 0.55:
+                    tag, level = "急速拉升", "mid"
                 elif (
-                    0.3 <= pct <= 5.5
-                    and d_pct_3m >= 0.8
-                    and d_amt_3m >= min_delta_yuan
-                    and price >= prev_price
-                    and (bid_ratio >= 0.58 or burst_ratio >= 2.5)
+                    0.3 <= pct <= 5.5 and d_pct_3m >= 0.8 and d_amt_3m >= min_delta_yuan
+                    and abr_3m is not None and abr_3m >= 0.60
                 ):
                     tag, level = "放量点火", "low"
 
@@ -1632,10 +1715,13 @@ class IntradayRadar:
 
                 self._seq += 1
                 amt_wan = int(round(d_amt_show / 10000.0))
-                bid_pct = int(round(bid_ratio * 100.0))
-                detail = f"{win_label}+{d_pct_show:.2f}% · 净增{amt_wan:,}万 · 买盘{bid_pct}%"
+                net_wan = int(round(net_show / 10000.0))
+                abr_pct = int(round((abr_show or 0.0) * 100.0))
+                dist_txt = f"{dist_limit:.1f}%" if dist_limit is not None else "--"
+                uid = f"{today_str}-{time_str.replace(':', '')}-{code}-{self._seq}"
                 alert = {
                     "id": self._seq,
+                    "uid": uid,
                     "time": time_str,
                     "code": code,
                     "name": name,
@@ -1645,15 +1731,35 @@ class IntradayRadar:
                     "pctChg": round(pct, 2),
                     "d_pct": round(d_pct_show, 2),
                     "d_amt_wan": amt_wan,
-                    "bid_ratio": bid_pct,
-                    "detail": detail,
+                    "buy_net_wan": net_wan,
+                    "abr": abr_pct,
+                    "dist_limit": round(dist_limit, 2) if dist_limit is not None else None,
+                    "detail": f"{_radar_win_label(win_s)}+{d_pct_show:.2f}% · 主动买{net_wan:,}万 · 主买{abr_pct}% · 距涨停{dist_txt}",
                 }
                 new_alerts.append(alert)
+                self._tracking[uid] = {"code": code, "t0": now_mono, "done": set()}
+                self._track_by_code.setdefault(code, []).append(uid)
+
+            for uid in [u for u, i in self._tracking.items() if now_mono - i["t0"] > _RADAR_TRACK_TTL]:
+                info = self._tracking.pop(uid)
+                lst = self._track_by_code.get(info["code"], [])
+                if uid in lst:
+                    lst.remove(uid)
+                if not lst:
+                    self._track_by_code.pop(info["code"], None)
 
             for al in sorted(new_alerts, key=lambda x: (_RADAR_TAG_PRIORITY.get(x["tag"], 0), x["d_amt_wan"])):
                 self._alerts.appendleft(al)
             self._last_poll = time_str
-            return new_alerts
+
+        try:
+            if new_alerts:
+                db.radar_log_insert(today_str, new_alerts)
+            if track_updates:
+                db.radar_log_update(track_updates)
+        except Exception:
+            pass  # 复盘表写入失败不影响实时监测
+        return new_alerts
 
     def _loop(self):
         while True:
@@ -1661,7 +1767,6 @@ class IntradayRadar:
             with self._lock:
                 enabled = self._enabled
                 scope = self._scope
-                fail_streak = self._fail_streak
             if not enabled:
                 self._wake.wait(timeout=30.0)
                 continue
@@ -1683,7 +1788,8 @@ class IntradayRadar:
                 self._wake.wait(timeout=4.0)
                 continue
 
-            base_interval = 4.0 if scope == "focus" else 9.0
+            base_interval = _RADAR_FOCUS_INTERVAL if scope == "focus" else _RADAR_ALL_INTERVAL
+            t_start = time.monotonic()
             try:
                 snaps = _fetch_tencent_snapshots(targets, progress=None)
                 if not snaps:
@@ -1697,7 +1803,7 @@ class IntradayRadar:
                         self._status_text = f"{mode_lbl} · 建立基线 {self._rounds}/2（{len(targets)} 只）"
                     else:
                         self._status_text = f"{mode_lbl} · 监测 {len(targets):,} 只 · {int(base_interval)}秒/轮"
-                wait_sec = base_interval
+                wait_sec = max(0.5, base_interval - (time.monotonic() - t_start))
             except Exception as exc:
                 with self._lock:
                     self._fail_streak += 1
@@ -1708,23 +1814,31 @@ class IntradayRadar:
 
             self._wake.wait(timeout=wait_sec)
 
-    def snapshot(self):
+    def snapshot(self, since=None):
         now_dt = datetime.now()
         trading = _is_radar_trading_time(now_dt)
         with self._lock:
+            alerts = list(self._alerts)
+            max_id = self._seq
+            incremental = False
+            if since is not None and 0 <= since <= max_id:
+                alerts = [a for a in alerts if a["id"] > since]
+                incremental = True
             return {
                 "enabled": self._enabled,
                 "scope": self._scope,
                 "min_delta_wan": self._min_delta_wan,
                 "exclude_st": self._exclude_st,
-                "interval_sec": 4 if self._scope == "focus" else 9,
+                "interval_sec": int(_RADAR_FOCUS_INTERVAL if self._scope == "focus" else _RADAR_ALL_INTERVAL),
                 "monitored_count": self._monitored_count,
                 "trading_active": trading,
                 "rounds": self._rounds,
                 "last_poll": self._last_poll,
                 "status_text": self._status_text,
                 "error": self._error,
-                "alerts": list(self._alerts),
+                "max_id": max_id,
+                "incremental": incremental,
+                "alerts": alerts,
             }
 
 
@@ -1739,5 +1853,3 @@ def get_radar_singleton():
             if _RADAR_SINGLETON is None:
                 _RADAR_SINGLETON = IntradayRadar()
     return _RADAR_SINGLETON
-
-

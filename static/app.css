@@ -2157,6 +2157,58 @@ body {
   font-weight: 600;
 }
 
+.radar-stats {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+
+.radar-stats th,
+.radar-stats td {
+  padding: 7px 6px;
+  border-bottom: 1px solid var(--border);
+  text-align: right;
+  vertical-align: top;
+}
+
+.radar-stats th:first-child,
+.radar-stats td:first-child {
+  text-align: left;
+  padding-left: 10px;
+}
+
+.radar-stats th {
+  color: var(--text-muted);
+  font-weight: 500;
+  background: var(--bg-elevated);
+  position: sticky;
+  top: 0;
+}
+
+.radar-stats td.num span {
+  display: block;
+  font-family: "JetBrains Mono", Consolas, monospace;
+  font-weight: 600;
+}
+
+.radar-stats td.num small {
+  display: block;
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.radar-stats .rs-tag {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.radar-stats-note {
+  padding: 10px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+
 /* ==================== SECONDARY PAGES (MATRIX & CACHE) ==================== */
 .page-wrap {
   flex: 1;

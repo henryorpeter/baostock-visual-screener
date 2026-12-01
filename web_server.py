@@ -770,9 +770,26 @@ async def api_sync_config(request):
     return JSONResponse({"ok": True, "auto_sync": mgr.snapshot()})
 
 
-async def api_radar_status(_request):
+async def api_radar_status(request):
+    since = None
+    raw_since = request.query_params.get("since")
+    if raw_since not in (None, ""):
+        try:
+            since = int(raw_since)
+        except ValueError:
+            return JSONResponse({"error": "参数 since 必须是整数"}, status_code=400)
+        if since < 0:
+            since = None
     radar = sync.get_radar_singleton()
-    return JSONResponse(radar.snapshot())
+    return JSONResponse(radar.snapshot(since=since))
+
+
+async def api_radar_stats(request):
+    days, err_msg = _parse_bounded_int(request.query_params.get("days"), 30, 1, 120, "days")
+    if err_msg:
+        return JSONResponse({"error": err_msg}, status_code=400)
+    stats = await asyncio.to_thread(db.radar_log_stats, days)
+    return JSONResponse({"days": days, "stats": stats})
 
 
 async def api_radar_config(request):
@@ -889,6 +906,7 @@ routes = [
     Route("/api/sync/status", api_sync_status, methods=["GET"]),
     Route("/api/sync/config", api_sync_config, methods=["POST"]),
     Route("/api/radar/status", api_radar_status, methods=["GET"]),
+    Route("/api/radar/stats", api_radar_stats, methods=["GET"]),
     Route("/api/radar/config", api_radar_config, methods=["POST"]),
     Route("/api/radar/clear", api_radar_clear, methods=["POST"]),
     Route("/api/export", api_export, methods=["POST"]),

@@ -1,6 +1,6 @@
 """SQLite 持久化存储层：日线缓存、股票池字典、自选观察池与应用配置。"""
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import json
 from pathlib import Path
 import sqlite3
@@ -63,6 +63,11 @@ def _init_cache():
             conn.execute("CREATE TABLE IF NOT EXISTS stock_names (code TEXT PRIMARY KEY, name TEXT NOT NULL)")
             conn.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             conn.execute("CREATE TABLE IF NOT EXISTS watchlist (code TEXT PRIMARY KEY, name TEXT NOT NULL, added_at TEXT NOT NULL)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS radar_log (
+                uid TEXT PRIMARY KEY, day TEXT NOT NULL, time TEXT, code TEXT NOT NULL, name TEXT, tag TEXT NOT NULL,
+                price REAL, pct REAL, d_pct REAL, d_amt_wan REAL, buy_net_wan REAL, abr REAL, dist_limit REAL,
+                p5 REAL, p15 REAL, p30 REAL, pclose REAL)""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_radar_day ON radar_log(day)")
             # 主键 (code, date) 已覆盖该组合索引，移除冗余索引并补建 date 索引以加速区间查询与 MAX(date)
             conn.execute("DROP INDEX IF EXISTS idx_daily_code_date")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_date ON daily(date)")
@@ -222,3 +227,72 @@ def _cache_version():
     return ver
 
 
+
+_RADAR_LOG_FIELDS = ("p5", "p15", "p30", "pclose")
+_RADAR_TAG_ORDER = ("冲板扫货", "急速拉升", "放量点火")
+
+
+def radar_log_insert(day, alerts):
+    """写入盘中异动复盘表（触发时价格与量价特征），uid 主键保证重复写入幂等。"""
+    if not alerts:
+        return
+    _init_cache()
+    rows = [
+        (
+            a["uid"], day, a.get("time"), a["code"], a.get("name"), a["tag"],
+            a.get("price"), a.get("pctChg"), a.get("d_pct"), a.get("d_amt_wan"),
+            a.get("buy_net_wan"), a.get("abr"), a.get("dist_limit"),
+        )
+        for a in alerts
+    ]
+    with connect(timeout=30) as conn:
+        conn.executemany(
+            "INSERT OR IGNORE INTO radar_log "
+            "(uid,day,time,code,name,tag,price,pct,d_pct,d_amt_wan,buy_net_wan,abr,dist_limit) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+
+
+def radar_log_update(updates):
+    """批量回填 5/15/30 分钟及尾盘价格，updates=[(uid, 字段名, 价格)]；字段名走白名单防注入。"""
+    grouped = {}
+    for uid, field, value in updates:
+        if field in _RADAR_LOG_FIELDS:
+            grouped.setdefault(field, []).append((value, uid))
+    if not grouped:
+        return
+    _init_cache()
+    with connect(timeout=30) as conn:
+        for field, rows in grouped.items():
+            conn.executemany(f"UPDATE radar_log SET {field}=? WHERE uid=?", rows)
+
+
+def radar_log_stats(days=30):
+    """按信号类型统计复盘：各节点样本数、胜率（收益>0 占比）与平均涨幅（相对触发价）。"""
+    _init_cache()
+    cutoff = (date.today() - timedelta(days=int(days))).strftime("%Y-%m-%d")
+    with connect(timeout=30) as conn:
+        rows = conn.execute(
+            "SELECT tag, price, p5, p15, p30, pclose FROM radar_log WHERE day >= ? AND price > 0",
+            (cutoff,),
+        ).fetchall()
+    agg = {}
+    for tag, price, *vals in rows:
+        ent = agg.setdefault(tag, {"n": 0, "h": {k: [] for k in _RADAR_LOG_FIELDS}})
+        ent["n"] += 1
+        for key, val in zip(_RADAR_LOG_FIELDS, vals):
+            if val:
+                ent["h"][key].append((float(val) / float(price) - 1.0) * 100.0)
+    out = []
+    for tag in sorted(agg, key=lambda t: _RADAR_TAG_ORDER.index(t) if t in _RADAR_TAG_ORDER else 99):
+        item = {"tag": tag, "n": agg[tag]["n"]}
+        for key in _RADAR_LOG_FIELDS:
+            arr = agg[tag]["h"][key]
+            item[key] = {
+                "n": len(arr),
+                "win": round(100.0 * sum(1 for x in arr if x > 0) / len(arr), 1) if arr else None,
+                "avg": round(sum(arr) / len(arr), 2) if arr else None,
+            }
+        out.append(item)
+    return out
