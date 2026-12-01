@@ -1677,7 +1677,7 @@
     const avgPct = ctx.prevClose ? ((pt.avg / ctx.prevClose - 1) * 100) : 0;
     $("crosshairLegend").innerHTML = [
       `<span class="lg-item"><strong>${escHtml(ctx.date)} ${escHtml(pt.hhmm)}</strong></span>`,
-      `<span class="lg-item" style="color:${ctx.lineColor}">现价 <strong class="${cls}">${fmtNum(pt.price, 2)} (${fmtPct(pt.pct)})</strong></span>`,
+      `<span class="lg-item"><span class="lg-k">现价</span> <strong class="${cls}">${fmtNum(pt.price, 2)} (${fmtPct(pt.pct)})</strong></span>`,
       `<span class="lg-item" style="color:${p.gold}">均价 ${fmtNum(pt.avg, 2)} (${fmtPct(avgPct)})</span>`,
       `<span class="lg-item"><span class="lg-k">分时量</span> ${fmtVol(pt.vol)}股</span>`,
     ].join("");
@@ -1701,6 +1701,9 @@
     ctx.yMax = built.yMax;
     ctx.latestPt = built.latestPt;
 
+    if (built.prevClose > 0) {
+      ctx.priceSeries.applyOptions({ baseValue: { type: "price", price: built.prevClose } });
+    }
     ctx.priceSeries.setData(built.priceData);
     ctx.avgSeries.setData(built.avgData);
     ctx.volSeries.setData(built.volData);
@@ -1792,9 +1795,14 @@
     });
     state.chart = chart;
 
-    const lineColor = dark ? "#38bdf8" : "#2563eb";
-    const areaTop = dark ? "rgba(56, 189, 248, 0.22)" : "rgba(37, 99, 235, 0.16)";
-    const areaBot = dark ? "rgba(56, 189, 248, 0.01)" : "rgba(37, 99, 235, 0.01)";
+    // 以昨收价为基准：水上柔和红线+淡红微光、水下柔和绿线+淡绿微光，阴影收口到昨收线，彻底去除刺眼荧光蓝
+    const topLine = dark ? "#f26b7a" : "#dc2626";
+    const botLine = dark ? "#2ebd85" : "#059669";
+    const topFill1 = dark ? "rgba(246, 70, 93, 0.18)" : "rgba(220, 38, 38, 0.14)";
+    const topFill2 = dark ? "rgba(246, 70, 93, 0.01)" : "rgba(220, 38, 38, 0.01)";
+    const botFill1 = dark ? "rgba(14, 203, 129, 0.01)" : "rgba(5, 150, 105, 0.01)";
+    const botFill2 = dark ? "rgba(14, 203, 129, 0.18)" : "rgba(5, 150, 105, 0.14)";
+    const basePrice = built.prevClose > 0 ? built.prevClose : (built.latestPt?.price || 0);
 
     const ctx = {
       code: data.code,
@@ -1804,7 +1812,6 @@
       yMin: built.yMin,
       yMax: built.yMax,
       latestPt: built.latestPt,
-      lineColor,
       hoverTs: null,
       priceSeries: null,
       avgSeries: null,
@@ -1825,11 +1832,15 @@
     );
 
     ctx.priceSeries = chart.addSeries(
-      LightweightCharts.AreaSeries,
+      LightweightCharts.BaselineSeries,
       {
-        lineColor,
-        topColor: areaTop,
-        bottomColor: areaBot,
+        baseValue: { type: "price", price: basePrice },
+        topLineColor: topLine,
+        topFillColor1: topFill1,
+        topFillColor2: topFill2,
+        bottomLineColor: botLine,
+        bottomFillColor1: botFill1,
+        bottomFillColor2: botFill2,
         lineWidth: 1.8,
         priceFormat: { type: "price", precision: 2, minMove: 0.01 },
         autoscaleInfoProvider: () => ({ priceRange: { minValue: ctx.yMin, maxValue: ctx.yMax } }),
