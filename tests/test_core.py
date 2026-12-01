@@ -933,3 +933,57 @@ def test_intraday_radar_pre_ignition_accumulation_accuracy(isolated_db):
     # 5. 复盘统计表正确记录「蓄势吸筹」
     tags = {s["tag"] for s in db.radar_log_stats(30)}
     assert "蓄势吸筹" in tags and "放量点火" in tags
+
+
+def test_stock_profile_parse_cache_and_api(isolated_db, monkeypatch):
+    import json
+    import web_server
+
+    sync._PROFILE_CACHE.clear()
+    calls = {"n": 0}
+    sample = {
+        "ssbk": [
+            {"BOARD_RANK": 1, "IS_PRECISE": "0", "BOARD_NAME": "食品饮料"},
+            {"BOARD_RANK": 2, "IS_PRECISE": None, "BOARD_NAME": "白酒Ⅱ"},
+            {"BOARD_RANK": 3, "IS_PRECISE": None, "BOARD_NAME": "白酒Ⅲ"},
+            {"BOARD_RANK": 4, "IS_PRECISE": "0", "BOARD_NAME": "贵州板块"},
+            {"BOARD_RANK": 5, "IS_PRECISE": "0", "BOARD_NAME": "沪股通"},
+            {"BOARD_RANK": 6, "IS_PRECISE": "1", "BOARD_NAME": "超级品牌"},
+            {"BOARD_RANK": 7, "IS_PRECISE": "1", "BOARD_NAME": "央国企改革"},
+            {"BOARD_RANK": 8, "IS_PRECISE": "1", "BOARD_NAME": "东方财富热股"},
+        ],
+        "hxtc": [
+            {"KEYWORD": "经营范围", "KEY_CLASSIF": "经营范围", "MAINPOINT_CONTENT": "跳过"},
+            {"KEYWORD": "高端白酒", "KEY_CLASSIF": "主营业务", "MAINPOINT_CONTENT": "酱香型白酒核心产区龙头。"},
+        ],
+    }
+
+    def _fake_https(url, params, referer, timeout=5, retries=2):
+        calls["n"] += 1
+        assert params["code"] == "SH600519"
+        return sample
+
+    monkeypatch.setattr(sync, "_https_json", _fake_https)
+
+    # 1. 首次请求解析准确：行业去除罗马数字重复、提取地域、只保留精准概念且过滤第三方词、提取主营亮点
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/profile/sh.600519")
+    assert st == 200
+    prof = json.loads(raw)
+    assert prof["available"] is True
+    assert prof["industries"] == ["食品饮料", "白酒"]
+    assert prof["region"] == "贵州"
+    assert prof["concepts"] == ["超级品牌", "央国企改革"]
+    assert len(prof["themes"]) == 1 and prof["themes"][0]["title"] == "高端白酒"
+    assert calls["n"] == 1
+
+    # 2. 清空内存缓存后依然命中 SQLite 7 天缓存，不重复发网络请求
+    sync._PROFILE_CACHE.clear()
+    st, _, raw2 = _asgi_call(web_server.web_app, "GET", "/api/profile/sh.600519")
+    assert st == 200 and json.loads(raw2)["industries"] == ["食品饮料", "白酒"]
+    assert calls["n"] == 1
+
+    # 3. 指数与非法代码安全处理
+    st, _, raw_idx = _asgi_call(web_server.web_app, "GET", "/api/profile/sh.000001")
+    assert st == 200 and json.loads(raw_idx)["available"] is False
+    st, _, _ = _asgi_call(web_server.web_app, "GET", "/api/profile/bad_code")
+    assert st == 400

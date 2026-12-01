@@ -705,6 +705,15 @@ async def api_intraday(request):
     })
 
 
+async def api_profile(request):
+    """获取个股所属行业板块、地域与核心概念题材（本地缓存 7 天）。"""
+    code = request.path_params["code"].strip()
+    if not _valid_code(code):
+        return JSONResponse({"error": "股票代码格式无效（需如 sh.600519 / sz.000001）"}, status_code=400)
+    data = await asyncio.to_thread(sync.fetch_stock_profile, code)
+    return JSONResponse(data)
+
+
 async def api_market_index(_request):
     """返回上证指数 (sh.000001) 实时行情摘要，供顶栏常驻实时跳动展示。"""
     data = await asyncio.to_thread(sync.fetch_index_quote, "sh.000001")
@@ -898,6 +907,7 @@ routes = [
     Route("/api/screen/stream", api_screen_stream, methods=["POST"]),
     Route("/api/kline/{code:path}", api_kline),
     Route("/api/intraday/{code:path}", api_intraday),
+    Route("/api/profile/{code:path}", api_profile),
     Route("/api/index", api_market_index),
     Route("/api/watchlist", api_watchlist_list, methods=["GET"]),
     Route("/api/watchlist", api_watchlist_add, methods=["POST"]),

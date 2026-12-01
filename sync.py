@@ -1873,3 +1873,117 @@ def get_radar_singleton():
             if _RADAR_SINGLETON is None:
                 _RADAR_SINGLETON = IntradayRadar()
     return _RADAR_SINGLETON
+
+
+# ==================== 个股所属行业与核心概念档案（本地缓存 7 天） ====================
+
+_PROFILE_CACHE = {}
+_PROFILE_LOCK = threading.Lock()
+_PROFILE_VENDOR_WORDS = ("东方财富", "同花顺", "腾讯", "新浪", "百度")
+_PROFILE_NON_IND_WORDS = ("板块", "重仓", "减仓", "增仓", "新进", "风格", "盘股", "权重", "新高", "趋势股", "亏损", "首亏", "风险", "回购")
+_PROFILE_NON_REGION_WORDS = ("科创", "创业", "主板", "概念", "ST", "北交")
+
+
+def _parse_stock_profile(code, payload):
+    """解析个股核心题材接口，精确分离行业分类、地区、核心概念与主营亮点。"""
+    ssbk = (payload or {}).get("ssbk") or []
+    hxtc = (payload or {}).get("hxtc") or []
+    if not ssbk and not hxtc:
+        return None
+
+    industries = []
+    seen_ind = set()
+    for row in ssbk[:3]:
+        raw = str(row.get("BOARD_NAME") or "").strip()
+        if not raw or any(w in raw for w in _PROFILE_NON_IND_WORDS):
+            continue
+        clean = re.sub(r"[ⅠⅡⅢⅣI]+$", "", raw).strip() or raw
+        if clean not in seen_ind:
+            seen_ind.add(clean)
+            industries.append(clean)
+
+    region = ""
+    for row in ssbk:
+        raw = str(row.get("BOARD_NAME") or "").strip()
+        if raw.endswith("板块") and 3 <= len(raw) <= 6 and not any(w in raw for w in _PROFILE_NON_REGION_WORDS):
+            region = raw[:-2]
+            break
+
+    concepts = []
+    seen_con = set()
+    for row in ssbk:
+        if str(row.get("IS_PRECISE") or "") != "1":
+            continue
+        raw = str(row.get("BOARD_NAME") or "").strip()
+        if not raw or raw in seen_con or any(v in raw for v in _PROFILE_VENDOR_WORDS):
+            continue
+        seen_con.add(raw)
+        concepts.append(raw)
+
+    themes = []
+    for row in hxtc:
+        kw = str(row.get("KEYWORD") or "").strip()
+        cls = str(row.get("KEY_CLASSIF") or "").strip()
+        content = re.sub(r"\s+", " ", str(row.get("MAINPOINT_CONTENT") or "")).strip()
+        if not kw or kw == "经营范围" or cls == "经营范围" or not content:
+            continue
+        themes.append({"title": kw, "text": content[:140] + ("…" if len(content) > 140 else "")})
+        if len(themes) >= 4:
+            break
+
+    if not industries and not concepts:
+        return None
+    return {
+        "available": True,
+        "code": code,
+        "industries": industries,
+        "region": region,
+        "concepts": concepts,
+        "themes": themes,
+    }
+
+
+def fetch_stock_profile(code, force=False):
+    """获取个股所属行业、地域与核心概念（内存 + SQLite 7 天缓存，失败静默返回 available=False）。"""
+    empty = {"available": False, "code": code, "industries": [], "region": "", "concepts": [], "themes": []}
+    if not code or code == "sh.000001" or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
+        return empty
+    if not force:
+        with _PROFILE_LOCK:
+            cached = _PROFILE_CACHE.get(code)
+            if cached is not None:
+                return cached
+        stored = db.stock_profile_get(code, max_age_days=7)
+        if stored is not None:
+            with _PROFILE_LOCK:
+                if len(_PROFILE_CACHE) > 512:
+                    _PROFILE_CACHE.clear()
+                _PROFILE_CACHE[code] = stored
+            return stored
+
+    market, num = code.split(".", 1)
+    sec_code = f"{market.upper()}{num}"
+    try:
+        payload = _https_json(
+            "https://emweb.securities.eastmoney.com/PC_HSF10/CoreConception/PageAjax",
+            {"code": sec_code},
+            "https://emweb.securities.eastmoney.com/",
+            timeout=5,
+            retries=2,
+        )
+        profile = _parse_stock_profile(code, payload)
+    except Exception:
+        profile = None
+
+    if not profile:
+        return empty
+
+    try:
+        db.stock_profile_save(code, profile)
+    except Exception:
+        pass
+    with _PROFILE_LOCK:
+        if len(_PROFILE_CACHE) > 512:
+            _PROFILE_CACHE.clear()
+        _PROFILE_CACHE[code] = profile
+    return profile

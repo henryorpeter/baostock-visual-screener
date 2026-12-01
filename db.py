@@ -68,6 +68,9 @@ def _init_cache():
                 price REAL, pct REAL, d_pct REAL, d_amt_wan REAL, buy_net_wan REAL, abr REAL, dist_limit REAL,
                 p5 REAL, p15 REAL, p30 REAL, pclose REAL)""")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_radar_day ON radar_log(day)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS stock_profile (
+                code TEXT PRIMARY KEY, industries_json TEXT, region TEXT,
+                concepts_json TEXT, themes_json TEXT, updated_at TEXT)""")
             # 主键 (code, date) 已覆盖该组合索引，移除冗余索引并补建 date 索引以加速区间查询与 MAX(date)
             conn.execute("DROP INDEX IF EXISTS idx_daily_code_date")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_date ON daily(date)")
@@ -296,3 +299,48 @@ def radar_log_stats(days=30):
             }
         out.append(item)
     return out
+
+
+def stock_profile_get(code, max_age_days=7):
+    """读取本地缓存的个股行业/概念档案；超过 max_age_days 返回 None 触发刷新。"""
+    _init_cache()
+    cutoff = (date.today() - timedelta(days=int(max_age_days))).strftime("%Y-%m-%d")
+    with connect(timeout=30) as conn:
+        row = conn.execute(
+            "SELECT industries_json, region, concepts_json, themes_json, updated_at "
+            "FROM stock_profile WHERE code=? AND updated_at >= ?",
+            (code, cutoff),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        return {
+            "available": True,
+            "code": code,
+            "industries": json.loads(row[0] or "[]"),
+            "region": row[1] or "",
+            "concepts": json.loads(row[2] or "[]"),
+            "themes": json.loads(row[3] or "[]"),
+        }
+    except Exception:
+        return None
+
+
+def stock_profile_save(code, profile):
+    """持久化个股行业与核心概念档案，供后续看盘秒开。"""
+    _init_cache()
+    today_str = date.today().strftime("%Y-%m-%d")
+    with connect(timeout=30) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO stock_profile "
+            "(code, industries_json, region, concepts_json, themes_json, updated_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (
+                code,
+                json.dumps(profile.get("industries") or [], ensure_ascii=False),
+                str(profile.get("region") or ""),
+                json.dumps(profile.get("concepts") or [], ensure_ascii=False),
+                json.dumps(profile.get("themes") or [], ensure_ascii=False),
+                today_str,
+            ),
+        )

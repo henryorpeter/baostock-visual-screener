@@ -55,6 +55,10 @@
     chartResizeObs: null,
     paneSubMap: [],
     klineReqSeq: 0,
+    profileReqSeq: 0,
+    profileCache: new Map(),
+    profileData: null,
+    profileExpanded: false,
     klineUseScanRange: false,
     isFullZoom: false,
 
@@ -1476,11 +1480,103 @@
       el.classList.toggle("active", el.dataset.code === code);
     });
     updateWatchlistStarUI();
+    loadStockProfile(code);
     if (state.interval === "分时") {
       await loadIntraday(code, name, false);
     } else {
       stopIntradayPolling();
       await loadKline(code, name);
+    }
+  }
+
+  function renderProfileStrip(profile) {
+    const host = $("profileStrip");
+    if (!host) return;
+    if (!profile || !profile.available || (!profile.industries?.length && !profile.concepts?.length)) {
+      host.classList.add("hidden");
+      host.innerHTML = "";
+      return;
+    }
+    const indTxt = (profile.industries || []).join(" · ");
+    const indHtml = indTxt ? `<span class="profile-ind" title="所属行业板块">${escHtml(indTxt)}</span>` : "";
+    const regHtml = profile.region ? `<span class="profile-region" title="所属地域">${escHtml(profile.region)}</span>` : "";
+    const concepts = profile.concepts || [];
+    const themes = profile.themes || [];
+    const inlineList = concepts.slice(0, 7);
+    const extraCount = Math.max(0, concepts.length - inlineList.length);
+    const hasDetails = extraCount > 0 || themes.length > 0;
+    const sepHtml = indHtml && inlineList.length ? `<span class="profile-sep"></span>` : "";
+    const chipsHtml = inlineList.map((c) => `<span class="profile-chip">${escHtml(c)}</span>`).join("");
+    const moreLabel = state.profileExpanded
+      ? "收起"
+      : extraCount > 0
+        ? `+${extraCount} 概念`
+        : "主营亮点";
+    const moreBtn = hasDetails
+      ? `<button class="profile-more-btn${state.profileExpanded ? " active" : ""}" id="btnProfileMore" type="button">${escHtml(moreLabel)}</button>`
+      : "";
+
+    let drawerHtml = "";
+    if (state.profileExpanded && hasDetails) {
+      const allChips = concepts.length
+        ? `<div class="profile-all-chips">${concepts.map((c) => `<span class="profile-chip">${escHtml(c)}</span>`).join("")}</div>`
+        : "";
+      const themeCards = themes.length
+        ? `<div class="profile-themes">${themes
+            .map(
+              (t) =>
+                `<div class="profile-theme-card"><span class="profile-theme-title">${escHtml(t.title)}</span>${escHtml(t.text)}</div>`
+            )
+            .join("")}</div>`
+        : "";
+      drawerHtml = `<div class="profile-drawer">${allChips}${themeCards}</div>`;
+    }
+
+    host.innerHTML = `
+      <div class="profile-row">
+        ${indHtml}${regHtml}${sepHtml}
+        <div class="profile-concepts" title="${escHtml(concepts.join(" / "))}">${chipsHtml}</div>
+        ${moreBtn}
+      </div>
+      ${drawerHtml}`;
+    host.classList.remove("hidden");
+
+    const btn = $("btnProfileMore");
+    if (btn) {
+      btn.onclick = () => {
+        state.profileExpanded = !state.profileExpanded;
+        renderProfileStrip(state.profileData);
+      };
+    }
+  }
+
+  async function loadStockProfile(code) {
+    const seq = ++state.profileReqSeq;
+    state.profileExpanded = false;
+    if (!code || code === "sh.000001") {
+      state.profileData = null;
+      renderProfileStrip(null);
+      return;
+    }
+    if (state.profileCache.has(code)) {
+      state.profileData = state.profileCache.get(code);
+      renderProfileStrip(state.profileData);
+      return;
+    }
+    // 切换新股票时先清掉上一只的板块条，避免张冠李戴
+    state.profileData = null;
+    renderProfileStrip(null);
+    try {
+      const data = await apiJson(`/api/profile/${encodeURIComponent(code)}`);
+      if (seq !== state.profileReqSeq || state.currentCode !== code) return;
+      if (data && data.available) {
+        if (state.profileCache.size > 200) state.profileCache.clear();
+        state.profileCache.set(code, data);
+      }
+      state.profileData = data;
+      renderProfileStrip(data);
+    } catch (_) {
+      if (seq === state.profileReqSeq) renderProfileStrip(null);
     }
   }
 
