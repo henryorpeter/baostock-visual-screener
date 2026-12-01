@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=23" />
+  <link rel="stylesheet" href="/static/app.css?v=24" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=23" defer></script>
+  <script src="/static/app.js?v=24" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -393,13 +393,22 @@
         <!-- Intraday Surge & Large-Order Dual-Mode Radar Panel (Default OFF) -->
         <div class="radar-panel hidden" id="radarPanel">
           <div class="radar-bar">
-            <button class="radar-toggle-btn" id="btnRadarToggle" type="button">开启雷达</button>
-            <div class="seg-mini" title="精准盯盘：盯自选池+当前选股池（4秒/轮）；全市场：巡检全A股（9秒/轮）">
-              <button class="seg-btn active" id="radarScopeFocus" type="button">精准盯盘</button>
-              <button class="seg-btn" id="radarScopeAll" type="button">全市场</button>
+            <div class="radar-bar-left">
+              <button class="radar-toggle-btn" id="btnRadarToggle" type="button" title="开启或停止盘中异动监测">
+                <span class="radar-dot"></span>
+                <span id="radarToggleLabel">开启</span>
+              </button>
+              <div class="seg-mini" title="盯盘：自选池+当前选股池（3秒/轮）；全市：巡检全A股（8秒/轮）">
+                <button class="seg-btn active" id="radarScopeFocus" type="button">盯盘</button>
+                <button class="seg-btn" id="radarScopeAll" type="button">全市</button>
+              </div>
+            </div>
+            <div class="radar-actions">
+              <button class="btn-mini" id="btnRadarStats" type="button" title="复盘表：各类信号触发后 5/15/30 分钟及尾盘胜率">复盘</button>
+              <button class="btn-mini radar-gear-btn" id="btnRadarGear" type="button" title="门槛、提示音与清空设置">⚙</button>
             </div>
           </div>
-          <div class="radar-subbar">
+          <div class="radar-settings hidden" id="radarSettings">
             <label class="radar-thresh">
               <span>大资金≥</span>
               <select class="dock-select" id="radarMinDelta">
@@ -411,11 +420,16 @@
             </label>
             <div class="radar-actions">
               <button class="btn-mini" id="btnRadarSound" type="button" title="新异动提示音开关">静音</button>
-              <button class="btn-mini" id="btnRadarStats" type="button" title="复盘表：各类信号触发后 5/15/30 分钟及尾盘的胜率与平均涨幅">复盘</button>
               <button class="btn-mini" id="btnRadarClear" type="button" title="清空当前异动记录">清空</button>
             </div>
           </div>
-          <div class="radar-status-bar" id="radarStatusBar">已关闭（默认不占后台资源）</div>
+          <div class="radar-filter-bar" id="radarFilterBar">
+            <button class="radar-pill active" data-tag="ALL" type="button">全部 <span class="rp-cnt">0</span></button>
+            <button class="radar-pill lvl-high" data-tag="冲板扫货" type="button">冲板 <span class="rp-cnt">0</span></button>
+            <button class="radar-pill lvl-mid" data-tag="急速拉升" type="button">急拉 <span class="rp-cnt">0</span></button>
+            <button class="radar-pill lvl-low" data-tag="放量点火" type="button">点火 <span class="rp-cnt">0</span></button>
+          </div>
+          <div class="radar-status-bar" id="radarStatusBar">已关闭 · 默认不占资源</div>
           <div class="radar-list" id="radarAlertList"></div>
         </div>
       </aside>

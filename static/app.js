@@ -67,6 +67,8 @@
     radarLastAlertId: 0,
     radarInit: false,
     radarView: "alerts",
+    radarTagFilter: "ALL",
+    radarSettingsOpen: false,
     radarStats: null,
     radar: {
       enabled: false,
@@ -640,6 +642,17 @@
       $("btnRadarStats").classList.toggle("active", state.radarView === "stats");
       if (state.radarView === "stats") loadRadarStats();
       else renderRadarPanel();
+    });
+    $("btnRadarGear").addEventListener("click", () => {
+      state.radarSettingsOpen = !state.radarSettingsOpen;
+      $("btnRadarGear").classList.toggle("active", state.radarSettingsOpen);
+      $("radarSettings").classList.toggle("hidden", !state.radarSettingsOpen);
+    });
+    $("radarFilterBar").addEventListener("click", (e) => {
+      const btn = e.target.closest(".radar-pill");
+      if (!btn) return;
+      state.radarTagFilter = btn.dataset.tag || "ALL";
+      renderRadarPanel();
     });
     $("btnRadarClear").addEventListener("click", async () => {
       try {
@@ -2540,7 +2553,7 @@
       if (res.radar) {
         applyRadarState(res.radar, true);
         if (patch.enabled === true) {
-          showToast(res.radar.scope === "focus" ? "已开启精准盯盘雷达（4秒/轮）" : "已开启全市场异动雷达（9秒/轮）");
+          showToast(res.radar.scope === "focus" ? "已开启盯盘雷达（3秒/轮）" : "已开启全市场雷达（8秒/轮）");
         } else if (patch.enabled === false) {
           showToast("已关闭盘中异动雷达");
         }
@@ -2599,7 +2612,7 @@
     state.radarLastAlertId = snap.max_id ?? (merged.length ? Math.max(...merged.map((a) => a.id)) : 0);
     state.radarInit = true;
     state.radar = { ...snap, alerts: merged };
-    $("badgeRadar").textContent = String(merged.length);
+    $("badgeRadar").textContent = String(groupRadarAlerts(merged).length);
     $("radarTabDot").classList.toggle("hidden", !snap.enabled);
 
     if (snap.enabled) startRadarPolling();
@@ -2654,11 +2667,39 @@
       <div class="radar-stats-note">每格：平均涨幅（相对触发价）与「胜率 · 有效样本数」，统计近 30 日。<br/>样本数 &lt; 30 时仅供参考；「尾盘」为 14:57 前最后一帧价，约等于收盘价。</div>`;
   }
 
+  const RADAR_SHORT_TAG = { 冲板扫货: "冲板", 急速拉升: "急拉", 放量点火: "点火" };
+
+  function groupRadarAlerts(alerts) {
+    // 同只股票合并为 1 行：保留最新状态置顶，累加触发次数用于识别资金持续接力
+    const byCode = new Map();
+    for (const a of alerts || []) {
+      const existing = byCode.get(a.code);
+      if (!existing) {
+        byCode.set(a.code, { ...a, count: 1 });
+      } else {
+        existing.count += 1;
+      }
+    }
+    return Array.from(byCode.values());
+  }
+
+  function formatRadarCompact(a) {
+    if (a.d_pct === undefined || a.buy_net_wan === undefined) return a.detail || "";
+    const parts = [`+${Number(a.d_pct).toFixed(1)}%`];
+    const netTxt = a.buy_net_wan >= 10000 ? `${(a.buy_net_wan / 10000).toFixed(1)}亿` : `${a.buy_net_wan}万`;
+    const abrTxt = a.abr !== undefined && a.abr !== null ? `(${a.abr}%)` : "";
+    parts.push(`净${netTxt}${abrTxt}`);
+    if (a.dist_limit !== undefined && a.dist_limit !== null) {
+      parts.push(`距板${Number(a.dist_limit).toFixed(1)}%`);
+    }
+    return parts.join(" · ");
+  }
+
   function renderRadarPanel() {
     const r = state.radar;
     const toggleBtn = $("btnRadarToggle");
     toggleBtn.classList.toggle("running", Boolean(r.enabled));
-    toggleBtn.textContent = r.enabled ? "停止监测" : "开启雷达";
+    $("radarToggleLabel").textContent = r.enabled ? "运行中" : "开启";
     $("radarScopeFocus").classList.toggle("active", r.scope !== "all");
     $("radarScopeAll").classList.toggle("active", r.scope === "all");
     if (r.min_delta_wan) $("radarMinDelta").value = String(r.min_delta_wan);
@@ -2666,39 +2707,64 @@
     const statusBar = $("radarStatusBar");
     statusBar.classList.toggle("live", Boolean(r.enabled));
     const pollSuffix = r.enabled && r.last_poll ? ` · ${r.last_poll}` : "";
-    statusBar.textContent = (r.status_text || "已关闭（默认不占后台资源）") + pollSuffix;
+    statusBar.textContent = (r.status_text || "已关闭 · 默认不占资源") + pollSuffix;
 
+    const filterBar = $("radarFilterBar");
     const host = $("radarAlertList");
     if (state.radarView === "stats") {
+      filterBar.classList.add("hidden");
       renderRadarStats(host);
       host.onclick = null;
       return;
     }
-    const alerts = r.alerts || [];
-    if (!alerts.length) {
-      host.innerHTML = r.enabled
-        ? `<div class="dock-empty">雷达运行中，暂未触发异动<br/>检测到放量点火 / 急速拉升 / 冲板扫货将自动推送<br/>（已自动排除封板股、冲高回落与未站上均价的信号）</div>`
-        : `<div class="dock-empty">盘中异动雷达默认关闭<br/>推荐先选股或收藏自选，再点上方「开启雷达」<br/>精准盯盘 3秒/轮 · 全市场 8秒/轮</div>`;
+    filterBar.classList.remove("hidden");
+
+    const grouped = groupRadarAlerts(r.alerts || []);
+    const counts = { ALL: grouped.length, 冲板扫货: 0, 急速拉升: 0, 放量点火: 0 };
+    for (const item of grouped) {
+      if (counts[item.tag] !== undefined) counts[item.tag] += 1;
+    }
+    filterBar.querySelectorAll(".radar-pill").forEach((btn) => {
+      const t = btn.dataset.tag || "ALL";
+      btn.classList.toggle("active", state.radarTagFilter === t);
+      const cEl = btn.querySelector(".rp-cnt");
+      if (cEl) cEl.textContent = String(counts[t] || 0);
+    });
+
+    const visible = state.radarTagFilter === "ALL" ? grouped : grouped.filter((a) => a.tag === state.radarTagFilter);
+    if (!visible.length) {
+      host.innerHTML = grouped.length
+        ? `<div class="dock-empty">当前分类暂无信号，可切回「全部」查看</div>`
+        : r.enabled
+          ? `<div class="dock-empty">雷达运行中，等待有效异动…<br/>已自动排除封板、冲高回落与均价下方信号</div>`
+          : `<div class="dock-empty">盘中异动雷达默认关闭<br/>点左上角「开启」开始监测 · 盯盘 3s / 全市 8s</div>`;
       return;
     }
 
-    host.innerHTML = alerts
+    host.innerHTML = visible
       .map((a) => {
         const active = a.code === state.currentCode ? " active" : "";
         const cls = pctClass(a.pctChg);
         const lvlCls = a.level === "high" ? "lvl-high" : a.level === "mid" ? "lvl-mid" : "lvl-low";
+        const shortTag = RADAR_SHORT_TAG[a.tag] || a.tag;
+        const cntBadge = a.count > 1 ? `<span class="radar-cnt">×${a.count}</span>` : "";
+        const hhmm = (a.time || "").slice(0, 5);
+        const tip = `${a.name} ${a.tag}${a.count > 1 ? ` (连发${a.count}次)` : ""} · ${a.detail || ""}`;
         return `
-          <div class="radar-item${active}" data-code="${escHtml(a.code)}" data-name="${escHtml(a.name)}" title="点击立即打开 ${escHtml(a.name)} 实时分时图">
+          <div class="radar-item ${lvlCls}${active}" data-code="${escHtml(a.code)}" data-name="${escHtml(a.name)}" title="${escHtml(tip)}">
             <div class="radar-item-top">
               <div class="radar-item-left">
                 <span class="sr-name">${escHtml(a.name)}</span>
-                <span class="radar-tag ${lvlCls}">${escHtml(a.tag)}</span>
+                <span class="radar-tag ${lvlCls}">${escHtml(shortTag)}${cntBadge}</span>
               </div>
-              <span class="radar-time mono">${escHtml(a.time)}</span>
+              <span class="radar-px mono">
+                <span class="radar-px-price">${fmtNum(a.price, 2)}</span>
+                <span class="${cls}">${fmtPct(a.pctChg)}</span>
+              </span>
             </div>
             <div class="radar-item-bot">
-              <span class="radar-detail mono">${escHtml(a.detail)}</span>
-              <span class="radar-px mono ${cls}">${fmtNum(a.price, 2)} ${fmtPct(a.pctChg)}</span>
+              <span class="radar-detail mono">${escHtml(formatRadarCompact(a))}</span>
+              <span class="radar-time mono">${escHtml(hhmm)}</span>
             </div>
           </div>`;
       })
