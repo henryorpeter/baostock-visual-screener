@@ -1673,12 +1673,27 @@
       }
     });
 
+    const limitUp = Number(data.limit_up) > 0 ? Number(data.limit_up) : null;
+    const limitDown = Number(data.limit_down) > 0 ? Number(data.limit_down) : null;
+
     let maxDev = prevClose * 0.012;
     for (const pt of pts) {
       maxDev = Math.max(maxDev, Math.abs(pt.price - prevClose), Math.abs(pt.avg - prevClose));
     }
-    const yMin = prevClose - maxDev * 1.12;
-    const yMax = prevClose + maxDev * 1.12;
+    const limitSpan =
+      limitUp && limitDown && prevClose > 0
+        ? Math.max(Math.abs(limitUp - prevClose), Math.abs(prevClose - limitDown))
+        : 0;
+    // 振幅达到涨跌停幅度的 55% 以上（或已封板）时，Y 轴精准贴齐「涨停天花板 / 跌停地板」，一眼看清封板边界
+    let yMin, yMax;
+    if (limitSpan > 0 && maxDev >= limitSpan * 0.55) {
+      const pad = limitSpan * 0.025;
+      yMin = Math.min(limitDown, prevClose - maxDev) - pad;
+      yMax = Math.max(limitUp, prevClose + maxDev) + pad;
+    } else {
+      yMin = prevClose - maxDev * 1.12;
+      yMax = prevClose + maxDev * 1.12;
+    }
 
     const priceData = [];
     const avgData = [];
@@ -1699,7 +1714,7 @@
       }
     }
     const latestPt = pts.length ? pts[pts.length - 1] : null;
-    return { prevClose, ptByTs, yMin, yMax, priceData, avgData, volData, anchorData, latestPt };
+    return { prevClose, limitUp, limitDown, ptByTs, yMin, yMax, priceData, avgData, volData, anchorData, latestPt };
   }
 
   function renderIntradayLegendBar(ctx, pt) {
@@ -1707,9 +1722,15 @@
     const p = chartPalette();
     const cls = pt.price >= ctx.prevClose ? "up" : "down";
     const avgPct = ctx.prevClose ? ((pt.avg / ctx.prevClose - 1) * 100) : 0;
+    const limTag =
+      ctx.limitUp && pt.price >= ctx.limitUp - 0.001
+        ? ` <span class="limit-pill limit-up">涨停</span>`
+        : ctx.limitDown && pt.price <= ctx.limitDown + 0.001
+          ? ` <span class="limit-pill limit-down">跌停</span>`
+          : "";
     $("crosshairLegend").innerHTML = [
       `<span class="lg-item"><strong>${escHtml(ctx.date)} ${escHtml(pt.hhmm)}</strong></span>`,
-      `<span class="lg-item"><span class="lg-k">现价</span> <strong class="${cls}">${fmtNum(pt.price, 2)} (${fmtPct(pt.pct)})</strong></span>`,
+      `<span class="lg-item"><span class="lg-k">现价</span> <strong class="${cls}">${fmtNum(pt.price, 2)} (${fmtPct(pt.pct)})</strong>${limTag}</span>`,
       `<span class="lg-item" style="color:${p.gold}">均价 ${fmtNum(pt.avg, 2)} (${fmtPct(avgPct)})</span>`,
       `<span class="lg-item"><span class="lg-k">分时量</span> ${fmtVol(pt.vol)}股</span>`,
     ].join("");
@@ -1719,15 +1740,25 @@
     }
   }
 
+  function formatIntradayInfoLine(data, built) {
+    const liveTxt = data.is_live ? `盘中实时 ${data.quote_time} · 5秒无闪烁刷新` : `${data.date} 分时回顾`;
+    const limTxt =
+      built.limitUp && built.limitDown
+        ? ` · 涨停 ${fmtNum(built.limitUp, 2)} / 跌停 ${fmtNum(built.limitDown, 2)}`
+        : "";
+    return `${liveTxt} · 昨收 ${fmtNum(built.prevClose, 2)}${limTxt}`;
+  }
+
   function updateIntradayInPlace(data) {
     const ctx = state.intradayCtx;
     if (!ctx || !state.chart) return;
     const p = chartPalette();
     const built = buildIntradaySeriesData(data, p);
-    const liveTxt = data.is_live ? `盘中实时 ${data.quote_time} · 5秒无闪烁刷新` : `${data.date} 分时回顾`;
-    $("intradayInfoText").textContent = `${liveTxt} · 昨收 ${fmtNum(built.prevClose, 2)}`;
+    $("intradayInfoText").textContent = formatIntradayInfoLine(data, built);
 
     ctx.prevClose = built.prevClose;
+    ctx.limitUp = built.limitUp;
+    ctx.limitDown = built.limitDown;
     ctx.ptByTs = built.ptByTs;
     ctx.yMin = built.yMin;
     ctx.yMax = built.yMax;
@@ -1762,8 +1793,7 @@
     const pts = data.points || [];
     const p = chartPalette();
     const built = buildIntradaySeriesData(data, p);
-    const liveTxt = data.is_live ? `盘中实时 ${data.quote_time} · 5秒无闪烁刷新` : `${data.date} 分时回顾`;
-    $("intradayInfoText").textContent = `${liveTxt} · 昨收 ${fmtNum(built.prevClose, 2)}`;
+    $("intradayInfoText").textContent = formatIntradayInfoLine(data, built);
 
     if (!pts.length || typeof LightweightCharts === "undefined") {
       $("crosshairLegend").innerHTML = `<span class="lg-item muted">暂无今日分时成交数据</span>`;
@@ -1806,7 +1836,7 @@
       },
       rightPriceScale: {
         borderColor: p.border,
-        scaleMargins: { top: 0.08, bottom: 0.08 },
+        scaleMargins: { top: 0.04, bottom: 0.04 },
       },
       timeScale: {
         borderColor: p.border,
@@ -1840,6 +1870,8 @@
       code: data.code,
       date: data.date,
       prevClose: built.prevClose,
+      limitUp: built.limitUp,
+      limitDown: built.limitDown,
       ptByTs: built.ptByTs,
       yMin: built.yMin,
       yMax: built.yMax,
@@ -1909,7 +1941,7 @@
     ctx.volSeries.setData(built.volData);
     state.intradayCtx = ctx;
 
-    // 昨收虚线基准
+    // 昨收虚线基准 + 涨停天花板 / 跌停地板红绿硬边界
     if (ctx.prevClose > 0) {
       ctx.priceSeries.createPriceLine({
         price: ctx.prevClose,
@@ -1918,6 +1950,30 @@
         lineStyle: LightweightCharts.LineStyle.Dashed,
         axisLabelVisible: true,
         title: "昨收",
+      });
+    }
+    if (ctx.limitUp && ctx.limitUp > 0) {
+      ctx.priceSeries.createPriceLine({
+        price: ctx.limitUp,
+        color: dark ? "rgba(246, 70, 93, 0.72)" : "rgba(220, 38, 38, 0.65)",
+        lineWidth: 1,
+        lineStyle: LightweightCharts.LineStyle.Dashed,
+        axisLabelVisible: true,
+        axisLabelColor: dark ? "#c9384a" : "#dc2626",
+        axisLabelTextColor: "#ffffff",
+        title: "涨停",
+      });
+    }
+    if (ctx.limitDown && ctx.limitDown > 0) {
+      ctx.priceSeries.createPriceLine({
+        price: ctx.limitDown,
+        color: dark ? "rgba(14, 203, 129, 0.72)" : "rgba(5, 150, 105, 0.65)",
+        lineWidth: 1,
+        lineStyle: LightweightCharts.LineStyle.Dashed,
+        axisLabelVisible: true,
+        axisLabelColor: dark ? "#0ea66c" : "#059669",
+        axisLabelTextColor: "#ffffff",
+        title: "跌停",
       });
     }
 
@@ -2007,6 +2063,23 @@
     const cEl = $("tickerChange");
     cEl.textContent = fmtPct(t.pctChg);
     cEl.className = "ticker-pct mono " + pctClass(t.pctChg);
+
+    const limEl = $("tickerLimitBadge");
+    if (limEl) {
+      const cl = Number(t.close);
+      const lu = Number(t.limit_up ?? data.limit_up);
+      const ld = Number(t.limit_down ?? data.limit_down);
+      if (lu > 0 && cl >= lu - 0.001) {
+        limEl.textContent = "涨停";
+        limEl.className = "limit-pill limit-up";
+      } else if (ld > 0 && cl <= ld + 0.001) {
+        limEl.textContent = "跌停";
+        limEl.className = "limit-pill limit-down";
+      } else {
+        limEl.textContent = "";
+        limEl.className = "limit-pill hidden";
+      }
+    }
 
     updateWatchlistStarUI();
 

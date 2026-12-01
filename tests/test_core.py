@@ -584,6 +584,7 @@ def test_intraday_minute_api_and_live_ticker_sync(isolated_db, monkeypatch):
     assert intra["points"][1]["vol"] == 100000  # 2000-1000 手 = 100,000 股
     assert abs(intra["points"][1]["avg"] - 13.5) < 0.01  # 2700000 / 200000 = 13.50
     assert intra["ticker"]["close"] == 14.47 and intra["ticker"]["turn"] == 15.33
+    assert intra["limit_up"] == 14.47 and intra["limit_down"] == 11.84
 
     # 2. /api/intraday 非法代码拦截
     st, _, _ = _asgi_call(web_server.web_app, "GET", "/api/intraday/bad_code")

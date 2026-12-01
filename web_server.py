@@ -563,6 +563,7 @@ async def api_kline(request):
         t_open, t_high, t_low, t_close = q["open"], q["high"], q["low"], q["close"]
         change, amp = q["pctChg"], q["amp"]
         latest_turn, latest_amt, latest_vol = q["turn"], q["amount"], q["volume"]
+        t_limit_up, t_limit_down = q.get("limit_up"), q.get("limit_down")
         is_live = bool(q.get("is_live"))
         quote_time = q.get("quote_time") or ""
         if live_info.get("name") and name == code:
@@ -580,6 +581,11 @@ async def api_kline(request):
         latest_turn = getattr(latest, "turn", None)
         latest_amt = getattr(latest, "amount", None)
         latest_vol = latest.volume
+        t_limit_up, t_limit_down = None, None
+        if code != "sh.000001" and prior and float(prior) > 0:
+            ratio = 0.20 if code.startswith(("sh.688", "sh.689", "sz.300", "sz.301")) else (0.05 if "ST" in name.upper() else 0.10)
+            t_limit_up = round(float(prior) * (1.0 + ratio), 2)
+            t_limit_down = round(float(prior) * (1.0 - ratio), 2)
         if latest_amt is None or (isinstance(latest_amt, float) and math.isnan(latest_amt)):
             if code == "sh.000001":
                 idx_q = await asyncio.to_thread(sync.fetch_index_quote, code)
@@ -655,6 +661,8 @@ async def api_kline(request):
             "volume_str": charts._fmt_volume(latest_vol),
             "rsi6": last_bar.get("rsi6"),
             "macd_trend": macd_trend,
+            "limit_up": _clean_num(t_limit_up, 2),
+            "limit_down": _clean_num(t_limit_down, 2),
             "is_live": is_live,
             "quote_time": quote_time,
         },
@@ -683,6 +691,8 @@ async def api_intraday(request):
         "quote_time": live["quote_time"],
         "is_live": bool(live["is_live"]),
         "prev_close": _clean_num(live["prev_close"], 2),
+        "limit_up": _clean_num(live.get("limit_up"), 2),
+        "limit_down": _clean_num(live.get("limit_down"), 2),
         "in_watchlist": code in wl_codes,
         "ticker": {
             "date": q["date"],
@@ -696,6 +706,8 @@ async def api_intraday(request):
             "amount": _clean_num(q["amount"], 0),
             "amount_str": charts._fmt_amount(q["amount"]),
             "volume_str": charts._fmt_volume(q["volume"]),
+            "limit_up": _clean_num(live.get("limit_up"), 2),
+            "limit_down": _clean_num(live.get("limit_down"), 2),
             "rsi6": None,
             "macd_trend": f"昨收 {_clean_num(live['prev_close'], 2)}",
             "is_live": bool(live["is_live"]),

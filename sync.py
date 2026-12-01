@@ -442,6 +442,10 @@ def fetch_intraday_minute(code):
     low_p = _qt_float(34)
     amt_wan = _qt_float(37)
     turn = _qt_float(38)
+    limit_up = _qt_float(47)
+    limit_down = _qt_float(48)
+    limit_up = round(limit_up, 2) if (limit_up is not None and limit_up > 0) else None
+    limit_down = round(limit_down, 2) if (limit_down is not None and limit_down > 0) else None
     raw_ts = str(qt[30]).strip() if len(qt) > 30 and qt[30] else ""
     quote_time = f"{raw_ts[8:10]}:{raw_ts[10:12]}:{raw_ts[12:14]}" if len(raw_ts) >= 14 else ""
 
@@ -504,6 +508,12 @@ def fetch_intraday_minute(code):
         low_p = min(p["price"] for p in points)
     if pct_chg is None and prev_close and price_now:
         pct_chg = (price_now / prev_close - 1.0) * 100.0
+    if (limit_up is None or limit_down is None) and code != "sh.000001" and prev_close and prev_close > 0:
+        ratio = 0.20 if code.startswith(("sh.688", "sh.689", "sz.300", "sz.301")) else (0.05 if "ST" in qt_name.upper() else 0.10)
+        if limit_up is None:
+            limit_up = round(prev_close * (1.0 + ratio), 2)
+        if limit_down is None:
+            limit_down = round(prev_close * (1.0 - ratio), 2)
     amp = ((high_p - low_p) / prev_close * 100.0) if (high_p is not None and low_p is not None and prev_close) else 0.0
     amount_yuan = amt_wan * 10000.0 if amt_wan is not None else (prev_cum_shares * (price_now or 0.0))
 
@@ -519,6 +529,8 @@ def fetch_intraday_minute(code):
         "quote_time": quote_time or (points[-1]["hhmm"] if points else ""),
         "is_live": is_live,
         "prev_close": round(prev_close, 3) if prev_close is not None else None,
+        "limit_up": limit_up,
+        "limit_down": limit_down,
         "quote": {
             "date": trade_date,
             "open": open_p,
@@ -530,6 +542,8 @@ def fetch_intraday_minute(code):
             "turn": turn,
             "amount": amount_yuan,
             "volume": prev_cum_shares,
+            "limit_up": limit_up,
+            "limit_down": limit_down,
             "is_live": is_live,
             "quote_time": quote_time or (points[-1]["hhmm"] if points else ""),
         },
