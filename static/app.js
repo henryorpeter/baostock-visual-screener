@@ -2667,7 +2667,7 @@
       <div class="radar-stats-note">每格：平均涨幅（相对触发价）与「胜率 · 有效样本数」，统计近 30 日。<br/>样本数 &lt; 30 时仅供参考；「尾盘」为 14:57 前最后一帧价，约等于收盘价。</div>`;
   }
 
-  const RADAR_SHORT_TAG = { 冲板扫货: "冲板", 急速拉升: "急拉", 放量点火: "点火" };
+  const RADAR_SHORT_TAG = { 冲板扫货: "冲板", 急速拉升: "急拉", 放量点火: "点火", 蓄势吸筹: "蓄势" };
 
   function groupRadarAlerts(alerts) {
     // 同只股票合并为 1 行：保留最新状态置顶，累加触发次数用于识别资金持续接力
@@ -2685,7 +2685,8 @@
 
   function formatRadarCompact(a) {
     if (a.d_pct === undefined || a.buy_net_wan === undefined) return a.detail || "";
-    const parts = [`+${Number(a.d_pct).toFixed(1)}%`];
+    const dp = Number(a.d_pct);
+    const parts = [`${dp >= 0 ? "+" : ""}${dp.toFixed(1)}%`];
     const netTxt = a.buy_net_wan >= 10000 ? `${(a.buy_net_wan / 10000).toFixed(1)}亿` : `${a.buy_net_wan}万`;
     const abrTxt = a.abr !== undefined && a.abr !== null ? `(${a.abr}%)` : "";
     parts.push(`净${netTxt}${abrTxt}`);
@@ -2720,7 +2721,7 @@
     filterBar.classList.remove("hidden");
 
     const grouped = groupRadarAlerts(r.alerts || []);
-    const counts = { ALL: grouped.length, 冲板扫货: 0, 急速拉升: 0, 放量点火: 0 };
+    const counts = { ALL: grouped.length, 冲板扫货: 0, 急速拉升: 0, 放量点火: 0, 蓄势吸筹: 0 };
     for (const item of grouped) {
       if (counts[item.tag] !== undefined) counts[item.tag] += 1;
     }
@@ -2745,7 +2746,7 @@
       .map((a) => {
         const active = a.code === state.currentCode ? " active" : "";
         const cls = pctClass(a.pctChg);
-        const lvlCls = a.level === "high" ? "lvl-high" : a.level === "mid" ? "lvl-mid" : "lvl-low";
+        const lvlCls = a.level === "high" ? "lvl-high" : a.level === "mid" ? "lvl-mid" : a.level === "pre" ? "lvl-pre" : "lvl-low";
         const shortTag = RADAR_SHORT_TAG[a.tag] || a.tag;
         const cntBadge = a.count > 1 ? `<span class="radar-cnt">×${a.count}</span>` : "";
         const hhmm = (a.time || "").slice(0, 5);

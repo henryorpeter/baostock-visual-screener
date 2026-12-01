@@ -229,7 +229,7 @@ def _cache_version():
 
 
 _RADAR_LOG_FIELDS = ("p5", "p15", "p30", "pclose")
-_RADAR_TAG_ORDER = ("冲板扫货", "急速拉升", "放量点火")
+_RADAR_TAG_ORDER = ("冲板扫货", "急速拉升", "放量点火", "蓄势吸筹")
 
 
 def radar_log_insert(day, alerts):

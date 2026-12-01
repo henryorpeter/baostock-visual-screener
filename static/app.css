@@ -2089,24 +2089,24 @@ body {
 .radar-filter-bar {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   padding: 6px 10px 4px;
 }
 
 .radar-pill {
   flex: 1;
   height: 23px;
-  padding: 0 6px;
+  padding: 0 4px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: transparent;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 500;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 3px;
+  gap: 2px;
   cursor: pointer;
   transition: all 0.12s ease;
   white-space: nowrap;
@@ -2148,12 +2148,22 @@ body {
   color: #38bdf8;
 }
 
+.radar-pill.lvl-pre.active {
+  border-color: rgba(167, 139, 250, 0.5);
+  background: rgba(167, 139, 250, 0.16);
+  color: #a78bfa;
+}
+
 [data-theme="light"] .radar-pill.lvl-mid.active {
   color: #b45309;
 }
 
 [data-theme="light"] .radar-pill.lvl-low.active {
   color: #0369a1;
+}
+
+[data-theme="light"] .radar-pill.lvl-pre.active {
+  color: #6d28d9;
 }
 
 .radar-status-bar {
@@ -2194,6 +2204,10 @@ body {
 
 .radar-item.lvl-low {
   border-left-color: #38bdf8;
+}
+
+.radar-item.lvl-pre {
+  border-left-color: #a78bfa;
 }
 
 .radar-item:hover {
@@ -2244,12 +2258,21 @@ body {
   color: #38bdf8;
 }
 
+.radar-tag.lvl-pre {
+  background: rgba(167, 139, 250, 0.16);
+  color: #a78bfa;
+}
+
 [data-theme="light"] .radar-tag.lvl-mid {
   color: #b45309;
 }
 
 [data-theme="light"] .radar-tag.lvl-low {
   color: #0369a1;
+}
+
+[data-theme="light"] .radar-tag.lvl-pre {
+  color: #6d28d9;
 }
 
 .radar-cnt {

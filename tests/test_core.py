@@ -887,3 +887,49 @@ def test_intraday_radar_active_flow_limit_filter_dedupe_and_ledger(isolated_db, 
     assert st == 200 and json.loads(raw)["radar"]["scope"] == "all" and json.loads(raw)["radar"]["min_delta_wan"] == 2000
     st, _, raw = _asgi_call(web_server.web_app, "POST", "/api/radar/clear")
     assert st == 200 and json.loads(raw)["radar"]["alerts"] == []
+
+
+def test_intraday_radar_pre_ignition_accumulation_accuracy(isolated_db):
+    radar = sync.IntradayRadar()
+    now = datetime.now().replace(hour=10, minute=20, second=0, microsecond=0)
+    day = now.strftime("%Y-%m-%d")
+
+    def _mk(code, name, px, high, pct, amt_wan, outer, inner, ts, bid=1000, ask=1000):
+        return {code: {
+            "date": day, "code": code, "name": name, "close": px, "high": high, "pctChg": pct,
+            "amount": amt_wan * 1e4, "volume": amt_wan * 1e4 / 9.95,
+            "outer_vol": outer, "inner_vol": inner, "bid_vol": bid, "ask_vol": ask,
+            "limit_up": 11.0, "quote_ts": ts, "is_delisted": False,
+        }}
+
+    # 1. 盯盘模式：4 帧累计 60 秒，涨幅仅 +0.4%（未到点火），主动买占 80% 净买 420万 + 逼近日高(0.1%) -> 触发「蓄势吸筹」
+    P = ("sz.002401", "蓄势测试")
+    assert radar._process_snapshots(_mk(*P, 10.00, 10.05, 1.0, 5000, 1_000_000, 1_000_000, "p1"), 100.0, now) == []
+    assert radar._process_snapshots(_mk(*P, 10.01, 10.05, 1.1, 5200, 1_150_000, 1_030_000, "p2"), 120.0, now) == []
+    assert radar._process_snapshots(_mk(*P, 10.02, 10.05, 1.2, 5450, 1_350_000, 1_080_000, "p3"), 140.0, now) == []
+    r4 = radar._process_snapshots(_mk(*P, 10.04, 10.05, 1.4, 5700, 1_560_000, 1_140_000, "p4"), 160.0, now)
+    assert len(r4) == 1 and r4[0]["tag"] == "蓄势吸筹" and r4[0]["level"] == "pre"
+    assert r4[0]["abr"] >= 65 and r4[0]["buy_net_wan"] >= 250
+
+    # 2. 紧接着真正拉升点火 -> 穿透 3 分钟冷却立即升级为「放量点火」
+    r5 = radar._process_snapshots(_mk(*P, 10.12, 10.12, 2.2, 6200, 1_960_000, 1_240_000, "p5"), 175.0, now)
+    assert len(r5) == 1 and r5[0]["tag"] == "放量点火"
+
+    # 3. 距日高较远且无连续3帧买盘厚托 -> 不得触发蓄势
+    Q = ("sz.002402", "非蓄势股")
+    assert radar._process_snapshots(_mk(*Q, 10.00, 10.40, 1.0, 5000, 1_000_000, 1_000_000, "q1", bid=500, ask=1000), 100.0, now) == []
+    assert radar._process_snapshots(_mk(*Q, 10.01, 10.40, 1.1, 5200, 1_150_000, 1_030_000, "q2", bid=500, ask=1000), 120.0, now) == []
+    assert radar._process_snapshots(_mk(*Q, 10.02, 10.40, 1.2, 5450, 1_350_000, 1_080_000, "q3", bid=500, ask=1000), 140.0, now) == []
+    assert radar._process_snapshots(_mk(*Q, 10.04, 10.40, 1.4, 5700, 1_560_000, 1_140_000, "q4", bid=500, ask=1000), 160.0, now) == []
+
+    # 4. 全市场模式屏蔽「蓄势吸筹」避免噪点刷屏
+    radar.configure(scope="all")
+    R = ("sz.002403", "全市蓄势不报")
+    assert radar._process_snapshots(_mk(*R, 10.00, 10.05, 1.0, 5000, 1_000_000, 1_000_000, "r1"), 100.0, now) == []
+    assert radar._process_snapshots(_mk(*R, 10.01, 10.05, 1.1, 5200, 1_150_000, 1_030_000, "r2"), 120.0, now) == []
+    assert radar._process_snapshots(_mk(*R, 10.02, 10.05, 1.2, 5450, 1_350_000, 1_080_000, "r3"), 140.0, now) == []
+    assert radar._process_snapshots(_mk(*R, 10.04, 10.05, 1.4, 5700, 1_560_000, 1_140_000, "r4"), 160.0, now) == []
+
+    # 5. 复盘统计表正确记录「蓄势吸筹」
+    tags = {s["tag"] for s in db.radar_log_stats(30)}
+    assert "蓄势吸筹" in tags and "放量点火" in tags

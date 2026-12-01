@@ -1450,7 +1450,7 @@ def get_sync_manager_singleton():
 
 # ==================== 盘中大单与拉升异动雷达（默认关闭 · 双模式） ====================
 
-_RADAR_TAG_PRIORITY = {"放量点火": 1, "急速拉升": 2, "冲板扫货": 3}
+_RADAR_TAG_PRIORITY = {"蓄势吸筹": 0, "放量点火": 1, "急速拉升": 2, "冲板扫货": 3}
 _RADAR_FOCUS_INTERVAL = 3.0   # 与行情源约 3 秒刷新节拍对齐
 _RADAR_ALL_INTERVAL = 8.0     # 全市场约 18 批并发请求，8 秒一轮兼顾速度与防限流
 _RADAR_HORIZONS = (("p5", 300.0), ("p15", 900.0), ("p30", 1800.0))
@@ -1595,6 +1595,7 @@ class IntradayRadar:
             self._rounds += 1
             min_delta_yuan = float(self._min_delta_wan) * 10000.0
             exclude_st = self._exclude_st
+            scope = self._scope
 
             for code, snap in snaps.items():
                 if snap.get("is_delisted") or snap.get("date") != today_str:
@@ -1627,6 +1628,9 @@ class IntradayRadar:
                 qts = str(snap.get("quote_ts") or "")
                 outer = float(snap.get("outer_vol") or 0.0)
                 inner = float(snap.get("inner_vol") or 0.0)
+                bid_vol = float(snap.get("bid_vol") or 0.0)
+                ask_vol = float(snap.get("ask_vol") or 0.0)
+                bid_strong = bool(bid_vol > 0 and ask_vol > 0 and bid_vol >= ask_vol * 1.5)
 
                 hist = self._history.get(code)
                 if hist is None:
@@ -1635,7 +1639,7 @@ class IntradayRadar:
                 if hist and qts and hist[-1][6] == qts:
                     continue  # 行情源尚未刷新的重复帧，不参与增量计算
                 prev_price = hist[-1][1] if hist else price
-                hist.append((now_mono, price, pct, amt, outer, inner, qts))
+                hist.append((now_mono, price, pct, amt, outer, inner, qts, bid_strong))
 
                 # 该股至少累计 3 个不同行情帧才开始做增量判定，避免冷启动误报
                 if len(hist) < 3:
@@ -1703,6 +1707,22 @@ class IntradayRadar:
                     and abr_3m is not None and abr_3m >= 0.60
                 ):
                     tag, level = "放量点火", "low"
+                elif (
+                    scope == "focus"
+                    and len(hist) >= 4
+                    and dt_3m >= 45.0
+                    and -0.5 <= pct <= 4.0
+                    and 0.05 <= d_pct_3m < 0.8
+                    and d_amt_3m >= min_delta_yuan * 0.6
+                    and abr_3m is not None and abr_3m >= 0.65
+                    and net_3m >= min_delta_yuan * 0.25
+                ):
+                    # 蓄势吸筹（仅盯盘模式）：量涨价未涨 + 主动买占绝对优势，且逼近日高或连续3帧买盘厚托
+                    day_high = float(snap.get("high") or 0.0)
+                    near_high = day_high > 0 and (day_high - price) / day_high * 100.0 <= 0.35
+                    sustained_bid = all(it[7] for it in list(hist)[-3:])
+                    if near_high or sustained_bid:
+                        tag, level = "蓄势吸筹", "pre"
 
                 if not tag:
                     continue
