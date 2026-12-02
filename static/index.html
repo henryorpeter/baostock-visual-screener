@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=31" />
+  <link rel="stylesheet" href="/static/app.css?v=32" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=31" defer></script>
+  <script src="/static/app.js?v=32" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -435,7 +435,10 @@
             <button class="radar-pill lvl-low" data-tag="放量点火" type="button">点火 <span class="rp-cnt">0</span></button>
             <button class="radar-pill lvl-pre" data-tag="蓄势吸筹" type="button" title="仅盯盘模式：价未拉但主动买盘持续吸筹">蓄势 <span class="rp-cnt">0</span></button>
           </div>
-          <div class="radar-status-bar" id="radarStatusBar">已关闭 · 默认不占资源</div>
+          <div class="radar-status-row">
+            <div class="radar-status-bar" id="radarStatusBar">已关闭 · 默认不占资源</div>
+            <button class="radar-sort-btn" id="btnRadarSort" type="button" title="切换按最新时间或按冲板指数强弱排序">最新 ⇅</button>
+          </div>
           <div class="radar-list" id="radarAlertList"></div>
         </div>
       </aside>

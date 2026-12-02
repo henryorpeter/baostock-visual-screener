@@ -72,6 +72,7 @@
     radarInit: false,
     radarView: "alerts",
     radarTagFilter: "ALL",
+    radarSort: "latest", // "latest" | "score"
     radarSettingsOpen: false,
     radarListSig: "",
     radarStats: null,
@@ -674,6 +675,13 @@
       if (!btn) return;
       state.radarTagFilter = btn.dataset.tag || "ALL";
       renderRadarPanel();
+    });
+    $("btnRadarSort").addEventListener("click", () => {
+      state.radarSort = state.radarSort === "score" ? "latest" : "score";
+      const btn = $("btnRadarSort");
+      btn.classList.toggle("active", state.radarSort === "score");
+      btn.textContent = state.radarSort === "score" ? "冲板力 ⇅" : "最新 ⇅";
+      renderRadarPanel(true);
     });
     $("btnRadarClear").addEventListener("click", async () => {
       try {
@@ -2923,7 +2931,12 @@
         : `<span class="muted">--</span>`;
     const body = rows
       .map(
-        (r) => `
+        (r) => {
+          const limCell =
+            r.limit_rate !== null && r.limit_rate !== undefined
+              ? `<span class="${r.limit_rate >= 30 ? "up" : ""}">${Number(r.limit_rate).toFixed(0)}%</span><small>${r.limit_hits || 0}/${r.n}</small>`
+              : `<span class="muted">--</span>`;
+          return `
         <tr>
           <td class="rs-tag">${escHtml(r.tag)}</td>
           <td class="num">${r.n}</td>
@@ -2931,15 +2944,17 @@
           <td class="num">${cell(r.p15)}</td>
           <td class="num">${cell(r.p30)}</td>
           <td class="num">${cell(r.pclose)}</td>
-        </tr>`
+          <td class="num">${limCell}</td>
+        </tr>`;
+        }
       )
       .join("");
     host.innerHTML = `
       <table class="radar-stats">
-        <thead><tr><th>信号</th><th>样本</th><th>5分</th><th>15分</th><th>30分</th><th>尾盘</th></tr></thead>
+        <thead><tr><th>信号</th><th>样本</th><th>5分</th><th>15分</th><th>30分</th><th>尾盘</th><th>封板</th></tr></thead>
         <tbody>${body}</tbody>
       </table>
-      <div class="radar-stats-note">每格：平均涨幅（相对触发价）与「胜率 · 有效样本数」，统计近 30 日。<br/>样本数 &lt; 30 时仅供参考；「尾盘」为 14:57 前最后一帧价，约等于收盘价。</div>`;
+      <div class="radar-stats-note">每格：平均涨幅与「胜率 · 样本」，统计近 30 日；「封板」为触发之后当日真实触及涨停占比（不含触发前历史高点）。</div>`;
   }
 
   const RADAR_SHORT_TAG = { 冲板扫货: "冲板", 急速拉升: "急拉", 放量点火: "点火", 蓄势吸筹: "蓄势" };
@@ -2973,7 +2988,11 @@
 
   function visibleRadarAlerts() {
     const grouped = groupRadarAlerts(state.radar?.alerts || []);
-    return state.radarTagFilter === "ALL" ? grouped : grouped.filter((a) => a.tag === state.radarTagFilter);
+    const filtered = state.radarTagFilter === "ALL" ? grouped : grouped.filter((a) => a.tag === state.radarTagFilter);
+    if (state.radarSort === "score") {
+      return [...filtered].sort((a, b) => (b.rush_score || 0) - (a.rush_score || 0) || (b.id || 0) - (a.id || 0));
+    }
+    return filtered;
   }
 
   function renderRadarPanel(forceList = false) {
@@ -2992,6 +3011,7 @@
 
     const filterBar = $("radarFilterBar");
     const host = $("radarAlertList");
+    $("btnRadarSort")?.classList.toggle("hidden", state.radarView === "stats");
     if (state.radarView === "stats") {
       filterBar.classList.add("hidden");
       const statsSig = `stats|${state.radarStats === null ? "loading" : state.radarStats.length}`;
@@ -3016,9 +3036,9 @@
       if (cEl) cEl.textContent = String(counts[t] || 0);
     });
 
-    const visible = state.radarTagFilter === "ALL" ? grouped : grouped.filter((a) => a.tag === state.radarTagFilter);
-    const listSig = `alerts|${state.radarTagFilter}|${r.enabled ? 1 : 0}|${grouped.length}|${visible
-      .map((a) => `${a.id}:${a.count}`)
+    const visible = visibleRadarAlerts();
+    const listSig = `alerts|${state.radarTagFilter}|${state.radarSort}|${r.enabled ? 1 : 0}|${grouped.length}|${visible
+      .map((a) => `${a.id}:${a.count}:${a.rush_score || 0}`)
       .join(",")}`;
     // 无新增异动且筛选未变时跳过整块 DOM 重建，避免 2 秒心跳打断鼠标悬停与点击
     if (!forceList && listSig === state.radarListSig) {
@@ -3045,14 +3065,21 @@
         const lvlCls = a.level === "high" ? "lvl-high" : a.level === "mid" ? "lvl-mid" : a.level === "pre" ? "lvl-pre" : "lvl-low";
         const shortTag = RADAR_SHORT_TAG[a.tag] || a.tag;
         const cntBadge = a.count > 1 ? `<span class="radar-cnt">×${a.count}</span>` : "";
+        const sc = a.rush_score !== undefined && a.rush_score !== null ? Number(a.rush_score) : null;
+        const scCls = sc === null ? "" : sc >= 80 ? "sc-high" : sc >= 60 ? "sc-mid" : "sc-low";
+        const scoreBadge =
+          sc !== null
+            ? `<span class="radar-score ${scCls}" title="冲板指数 ${sc}/99：${escHtml(a.score_detail || "")}">冲板${sc}</span>`
+            : "";
         const hhmm = (a.time || "").slice(0, 5);
-        const tip = `${a.name} ${a.tag}${a.count > 1 ? ` (连发${a.count}次)` : ""} · ${a.detail || ""}`;
+        const tip = `${a.name} ${a.tag}${a.count > 1 ? ` (连发${a.count}次)` : ""}${sc !== null ? ` · 冲板指数${sc}（${a.score_detail || ""}）` : ""} · ${a.detail || ""}`;
         return `
           <div class="radar-item ${lvlCls}${active}" data-code="${escHtml(a.code)}" data-name="${escHtml(a.name)}" title="${escHtml(tip)}">
             <div class="radar-item-top">
               <div class="radar-item-left">
                 <span class="sr-name">${escHtml(a.name)}</span>
                 <span class="radar-tag ${lvlCls}">${escHtml(shortTag)}${cntBadge}</span>
+                ${scoreBadge}
               </div>
               <span class="radar-px mono">
                 <span class="radar-px-price">${fmtNum(a.price, 2)}</span>

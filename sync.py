@@ -1532,6 +1532,52 @@ def _active_flow(outer, inner, base, price):
     return ratio, (d_out - d_in) * price
 
 
+_RUSH_TAG_BASE = {"冲板扫货": 16.0, "急速拉升": 11.0, "放量点火": 6.0, "蓄势吸筹": 3.0}
+
+
+def _calc_rush_score(
+    *, tag, dist_limit, is_20cm, is_st, abr_pct, buy_net_wan, d_pct,
+    min_delta_wan, hit_count=1, escalated=False, in_hot_dual=False, in_hot_single=False, in_focus=False,
+):
+    """5 维透明「冲板指数」(1~99 分)：距板空间(35) + 信号连发(25) + 主动买盘(20) + 拉升斜率(10) + 市场共振(10)。"""
+    # 1. 距涨停空间（按板块涨跌幅归一化，水下反抽自动归零）
+    board_pct = 20.0 if is_20cm else (5.0 if is_st else 10.0)
+    if dist_limit is None or dist_limit < 0:
+        s_dist = 0.0
+    else:
+        rem = float(dist_limit) / board_pct
+        if rem <= 0.15:
+            s_dist = 35.0
+        elif rem >= 1.20:
+            s_dist = 0.0
+        else:
+            s_dist = 35.0 * (1.20 - rem) / (1.20 - 0.15)
+
+    # 2. 信号层级与同日连发/升级接力（最多 25 分）
+    base_sig = _RUSH_TAG_BASE.get(tag, 5.0)
+    rep_bonus = min(7.5, max(0, int(hit_count) - 1) * 2.5)
+    esc_bonus = 1.5 if escalated else 0.0
+    s_sig = min(25.0, base_sig + rep_bonus + esc_bonus)
+
+    # 3. 真实主动买盘纯度(12) + 主动净买额(8)
+    abr_v = max(0.0, min(1.0, (float(abr_pct or 0.0) - 50.0) / 45.0))
+    net_ref = max(500.0, float(min_delta_wan or 1000.0))
+    net_v = max(0.0, min(1.0, float(buy_net_wan or 0.0) / net_ref))
+    s_flow = 12.0 * abr_v + 8.0 * net_v
+
+    # 4. 短线拉升加速度（按板块归一化）
+    slope_ref = 3.0 if is_20cm else 2.2
+    s_speed = 10.0 * max(0.0, min(1.0, float(d_pct or 0.0) / slope_ref))
+
+    # 5. 市场合力共振（人气热榜 + 盯盘/选股池）
+    s_res = (6.0 if in_hot_dual else (3.0 if in_hot_single else 0.0)) + (4.0 if in_focus else 0.0)
+    s_res = min(10.0, s_res)
+
+    total = max(1, min(99, int(round(s_dist + s_sig + s_flow + s_speed + s_res))))
+    detail = f"距板{round(s_dist)} + 信号{round(s_sig)} + 主买{round(s_flow)} + 增速{round(s_speed)} + 共振{round(s_res)} = {total}"
+    return total, detail
+
+
 class IntradayRadar:
     """盘中大资金异动与急速拉升双模式雷达：默认关闭，支持「精准盯盘(3s)」与「全市场(8s)」。
 
@@ -1558,6 +1604,7 @@ class IntradayRadar:
         self._in_session = False
         self._history = {}       # code -> deque[(mono, price, pct, amount, outer, inner, quote_ts, bid_strong)]
         self._cooldown = {}      # code -> (last_alert_mono, priority)
+        self._day_hits = {}      # code -> {"count": int, "max_prio": int, "tags": set[str]}
         self._alerts = deque(maxlen=120)
         self._tracking = {}      # uid -> {"code", "t0", "done", "pclose_px", "pclose_at", "pclose_dirty"}
         self._track_by_code = {}  # code -> [uid]
@@ -1619,6 +1666,7 @@ class IntradayRadar:
         with self._lock:
             self._alerts.clear()
             self._cooldown.clear()
+            self._day_hits.clear()
         return self.snapshot()
 
     def _resolve_targets(self):
@@ -1644,11 +1692,22 @@ class IntradayRadar:
         new_alerts = []
         track_updates = []
 
+        # 读取已缓存的人气热榜集合（纯内存 0ms，不额外发网络请求）用于市场合力共振加分
+        hot_dual_codes, hot_single_codes = set(), set()
+        with _HOT_LOCK:
+            hot_cached = _HOT_CACHE.get("data")
+        if hot_cached:
+            hot_dual_codes = {x["code"] for x in (hot_cached.get("dual") or [])}
+            hot_single_codes = {x["code"] for x in (hot_cached.get("ths") or [])} | {
+                x["code"] for x in (hot_cached.get("em") or [])
+            }
+
         with self._lock:
             if self._active_day and today_str != self._active_day:
                 # 跨交易日自动清零旧状态，避免隔夜挂机把昨日旧预警与窗口混入今日
                 self._history.clear()
                 self._cooldown.clear()
+                self._day_hits.clear()
                 self._alerts.clear()
                 self._tracking.clear()
                 self._track_by_code.clear()
@@ -1658,6 +1717,7 @@ class IntradayRadar:
             min_delta_yuan = float(self._min_delta_wan) * 10000.0
             exclude_st = self._exclude_st
             scope = self._scope
+            focus_set = set(self._focus_codes)
 
             for code, snap in snaps.items():
                 if snap.get("is_delisted") or snap.get("date") != today_str:
@@ -1668,12 +1728,20 @@ class IntradayRadar:
                 if price <= 0 or amt <= 0:
                     continue
 
-                # 复盘跟踪：到达 5/15/30 分钟节点记录价格；超出节点 90 秒（如跨午休）则作废，不记错误周期
+                # 复盘跟踪：到达 5/15/30 分钟节点记录价格，并严格按因果关系记录触发后当日是否真实触及涨停
                 for uid in self._track_by_code.get(code, ()):
                     info = self._tracking.get(uid)
                     if info is None:
                         continue
                     elapsed = now_mono - info["t0"]
+                    if (
+                        elapsed > 0.0
+                        and not info.get("hit_limit")
+                        and info.get("limit_up", 0.0) > 0.0
+                        and price >= info["limit_up"] - 0.001
+                    ):
+                        info["hit_limit"] = True
+                        track_updates.append((uid, "hit_limit", 1))
                     for key, secs in _RADAR_HORIZONS:
                         if key in info["done"] or elapsed < secs:
                             continue
@@ -1809,6 +1877,29 @@ class IntradayRadar:
                 net_wan = int(round(net_show / 10000.0))
                 abr_pct = int(round((abr_show or 0.0) * 100.0))
                 dist_txt = f"{dist_limit:.1f}%" if dist_limit is not None else "--"
+
+                hit_rec = self._day_hits.setdefault(code, {"count": 0, "max_prio": -1, "tags": set()})
+                escalated = (hit_rec["count"] > 0 and prio > hit_rec["max_prio"]) or (len(hit_rec["tags"] | {tag}) >= 2)
+                hit_rec["count"] += 1
+                hit_rec["max_prio"] = max(hit_rec["max_prio"], prio)
+                hit_rec["tags"].add(tag)
+
+                rush_score, score_detail = _calc_rush_score(
+                    tag=tag,
+                    dist_limit=dist_limit,
+                    is_20cm=is_20cm,
+                    is_st=("ST" in name.upper()),
+                    abr_pct=abr_pct,
+                    buy_net_wan=net_wan,
+                    d_pct=d_pct_show,
+                    min_delta_wan=self._min_delta_wan,
+                    hit_count=hit_rec["count"],
+                    escalated=escalated,
+                    in_hot_dual=(code in hot_dual_codes),
+                    in_hot_single=(code in hot_single_codes),
+                    in_focus=(code in focus_set),
+                )
+
                 uid = f"{today_str}-{time_str.replace(':', '')}-{code}-{self._seq}"
                 alert = {
                     "id": self._seq,
@@ -1825,11 +1916,14 @@ class IntradayRadar:
                     "buy_net_wan": net_wan,
                     "abr": abr_pct,
                     "dist_limit": round(dist_limit, 2) if dist_limit is not None else None,
+                    "rush_score": rush_score,
+                    "score_detail": score_detail,
                     "detail": f"{_radar_win_label(win_s)}+{d_pct_show:.2f}% · 主动买{net_wan:,}万 · 主买{abr_pct}% · 距涨停{dist_txt}",
                 }
                 new_alerts.append(alert)
                 self._tracking[uid] = {
                     "code": code, "t0": now_mono, "done": set(),
+                    "limit_up": limit_up, "hit_limit": False,
                     "pclose_px": None, "pclose_at": 0.0, "pclose_dirty": None,
                 }
                 self._track_by_code.setdefault(code, []).append(uid)
@@ -1878,6 +1972,7 @@ class IntradayRadar:
                     if self._active_day and today_s != self._active_day:
                         self._alerts.clear()
                         self._cooldown.clear()
+                        self._day_hits.clear()
                         self._tracking.clear()
                         self._track_by_code.clear()
                         self._active_day = ""

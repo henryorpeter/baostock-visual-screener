@@ -1098,3 +1098,53 @@ def test_ifzq_mirror_failover_on_501(monkeypatch):
     monkeypatch.setattr(sync, "_https_json", _fake)
     out = sync._ifzq_json("/appstock/app/minute/query", {"code": "sh603711"})
     assert out["ok"] is True and len(seen) == 2 and seen[0] != seen[1]
+
+
+def test_radar_rush_score_accuracy_and_causal_hit_limit(isolated_db):
+    # 1. 冲板指数准确性：贴板强主买高分 vs 水下远距低分、20cm 归一化、连发升级单调递增
+    s_underwater, d_uw = sync._calc_rush_score(
+        tag="急速拉升", dist_limit=16.3, is_20cm=False, is_st=False,
+        abr_pct=89, buy_net_wan=1389, d_pct=1.6, min_delta_wan=1000, hit_count=1,
+    )
+    s_strong, d_st = sync._calc_rush_score(
+        tag="冲板扫货", dist_limit=1.5, is_20cm=False, is_st=False,
+        abr_pct=92, buy_net_wan=1500, d_pct=2.2, min_delta_wan=1000,
+        hit_count=3, escalated=True, in_hot_dual=True, in_focus=True,
+    )
+    s_20cm, _ = sync._calc_rush_score(
+        tag="急速拉升", dist_limit=4.4, is_20cm=True, is_st=False,
+        abr_pct=75, buy_net_wan=800, d_pct=2.4, min_delta_wan=1000, hit_count=2,
+    )
+    s_10cm_same_dist, _ = sync._calc_rush_score(
+        tag="急速拉升", dist_limit=4.4, is_20cm=False, is_st=False,
+        abr_pct=75, buy_net_wan=800, d_pct=2.4, min_delta_wan=1000, hit_count=2,
+    )
+    assert 1 <= s_underwater < 50 and "距板0" in d_uw
+    assert 85 <= s_strong <= 99 and "=" in d_st
+    assert s_20cm > s_10cm_same_dist  # 同样距板 4.4%，20cm 股相对距离更近，分应更高
+
+    # 2. 因果封板率准确性：触发前曾摸板(high==limit_up)不算；只有触发之后 price 真正触板才记 hit_limit=1
+    radar = sync.IntradayRadar()
+    now = datetime.now().replace(hour=14, minute=10, second=0, microsecond=0)
+    day = now.strftime("%Y-%m-%d")
+
+    def _mk(px, high, pct, amt_wan, outer, inner, ts):
+        return {"sz.002601": {
+            "date": day, "code": "sz.002601", "name": "封板测试", "close": px, "high": high, "pctChg": pct,
+            "amount": amt_wan * 1e4, "volume": amt_wan * 1e4 / 9.9,
+            "outer_vol": outer, "inner_vol": inner, "limit_up": 11.0,
+            "quote_ts": ts, "is_delisted": False,
+        }}
+
+    radar._process_snapshots(_mk(10.00, 11.00, 0.0, 5000, 1_000_000, 1_000_000, "x1"), 100.0, now)
+    radar._process_snapshots(_mk(10.06, 11.00, 0.6, 5300, 1_120_000, 1_030_000, "x2"), 120.0, now)
+    a3 = radar._process_snapshots(_mk(10.25, 11.00, 2.5, 7200, 1_800_000, 1_100_000, "x3"), 150.0, now)
+    assert len(a3) == 1 and 1 <= a3[0]["rush_score"] <= 99
+    # 触发帧 high 虽然是 11.00（早盘曾摸板），但当前未封板 -> hit_limit 必须仍为 0
+    stats0 = {s["tag"]: s for s in db.radar_log_stats(30)}
+    assert stats0["急速拉升"]["limit_hits"] == 0 and stats0["急速拉升"]["limit_rate"] == 0.0
+
+    # 触发之后下一帧价格真正封死 11.00 -> 记为真实封板 hit_limit=1
+    radar._process_snapshots(_mk(11.00, 11.00, 10.0, 9500, 2_500_000, 1_150_000, "x4"), 180.0, now)
+    stats1 = {s["tag"]: s for s in db.radar_log_stats(30)}
+    assert stats1["急速拉升"]["limit_hits"] == 1 and stats1["急速拉升"]["limit_rate"] == 100.0
