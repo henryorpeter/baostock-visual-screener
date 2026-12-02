@@ -1,21 +1,18 @@
-MIT License
+Non-Commercial Attribution License (非商业署名许可协议)
 
-Copyright (c) 2026 henryorpeter
+Copyright (c) 2026 henryorpeter (https://github.com/henryorpeter/baostock-visual-screener)
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+1. 个人学习与研究许可（Non-Commercial Use Only）
+   允许任何个人免费下载、运行、学习及非商业性地修改本项目源代码。
+   严禁任何个人、团队或机构将本项目（全部或部分代码、策略、界面及衍生版本）用于任何直接或间接的商业用途，
+   包括但不限于：倒卖源码或安装包、收费软件/付费社群/会员服务、有偿代部署、商业培训课程或商业产品集成。
+   如需商业授权，请先取得原作者书面许可（联系邮箱：1561784670@qq.com）。
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+2. 署名与转载/调用要求（Attribution Required）
+   任何形式的转载、引用、演示、二次开发或代码调用，必须显著 @原作者 @henryorpeter，
+   并保留原项目仓库链接：https://github.com/henryorpeter/baostock-visual-screener
+   同时须完整保留本许可文件及版权声明。
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+3. 免责声明（No Warranty）
+   本软件按“现状”提供，不提供任何明示或暗示的担保。在任何情况下，作者或版权持有人均不对因使用或无法使用本软件
+   而产生的任何直接或间接损失（包括但不限于投资损失）承担责任。

@@ -13,8 +13,8 @@
   <a href="https://www.starlette.io/">
     <img src="https://img.shields.io/badge/Starlette%20%2B%20TradingView%20v5-Native%20Web-f6465d?style=for-the-badge" alt="Starlette + TradingView v5" />
   </a>
-  <a href="https://opensource.org/licenses/MIT">
-    <img src="https://img.shields.io/badge/License-MIT-10b981?style=for-the-badge&logo=open-source-initiative&logoColor=white" alt="License" />
+  <a href="./LICENSE">
+    <img src="https://img.shields.io/badge/License-NonCommercial%20%7C%20%E4%B8%8D%E5%8F%AF%E5%95%86%E7%94%A8-e05263?style=for-the-badge" alt="Non-Commercial License" />
   </a>
 </p>
 
@@ -25,7 +25,8 @@
 
 基于 **Python（Starlette + Uvicorn）+ 离线 TradingView Lightweight Charts v5** 构建的本地 A 股技术形态选股与看盘终端。支持全市场历史日线本地 SQLite 缓存、20 套经典形态与指标策略极速扫描、多策略共振榜单、**暗色 / 亮色双主题一键切换**以及完整 **14 项 K 线技术指标**实时交互看盘。
 
-> **免责声明**：本工具仅供技术形态研究与复盘学习参考，所有筛选信号与历史胜率统计均不构成任何投资建议。
+> **免责声明**：本工具仅供技术形态研究与复盘学习参考，所有筛选信号与历史胜率统计均不构成任何投资建议。  
+> **版权声明**：本项目**仅供个人学习研究，严禁任何形式的商业用途**；**转载、引用、二次开发或调用本项目代码时，必须 @原作者 [@henryorpeter](https://github.com/henryorpeter) 并注明原仓库出处**。
 
 <p align="center">
   <img src="./assets/demo.gif" alt="KLineRadar 原生 Web 看盘终端与全市场极速选股演示" width="100%" /><br />
@@ -295,6 +296,10 @@ python web_server.py --port 8506
 
 ---
 
-## 📄 开源协议
+## 📄 版权与使用许可（严禁商用）
 
-本项目采用 [MIT License](./LICENSE) 开源协议。
+本项目采用 [非商业署名许可协议（Non-Commercial Attribution License）](./LICENSE)，使用本项目即视为您同意遵守以下条款：
+
+1. **严禁商用**：本项目仅供个人学习、交流与技术研究使用，**禁止任何个人、团队或机构将其用于任何直接或间接的商业用途**（包括但不限于：二次打包售卖、收费部署、付费社群/知识星球/会员服务、商业培训课程、闭源商业产品集成等）。如需商业授权，请联系作者邮箱 **[1561784670@qq.com](mailto:1561784670@qq.com)**。
+2. **转载与调用须 @原作者**：在任何平台（知乎、CSDN、掘金、公众号、B站、GitHub 等）**转载、分享、演示、二次开发或调用本项目代码/策略逻辑**时，**必须 @原作者 [@henryorpeter](https://github.com/henryorpeter) 并显著保留原项目仓库链接**（`https://github.com/henryorpeter/baostock-visual-screener`）。
+3. **保留声明**：任何衍生作品须保留本版权与免责声明，不得移除或篡改原作者署名。
