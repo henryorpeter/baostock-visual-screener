@@ -49,6 +49,7 @@
     intradayData: null,
     intradayCtx: null,
     intradayTimer: null,
+    showAuction: localStorage.getItem("kr_show_auction") !== "0",
     barByTime: new Map(),
     prevCloseByTime: new Map(),
     chart: null,
@@ -539,6 +540,22 @@
           stopIntradayPolling();
           loadKline(state.currentCode, state.currentName);
         }
+      }
+    });
+
+    const syncAuctionToggleUI = () => {
+      const btn = $("btnToggleAuction");
+      if (!btn) return;
+      btn.classList.toggle("active", state.showAuction);
+      btn.textContent = state.showAuction ? "隐藏竞价" : "显示竞价";
+    };
+    syncAuctionToggleUI();
+    $("btnToggleAuction")?.addEventListener("click", () => {
+      state.showAuction = !state.showAuction;
+      try { localStorage.setItem("kr_show_auction", state.showAuction ? "1" : "0"); } catch {}
+      syncAuctionToggleUI();
+      if (state.interval === "分时" && state.intradayData) {
+        renderIntradayChart(state.intradayData);
       }
     });
 
@@ -1835,8 +1852,8 @@
     }
   }
 
-  // 标准 A 股分时时间轴工厂：支持左侧挂载 09:15~09:25 集合竞价区 + 09:26~09:29 分隔空白 + 09:30~15:00 连续竞价区
-  function makeIntradaySlots(withAuction) {
+  // 标准 A 股连续竞价分时时间轴（09:30~11:30, 13:01~15:00 共 241 分钟）；左侧 09:15~09:25 集合竞价由独立子图面板绘制
+  const INTRADAY_SLOTS = (() => {
     const list = [];
     const byHHMM = new Map();
     const byTs = new Map();
@@ -1846,11 +1863,6 @@
       byHHMM.set(hhmm, ts);
       byTs.set(ts, hhmm);
     };
-    if (withAuction) {
-      for (let m = 9 * 60 + 15; m <= 9 * 60 + 29; m++) {
-        pushSlot(`${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`);
-      }
-    }
     for (let m = 9 * 60 + 30; m <= 11 * 60 + 30; m++) {
       pushSlot(`${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`);
     }
@@ -1858,30 +1870,29 @@
       pushSlot(`${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`);
     }
     byHHMM.set("13:00", byHHMM.get("11:30"));
-    return { list, byHHMM, byTs, withAuction };
-  }
-  const INTRADAY_SLOTS_STD = makeIntradaySlots(false);
-  const INTRADAY_SLOTS_AUC = makeIntradaySlots(true);
+    return { list, byHHMM, byTs };
+  })();
 
   function buildIntradaySeriesData(data, palette) {
     const pts = data.points || [];
-    const aucPts = data.auction_points || [];
-    const hasAuc = aucPts.length > 0;
-    const slots = hasAuc ? INTRADAY_SLOTS_AUC : INTRADAY_SLOTS_STD;
+    const aucPts = (data.auction_points || []).map((pt) => {
+      let sec = Number(pt.sec);
+      if (!Number.isFinite(sec)) {
+        const parts = String(pt.time || pt.hhmm || "09:25").split(":");
+        const hh = Number(parts[0]) || 9;
+        const mm = Number(parts[1]) || 25;
+        const ss = Number(parts[2]) || 0;
+        sec = Math.min(600, Math.max(0, (hh - 9) * 3600 + (mm - 15) * 60 + ss));
+      }
+      return { ...pt, sec, time: pt.time || `${pt.hhmm || "09:25"}:00`, isAuction: true };
+    });
+    const hasAuc = state.showAuction && aucPts.length > 0;
     const prevClose = Number(data.prev_close) || (pts[0]?.price ?? aucPts[0]?.price ?? 0);
     const ptByTs = new Map();
-    const aucByTs = new Map();
 
-    aucPts.forEach((pt) => {
-      const ts = slots.byHHMM.get(pt.hhmm);
-      if (ts !== undefined) {
-        aucByTs.set(ts, { ...pt, isAuction: true });
-        ptByTs.set(ts, { ...pt, isAuction: true });
-      }
-    });
-    const hasAucVol = aucPts.some((p) => Number(p.vol || 0) > 0);
+    const hasAucVol = hasAuc && aucPts.some((p) => Number(p.vol || 0) > 0);
     pts.forEach((pt, idx) => {
-      const ts = slots.byHHMM.get(pt.hhmm);
+      const ts = INTRADAY_SLOTS.byHHMM.get(pt.hhmm);
       if (ts !== undefined) {
         ptByTs.set(ts, {
           ...pt,
@@ -1894,13 +1905,14 @@
     const limitUp = Number(data.limit_up) > 0 ? Number(data.limit_up) : null;
     const limitDown = Number(data.limit_down) > 0 ? Number(data.limit_down) : null;
 
-    // 真正单边自适应 Y 轴：按当日实际高低（含左侧竞价高低）与昨收铺满画布，不浪费未触及半区的空白；
-    // 仅当某侧真正逼近（≥ 82%）或封板时，才把该侧精准贴齐「涨停天花板 / 跌停地板」
+    // 单边自适应 Y 轴（左右两图共享同一 [yMin, yMax]，确保 09:25 竞价收盘与 09:30 开盘及昨收/涨跌停线严丝合缝对齐）
     let dataMin = prevClose > 0 ? prevClose : (pts[0]?.price ?? aucPts[0]?.price ?? 0);
     let dataMax = dataMin;
-    for (const pt of aucPts) {
-      dataMin = Math.min(dataMin, pt.price);
-      dataMax = Math.max(dataMax, pt.price);
+    if (hasAuc) {
+      for (const pt of aucPts) {
+        dataMin = Math.min(dataMin, pt.price);
+        dataMax = Math.max(dataMax, pt.price);
+      }
     }
     for (const pt of pts) {
       dataMin = Math.min(dataMin, pt.price, pt.avg);
@@ -1923,31 +1935,17 @@
       }
     }
 
-    const aucData = [];
     const priceData = [];
     const avgData = [];
     const volData = [];
     const anchorData = [];
-    for (const { ts, hhmm } of slots.list) {
-      // 透明锚点铺满全天时间轴（含左侧 09:15~09:29 竞价区与 09:30~15:00 交易区）
+    for (const { ts, hhmm } of INTRADAY_SLOTS.list) {
       anchorData.push({ time: ts, value: prevClose });
-      const aPt = aucByTs.get(ts);
-      if (aPt) {
-        aucData.push({ time: ts, value: aPt.price });
-        if (aPt.vol > 0) {
-          volData.push({
-            time: ts,
-            value: aPt.vol,
-            color: aPt.price >= prevClose ? "rgba(167, 139, 250, 0.82)" : "rgba(129, 140, 248, 0.72)",
-          });
-        }
-        continue;
-      }
       const pt = ptByTs.get(ts);
-      if (pt && !pt.isAuction) {
+      if (pt) {
         priceData.push({ time: ts, value: pt.price });
         avgData.push({ time: ts, value: pt.avg });
-        // 若左侧 09:25 已展示精确竞价匹配量，则 09:30 不重复画同一笔竞价量柱
+        // 左侧独立竞价子图已展示 09:25 精确撮合量，右侧 09:30 不重复画同一笔竞价柱
         const barVol = hasAucVol && hhmm === "09:30" ? 0 : (pt.vol || 0);
         volData.push({
           time: ts,
@@ -1956,8 +1954,8 @@
         });
       }
     }
-    const latestPt = pts.length ? pts[pts.length - 1] : (aucPts.length ? { ...aucPts[aucPts.length - 1], isAuction: true } : null);
-    return { prevClose, limitUp, limitDown, slots, hasAuc, ptByTs, yMin, yMax, aucData, priceData, avgData, volData, anchorData, latestPt };
+    const latestPt = pts.length ? pts[pts.length - 1] : (aucPts.length ? aucPts[aucPts.length - 1] : null);
+    return { prevClose, limitUp, limitDown, hasAuc, aucPts, ptByTs, yMin, yMax, priceData, avgData, volData, anchorData, latestPt };
   }
 
   function renderIntradayLegendBar(ctx, pt) {
@@ -1972,11 +1970,12 @@
           : "";
     if (pt.isAuction) {
       const amtTxt = pt.amt > 0 ? ` · 竞价额 ${pt.amt >= 1e8 ? (pt.amt / 1e8).toFixed(2) + "亿" : Math.round(pt.amt / 1e4) + "万"}` : "";
-      const volTxt = pt.vol > 0 ? `${fmtVol(pt.vol)}股${amtTxt}` : "撮合试盘（未成交）";
+      const volTxt = pt.vol > 0 ? `${fmtVol(pt.vol)}股${amtTxt}` : "撮合试盘";
+      const phaseTag = pt.sec < 300 ? "可撤单" : (pt.sec >= 600 ? "撮合成交" : "不可撤单");
       $("crosshairLegend").innerHTML = [
-        `<span class="lg-item"><strong>${escHtml(ctx.date)} ${escHtml(pt.hhmm)}</strong> <span class="hot-dual-pill">集合竞价</span></span>`,
+        `<span class="lg-item"><strong>${escHtml(ctx.date)} ${escHtml(pt.time || pt.hhmm)}</strong> <span class="hot-dual-pill">竞价·${phaseTag}</span></span>`,
         `<span class="lg-item"><span class="lg-k">匹配价</span> <strong class="${cls}">${fmtNum(pt.price, 2)} (${fmtPct(pt.pct)})</strong>${limTag}</span>`,
-        `<span class="lg-item"><span class="lg-k">竞价量</span> ${escHtml(volTxt)}</span>`,
+        `<span class="lg-item"><span class="lg-k">累计匹配量</span> ${escHtml(volTxt)}</span>`,
       ].join("");
     } else {
       const avgPct = ctx.prevClose ? ((pt.avg / ctx.prevClose - 1) * 100) : 0;
@@ -1988,16 +1987,14 @@
       ].join("");
     }
     const volBadge = $("subpaneLegends").querySelector(".pane-legend-vals");
-    if (volBadge) {
-      volBadge.innerHTML = pt.isAuction
-        ? `<span>竞价匹配量 ${pt.vol > 0 ? fmtVol(pt.vol) : "0"}</span>`
-        : `<span>分时成交量 ${fmtVol(pt.vol)}</span>`;
+    if (volBadge && !pt.isAuction) {
+      volBadge.innerHTML = `<span>分时成交量 ${fmtVol(pt.vol)}</span>`;
     }
   }
 
   function formatIntradayInfoLine(data, built) {
     const liveTxt = data.is_live ? `盘中实时 ${data.quote_time} · 5秒无闪烁刷新` : `${data.date} 分时回顾`;
-    const aucLast = (data.auction_points || []).find((p) => p.hhmm === "09:25") || (data.auction_points || []).slice(-1)[0];
+    const aucLast = built.aucPts.length ? built.aucPts[built.aucPts.length - 1] : null;
     const aucAmtTxt =
       aucLast && aucLast.amt > 0
         ? ` · 竞价 ${fmtNum(aucLast.price, 2)}(${fmtPct(aucLast.pct)}) ${
@@ -2011,10 +2008,308 @@
     return `${liveTxt}${aucAmtTxt} · 昨收 ${fmtNum(built.prevClose, 2)}${limTxt}`;
   }
 
+  function drawAuctionCanvas(ctx) {
+    const canvas = ctx?.aucCanvas;
+    if (!canvas || !ctx.aucPts?.length) return;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(120, Math.floor(rect.width));
+    const h = Math.max(260, Math.floor(rect.height));
+    const dpr = window.devicePixelRatio || 1;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    const g = canvas.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const dark = state.theme !== "light";
+    const p = chartPalette();
+    g.clearRect(0, 0, w, h);
+
+    // 读取右侧 LightweightCharts 主图与成交量副图的精确像素分界，实现 0px 错位对齐
+    const ps = state.chart?.panes?.() || [];
+    const p0H = ps.length > 1 && ps[0].getHeight ? ps[0].getHeight() : Math.floor(h * 0.72);
+    const timeAxisH = 26;
+    const volTop = p0H + 2;
+    const volBot = Math.max(volTop + 24, h - timeAxisH);
+    const padL = 10;
+    const padR = 14;
+    const plotW = Math.max(40, w - padL - padR);
+
+    const secToX = (sec) => padL + (Math.min(600, Math.max(0, sec)) / 600) * plotW;
+    const priceToY = (val) => {
+      if (ctx.priceSeries && typeof ctx.priceSeries.priceToCoordinate === "function") {
+        const c = ctx.priceSeries.priceToCoordinate(val);
+        if (c !== null && c !== undefined && Number.isFinite(c)) return c;
+      }
+      const mTop = p0H * 0.04;
+      const mBot = p0H * 0.04;
+      const span = Math.max(1e-6, ctx.yMax - ctx.yMin);
+      return mTop + ((ctx.yMax - val) / span) * (p0H - mTop - mBot);
+    };
+
+    const xMid = secToX(300); // 09:20 不可撤单分界线
+    // 1. 双阶段背景分区着色（09:15~09:20 可撤单试盘区 vs 09:20~09:25 不可撤单真实博弈区）
+    g.fillStyle = dark ? "rgba(99, 102, 241, 0.055)" : "rgba(99, 102, 241, 0.045)";
+    g.fillRect(0, 0, xMid, volBot);
+    g.fillStyle = dark ? "rgba(246, 70, 93, 0.05)" : "rgba(225, 29, 72, 0.04)";
+    g.fillRect(xMid, 0, w - xMid, volBot);
+
+    // 2. 09:20 不可撤单垂直虚线与阶段水印
+    g.save();
+    g.strokeStyle = dark ? "rgba(167, 139, 250, 0.34)" : "rgba(124, 58, 237, 0.28)";
+    g.lineWidth = 1;
+    g.setLineDash([3, 3]);
+    g.beginPath();
+    g.moveTo(Math.round(xMid) + 0.5, 26);
+    g.lineTo(Math.round(xMid) + 0.5, volBot);
+    g.stroke();
+    g.restore();
+
+    g.font = "10px 'Inter', -apple-system, 'PingFang SC', sans-serif";
+    g.fillStyle = dark ? "rgba(148, 163, 184, 0.52)" : "rgba(100, 116, 139, 0.65)";
+    g.textAlign = "center";
+    g.fillText("可撤单", padL + (xMid - padL) * 0.5, 34);
+    g.fillStyle = dark ? "rgba(251, 113, 133, 0.62)" : "rgba(225, 29, 72, 0.62)";
+    g.fillText("不可撤单", xMid + (w - padR - xMid) * 0.5, 34);
+
+    // 3. 水平参考线（昨收 / 涨停 / 跌停，与右侧主图严丝合缝）
+    const drawHLine = (val, color, dash, label) => {
+      if (!val || !Number.isFinite(val)) return;
+      const y = priceToY(val);
+      if (y < 4 || y > p0H - 4) return;
+      g.save();
+      g.strokeStyle = color;
+      g.lineWidth = 1;
+      g.setLineDash(dash);
+      g.beginPath();
+      g.moveTo(0, Math.round(y) + 0.5);
+      g.lineTo(w, Math.round(y) + 0.5);
+      g.stroke();
+      if (label) {
+        g.fillStyle = color;
+        g.font = "10px 'JetBrains Mono', Consolas, monospace";
+        g.textAlign = "left";
+        g.fillText(label, 6, Math.max(12, y - 3));
+      }
+      g.restore();
+    };
+    drawHLine(ctx.prevClose, p.crosshair, [3, 3], "");
+    drawHLine(ctx.limitUp, dark ? "rgba(246, 70, 93, 0.68)" : "rgba(220, 38, 38, 0.62)", [3, 3], "");
+    drawHLine(ctx.limitDown, dark ? "rgba(14, 203, 129, 0.68)" : "rgba(5, 150, 105, 0.62)", [3, 3], "");
+
+    // 4. 绘制集合竞价价格曲线（水上红 / 水下绿双层柔光 + 立体渐变填充，与右侧分时线浑然一体）
+    const pts = ctx.aucPts;
+    const yPrev = priceToY(ctx.prevClose || pts[0].price);
+    const upLine = dark ? "#ff4d67" : "#e11d48";
+    const dnLine = dark ? "#10e895" : "#059669";
+    const upGlow = dark ? "rgba(255, 77, 103, 0.34)" : "rgba(225, 29, 72, 0.18)";
+    const dnGlow = dark ? "rgba(16, 232, 149, 0.30)" : "rgba(5, 150, 105, 0.18)";
+    const coords = pts.map((pt) => ({ x: secToX(pt.sec), y: priceToY(pt.price), pt }));
+
+    if (coords.length >= 2) {
+      const tracePath = () => {
+        g.beginPath();
+        g.moveTo(coords[0].x, coords[0].y);
+        for (let i = 1; i < coords.length; i++) g.lineTo(coords[i].x, coords[i].y);
+      };
+      const traceArea = () => {
+        tracePath();
+        g.lineTo(coords[coords.length - 1].x, yPrev);
+        g.lineTo(coords[0].x, yPrev);
+        g.closePath();
+      };
+      // 上半区（涨：红色渐变 + 发光红线）
+      g.save();
+      g.beginPath();
+      g.rect(0, 0, w, Math.max(0, Math.min(p0H, yPrev)));
+      g.clip();
+      const gradUp = g.createLinearGradient(0, 0, 0, yPrev);
+      gradUp.addColorStop(0, dark ? "rgba(255, 77, 103, 0.34)" : "rgba(225, 29, 72, 0.24)");
+      gradUp.addColorStop(1, "rgba(255, 77, 103, 0.02)");
+      traceArea();
+      g.fillStyle = gradUp;
+      g.fill();
+      tracePath();
+      g.strokeStyle = upGlow;
+      g.lineWidth = 5;
+      g.lineJoin = "round";
+      g.stroke();
+      tracePath();
+      g.strokeStyle = upLine;
+      g.lineWidth = 2.2;
+      g.lineJoin = "round";
+      g.stroke();
+      g.restore();
+
+      // 下半区（跌：绿色渐变 + 发光绿线）
+      g.save();
+      g.beginPath();
+      g.rect(0, Math.max(0, Math.min(p0H, yPrev)), w, p0H);
+      g.clip();
+      const gradDn = g.createLinearGradient(0, yPrev, 0, p0H);
+      gradDn.addColorStop(0, "rgba(16, 232, 149, 0.02)");
+      gradDn.addColorStop(1, dark ? "rgba(16, 232, 149, 0.30)" : "rgba(5, 150, 105, 0.22)");
+      traceArea();
+      g.fillStyle = gradDn;
+      g.fill();
+      tracePath();
+      g.strokeStyle = dnGlow;
+      g.lineWidth = 5;
+      g.lineJoin = "round";
+      g.stroke();
+      tracePath();
+      g.strokeStyle = dnLine;
+      g.lineWidth = 2.2;
+      g.lineJoin = "round";
+      g.stroke();
+      g.restore();
+    } else if (coords.length === 1) {
+      // 仅 09:25 单点兜底时画醒目的撮合水平标尺 + 柱标，不留孤立小点
+      const c0 = coords[0];
+      const col = c0.pt.price >= ctx.prevClose ? upLine : dnLine;
+      g.save();
+      g.strokeStyle = col;
+      g.lineWidth = 1.8;
+      g.setLineDash([4, 3]);
+      g.beginPath();
+      g.moveTo(padL, c0.y);
+      g.lineTo(c0.x, c0.y);
+      g.stroke();
+      g.fillStyle = dark ? "rgba(148,163,184,0.68)" : "rgba(100,116,139,0.8)";
+      g.font = "10px 'Inter', sans-serif";
+      g.textAlign = "center";
+      g.fillText("仅返回09:25撮合", w * 0.5, Math.min(p0H - 12, Math.max(52, c0.y - 10)));
+      g.restore();
+    }
+
+    // 5. 09:25 最终撮合点高亮光圈 + 价格标签
+    const lastC = coords[coords.length - 1];
+    const lastCol = lastC.pt.price >= ctx.prevClose ? upLine : dnLine;
+    g.save();
+    g.fillStyle = lastC.pt.price >= ctx.prevClose ? upGlow : dnGlow;
+    g.beginPath();
+    g.arc(lastC.x, lastC.y, 7, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = lastCol;
+    g.beginPath();
+    g.arc(lastC.x, lastC.y, 3.4, 0, Math.PI * 2);
+    g.fill();
+    g.strokeStyle = dark ? "#0f131c" : "#ffffff";
+    g.lineWidth = 1.4;
+    g.stroke();
+
+    // 价格浮标（靠右贴近 09:25 终点，自动防裁剪）
+    const tagTxt = fmtNum(lastC.pt.price, 2);
+    g.font = "bold 10.5px 'JetBrains Mono', Consolas, monospace";
+    const tw = g.measureText(tagTxt).width + 10;
+    const tx = Math.max(padL, lastC.x - tw - 7);
+    const ty = Math.min(p0H - 22, Math.max(26, lastC.y - 9));
+    g.fillStyle = lastCol;
+    g.beginPath();
+    g.roundRect(tx, ty, tw, 17, 3);
+    g.fill();
+    g.fillStyle = "#ffffff";
+    g.textAlign = "center";
+    g.fillText(tagTxt, tx + tw / 2, ty + 12);
+    g.restore();
+
+    // 6. 副图分隔线 + 09:15~09:25 累计匹配量柱状图
+    g.strokeStyle = p.sep;
+    g.lineWidth = 1;
+    g.beginPath();
+    g.moveTo(0, Math.round(p0H) + 0.5);
+    g.lineTo(w, Math.round(p0H) + 0.5);
+    g.stroke();
+
+    const maxVol = Math.max(1, ...pts.map((pt) => Number(pt.vol || 0)));
+    const volBarMaxH = Math.max(14, volBot - volTop - 22);
+    const barW = coords.length >= 2 ? Math.max(2, Math.min(8, (plotW / coords.length) * 0.76)) : 16;
+    coords.forEach((c, idx) => {
+      const v = Number(c.pt.vol || 0);
+      if (v <= 0) return;
+      const bh = Math.max(2, (v / maxVol) * volBarMaxH);
+      const isFinal = idx === coords.length - 1;
+      const isUp = c.pt.price >= ctx.prevClose;
+      g.fillStyle = isFinal
+        ? (isUp ? upLine : dnLine)
+        : (isUp ? (dark ? "rgba(255, 77, 103, 0.52)" : "rgba(225, 29, 72, 0.45)") : (dark ? "rgba(16, 232, 149, 0.50)" : "rgba(5, 150, 105, 0.42)"));
+      const bx = coords.length === 1 ? c.x - barW : c.x - barW / 2;
+      g.fillRect(bx, volBot - bh, barW, bh);
+    });
+
+    // 副图竞价成交量文字标签
+    const finalAmt = lastC.pt.amt > 0
+      ? (lastC.pt.amt >= 1e8 ? ` · ${(lastC.pt.amt / 1e8).toFixed(2)}亿` : ` · ${Math.round(lastC.pt.amt / 1e4)}万`)
+      : "";
+    g.font = "10.5px 'JetBrains Mono', Consolas, monospace";
+    g.fillStyle = p.text;
+    g.textAlign = "left";
+    g.fillText(`竞价量 ${fmtVol(lastC.pt.vol)}${finalAmt}`, 8, volTop + 14);
+
+    // 7. 底部 X 轴时间刻度（09:15 / 09:20 / 09:25）
+    g.strokeStyle = p.border;
+    g.lineWidth = 1;
+    g.beginPath();
+    g.moveTo(0, Math.round(volBot) + 0.5);
+    g.lineTo(w, Math.round(volBot) + 0.5);
+    g.stroke();
+
+    g.font = "11px 'Inter', -apple-system, 'PingFang SC', sans-serif";
+    g.fillStyle = p.text;
+    g.textAlign = "left";
+    g.fillText("09:15", padL, h - 8);
+    g.textAlign = "center";
+    g.fillText("09:20", xMid, h - 8);
+    g.textAlign = "right";
+    g.fillText("09:25", w - padR + 4, h - 8);
+
+    // 8. 鼠标悬停十字星
+    if (ctx.aucHoverIdx !== null && ctx.aucHoverIdx >= 0 && ctx.aucHoverIdx < coords.length) {
+      const hc = coords[ctx.aucHoverIdx];
+      g.save();
+      g.strokeStyle = p.crosshair;
+      g.lineWidth = 1;
+      g.setLineDash([3, 3]);
+      g.beginPath();
+      g.moveTo(Math.round(hc.x) + 0.5, 0);
+      g.lineTo(Math.round(hc.x) + 0.5, volBot);
+      g.moveTo(0, Math.round(hc.y) + 0.5);
+      g.lineTo(w, Math.round(hc.y) + 0.5);
+      g.stroke();
+      g.setLineDash([]);
+      g.fillStyle = hc.pt.price >= ctx.prevClose ? upLine : dnLine;
+      g.beginPath();
+      g.arc(hc.x, hc.y, 4.5, 0, Math.PI * 2);
+      g.fill();
+      g.strokeStyle = "#ffffff";
+      g.lineWidth = 1.5;
+      g.stroke();
+      // 底部时间高亮标签
+      const tLbl = hc.pt.time || hc.pt.hhmm;
+      g.font = "10.5px 'JetBrains Mono', Consolas, monospace";
+      const ltw = g.measureText(tLbl).width + 10;
+      const lx = Math.min(w - ltw - 2, Math.max(2, hc.x - ltw / 2));
+      g.fillStyle = p.labelBg;
+      g.fillRect(lx, volBot + 2, ltw, 19);
+      g.fillStyle = "#ffffff";
+      g.textAlign = "center";
+      g.fillText(tLbl, lx + ltw / 2, volBot + 15);
+      g.restore();
+    }
+  }
+
+  function updateAuctionHeadStat(ctx) {
+    if (!ctx?.aucStatEl || !ctx.aucPts?.length) return;
+    const last = ctx.aucPts[ctx.aucPts.length - 1];
+    ctx.aucStatEl.textContent = `${fmtNum(last.price, 2)} ${fmtPct(last.pct)}`;
+    ctx.aucStatEl.className = `auction-pane-stat mono ${last.price >= ctx.prevClose ? "up" : "down"}`;
+  }
+
   function updateIntradayInPlace(data) {
     const ctx = state.intradayCtx;
     if (!ctx || !state.chart) return;
-    const hasAucNow = Boolean(data.auction_points && data.auction_points.length);
+    const hasAucNow = Boolean(state.showAuction && data.auction_points && data.auction_points.length);
     if (hasAucNow !== ctx.hasAuc) {
       renderIntradayChart(data);
       return;
@@ -2026,23 +2321,30 @@
     ctx.prevClose = built.prevClose;
     ctx.limitUp = built.limitUp;
     ctx.limitDown = built.limitDown;
+    ctx.aucPts = built.aucPts;
     ctx.ptByTs = built.ptByTs;
     ctx.yMin = built.yMin;
     ctx.yMax = built.yMax;
     ctx.latestPt = built.latestPt;
 
     if (built.prevClose > 0) {
-      ctx.aucSeries?.applyOptions({ baseValue: { type: "price", price: built.prevClose } });
       ctx.glowSeries?.applyOptions({ baseValue: { type: "price", price: built.prevClose } });
       ctx.priceSeries.applyOptions({ baseValue: { type: "price", price: built.prevClose } });
     }
-    if (ctx.aucSeries) ctx.aucSeries.setData(built.aucData);
     ctx.glowSeries?.setData(built.priceData);
     ctx.priceSeries.setData(built.priceData);
     ctx.avgSeries.setData(built.avgData);
     ctx.volSeries.setData(built.volData);
 
-    const activePt = ctx.hoverTs !== null ? (ctx.ptByTs.get(ctx.hoverTs) || ctx.latestPt) : ctx.latestPt;
+    if (ctx.hasAuc) {
+      updateAuctionHeadStat(ctx);
+      requestAnimationFrame(() => drawAuctionCanvas(ctx));
+    }
+
+    const activePt =
+      ctx.aucHoverIdx !== null && ctx.aucPts[ctx.aucHoverIdx]
+        ? ctx.aucPts[ctx.aucHoverIdx]
+        : (ctx.hoverTs !== null ? (ctx.ptByTs.get(ctx.hoverTs) || ctx.latestPt) : ctx.latestPt);
     renderIntradayLegendBar(ctx, activePt);
   }
 
@@ -2059,7 +2361,9 @@
       state.chart = null;
     }
     mount.innerHTML = "";
+    mount.classList.remove("intraday-split");
     $("subpaneLegends").innerHTML = "";
+    $("subpaneLegends").style.left = "";
 
     const pts = data.points || [];
     const aucPts = data.auction_points || [];
@@ -2073,20 +2377,43 @@
     }
 
     const dark = state.theme !== "light";
-    const slots = built.slots;
-    const totalSlots = slots.list.length;
+    const totalSlots = INTRADAY_SLOTS.list.length;
     const wrapH = Math.max(280, scrollWrap.clientHeight);
-    const plotW = Math.max(260, scrollWrap.clientWidth - 68);
     mount.style.height = wrapH + "px";
 
+    let chartHost = mount;
+    let aucPaneEl = null;
+    let aucCanvas = null;
+    let aucStatEl = null;
+    if (built.hasAuc) {
+      mount.classList.add("intraday-split");
+      aucPaneEl = document.createElement("div");
+      aucPaneEl.className = "auction-pane";
+      aucPaneEl.innerHTML = `
+        <div class="auction-pane-head">
+          <span class="auction-pane-tag">集合竞价</span>
+          <span class="auction-pane-stat mono"></span>
+        </div>
+        <canvas class="auction-canvas"></canvas>
+      `;
+      aucCanvas = aucPaneEl.querySelector(".auction-canvas");
+      aucStatEl = aucPaneEl.querySelector(".auction-pane-stat");
+      chartHost = document.createElement("div");
+      chartHost.className = "intraday-main-pane";
+      mount.appendChild(aucPaneEl);
+      mount.appendChild(chartHost);
+    }
+
+    const aucW = aucPaneEl ? aucPaneEl.getBoundingClientRect().width || 228 : 0;
+    const plotW = Math.max(240, scrollWrap.clientWidth - aucW - 68);
+
     const fmtTs = (t) => {
-      const hhmm = slots.byTs.get(Math.round(Number(t))) || "";
+      const hhmm = INTRADAY_SLOTS.byTs.get(Math.round(Number(t))) || "";
       if (hhmm === "11:30") return "11:30/13:00";
-      if (hhmm === "09:15") return "竞价09:15";
       return hhmm;
     };
 
-    const chart = LightweightCharts.createChart(mount, {
+    const chart = LightweightCharts.createChart(chartHost, {
       autoSize: true,
       layout: {
         background: { color: p.bg },
@@ -2154,12 +2481,16 @@
       limitUp: built.limitUp,
       limitDown: built.limitDown,
       hasAuc: built.hasAuc,
+      aucPts: built.aucPts,
+      aucPaneEl,
+      aucCanvas,
+      aucStatEl,
+      aucHoverIdx: null,
       ptByTs: built.ptByTs,
       yMin: built.yMin,
       yMax: built.yMax,
       latestPt: built.latestPt,
       hoverTs: null,
-      aucSeries: null,
       glowSeries: null,
       priceSeries: null,
       avgSeries: null,
@@ -2178,30 +2509,6 @@
       },
       0
     );
-
-    if (built.hasAuc) {
-      // 左侧 09:15~09:25 集合竞价走势曲线（独立紫罗兰色调 + 柔和微光，与右侧 09:30 连续竞价红绿线一眼区分）
-      ctx.aucSeries = chart.addSeries(
-        LightweightCharts.BaselineSeries,
-        {
-          baseValue: { type: "price", price: basePrice },
-          topLineColor: dark ? "#c084fc" : "#7c3aed",
-          topFillColor1: dark ? "rgba(192, 132, 252, 0.24)" : "rgba(124, 58, 237, 0.16)",
-          topFillColor2: "rgba(192, 132, 252, 0.02)",
-          bottomLineColor: dark ? "#818cf8" : "#4f46e5",
-          bottomFillColor1: "rgba(129, 140, 248, 0.02)",
-          bottomFillColor2: dark ? "rgba(129, 140, 248, 0.22)" : "rgba(79, 70, 229, 0.15)",
-          lineWidth: 2,
-          pointMarkersVisible: built.aucData.length <= 2,
-          pointMarkersRadius: 3,
-          priceLineVisible: false,
-          lastValueVisible: false,
-          priceFormat: { type: "price", precision: 2, minMove: 0.01 },
-          autoscaleInfoProvider: () => null,
-        },
-        0
-      );
-    }
 
     ctx.glowSeries = chart.addSeries(
       LightweightCharts.BaselineSeries,
@@ -2264,7 +2571,6 @@
     );
 
     ctx.anchorSeries.setData(built.anchorData);
-    if (ctx.aucSeries) ctx.aucSeries.setData(built.aucData);
     ctx.glowSeries.setData(built.priceData);
     ctx.priceSeries.setData(built.priceData);
     ctx.avgSeries.setData(built.avgData);
@@ -2307,16 +2613,53 @@
       });
     }
 
-    // 严格锁定 09:30（最左）~ 15:00（最右），右侧自然留出当天未开盘时段空白
+    // 严格锁定 09:30（最左）~ 15:00（最右），并与左侧集合竞价子图像素级同步
     const fitStandardDay = () => {
       if (!state.chart || state.interval !== "分时") return;
       const ps = state.chart.panes();
       const h = Math.max(280, scrollWrap.clientHeight);
       if (ps.length > 1) ps[0].setHeight(Math.floor(h * 0.72));
       state.chart.timeScale().fitContent();
-      requestAnimationFrame(() => positionSubpaneLegends(state.paneSubMap));
+      if (ctx.aucPaneEl) {
+        const aw = Math.round(ctx.aucPaneEl.getBoundingClientRect().width || 228);
+        $("subpaneLegends").style.left = aw + "px";
+      }
+      requestAnimationFrame(() => {
+        positionSubpaneLegends(state.paneSubMap);
+        if (ctx.hasAuc) drawAuctionCanvas(ctx);
+      });
     };
     ctx.fit = fitStandardDay;
+
+    if (ctx.hasAuc && aucCanvas) {
+      updateAuctionHeadStat(ctx);
+      aucCanvas.addEventListener("mousemove", (ev) => {
+        if (!ctx.aucPts.length) return;
+        const rect = aucCanvas.getBoundingClientRect();
+        const mx = ev.clientX - rect.left;
+        const padL = 10;
+        const padR = 14;
+        const targetSec = Math.min(600, Math.max(0, ((mx - padL) / Math.max(40, rect.width - padL - padR)) * 600));
+        let bestIdx = 0;
+        let bestDist = Infinity;
+        for (let i = 0; i < ctx.aucPts.length; i++) {
+          const d = Math.abs(ctx.aucPts[i].sec - targetSec);
+          if (d < bestDist) {
+            bestDist = d;
+            bestIdx = i;
+          }
+        }
+        ctx.aucHoverIdx = bestIdx;
+        drawAuctionCanvas(ctx);
+        renderIntradayLegendBar(ctx, ctx.aucPts[bestIdx]);
+      });
+      aucCanvas.addEventListener("mouseleave", () => {
+        ctx.aucHoverIdx = null;
+        drawAuctionCanvas(ctx);
+        renderIntradayLegendBar(ctx, ctx.latestPt);
+      });
+    }
+
     fitStandardDay();
 
     $("subpaneLegends").innerHTML = `<div class="pane-legend-badge" data-pane="1"><span class="pane-legend-vals"></span></div>`;
@@ -2479,7 +2822,9 @@
       state.chart = null;
     }
     mount.innerHTML = "";
+    mount.classList.remove("intraday-split");
     $("subpaneLegends").innerHTML = "";
+    $("subpaneLegends").style.left = "";
 
     const bars = data.bars || [];
     const metaEl = $("chartRangeMeta");

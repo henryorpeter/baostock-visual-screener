@@ -1234,23 +1234,24 @@ def test_intraday_auction_curve_0915_to_0925_accuracy(monkeypatch):
     sync._CCA_OFFLINE_UNTIL = 0.0
     sample = {
         "data": {
-            "preClose": 27.91,
-            "trends": [
-                "2026-12-02 09:15,27.91,27.91,27.91,27.91,0,0.00,27.910",
-                "2026-12-02 09:20,30.70,30.70,30.70,30.70,0,0.00,27.910",
-                "2026-12-02 09:25,30.65,29.50,30.65,29.50,0,0.00,27.910",
-                "2026-12-02 09:26,29.50,29.50,29.50,29.50,74367,219382650.00,29.500",
-                "2026-12-02 09:30,29.50,29.50,29.50,29.50,0,0.00,29.500",
+            "cp": 27910,
+            "data": [
+                {"t": 91500, "p": 30700, "v": 13718, "bs": 4},
+                {"t": 92000, "p": 30700, "v": 35000, "bs": 4},
+                {"t": 92457, "p": 29500, "v": 66320, "bs": 4},
+                {"t": 92500, "p": 29500, "v": 74367, "bs": 2},
+                {"t": 93000, "p": 29480, "v": 39527, "bs": 1},
             ],
         }
     }
-    monkeypatch.setattr(sync, "_https_json", lambda url, params, referer, timeout=3.5, retries=1: sample)
+    monkeypatch.setattr(sync, "_urllib_json", lambda url, params, referer, timeout=4.5: sample)
     pts = sync.fetch_intraday_auction_curve("sz.002261", trade_date="2026-12-02")
-    assert len(pts) == 3 and pts[0]["hhmm"] == "09:15" and pts[-1]["hhmm"] == "09:25"
+    assert len(pts) == 4 and pts[0]["time"] == "09:15:00" and pts[0]["sec"] == 0
+    assert pts[-1]["time"] == "09:25:00" and pts[-1]["sec"] == 600
     assert pts[-1]["price"] == 29.5 and pts[-1]["vol"] == 7436700.0 and pts[-1]["amt"] == 219382650.0
     assert sync.fetch_intraday_auction_curve("sh.000001") == []
 
-    # 若逐分钟竞价源临时断流，fetch_intraday_minute 自动精准回退 09:30 首帧作为真实 09:25 竞价点，不伪造中间价
+    # 若逐笔竞价源临时断流，fetch_intraday_minute 自动精准回退 09:30 首帧作为真实 09:25 竞价点，不伪造中间价
     sync._INTRADAY_CACHE.clear()
     sync._INTRADAY_OFFLINE_UNTIL = 0.0
     monkeypatch.setattr(sync, "fetch_intraday_auction_curve", lambda code, trade_date=None: [])

@@ -7,6 +7,8 @@ import re
 import socket
 import threading
 import time
+import urllib.parse
+import urllib.request
 import requests
 from requests.adapters import HTTPAdapter
 
@@ -404,19 +406,32 @@ _INTRADAY_TTL = 3.0  # 3 秒实时缓存，配合前端 5 秒原地刷新，贴�
 _CCA_LOCK = threading.Lock()
 _CCA_CACHE = OrderedDict()  # (code, trade_date) -> (mono, finalized, points)
 _CCA_OFFLINE_UNTIL = 0.0
-_CCA_MIRRORS = (
-    "https://push2.eastmoney.com/api/qt/stock/trends2/get",
-    "https://push2his.eastmoney.com/api/qt/stock/trends2/get",
-)
+_CCA_FENSHI_URL = "https://push2ex.eastmoney.com/getStockFenShi"
+_CCA_UT = "7eea3edcaed734bea9cbfc24409ed989"
+
+
+def _urllib_json(url, params, referer, timeout=4.5):
+    """使用标准库 urllib（按系统代理短连接请求）。"""
+    qs = urllib.parse.urlencode(params)
+    req = urllib.request.Request(
+        f"{url}?{qs}",
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Referer": referer,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def fetch_intraday_auction_curve(code, trade_date=None):
-    """拉取个股 09:15~09:25 集合竞价逐分钟匹配价与 09:25 匹配成交量/额（09:26 后当日永久缓存）。"""
+    """拉取个股 09:15:00~09:25:00 逐笔集合竞价匹配价与累计匹配量（09:25 后当日永久缓存）。"""
     global _CCA_OFFLINE_UNTIL
     if not isinstance(code, str) or code == "sh.000001" or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
         return []
     market, symbol = code.split(".", 1)
-    secid = f"{'1' if market == 'sh' else '0'}.{symbol}"
+    mkt_num = "1" if market == "sh" else "0"
+    id_param = f"{symbol}{'1' if market == 'sh' else '2'}"
     cache_day = trade_date or date.today().strftime("%Y-%m-%d")
     cache_key = (code, cache_day)
     now = time.monotonic()
@@ -432,75 +447,67 @@ def fetch_intraday_auction_curve(code, trade_date=None):
             return []
 
     params = {
-        "secid": secid,
-        "fields1": "f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13",
-        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
-        "ndays": "1",
-        "iscr": "1",
-        "iscca": "1",
+        "pagesize": "220",
+        "ut": _CCA_UT,
+        "dpt": "wzfscj",
+        "pageindex": "0",
+        "id": id_param,
+        "sort": "1",
+        "ft": "1",
+        "code": symbol,
+        "market": mkt_num,
     }
-    payload = None
-    for url in _CCA_MIRRORS:
-        try:
-            payload = _https_json(url, params, "https://quote.eastmoney.com/", timeout=3.5, retries=1)
-            if payload and (payload.get("data") or {}).get("trends"):
-                break
-        except Exception:
-            payload = None
-    if not payload or not (payload.get("data") or {}).get("trends"):
+    try:
+        payload = _urllib_json(_CCA_FENSHI_URL, params, "https://quote.eastmoney.com/", timeout=4.5)
+    except Exception:
+        payload = None
+
+    dnode = (payload or {}).get("data") or {}
+    rows = dnode.get("data") or []
+    if not rows:
         with _CCA_LOCK:
-            _CCA_OFFLINE_UNTIL = time.monotonic() + 20.0
+            _CCA_OFFLINE_UNTIL = time.monotonic() + 15.0
         return []
 
-    dnode = payload["data"]
-    prev_close = float(dnode.get("preClose") or dnode.get("prePrice") or 0.0)
-    trends = dnode.get("trends") or []
-    pts = []
-    match_vol_shares = 0.0
-    match_amt_yuan = 0.0
-    actual_day = cache_day
-    for row in trends:
-        parts = str(row).split(",")
-        if len(parts) < 7:
-            continue
-        dt_part = parts[0].strip()
-        if len(dt_part) < 16:
-            continue
-        d_str = dt_part[:10]
-        hhmm = dt_part[11:16]
-        if trade_date and d_str != trade_date:
-            continue
-        actual_day = d_str
+    prev_close = float(dnode.get("cp") or 0.0) / 1000.0
+    by_sec = {}
+    for item in rows:
         try:
-            px = float(parts[2])  # 每分钟收盘匹配价
-            vol_lots = float(parts[5])
-            amt_y = float(parts[6])
-        except ValueError:
+            t_int = int(item.get("t") or 0)
+            px = float(item.get("p") or 0.0) / 1000.0
+            vol_lots = float(item.get("v") or 0.0)
+            direction = int(item.get("bs") or 4)
+        except (TypeError, ValueError, AttributeError):
             continue
-        if "09:15" <= hhmm <= "09:25" and px > 0:
-            pct = ((px / prev_close) - 1.0) * 100.0 if prev_close > 0 else 0.0
-            pts.append({
-                "hhmm": hhmm,
-                "price": round(px, 3),
-                "pct": round(pct, 2),
-                "vol": round(max(0.0, vol_lots) * 100.0, 0),
-                "amt": round(max(0.0, amt_y), 2),
-            })
-        elif hhmm == "09:26" and vol_lots > 0:
-            # 09:25 集合竞价撮合成交量/额在 trends2 中常落于 09:26 帧，合并归属到 09:25 节点
-            match_vol_shares = max(0.0, vol_lots) * 100.0
-            match_amt_yuan = max(0.0, amt_y)
-        elif hhmm >= "09:27":
+        if t_int < 91500:
+            continue
+        if t_int > 92559:
             break
+        if px <= 0:
+            continue
+        hh = t_int // 10000
+        mm = (t_int // 100) % 100
+        ss = t_int % 100
+        t_str = f"{hh:02d}:{mm:02d}:{ss:02d}"
+        sec_offset = min(600, max(0, (hh - 9) * 3600 + (mm - 15) * 60 + ss))
+        vol_shares = round(max(0.0, vol_lots) * 100.0, 0)
+        pct = ((px / prev_close) - 1.0) * 100.0 if prev_close > 0 else 0.0
+        by_sec[sec_offset] = {
+            "time": t_str,
+            "hhmm": t_str[:5],
+            "sec": sec_offset,
+            "price": round(px, 3),
+            "pct": round(pct, 2),
+            "vol": vol_shares,
+            "amt": round(px * vol_shares, 2),
+            "dir": direction,
+        }
 
-    if pts and pts[-1]["hhmm"] == "09:25" and pts[-1]["vol"] <= 0 and match_vol_shares > 0:
-        pts[-1]["vol"] = round(match_vol_shares, 0)
-        pts[-1]["amt"] = round(match_amt_yuan, 2)
-
-    finalized = bool(pts and (pts[-1]["hhmm"] == "09:25" and (pts[-1]["vol"] > 0 or datetime.now().strftime("%H:%M") >= "09:27")))
+    pts = [by_sec[k] for k in sorted(by_sec.keys())]
+    finalized = bool(pts and pts[-1]["sec"] >= 600)
     with _CCA_LOCK:
-        _CCA_CACHE[(code, actual_day)] = (time.monotonic(), finalized, pts)
-        _CCA_CACHE.move_to_end((code, actual_day))
+        _CCA_CACHE[cache_key] = (time.monotonic(), finalized, pts)
+        _CCA_CACHE.move_to_end(cache_key)
         while len(_CCA_CACHE) > 128:
             _CCA_CACHE.popitem(last=False)
     return pts
@@ -654,11 +661,14 @@ def fetch_intraday_minute(code, include_auction=True):
         v0 = float(p0.get("vol") or 0.0)
         if p0.get("price", 0) > 0 and v0 > 0:
             auc_pts = [{
+                "time": "09:25:00",
                 "hhmm": "09:25",
+                "sec": 600,
                 "price": p0["price"],
                 "pct": p0["pct"],
                 "vol": round(v0, 0),
                 "amt": round(float(p0["price"]) * v0, 2),
+                "dir": 4,
             }]
 
     res = {
