@@ -479,6 +479,8 @@ def fetch_intraday_minute(code):
         hhmm_raw = parts[0]
         if len(hhmm_raw) != 4 or not hhmm_raw.isdigit():
             continue
+        if hhmm_raw < "0930" or hhmm_raw > "1500":
+            continue  # 过滤 15:01~15:30 盘后定价切片，保持分时轴严格对应 09:30~15:00 交易时段
         try:
             px = float(parts[1])
             cum_vol_raw = float(parts[2])
@@ -953,6 +955,12 @@ def _fetch_tencent_snapshots(codes, progress=None, progress_range=(0.05, 0.55)):
                     limit_up = 0.0
             except (IndexError, ValueError):
                 limit_up = 0.0
+            try:
+                limit_down = float(parts[48])
+                if limit_down <= 0:
+                    limit_down = 0.0
+            except (IndexError, ValueError):
+                limit_down = 0.0
             bid_vol = 0.0
             ask_vol = 0.0
             for idx_b in (10, 12, 14, 16, 18):
@@ -986,6 +994,7 @@ def _fetch_tencent_snapshots(codes, progress=None, progress_range=(0.05, 0.55)):
                 "outer_vol": outer_vol,
                 "inner_vol": inner_vol,
                 "limit_up": limit_up,
+                "limit_down": limit_down,
                 "quote_ts": ts,
             }
         return parsed
@@ -2402,9 +2411,11 @@ def fetch_hot_ranks(force=False):
         amt_yuan = float(snap.get("amount") or 0.0) if snap else 0.0
         name = (snap.get("name") or "").strip() or item.get("name") or code
         lim_up = _calc_limit_up(code, name, snap) if snap else 0.0
-        prev_c = float(snap.get("prev_close") or 0.0) if snap else 0.0
-        ratio = 0.20 if code.startswith(("sh.688", "sh.689", "sz.300", "sz.301")) else (0.05 if "ST" in name.upper() else 0.10)
-        lim_dn = round(prev_c * (1.0 - ratio), 2) if prev_c > 0 else 0.0
+        lim_dn = float(snap.get("limit_down") or 0.0) if snap else 0.0
+        if lim_dn <= 0 and snap:
+            prev_c = float(snap.get("prev_close") or 0.0)
+            ratio = 0.20 if code.startswith(("sh.688", "sh.689", "sz.300", "sz.301")) else (0.05 if "ST" in name.upper() else 0.10)
+            lim_dn = round(prev_c * (1.0 - ratio), 2) if prev_c > 0 else 0.0
         concepts = item.get("concepts") or (peer.get("concepts") if peer else []) or []
         pop_tag = item.get("pop_tag") or (peer.get("pop_tag") if peer else "") or ""
         reason = item.get("reason") or (peer.get("reason") if peer else "") or ""
