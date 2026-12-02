@@ -1676,23 +1676,29 @@
     const limitUp = Number(data.limit_up) > 0 ? Number(data.limit_up) : null;
     const limitDown = Number(data.limit_down) > 0 ? Number(data.limit_down) : null;
 
-    let maxDev = prevClose * 0.012;
+    // 真正单边自适应 Y 轴：按当日实际高低与昨收铺满画布，不浪费未触及半区的空白；
+    // 仅当某侧真正逼近（≥ 82%）或封板时，才把该侧精准贴齐「涨停天花板 / 跌停地板」
+    let dataMin = prevClose > 0 ? prevClose : (pts[0]?.price ?? 0);
+    let dataMax = dataMin;
     for (const pt of pts) {
-      maxDev = Math.max(maxDev, Math.abs(pt.price - prevClose), Math.abs(pt.avg - prevClose));
+      dataMin = Math.min(dataMin, pt.price, pt.avg);
+      dataMax = Math.max(dataMax, pt.price, pt.avg);
     }
-    const limitSpan =
-      limitUp && limitDown && prevClose > 0
-        ? Math.max(Math.abs(limitUp - prevClose), Math.abs(prevClose - limitDown))
-        : 0;
-    // 振幅达到涨跌停幅度的 55% 以上（或已封板）时，Y 轴精准贴齐「涨停天花板 / 跌停地板」，一眼看清封板边界
-    let yMin, yMax;
-    if (limitSpan > 0 && maxDev >= limitSpan * 0.55) {
-      const pad = limitSpan * 0.025;
-      yMin = Math.min(limitDown, prevClose - maxDev) - pad;
-      yMax = Math.max(limitUp, prevClose + maxDev) + pad;
-    } else {
-      yMin = prevClose - maxDev * 1.12;
-      yMax = prevClose + maxDev * 1.12;
+    const rawSpan = Math.max(dataMax - dataMin, prevClose * 0.012);
+    const pad = rawSpan * 0.14;
+    let yMin = dataMin - pad;
+    let yMax = dataMax + pad;
+    if (limitUp && prevClose > 0 && limitUp > prevClose) {
+      const upSpan = limitUp - prevClose;
+      if (dataMax - prevClose >= upSpan * 0.82) {
+        yMax = Math.max(limitUp, dataMax) + Math.max(rawSpan * 0.04, upSpan * 0.025);
+      }
+    }
+    if (limitDown && prevClose > 0 && limitDown < prevClose) {
+      const dnSpan = prevClose - limitDown;
+      if (prevClose - dataMin >= dnSpan * 0.82) {
+        yMin = Math.min(limitDown, dataMin) - Math.max(rawSpan * 0.04, dnSpan * 0.025);
+      }
     }
 
     const priceData = [];
@@ -1765,8 +1771,10 @@
     ctx.latestPt = built.latestPt;
 
     if (built.prevClose > 0) {
+      ctx.glowSeries?.applyOptions({ baseValue: { type: "price", price: built.prevClose } });
       ctx.priceSeries.applyOptions({ baseValue: { type: "price", price: built.prevClose } });
     }
+    ctx.glowSeries?.setData(built.priceData);
     ctx.priceSeries.setData(built.priceData);
     ctx.avgSeries.setData(built.avgData);
     ctx.volSeries.setData(built.volData);
@@ -1857,14 +1865,20 @@
     });
     state.chart = chart;
 
-    // 以昨收价为基准：水上柔和红线+淡红微光、水下柔和绿线+淡绿微光，阴影收口到昨收线，彻底去除刺眼荧光蓝
-    const topLine = dark ? "#f26b7a" : "#dc2626";
-    const botLine = dark ? "#2ebd85" : "#059669";
-    const topFill1 = dark ? "rgba(246, 70, 93, 0.18)" : "rgba(220, 38, 38, 0.14)";
-    const topFill2 = dark ? "rgba(246, 70, 93, 0.01)" : "rgba(220, 38, 38, 0.01)";
-    const botFill1 = dark ? "rgba(14, 203, 129, 0.01)" : "rgba(5, 150, 105, 0.01)";
-    const botFill2 = dark ? "rgba(14, 203, 129, 0.18)" : "rgba(5, 150, 105, 0.14)";
+    // 双层柔光立体分时线：底层 5px 柔光外晕 + 顶层 2.2px 锐利主线 + 立体深度渐变（水上红/水下绿，收口到昨收线）
+    const topLine = dark ? "#ff4d67" : "#e11d48";
+    const botLine = dark ? "#10e895" : "#059669";
+    const topGlow = dark ? "rgba(255, 77, 103, 0.28)" : "rgba(225, 29, 72, 0.16)";
+    const botGlow = dark ? "rgba(16, 232, 149, 0.26)" : "rgba(5, 150, 105, 0.15)";
+    const topFill1 = dark ? "rgba(255, 77, 103, 0.30)" : "rgba(225, 29, 72, 0.22)";
+    const topFill2 = dark ? "rgba(255, 77, 103, 0.02)" : "rgba(225, 29, 72, 0.02)";
+    const botFill1 = dark ? "rgba(16, 232, 149, 0.02)" : "rgba(5, 150, 105, 0.02)";
+    const botFill2 = dark ? "rgba(16, 232, 149, 0.28)" : "rgba(5, 150, 105, 0.20)";
     const basePrice = built.prevClose > 0 ? built.prevClose : (built.latestPt?.price || 0);
+    const liveAnim =
+      data.is_live && LightweightCharts.LastPriceAnimationMode
+        ? LightweightCharts.LastPriceAnimationMode.Continuous
+        : 0;
 
     const ctx = {
       code: data.code,
@@ -1877,6 +1891,7 @@
       yMax: built.yMax,
       latestPt: built.latestPt,
       hoverTs: null,
+      glowSeries: null,
       priceSeries: null,
       avgSeries: null,
       volSeries: null,
@@ -1895,6 +1910,25 @@
       0
     );
 
+    ctx.glowSeries = chart.addSeries(
+      LightweightCharts.BaselineSeries,
+      {
+        baseValue: { type: "price", price: basePrice },
+        topLineColor: topGlow,
+        topFillColor1: "rgba(0,0,0,0)",
+        topFillColor2: "rgba(0,0,0,0)",
+        bottomLineColor: botGlow,
+        bottomFillColor1: "rgba(0,0,0,0)",
+        bottomFillColor2: "rgba(0,0,0,0)",
+        lineWidth: 5,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+        autoscaleInfoProvider: () => null,
+      },
+      0
+    );
+
     ctx.priceSeries = chart.addSeries(
       LightweightCharts.BaselineSeries,
       {
@@ -1905,7 +1939,8 @@
         bottomLineColor: botLine,
         bottomFillColor1: botFill1,
         bottomFillColor2: botFill2,
-        lineWidth: 1.8,
+        lineWidth: 2.2,
+        lastPriceAnimation: liveAnim,
         priceFormat: { type: "price", precision: 2, minMove: 0.01 },
         autoscaleInfoProvider: () => ({ priceRange: { minValue: ctx.yMin, maxValue: ctx.yMax } }),
       },
@@ -1915,8 +1950,8 @@
     ctx.avgSeries = chart.addSeries(
       LightweightCharts.LineSeries,
       {
-        color: p.gold,
-        lineWidth: 1.3,
+        color: dark ? "#fbbf24" : "#d97706",
+        lineWidth: 1.6,
         priceLineVisible: false,
         lastValueVisible: false,
         crosshairMarkerVisible: false,
@@ -1936,6 +1971,7 @@
     );
 
     ctx.anchorSeries.setData(built.anchorData);
+    ctx.glowSeries.setData(built.priceData);
     ctx.priceSeries.setData(built.priceData);
     ctx.avgSeries.setData(built.avgData);
     ctx.volSeries.setData(built.volData);
