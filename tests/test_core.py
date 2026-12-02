@@ -1227,3 +1227,39 @@ def test_call_auction_screener_accuracy_and_modes(isolated_db, monkeypatch):
     # 3. 复盘统计接口正常返回
     st, _, raw_s = _asgi_call(web_server.web_app, "GET", "/api/auction/stats", "days=30")
     assert st == 200 and json.loads(raw_s)["stats"][0]["pattern"] == "弱转强"
+
+
+def test_intraday_auction_curve_0915_to_0925_accuracy(monkeypatch):
+    sync._CCA_CACHE.clear()
+    sync._CCA_OFFLINE_UNTIL = 0.0
+    sample = {
+        "data": {
+            "preClose": 27.91,
+            "trends": [
+                "2026-12-02 09:15,27.91,27.91,27.91,27.91,0,0.00,27.910",
+                "2026-12-02 09:20,30.70,30.70,30.70,30.70,0,0.00,27.910",
+                "2026-12-02 09:25,30.65,29.50,30.65,29.50,0,0.00,27.910",
+                "2026-12-02 09:26,29.50,29.50,29.50,29.50,74367,219382650.00,29.500",
+                "2026-12-02 09:30,29.50,29.50,29.50,29.50,0,0.00,29.500",
+            ],
+        }
+    }
+    monkeypatch.setattr(sync, "_https_json", lambda url, params, referer, timeout=3.5, retries=1: sample)
+    pts = sync.fetch_intraday_auction_curve("sz.002261", trade_date="2026-12-02")
+    assert len(pts) == 3 and pts[0]["hhmm"] == "09:15" and pts[-1]["hhmm"] == "09:25"
+    assert pts[-1]["price"] == 29.5 and pts[-1]["vol"] == 7436700.0 and pts[-1]["amt"] == 219382650.0
+    assert sync.fetch_intraday_auction_curve("sh.000001") == []
+
+    # 若逐分钟竞价源临时断流，fetch_intraday_minute 自动精准回退 09:30 首帧作为真实 09:25 竞价点，不伪造中间价
+    sync._INTRADAY_CACHE.clear()
+    sync._INTRADAY_OFFLINE_UNTIL = 0.0
+    monkeypatch.setattr(sync, "fetch_intraday_auction_curve", lambda code, trade_date=None: [])
+    monkeypatch.setattr(sync, "_ifzq_json", lambda path, params, timeout=4, retries=1: {
+        "data": {"sz002261": {
+            "data": {"date": "20261202", "data": ["0930 29.50 74367 219382650.00", "0931 29.42 370038 1087131700.89"]},
+            "qt": {"sz002261": [""] * 4 + ["27.91", "29.50"] + [""] * 44},
+        }}
+    })
+    intra = sync.fetch_intraday_minute("sz.002261", include_auction=True)
+    assert len(intra["auction_points"]) == 1 and intra["auction_points"][0]["hhmm"] == "09:25"
+    assert intra["auction_points"][0]["price"] == 29.5 and intra["auction_points"][0]["vol"] == 7436700.0

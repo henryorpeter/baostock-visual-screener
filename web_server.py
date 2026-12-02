@@ -527,7 +527,7 @@ async def api_kline(request):
     if end_str >= today_str:
         ext_frame, live_info = await asyncio.gather(
             ext_task,
-            asyncio.to_thread(sync.fetch_intraday_minute, code),
+            asyncio.to_thread(sync.fetch_intraday_minute, code, False),
         )
     else:
         ext_frame, live_info = await ext_task, None
@@ -714,6 +714,7 @@ async def api_intraday(request):
             "quote_time": live["quote_time"],
         },
         "points": live["points"],
+        "auction_points": live.get("auction_points") or [],
     })
 
 

@@ -401,9 +401,113 @@ _INTRADAY_CACHE = OrderedDict()
 _INTRADAY_OFFLINE_UNTIL = 0.0
 _INTRADAY_TTL = 3.0  # 3 秒实时缓存，配合前端 5 秒原地刷新，贴近 A 股 3 秒快照且防限流
 
+_CCA_LOCK = threading.Lock()
+_CCA_CACHE = OrderedDict()  # (code, trade_date) -> (mono, finalized, points)
+_CCA_OFFLINE_UNTIL = 0.0
+_CCA_MIRRORS = (
+    "https://push2.eastmoney.com/api/qt/stock/trends2/get",
+    "https://push2his.eastmoney.com/api/qt/stock/trends2/get",
+)
 
-def fetch_intraday_minute(code):
-    """按需拉取单只 A 股当日实时分时（价格/均价VWAP/分时量）与盘口快照（腾讯 minute/query）。"""
+
+def fetch_intraday_auction_curve(code, trade_date=None):
+    """拉取个股 09:15~09:25 集合竞价逐分钟匹配价与 09:25 匹配成交量/额（09:26 后当日永久缓存）。"""
+    global _CCA_OFFLINE_UNTIL
+    if not isinstance(code, str) or code == "sh.000001" or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
+        return []
+    market, symbol = code.split(".", 1)
+    secid = f"{'1' if market == 'sh' else '0'}.{symbol}"
+    cache_day = trade_date or date.today().strftime("%Y-%m-%d")
+    cache_key = (code, cache_day)
+    now = time.monotonic()
+
+    with _CCA_LOCK:
+        cached = _CCA_CACHE.get(cache_key)
+        if cached is not None:
+            ts_c, finalized, pts_c = cached
+            if finalized or (now - ts_c) < 3.0:
+                _CCA_CACHE.move_to_end(cache_key)
+                return pts_c
+        if now < _CCA_OFFLINE_UNTIL:
+            return []
+
+    params = {
+        "secid": secid,
+        "fields1": "f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13",
+        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
+        "ndays": "1",
+        "iscr": "1",
+        "iscca": "1",
+    }
+    payload = None
+    for url in _CCA_MIRRORS:
+        try:
+            payload = _https_json(url, params, "https://quote.eastmoney.com/", timeout=3.5, retries=1)
+            if payload and (payload.get("data") or {}).get("trends"):
+                break
+        except Exception:
+            payload = None
+    if not payload or not (payload.get("data") or {}).get("trends"):
+        with _CCA_LOCK:
+            _CCA_OFFLINE_UNTIL = time.monotonic() + 20.0
+        return []
+
+    dnode = payload["data"]
+    prev_close = float(dnode.get("preClose") or dnode.get("prePrice") or 0.0)
+    trends = dnode.get("trends") or []
+    pts = []
+    match_vol_shares = 0.0
+    match_amt_yuan = 0.0
+    actual_day = cache_day
+    for row in trends:
+        parts = str(row).split(",")
+        if len(parts) < 7:
+            continue
+        dt_part = parts[0].strip()
+        if len(dt_part) < 16:
+            continue
+        d_str = dt_part[:10]
+        hhmm = dt_part[11:16]
+        if trade_date and d_str != trade_date:
+            continue
+        actual_day = d_str
+        try:
+            px = float(parts[2])  # 每分钟收盘匹配价
+            vol_lots = float(parts[5])
+            amt_y = float(parts[6])
+        except ValueError:
+            continue
+        if "09:15" <= hhmm <= "09:25" and px > 0:
+            pct = ((px / prev_close) - 1.0) * 100.0 if prev_close > 0 else 0.0
+            pts.append({
+                "hhmm": hhmm,
+                "price": round(px, 3),
+                "pct": round(pct, 2),
+                "vol": round(max(0.0, vol_lots) * 100.0, 0),
+                "amt": round(max(0.0, amt_y), 2),
+            })
+        elif hhmm == "09:26" and vol_lots > 0:
+            # 09:25 集合竞价撮合成交量/额在 trends2 中常落于 09:26 帧，合并归属到 09:25 节点
+            match_vol_shares = max(0.0, vol_lots) * 100.0
+            match_amt_yuan = max(0.0, amt_y)
+        elif hhmm >= "09:27":
+            break
+
+    if pts and pts[-1]["hhmm"] == "09:25" and pts[-1]["vol"] <= 0 and match_vol_shares > 0:
+        pts[-1]["vol"] = round(match_vol_shares, 0)
+        pts[-1]["amt"] = round(match_amt_yuan, 2)
+
+    finalized = bool(pts and (pts[-1]["hhmm"] == "09:25" and (pts[-1]["vol"] > 0 or datetime.now().strftime("%H:%M") >= "09:27")))
+    with _CCA_LOCK:
+        _CCA_CACHE[(code, actual_day)] = (time.monotonic(), finalized, pts)
+        _CCA_CACHE.move_to_end((code, actual_day))
+        while len(_CCA_CACHE) > 128:
+            _CCA_CACHE.popitem(last=False)
+    return pts
+
+
+def fetch_intraday_minute(code, include_auction=True):
+    """按需拉取单只 A 股当日实时分时（价格/均价VWAP/分时量）与盘口快照（含可选 09:15~09:25 竞价曲线）。"""
     global _INTRADAY_OFFLINE_UNTIL
     if not isinstance(code, str) or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
         return None
@@ -411,10 +515,11 @@ def fetch_intraday_minute(code):
     sym = f"{market}{symbol}"
 
     now = time.monotonic()
+    cache_key = (code, bool(include_auction))
     with _INTRADAY_LOCK:
-        cached = _INTRADAY_CACHE.get(code)
+        cached = _INTRADAY_CACHE.get(cache_key)
         if cached is not None and (now - cached[0]) < _INTRADAY_TTL:
-            _INTRADAY_CACHE.move_to_end(code)
+            _INTRADAY_CACHE.move_to_end(cache_key)
             return cached[1]
         if now < _INTRADAY_OFFLINE_UNTIL:
             return None
@@ -541,6 +646,21 @@ def fetch_intraday_minute(code):
     hm = now_dt.strftime("%H:%M")
     is_live = (trade_date == today_s) and (now_dt.weekday() < 5) and ("09:15" <= hm <= "15:05")
 
+    auc_pts = fetch_intraday_auction_curve(code, trade_date=trade_date) if include_auction else []
+    has_auc_curve = len(auc_pts) > 1
+    # 若 09:15~09:25 逐分钟接口临时断流，不伪造中间价，精准回退为 09:30 首根真实交易所撮合的 09:25 竞价点
+    if include_auction and not auc_pts and code != "sh.000001" and points and points[0].get("hhmm") == "09:30":
+        p0 = points[0]
+        v0 = float(p0.get("vol") or 0.0)
+        if p0.get("price", 0) > 0 and v0 > 0:
+            auc_pts = [{
+                "hhmm": "09:25",
+                "price": p0["price"],
+                "pct": p0["pct"],
+                "vol": round(v0, 0),
+                "amt": round(float(p0["price"]) * v0, 2),
+            }]
+
     res = {
         "code": code,
         "name": qt_name,
@@ -567,10 +687,12 @@ def fetch_intraday_minute(code):
             "quote_time": quote_time or (points[-1]["hhmm"] if points else ""),
         },
         "points": points,
+        "auction_points": auc_pts,
+        "auction_has_curve": has_auc_curve,
     }
     with _INTRADAY_LOCK:
-        _INTRADAY_CACHE[code] = (now, res)
-        _INTRADAY_CACHE.move_to_end(code)
+        _INTRADAY_CACHE[cache_key] = (now, res)
+        _INTRADAY_CACHE.move_to_end(cache_key)
         while len(_INTRADAY_CACHE) > 64:
             _INTRADAY_CACHE.popitem(last=False)
     return res
@@ -2671,7 +2793,7 @@ def scan_call_auction(min_amt_wan=1500, min_ratio_pct=5.0, exclude_st=True, excl
         def _probe_0930_amt(item):
             c = item[0]
             try:
-                intra = fetch_intraday_minute(c)
+                intra = fetch_intraday_minute(c, include_auction=False)
                 if intra and intra.get("date") == trade_date and intra.get("points"):
                     p0 = intra["points"][0]
                     if p0.get("hhmm") == "09:30" and float(p0.get("vol") or 0.0) > 0:

@@ -1835,9 +1835,8 @@
     }
   }
 
-  // 标准 A 股全天 241 分钟时间轴（09:30..11:30 + 13:01..15:00），映射到 00:00..04:00 (step=60s)
-  // 这样 LightweightCharts 刻度自然落在 09:30 / 10:00 / 10:30 / 11:00 / 11:30/13:00 / 13:30 / 14:00 / 14:30 / 15:00
-  const INTRADAY_SLOTS = (() => {
+  // 标准 A 股分时时间轴工厂：支持左侧挂载 09:15~09:25 集合竞价区 + 09:26~09:29 分隔空白 + 09:30~15:00 连续竞价区
+  function makeIntradaySlots(withAuction) {
     const list = [];
     const byHHMM = new Map();
     const byTs = new Map();
@@ -1847,6 +1846,11 @@
       byHHMM.set(hhmm, ts);
       byTs.set(ts, hhmm);
     };
+    if (withAuction) {
+      for (let m = 9 * 60 + 15; m <= 9 * 60 + 29; m++) {
+        pushSlot(`${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`);
+      }
+    }
     for (let m = 9 * 60 + 30; m <= 11 * 60 + 30; m++) {
       pushSlot(`${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`);
     }
@@ -1854,18 +1858,34 @@
       pushSlot(`${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`);
     }
     byHHMM.set("13:00", byHHMM.get("11:30"));
-    return { list, byHHMM, byTs };
-  })();
+    return { list, byHHMM, byTs, withAuction };
+  }
+  const INTRADAY_SLOTS_STD = makeIntradaySlots(false);
+  const INTRADAY_SLOTS_AUC = makeIntradaySlots(true);
 
   function buildIntradaySeriesData(data, palette) {
     const pts = data.points || [];
-    const prevClose = Number(data.prev_close) || (pts[0]?.price ?? 0);
+    const aucPts = data.auction_points || [];
+    const hasAuc = aucPts.length > 0;
+    const slots = hasAuc ? INTRADAY_SLOTS_AUC : INTRADAY_SLOTS_STD;
+    const prevClose = Number(data.prev_close) || (pts[0]?.price ?? aucPts[0]?.price ?? 0);
     const ptByTs = new Map();
+    const aucByTs = new Map();
+
+    aucPts.forEach((pt) => {
+      const ts = slots.byHHMM.get(pt.hhmm);
+      if (ts !== undefined) {
+        aucByTs.set(ts, { ...pt, isAuction: true });
+        ptByTs.set(ts, { ...pt, isAuction: true });
+      }
+    });
+    const hasAucVol = aucPts.some((p) => Number(p.vol || 0) > 0);
     pts.forEach((pt, idx) => {
-      const ts = INTRADAY_SLOTS.byHHMM.get(pt.hhmm);
+      const ts = slots.byHHMM.get(pt.hhmm);
       if (ts !== undefined) {
         ptByTs.set(ts, {
           ...pt,
+          isAuction: false,
           prevPrice: idx > 0 ? pts[idx - 1].price : prevClose,
         });
       }
@@ -1874,10 +1894,14 @@
     const limitUp = Number(data.limit_up) > 0 ? Number(data.limit_up) : null;
     const limitDown = Number(data.limit_down) > 0 ? Number(data.limit_down) : null;
 
-    // 真正单边自适应 Y 轴：按当日实际高低与昨收铺满画布，不浪费未触及半区的空白；
+    // 真正单边自适应 Y 轴：按当日实际高低（含左侧竞价高低）与昨收铺满画布，不浪费未触及半区的空白；
     // 仅当某侧真正逼近（≥ 82%）或封板时，才把该侧精准贴齐「涨停天花板 / 跌停地板」
-    let dataMin = prevClose > 0 ? prevClose : (pts[0]?.price ?? 0);
+    let dataMin = prevClose > 0 ? prevClose : (pts[0]?.price ?? aucPts[0]?.price ?? 0);
     let dataMax = dataMin;
+    for (const pt of aucPts) {
+      dataMin = Math.min(dataMin, pt.price);
+      dataMax = Math.max(dataMax, pt.price);
+    }
     for (const pt of pts) {
       dataMin = Math.min(dataMin, pt.price, pt.avg);
       dataMax = Math.max(dataMax, pt.price, pt.avg);
@@ -1899,63 +1923,102 @@
       }
     }
 
+    const aucData = [];
     const priceData = [];
     const avgData = [];
     const volData = [];
     const anchorData = [];
-    for (const { ts } of INTRADAY_SLOTS.list) {
-      // 透明锚点铺满全天 09:30~15:00 共 241 分钟，使 fixLeftEdge + fixRightEdge 严格把 09:30 锁在最左、15:00 锁在最右
+    for (const { ts, hhmm } of slots.list) {
+      // 透明锚点铺满全天时间轴（含左侧 09:15~09:29 竞价区与 09:30~15:00 交易区）
       anchorData.push({ time: ts, value: prevClose });
+      const aPt = aucByTs.get(ts);
+      if (aPt) {
+        aucData.push({ time: ts, value: aPt.price });
+        if (aPt.vol > 0) {
+          volData.push({
+            time: ts,
+            value: aPt.vol,
+            color: aPt.price >= prevClose ? "rgba(167, 139, 250, 0.82)" : "rgba(129, 140, 248, 0.72)",
+          });
+        }
+        continue;
+      }
       const pt = ptByTs.get(ts);
-      if (pt) {
+      if (pt && !pt.isAuction) {
         priceData.push({ time: ts, value: pt.price });
         avgData.push({ time: ts, value: pt.avg });
+        // 若左侧 09:25 已展示精确竞价匹配量，则 09:30 不重复画同一笔竞价量柱
+        const barVol = hasAucVol && hhmm === "09:30" ? 0 : (pt.vol || 0);
         volData.push({
           time: ts,
-          value: pt.vol || 0,
+          value: barVol,
           color: pt.price >= pt.prevPrice ? palette.upAlpha : palette.downAlpha,
         });
       }
     }
-    const latestPt = pts.length ? pts[pts.length - 1] : null;
-    return { prevClose, limitUp, limitDown, ptByTs, yMin, yMax, priceData, avgData, volData, anchorData, latestPt };
+    const latestPt = pts.length ? pts[pts.length - 1] : (aucPts.length ? { ...aucPts[aucPts.length - 1], isAuction: true } : null);
+    return { prevClose, limitUp, limitDown, slots, hasAuc, ptByTs, yMin, yMax, aucData, priceData, avgData, volData, anchorData, latestPt };
   }
 
   function renderIntradayLegendBar(ctx, pt) {
     if (!pt || !ctx) return;
     const p = chartPalette();
     const cls = pt.price >= ctx.prevClose ? "up" : "down";
-    const avgPct = ctx.prevClose ? ((pt.avg / ctx.prevClose - 1) * 100) : 0;
     const limTag =
       ctx.limitUp && pt.price >= ctx.limitUp - 0.001
         ? ` <span class="limit-pill limit-up">涨停</span>`
         : ctx.limitDown && pt.price <= ctx.limitDown + 0.001
           ? ` <span class="limit-pill limit-down">跌停</span>`
           : "";
-    $("crosshairLegend").innerHTML = [
-      `<span class="lg-item"><strong>${escHtml(ctx.date)} ${escHtml(pt.hhmm)}</strong></span>`,
-      `<span class="lg-item"><span class="lg-k">现价</span> <strong class="${cls}">${fmtNum(pt.price, 2)} (${fmtPct(pt.pct)})</strong>${limTag}</span>`,
-      `<span class="lg-item" style="color:${p.gold}">均价 ${fmtNum(pt.avg, 2)} (${fmtPct(avgPct)})</span>`,
-      `<span class="lg-item"><span class="lg-k">分时量</span> ${fmtVol(pt.vol)}股</span>`,
-    ].join("");
+    if (pt.isAuction) {
+      const amtTxt = pt.amt > 0 ? ` · 竞价额 ${pt.amt >= 1e8 ? (pt.amt / 1e8).toFixed(2) + "亿" : Math.round(pt.amt / 1e4) + "万"}` : "";
+      const volTxt = pt.vol > 0 ? `${fmtVol(pt.vol)}股${amtTxt}` : "撮合试盘（未成交）";
+      $("crosshairLegend").innerHTML = [
+        `<span class="lg-item"><strong>${escHtml(ctx.date)} ${escHtml(pt.hhmm)}</strong> <span class="hot-dual-pill">集合竞价</span></span>`,
+        `<span class="lg-item"><span class="lg-k">匹配价</span> <strong class="${cls}">${fmtNum(pt.price, 2)} (${fmtPct(pt.pct)})</strong>${limTag}</span>`,
+        `<span class="lg-item"><span class="lg-k">竞价量</span> ${escHtml(volTxt)}</span>`,
+      ].join("");
+    } else {
+      const avgPct = ctx.prevClose ? ((pt.avg / ctx.prevClose - 1) * 100) : 0;
+      $("crosshairLegend").innerHTML = [
+        `<span class="lg-item"><strong>${escHtml(ctx.date)} ${escHtml(pt.hhmm)}</strong></span>`,
+        `<span class="lg-item"><span class="lg-k">现价</span> <strong class="${cls}">${fmtNum(pt.price, 2)} (${fmtPct(pt.pct)})</strong>${limTag}</span>`,
+        `<span class="lg-item" style="color:${p.gold}">均价 ${fmtNum(pt.avg, 2)} (${fmtPct(avgPct)})</span>`,
+        `<span class="lg-item"><span class="lg-k">分时量</span> ${fmtVol(pt.vol)}股</span>`,
+      ].join("");
+    }
     const volBadge = $("subpaneLegends").querySelector(".pane-legend-vals");
     if (volBadge) {
-      volBadge.innerHTML = `<span>分时成交量 ${fmtVol(pt.vol)}</span>`;
+      volBadge.innerHTML = pt.isAuction
+        ? `<span>竞价匹配量 ${pt.vol > 0 ? fmtVol(pt.vol) : "0"}</span>`
+        : `<span>分时成交量 ${fmtVol(pt.vol)}</span>`;
     }
   }
 
   function formatIntradayInfoLine(data, built) {
     const liveTxt = data.is_live ? `盘中实时 ${data.quote_time} · 5秒无闪烁刷新` : `${data.date} 分时回顾`;
+    const aucLast = (data.auction_points || []).find((p) => p.hhmm === "09:25") || (data.auction_points || []).slice(-1)[0];
+    const aucAmtTxt =
+      aucLast && aucLast.amt > 0
+        ? ` · 竞价 ${fmtNum(aucLast.price, 2)}(${fmtPct(aucLast.pct)}) ${
+            aucLast.amt >= 1e8 ? (aucLast.amt / 1e8).toFixed(2) + "亿" : Math.round(aucLast.amt / 1e4) + "万"
+          }`
+        : "";
     const limTxt =
       built.limitUp && built.limitDown
         ? ` · 涨停 ${fmtNum(built.limitUp, 2)} / 跌停 ${fmtNum(built.limitDown, 2)}`
         : "";
-    return `${liveTxt} · 昨收 ${fmtNum(built.prevClose, 2)}${limTxt}`;
+    return `${liveTxt}${aucAmtTxt} · 昨收 ${fmtNum(built.prevClose, 2)}${limTxt}`;
   }
 
   function updateIntradayInPlace(data) {
     const ctx = state.intradayCtx;
     if (!ctx || !state.chart) return;
+    const hasAucNow = Boolean(data.auction_points && data.auction_points.length);
+    if (hasAucNow !== ctx.hasAuc) {
+      renderIntradayChart(data);
+      return;
+    }
     const p = chartPalette();
     const built = buildIntradaySeriesData(data, p);
     $("intradayInfoText").textContent = formatIntradayInfoLine(data, built);
@@ -1969,9 +2032,11 @@
     ctx.latestPt = built.latestPt;
 
     if (built.prevClose > 0) {
+      ctx.aucSeries?.applyOptions({ baseValue: { type: "price", price: built.prevClose } });
       ctx.glowSeries?.applyOptions({ baseValue: { type: "price", price: built.prevClose } });
       ctx.priceSeries.applyOptions({ baseValue: { type: "price", price: built.prevClose } });
     }
+    if (ctx.aucSeries) ctx.aucSeries.setData(built.aucData);
     ctx.glowSeries?.setData(built.priceData);
     ctx.priceSeries.setData(built.priceData);
     ctx.avgSeries.setData(built.avgData);
@@ -1997,24 +2062,28 @@
     $("subpaneLegends").innerHTML = "";
 
     const pts = data.points || [];
+    const aucPts = data.auction_points || [];
     const p = chartPalette();
     const built = buildIntradaySeriesData(data, p);
     $("intradayInfoText").textContent = formatIntradayInfoLine(data, built);
 
-    if (!pts.length || typeof LightweightCharts === "undefined") {
+    if ((!pts.length && !aucPts.length) || typeof LightweightCharts === "undefined") {
       $("crosshairLegend").innerHTML = `<span class="lg-item muted">暂无今日分时成交数据</span>`;
       return;
     }
 
     const dark = state.theme !== "light";
-    const totalSlots = INTRADAY_SLOTS.list.length;
+    const slots = built.slots;
+    const totalSlots = slots.list.length;
     const wrapH = Math.max(280, scrollWrap.clientHeight);
     const plotW = Math.max(260, scrollWrap.clientWidth - 68);
     mount.style.height = wrapH + "px";
 
     const fmtTs = (t) => {
-      const hhmm = INTRADAY_SLOTS.byTs.get(Math.round(Number(t))) || "";
-      return hhmm === "11:30" ? "11:30/13:00" : hhmm;
+      const hhmm = slots.byTs.get(Math.round(Number(t))) || "";
+      if (hhmm === "11:30") return "11:30/13:00";
+      if (hhmm === "09:15") return "竞价09:15";
+      return hhmm;
     };
 
     const chart = LightweightCharts.createChart(mount, {
@@ -2084,11 +2153,13 @@
       prevClose: built.prevClose,
       limitUp: built.limitUp,
       limitDown: built.limitDown,
+      hasAuc: built.hasAuc,
       ptByTs: built.ptByTs,
       yMin: built.yMin,
       yMax: built.yMax,
       latestPt: built.latestPt,
       hoverTs: null,
+      aucSeries: null,
       glowSeries: null,
       priceSeries: null,
       avgSeries: null,
@@ -2107,6 +2178,30 @@
       },
       0
     );
+
+    if (built.hasAuc) {
+      // 左侧 09:15~09:25 集合竞价走势曲线（独立紫罗兰色调 + 柔和微光，与右侧 09:30 连续竞价红绿线一眼区分）
+      ctx.aucSeries = chart.addSeries(
+        LightweightCharts.BaselineSeries,
+        {
+          baseValue: { type: "price", price: basePrice },
+          topLineColor: dark ? "#c084fc" : "#7c3aed",
+          topFillColor1: dark ? "rgba(192, 132, 252, 0.24)" : "rgba(124, 58, 237, 0.16)",
+          topFillColor2: "rgba(192, 132, 252, 0.02)",
+          bottomLineColor: dark ? "#818cf8" : "#4f46e5",
+          bottomFillColor1: "rgba(129, 140, 248, 0.02)",
+          bottomFillColor2: dark ? "rgba(129, 140, 248, 0.22)" : "rgba(79, 70, 229, 0.15)",
+          lineWidth: 2,
+          pointMarkersVisible: built.aucData.length <= 2,
+          pointMarkersRadius: 3,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          priceFormat: { type: "price", precision: 2, minMove: 0.01 },
+          autoscaleInfoProvider: () => null,
+        },
+        0
+      );
+    }
 
     ctx.glowSeries = chart.addSeries(
       LightweightCharts.BaselineSeries,
@@ -2169,6 +2264,7 @@
     );
 
     ctx.anchorSeries.setData(built.anchorData);
+    if (ctx.aucSeries) ctx.aucSeries.setData(built.aucData);
     ctx.glowSeries.setData(built.priceData);
     ctx.priceSeries.setData(built.priceData);
     ctx.avgSeries.setData(built.avgData);
