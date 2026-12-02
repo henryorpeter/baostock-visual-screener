@@ -3698,11 +3698,13 @@
     const statsWrap = $("aucStatsWrap");
     const tableWrap = $("aucTableWrap");
     const secWrap = $("aucSectors");
+    const kpiStrip = $("aucSummaryStrip");
 
     if (state.aucShowStats) {
       statsWrap.classList.remove("hidden");
       tableWrap.classList.add("hidden");
       secWrap.classList.add("hidden");
+      kpiStrip?.classList.add("hidden");
       const rows = state.aucStats || [];
       if (!rows.length) {
         statsWrap.innerHTML = `<div class="hot-empty">暂无竞价复盘记录<br/>在 09:25 竞价时段或盘后扫描命中标的，系统会自动记录并统计近 30 日开盘买至收盘胜率与封板率</div>`;
@@ -3764,12 +3766,33 @@
       items = items.filter((x) => x.sector === state.aucSector);
     }
     if (!items.length) {
+      kpiStrip?.classList.add("hidden");
       const msg =
         data.mode === "pre_match" || data.mode === "no_history" || data.mode === "empty" || data.mode === "error"
           ? data.notice
           : "当前筛选门槛下暂无符合条件的竞价强票，可适当放宽「竞价额」或「昨额占比」后重新扫描";
       tbody.innerHTML = `<tr><td colspan="8" class="hot-empty">${escHtml(msg)}</td></tr>`;
       return;
+    }
+
+    if (kpiStrip) {
+      const avgOpen = items.reduce((s, x) => s + Number(x.open_pct || 0), 0) / items.length;
+      const totAmtWan = items.reduce((s, x) => s + Number(x.auc_amt_wan || 0), 0);
+      const totAmtTxt = totAmtWan >= 10000 ? `${(totAmtWan / 10000).toFixed(2)}亿` : `${Math.round(totAmtWan)}万`;
+      const limCnt = items.filter((x) => x.is_limit_up).length;
+      const vsList = items.filter((x) => x.vs_open_pct !== null && x.vs_open_pct !== undefined);
+      const avgVs = vsList.length ? vsList.reduce((s, x) => s + Number(x.vs_open_pct), 0) / vsList.length : null;
+      kpiStrip.classList.remove("hidden");
+      kpiStrip.innerHTML = `
+        <div class="kpi-cell"><div class="kpi-k">命中强票</div><div class="kpi-v mono">${items.length} 只</div></div>
+        <div class="kpi-cell"><div class="kpi-k">平均高开</div><div class="kpi-v mono ${pctClass(avgOpen)}">${fmtPct(avgOpen)}</div></div>
+        <div class="kpi-cell"><div class="kpi-k">合计竞价额</div><div class="kpi-v mono">${totAmtTxt}</div></div>
+        <div class="kpi-cell"><div class="kpi-k">${data.mode === "live_auction" ? "双榜人气共振" : "较开盘均溢价 / 涨停"}</div><div class="kpi-v mono ${avgVs !== null ? pctClass(avgVs) : ""}">${
+          data.mode === "live_auction"
+            ? `${items.filter((x) => x.hot_dual).length} 只`
+            : `${avgVs !== null ? fmtPct(avgVs) : "--"} · ${limCnt}板`
+        }</div></div>
+      `;
     }
 
     tbody.innerHTML = items
@@ -3812,7 +3835,12 @@
                 </div>
               </div>
             </td>
-            <td class="num"><span class="radar-score ${scCls}" title="${escHtml(r.score_detail || "")}">${r.auc_score}</span></td>
+            <td class="num">
+              <div class="auc-score-cell" title="${escHtml(r.score_detail || "")}">
+                <span class="auc-score-bar"><span class="auc-score-fill ${scCls}" style="width:${Math.min(100, Math.max(8, r.auc_score))}%"></span></span>
+                <span class="radar-score ${scCls}">${r.auc_score}</span>
+              </div>
+            </td>
             <td class="num mono up">
               <div><strong>${fmtNum(r.open, 2)}</strong></div>
               <div class="hot-stock-sub up" style="justify-content:flex-end">${fmtPct(r.open_pct)}</div>

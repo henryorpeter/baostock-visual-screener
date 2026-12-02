@@ -16,14 +16,14 @@
   --text-secondary: #a2adbf;
   --text-muted: #687387;
 
-  /* A股红涨绿跌 + 珊瑚红主按钮 */
-  --up: #f6465d;
-  --up-hover: #e0374d;
-  --up-soft: rgba(246, 70, 93, 0.14);
-  --up-border: rgba(246, 70, 93, 0.42);
-  --down: #0ecb81;
-  --down-soft: rgba(14, 203, 129, 0.13);
-  --gold: #f0b90b;
+  /* A股红涨绿跌（柔和护眼暗红 / 翡翠绿） */
+  --up: #e05263;
+  --up-hover: #cc4253;
+  --up-soft: rgba(224, 82, 99, 0.13);
+  --up-border: rgba(224, 82, 99, 0.38);
+  --down: #22b87e;
+  --down-soft: rgba(34, 184, 126, 0.12);
+  --gold: #eab308;
 
   --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.55);
   --scrollbar: #272e3f;
@@ -71,10 +71,11 @@ body {
   height: 100%;
   background: var(--bg-base);
   color: var(--text-primary);
-  font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
-  font-size: 13px;
-  line-height: 1.4;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  font-size: 13.5px;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   font-variant-numeric: tabular-nums;
 }
 
@@ -89,7 +90,9 @@ body {
 }
 
 .mono {
-  font-family: "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
 }
 
 .up {
@@ -449,14 +452,45 @@ body {
   height: 30px;
   padding: 0 15px;
   border: 0;
-  border-radius: 4px;
+  border-radius: 6px;
   background: var(--up);
   color: #ffffff;
   font-size: 12.5px;
   font-weight: 600;
+  font-family: inherit;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.14s ease, opacity 0.14s ease;
+  transition: background 0.14s ease, opacity 0.14s ease, transform 0.1s ease;
+}
+
+.btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 13px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.btn-secondary:hover {
+  background: var(--bg-hover);
+  border-color: var(--text-muted);
+}
+
+.btn-secondary:disabled,
+.btn-primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .btn-primary:hover {
@@ -1181,7 +1215,7 @@ body {
 .ticker-code {
   font-size: 11px;
   color: var(--text-muted);
-  font-family: "JetBrains Mono", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
 }
 
 .live-badge {
@@ -1225,21 +1259,31 @@ body {
 }
 
 .limit-pill {
-  font-size: 10.5px;
-  font-weight: 700;
+  font-size: 11px;
+  font-weight: 600;
   padding: 1px 6px;
-  border-radius: 3px;
-  letter-spacing: 0.04em;
+  border-radius: 4px;
+  letter-spacing: 0.02em;
   white-space: nowrap;
 }
 
 .limit-pill.limit-up {
-  background: var(--up);
-  color: #ffffff;
+  background: rgba(224, 82, 99, 0.16);
+  color: #f06e7e;
+  border: 1px solid rgba(224, 82, 99, 0.34);
+}
+
+[data-theme="light"] .limit-pill.limit-up {
+  background: rgba(225, 29, 72, 0.10);
+  color: #be123c;
+  border-color: rgba(225, 29, 72, 0.28);
 }
 
 .limit-pill.limit-down {
-  background: var(--down);
+  background: rgba(34, 184, 126, 0.16);
+  color: #34d399;
+  border: 1px solid rgba(34, 184, 126, 0.34);
+}
   color: #ffffff;
 }
 
@@ -1643,7 +1687,7 @@ body {
   border-bottom: 1px solid var(--border);
   background: var(--bg-elevated);
   font-size: 11px;
-  font-family: "JetBrains Mono", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
 }
 
@@ -1797,7 +1841,7 @@ html[data-theme="light"] .auction-pane-stat {
   background: rgba(19, 23, 34, 0.86);
   backdrop-filter: blur(4px);
   font-size: 10.5px;
-  font-family: "JetBrains Mono", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
   white-space: nowrap;
 }
@@ -1916,7 +1960,7 @@ html[data-theme="light"] .auction-pane-stat {
 
 .fwd-table .num {
   text-align: right;
-  font-family: "JetBrains Mono", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
 }
 
 .fwd-table tr.resonance-row td {
@@ -2439,7 +2483,7 @@ html[data-theme="light"] .auction-pane-stat {
 }
 
 .radar-pill .rp-cnt {
-  font-family: "JetBrains Mono", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
   font-size: 10px;
   opacity: 0.7;
 }
@@ -2625,14 +2669,14 @@ html[data-theme="light"] .auction-pane-stat {
 }
 
 .radar-cnt {
-  font-family: "JetBrains Mono", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
   font-size: 9.5px;
   font-weight: 700;
   opacity: 0.9;
 }
 
 .radar-score {
-  font-family: "JetBrains Mono", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
   font-size: 10px;
   font-weight: 700;
   padding: 1px 5px;
@@ -2733,7 +2777,7 @@ html[data-theme="light"] .auction-pane-stat {
 
 .radar-stats td.num span {
   display: block;
-  font-family: "JetBrains Mono", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
   font-weight: 600;
 }
 
@@ -2886,34 +2930,41 @@ html[data-theme="light"] .auction-pane-stat {
 }
 
 .hot-search {
-  width: 180px;
-  height: 28px;
+  width: 190px;
+  height: 30px;
+  border-radius: 6px;
 }
 
 .hot-table-wrap {
   background: var(--bg-panel);
   border: 1px solid var(--border);
-  border-radius: 5px;
+  border-radius: 10px;
   overflow: hidden;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.14);
+}
+
+[data-theme="light"] .hot-table-wrap {
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
 }
 
 .hot-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12.5px;
+  font-size: 13px;
 }
 
 .hot-table th,
 .hot-table td {
-  padding: 9px 12px;
+  padding: 12px 14px;
   border-bottom: 1px solid var(--border);
   text-align: left;
   vertical-align: middle;
 }
 
 .hot-table th {
-  font-size: 11px;
-  font-weight: 600;
+  padding: 10px 14px;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--text-muted);
   background: var(--bg-elevated);
   white-space: nowrap;
@@ -2927,13 +2978,13 @@ html[data-theme="light"] .auction-pane-stat {
 
 .hot-table th.col-rk,
 .hot-table td.col-rk {
-  width: 68px;
+  width: 70px;
   white-space: nowrap;
 }
 
 .hot-table th.col-act,
 .hot-table td.col-act {
-  width: 52px;
+  width: 54px;
   text-align: center;
 }
 
@@ -2954,51 +3005,83 @@ html[data-theme="light"] .auction-pane-stat {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 22px;
-  height: 20px;
-  padding: 0 5px;
-  border-radius: 4px;
-  font-weight: 700;
-  font-size: 11.5px;
+  min-width: 24px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-weight: 600;
+  font-size: 12px;
   color: var(--text-secondary);
   background: var(--bg-elevated);
 }
 
 .hot-rk-num.rk-1 {
-  background: rgba(246, 70, 93, 0.22);
+  background: rgba(224, 82, 99, 0.16);
   color: var(--up);
 }
 
 .hot-rk-num.rk-2 {
-  background: rgba(245, 158, 11, 0.22);
-  color: #f59e0b;
+  background: rgba(234, 179, 8, 0.16);
+  color: var(--gold);
 }
 
 .hot-rk-num.rk-3 {
-  background: rgba(56, 189, 248, 0.2);
+  background: rgba(56, 189, 248, 0.15);
   color: #38bdf8;
 }
 
 .hot-rk-chg {
-  margin-left: 4px;
-  font-size: 10px;
+  margin-left: 5px;
+  font-size: 11px;
 }
 
 .hot-stock-cell {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 
 .hot-stock-top {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
 }
 
 .hot-stock-name {
+  font-size: 14px;
   font-weight: 600;
   color: var(--text-primary);
+}
+
+.auc-score-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.auc-score-bar {
+  width: 44px;
+  height: 5px;
+  border-radius: 99px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.auc-score-fill {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--up);
+}
+
+.auc-score-fill.sc-mid {
+  background: var(--gold);
+}
+
+.auc-score-fill.sc-low {
+  background: var(--text-muted);
 }
 
 .hot-stock-sub {
