@@ -1243,6 +1243,27 @@ body {
   color: #ffffff;
 }
 
+.btn-back-hot {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: all 0.12s ease;
+}
+
+.btn-back-hot:hover {
+  border-color: var(--up-border);
+  background: var(--up-soft);
+  color: var(--up);
+}
+
 .ticker-metrics {
   display: flex;
   align-items: center;
@@ -1840,15 +1861,16 @@ body {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   height: 40px;
-  padding: 0 10px;
+  padding: 0 7px;
   border: 0;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .dock-tab:hover {
@@ -2945,6 +2967,70 @@ body {
   padding: 36px 16px !important;
   color: var(--text-muted);
   font-size: 12.5px;
+}
+
+/* Right-Dock Hot Rank Panel */
+.hot-dock-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.hot-dock-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.hot-dock-item {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  border-left: 2.5px solid transparent;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.hot-dock-item:hover {
+  background: var(--bg-hover);
+}
+
+.hot-dock-item.active {
+  background: var(--bg-active);
+  border-left-color: var(--up);
+}
+
+.hot-dock-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.hot-dock-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.hot-dock-bot {
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.hot-dock-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .kpi-strip {

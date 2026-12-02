@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=33" />
+  <link rel="stylesheet" href="/static/app.css?v=34" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=33" defer></script>
+  <script src="/static/app.js?v=34" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -233,6 +233,7 @@
           <!-- Ticker Strip -->
           <div class="ticker-strip" id="tickerStrip">
             <div class="ticker-id">
+              <button class="btn-back-hot hidden" id="btnBackHot" type="button" title="返回人气热榜大页（保留上次滚动位置）">← 热榜</button>
               <button class="btn-star" id="btnToggleWatchlist" type="button" title="加入 / 移出自选池">☆</button>
               <div class="ticker-title-wrap">
                 <span class="ticker-name" id="tickerName">--</span>
@@ -340,12 +341,16 @@
         <div class="dock-head">
           <div class="dock-tabs">
             <button class="dock-tab active" id="dockTabSignals" type="button">
-              <span>选股信号</span>
+              <span>选股</span>
               <span class="dock-badge" id="badgeSignals">0</span>
             </button>
             <button class="dock-tab" id="dockTabWatchlist" type="button">
-              <span>自选池</span>
+              <span>自选</span>
               <span class="dock-badge" id="badgeWatchlist">0</span>
+            </button>
+            <button class="dock-tab" id="dockTabHot" type="button" title="双榜人气热股，支持边看图边用 ↑/↓ 连刷">
+              <span>热榜</span>
+              <span class="dock-badge" id="badgeHot">0</span>
             </button>
             <button class="dock-tab" id="dockTabRadar" type="button" title="盘中大资金与急速拉升双模式监测雷达（默认关闭）">
               <span class="radar-tab-dot hidden" id="radarTabDot" aria-hidden="true"></span>
@@ -394,6 +399,22 @@
         </div>
 
         <div class="dock-list" id="dockList"></div>
+
+        <!-- Hot Rank Right-Dock Quick Browser -->
+        <div class="hot-dock-panel hidden" id="hotDockPanel">
+          <div class="hot-dock-bar">
+            <div class="seg-mini" id="hotDockSeg">
+              <button class="seg-btn active" data-board="dual" type="button">双榜</button>
+              <button class="seg-btn" data-board="ths" type="button">同花顺</button>
+              <button class="seg-btn" data-board="em" type="button">东财</button>
+            </div>
+            <div class="radar-actions">
+              <button class="btn-mini" id="btnHotDockFull" type="button" title="打开全屏人气热榜详情页">大页</button>
+              <button class="btn-mini" id="btnHotDockRefresh" type="button" title="刷新实时热榜">↻</button>
+            </div>
+          </div>
+          <div class="radar-list" id="hotDockList"></div>
+        </div>
 
         <!-- Intraday Surge & Large-Order Dual-Mode Radar Panel (Default OFF) -->
         <div class="radar-panel hidden" id="radarPanel">

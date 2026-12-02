@@ -80,6 +80,8 @@
     hotBoard: "dual",
     hotQuery: "",
     hotLoading: false,
+    hotScrollTop: 0,
+    openedFromHot: false,
     radar: {
       enabled: false,
       scope: "focus",
@@ -594,8 +596,15 @@
       if (state.klineData) renderChart(state.klineData);
     });
 
-    // Watchlist star in ticker strip
+    // Watchlist star & back-to-hot button in ticker strip
     $("btnToggleWatchlist").addEventListener("click", toggleCurrentWatchlist);
+    $("btnBackHot").addEventListener("click", () => {
+      switchView("hot");
+      requestAnimationFrame(() => {
+        const wrap = $("view-hot")?.querySelector(".page-wrap");
+        if (wrap) wrap.scrollTop = state.hotScrollTop || 0;
+      });
+    });
 
     // Step Prev / Next stock
     $("btnPrevStock").addEventListener("click", () => stepStock(-1));
@@ -628,12 +637,34 @@
       updateDockTabsUI();
       renderDockList();
     });
+    $("dockTabHot").addEventListener("click", () => {
+      state.dockTab = "hot";
+      updateDockTabsUI();
+      if (!state.hotData) loadHotRanks(false);
+      else renderHotDock();
+    });
     $("dockTabRadar").addEventListener("click", () => {
       state.dockTab = "radar";
       updateDockTabsUI();
       renderRadarPanel();
       refreshRadarStatus(true);
     });
+    $("hotDockSeg").addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn || !btn.dataset.board) return;
+      state.hotBoard = btn.dataset.board;
+      syncHotBoardButtons();
+      renderHotTable();
+      renderHotDock();
+    });
+    $("btnHotDockFull").addEventListener("click", () => {
+      switchView("hot");
+      requestAnimationFrame(() => {
+        const wrap = $("view-hot")?.querySelector(".page-wrap");
+        if (wrap) wrap.scrollTop = state.hotScrollTop || 0;
+      });
+    });
+    $("btnHotDockRefresh").addEventListener("click", () => loadHotRanks(true));
 
     // Intraday Dual-Mode Radar controls
     $("btnRadarToggle").addEventListener("click", () => {
@@ -759,10 +790,9 @@
       const btn = e.target.closest(".seg-btn");
       if (!btn || !btn.dataset.board) return;
       state.hotBoard = btn.dataset.board;
-      $("hotBoardSeg").querySelectorAll(".seg-btn").forEach((b) => {
-        b.classList.toggle("active", b.dataset.board === state.hotBoard);
-      });
+      syncHotBoardButtons();
       renderHotTable();
+      renderHotDock();
     });
     $("hotSearchInput").addEventListener("input", (e) => {
       state.hotQuery = e.target.value.trim().toLowerCase();
@@ -784,7 +814,9 @@
         const hasStepList =
           state.dockTab === "radar" && state.radarView === "alerts"
             ? visibleRadarAlerts().length > 0
-            : state.visibleRows.length > 0;
+            : state.dockTab === "hot"
+              ? visibleHotDockRows().length > 0
+              : state.visibleRows.length > 0;
         if (hasStepList && e.key === "ArrowDown") {
           e.preventDefault();
           stepStock(1);
@@ -1214,18 +1246,23 @@
   function updateDockTabsUI() {
     $("dockTabSignals").classList.toggle("active", state.dockTab === "signals");
     $("dockTabWatchlist").classList.toggle("active", state.dockTab === "watchlist");
+    $("dockTabHot").classList.toggle("active", state.dockTab === "hot");
     $("dockTabRadar").classList.toggle("active", state.dockTab === "radar");
     $("badgeSignals").textContent = String(state.aggregated.length);
     $("badgeWatchlist").textContent = String(state.watchlist.length);
-    $("badgeRadar").textContent = String((state.radar.alerts || []).length);
+    $("badgeHot").textContent = String((state.hotData?.[state.hotBoard] || []).length);
+    $("badgeRadar").textContent = String(groupRadarAlerts(state.radar.alerts || []).length);
 
     const isSig = state.dockTab === "signals";
+    const isHot = state.dockTab === "hot";
     const isRadar = state.dockTab === "radar";
+    const isCustom = isHot || isRadar;
     $("dockFilterBar").classList.toggle("hidden", !isSig);
-    $("dockSearchRow").classList.toggle("hidden", isRadar);
+    $("dockSearchRow").classList.toggle("hidden", isCustom);
     $("dockSummary").classList.toggle("hidden", !isSig || !state.scanStats);
-    $("dockListCols").classList.toggle("hidden", isRadar);
-    $("dockList").classList.toggle("hidden", isRadar);
+    $("dockListCols").classList.toggle("hidden", isCustom);
+    $("dockList").classList.toggle("hidden", isCustom);
+    $("hotDockPanel").classList.toggle("hidden", !isHot);
     $("radarPanel").classList.toggle("hidden", !isRadar);
     if (!isSig) {
       $("dockStrategyFilter").classList.add("hidden");
@@ -1382,6 +1419,19 @@
       if (cardEl) cardEl.scrollIntoView({ block: "nearest" });
       return;
     }
+    if (state.dockTab === "hot") {
+      const list = visibleHotDockRows();
+      if (!list.length) return;
+      const idx = list.findIndex((r) => r.code === state.currentCode);
+      let nextIdx = idx < 0 ? 0 : idx + delta;
+      if (nextIdx < 0) nextIdx = list.length - 1;
+      if (nextIdx >= list.length) nextIdx = 0;
+      const target = list[nextIdx];
+      openStock(target.code, target.name, { useScanRange: false, fromHot: state.openedFromHot });
+      const cardEl = $("hotDockList")?.querySelector(`.hot-dock-item[data-code="${target.code}"]`);
+      if (cardEl) cardEl.scrollIntoView({ block: "nearest" });
+      return;
+    }
     if (!state.visibleRows.length) return;
     const idx = state.visibleRows.findIndex((r) => r.code === state.currentCode);
     let nextIdx = idx < 0 ? 0 : idx + delta;
@@ -1534,6 +1584,8 @@
     state.currentCode = code;
     state.currentName = name || code;
     state.klineUseScanRange = Boolean(opts.useScanRange);
+    state.openedFromHot = Boolean(opts.fromHot);
+    $("btnBackHot")?.classList.toggle("hidden", !state.openedFromHot);
     $("emptyStage").classList.add("hidden");
     $("chartStage").classList.remove("hidden");
     syncToolbarModeUI();
@@ -1541,6 +1593,9 @@
     // Highlight active row & topbar Shanghai Index pill
     $("shIndexBtn")?.classList.toggle("active", code === "sh.000001");
     $("dockList").querySelectorAll(".stock-row").forEach((el) => {
+      el.classList.toggle("active", el.dataset.code === code);
+    });
+    $("hotDockList")?.querySelectorAll(".hot-dock-item").forEach((el) => {
       el.classList.toggle("active", el.dataset.code === code);
     });
     $("radarAlertList")?.querySelectorAll(".radar-item").forEach((el) => {
@@ -3117,6 +3172,86 @@
   }
 
   // ==================== HOT STOCK RANKINGS VIEW ====================
+  function syncHotBoardButtons() {
+    for (const id of ["hotBoardSeg", "hotDockSeg"]) {
+      const el = $(id);
+      if (!el) continue;
+      el.querySelectorAll(".seg-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.board === state.hotBoard);
+      });
+    }
+    const badge = $("badgeHot");
+    if (badge) badge.textContent = String((state.hotData?.[state.hotBoard] || []).length);
+  }
+
+  function visibleHotDockRows() {
+    return (state.hotData && state.hotData[state.hotBoard]) || [];
+  }
+
+  function renderHotDock() {
+    const host = $("hotDockList");
+    if (!host) return;
+    syncHotBoardButtons();
+    if (!state.hotData) {
+      host.innerHTML = `<div class="dock-empty">${state.hotLoading ? "正在加载实时热榜…" : "点击右上角 ↻ 加载人气热榜"}</div>`;
+      return;
+    }
+    const rows = visibleHotDockRows();
+    if (!rows.length) {
+      host.innerHTML = `<div class="dock-empty">当前榜单暂无数据，可切换榜单或点 ↻ 刷新</div>`;
+      return;
+    }
+    host.innerHTML = rows
+      .map((r) => {
+        const active = r.code === state.currentCode ? " active" : "";
+        const rkCls = r.rank === 1 ? "rk-1" : r.rank === 2 ? "rk-2" : r.rank === 3 ? "rk-3" : "";
+        const cls = pctClass(r.pctChg);
+        const limBadge = r.is_limit_up
+          ? `<span class="limit-pill limit-up">涨停</span>`
+          : r.is_limit_down
+            ? `<span class="limit-pill limit-down">跌停</span>`
+            : "";
+        const popBadge = r.pop_tag ? `<span class="hot-pop-pill">${escHtml(r.pop_tag)}</span>` : "";
+        const dualBadge = !limBadge && !popBadge && r.dual ? `<span class="hot-dual-pill">双榜</span>` : "";
+        const conTxt = (r.concepts || []).slice(0, 2).join(" · ");
+        const turnTxt = r.turn !== null && r.turn !== undefined ? `换${fmtNum(r.turn, 1)}%` : "";
+        const amtTxt = r.amount_yi !== null && r.amount_yi !== undefined ? `${fmtNum(r.amount_yi, 1)}亿` : "";
+        const meta = [conTxt, turnTxt, amtTxt].filter(Boolean).join(" · ") || shortCode(r.code);
+        const tip = [
+          `#${r.rank} ${r.name} (${shortCode(r.code)})`,
+          r.concepts?.length ? r.concepts.join(" / ") : "",
+          r.reason || "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return `
+          <div class="hot-dock-item${active}" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}" title="${escHtml(tip)}">
+            <div class="hot-dock-top">
+              <div class="hot-dock-left">
+                <span class="hot-rk-num mono ${rkCls}">${r.rank}</span>
+                <span class="sr-name">${escHtml(r.name)}</span>
+                ${limBadge}${popBadge}${dualBadge}
+              </div>
+              <span class="radar-px mono">
+                <span class="radar-px-price">${fmtNum(r.price, 2)}</span>
+                <span class="${cls}">${fmtPct(r.pctChg)}</span>
+              </span>
+            </div>
+            <div class="hot-dock-bot">
+              <span class="hot-dock-meta">${escHtml(meta)}</span>
+              <span class="mono">${escHtml(shortCode(r.code))}</span>
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    host.onclick = (e) => {
+      const card = e.target.closest(".hot-dock-item");
+      if (!card) return;
+      openStock(card.dataset.code, card.dataset.name, { useScanRange: false, fromHot: true });
+    };
+  }
+
   async function loadHotRanks(force = false) {
     if (state.hotLoading) return;
     state.hotLoading = true;
@@ -3127,6 +3262,7 @@
     }
     if (!state.hotData) {
       $("hotTableBody").innerHTML = `<tr><td colspan="7" class="hot-empty">正在聚合实时人气热榜…</td></tr>`;
+      renderHotDock();
     }
     try {
       const data = await apiJson(`/api/hot${force ? "?force=1" : ""}`);
@@ -3138,19 +3274,19 @@
         data.sources?.ths_ok ? "同花顺热榜" : null,
         data.sources?.em_ok ? "东方财富人气榜" : null,
       ].filter(Boolean).join(" + ") || "暂无可用榜单";
-      $("hotMetaSub").textContent = `已同步 ${srcNote}（更新于 ${data.updated_at || "--"}）· 点击任意标的立即看分时与板块概念`;
+      $("hotMetaSub").textContent = `已同步 ${srcNote}（更新于 ${data.updated_at || "--"}）· 点击任意标的立即看分时，并自动载入右侧热榜连刷`;
       // 若双榜共振为空则自动落到有数据的单榜
       if (state.hotBoard === "dual" && !(data.dual || []).length) {
         state.hotBoard = (data.ths || []).length ? "ths" : "em";
-        $("hotBoardSeg").querySelectorAll(".seg-btn").forEach((b) => {
-          b.classList.toggle("active", b.dataset.board === state.hotBoard);
-        });
       }
+      syncHotBoardButtons();
       renderHotTable();
+      renderHotDock();
     } catch (err) {
       showToast("热榜加载失败：" + err.message, true);
       if (!state.hotData) {
         $("hotTableBody").innerHTML = `<tr><td colspan="7" class="hot-empty">热榜加载失败，请稍后点右上角刷新重试</td></tr>`;
+        renderHotDock();
       }
     } finally {
       state.hotLoading = false;
@@ -3272,6 +3408,12 @@
       }
       const tr = e.target.closest(".hot-row");
       if (!tr) return;
+      // 记住大页滚动位置，并把右侧栏切到「热榜」方便直接连刷全榜
+      const wrap = $("view-hot")?.querySelector(".page-wrap");
+      state.hotScrollTop = wrap ? wrap.scrollTop : 0;
+      state.dockTab = "hot";
+      updateDockTabsUI();
+      renderHotDock();
       switchView("terminal");
       if (state.interval !== "分时") {
         state.interval = "分时";
@@ -3280,7 +3422,11 @@
         });
         syncToolbarModeUI();
       }
-      openStock(tr.dataset.code, tr.dataset.name, { useScanRange: false });
+      openStock(tr.dataset.code, tr.dataset.name, { useScanRange: false, fromHot: true });
+      requestAnimationFrame(() => {
+        const cardEl = $("hotDockList")?.querySelector(`.hot-dock-item[data-code="${tr.dataset.code}"]`);
+        if (cardEl) cardEl.scrollIntoView({ block: "nearest" });
+      });
     };
   }
 
