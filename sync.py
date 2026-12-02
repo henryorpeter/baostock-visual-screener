@@ -2467,3 +2467,351 @@ def fetch_hot_ranks(force=False):
             _HOT_CACHE["ts"] = time.monotonic()
             _HOT_CACHE["data"] = res
     return res
+
+
+# ==================== 09:25 集合竞价选股（盘中 09:25 实时全扫 + 盘后 09:30 首帧精确复盘） ====================
+
+_AUCTION_LOCK = threading.Lock()
+_AUCTION_CACHE = {}
+_AUCTION_TTL = 20.0
+
+
+def _calc_auction_score(
+    *, open_pct, is_20cm, auc_amt_wan, auc_ratio, pattern,
+    in_hot_dual=False, in_hot_single=False, sector_cnt=1, gain_5d=None,
+):
+    """透明 5 维竞价强度分（1~99）：爆量比(35) + 竞价额(20) + 高开甜点(15) + 形态(15) + 板块人气共振(15) - 高位防追(12)。"""
+    # 1. 竞价额占昨日全天成交额比例（5% -> 20% 映射 8..35 分）
+    s_ratio = 35.0 * max(0.0, min(1.0, float(auc_ratio) / 18.0))
+    # 2. 竞价绝对成交额（1500万 -> 1亿）
+    s_amt = 20.0 * max(0.0, min(1.0, float(auc_amt_wan) / 10000.0))
+    # 3. 高开甜点度（主板 2.5%~5.0%、双创 3.5%~8.0% 得分最高，过低/过高略减）
+    sweet_lo, sweet_hi = (3.0, 8.0) if is_20cm else (2.2, 5.2)
+    op = float(open_pct)
+    if sweet_lo <= op <= sweet_hi:
+        s_gap = 15.0
+    elif op < sweet_lo:
+        s_gap = 15.0 * max(0.3, op / sweet_lo)
+    else:
+        s_gap = 15.0 * max(0.35, 1.0 - (op - sweet_hi) / (5.0 if is_20cm else 3.5))
+    # 4. 昨日结构与竞价形态
+    s_pat = 15.0 if pattern == "弱转强" else (11.0 if pattern == "爆量抢筹" else 7.0)
+    # 5. 人气与板块共振
+    s_hot = 9.0 if in_hot_dual else (5.0 if in_hot_single else 0.0)
+    s_sec = 6.0 if sector_cnt >= 3 else (3.0 if sector_cnt == 2 else 0.0)
+    s_res = min(15.0, s_hot + s_sec)
+    # 6. 近 5 日涨幅过高防追高扣分
+    pen = 12.0 if (gain_5d is not None and float(gain_5d) >= 30.0) else 0.0
+
+    total = max(1, min(99, int(round(s_ratio + s_amt + s_gap + s_pat + s_res - pen))))
+    pen_txt = f" - 高位{int(pen)}" if pen > 0 else ""
+    detail = f"爆量{round(s_ratio)} + 金额{round(s_amt)} + 高开{round(s_gap)} + 形态{round(s_pat)} + 共振{round(s_res)}{pen_txt} = {total}"
+    return total, detail
+
+
+def _classify_auction_pattern(prev_row, open_pct, auc_amt_wan, auc_ratio, min_amt_wan):
+    """按昨日 K 线强弱与今日竞价量能划分精确竞价形态。"""
+    prev_pct = float(prev_row.get("pctChg") or 0.0)
+    prev_open = float(prev_row.get("open") or 0.0)
+    prev_high = float(prev_row.get("high") or 0.0)
+    prev_close = float(prev_row.get("close") or 0.0)
+    upper_shadow = ((prev_high - prev_close) / prev_close) if prev_close > 0 else 0.0
+    weak_prev = (prev_pct <= 1.5) or (prev_open > 0 and prev_close < prev_open) or (upper_shadow >= 0.03)
+    if weak_prev and open_pct >= 2.0 and auc_ratio >= 6.0:
+        return "弱转强"
+    if auc_ratio >= 10.0 and auc_amt_wan >= max(2500.0, float(min_amt_wan) * 1.5):
+        return "爆量抢筹"
+    return "高开强攻"
+
+
+def scan_call_auction(min_amt_wan=1500, min_ratio_pct=5.0, exclude_st=True, exclude_gem=False, force=False):
+    """09:25 集合竞价选股引擎：
+    - 09:25~09:29：直接用全市场实时快照的精确竞价成交额 1.5 秒扫全 A 股，并冻结落库 auction_log。
+    - 09:15~09:24：撮合前挂单仍可撤单，拒绝输出失真数据并明确提示待 09:25 锁定。
+    - 09:30 之后/盘后：先筛全市场甜点高开液态候选股，再并发拉取其 09:30 首根真实竞价帧（绝不用全天成交额冒充竞价额）。
+    """
+    min_amt_wan = max(100, min(50000, int(min_amt_wan)))
+    min_ratio_pct = max(1.0, min(50.0, float(min_ratio_pct)))
+    exclude_st = bool(exclude_st)
+    exclude_gem = bool(exclude_gem)
+    cache_key = (min_amt_wan, round(min_ratio_pct, 1), exclude_st, exclude_gem)
+
+    now_mono = time.monotonic()
+    if not force:
+        with _AUCTION_LOCK:
+            cached = _AUCTION_CACHE.get(cache_key)
+            if cached is not None and (now_mono - cached[0]) < _AUCTION_TTL:
+                return cached[1]
+
+    universe = db.cache_universe_load()
+    valid_codes = [c for c, _ in universe if re.fullmatch(r"(?:sh|sz)\.\d{6}", c) and c != "sh.000001"]
+    if not valid_codes:
+        return {
+            "mode": "empty", "trade_date": "", "prev_date": "", "snap_time": "",
+            "notice": "本地股票列表为空，请先在「数据缓存」同步行情后再使用竞价选股。",
+            "scanned": 0, "items": [], "sectors": [],
+        }
+
+    snaps = _fetch_tencent_snapshots(valid_codes, progress=None)
+    if not snaps:
+        return {
+            "mode": "error", "trade_date": "", "prev_date": "", "snap_time": "",
+            "notice": "暂无法获取实时行情快照，请检查网络连接后重试。",
+            "scanned": 0, "items": [], "sectors": [],
+        }
+
+    # 从活跃非退市标的中确定精确最新交易日与当前快照时刻
+    active_dates = {}
+    hhmm_counts = {}
+    for s in snaps.values():
+        if s.get("is_delisted") or float(s.get("open") or 0.0) <= 0:
+            continue
+        d_s = s.get("date") or ""
+        if d_s:
+            active_dates[d_s] = active_dates.get(d_s, 0) + 1
+    if not active_dates:
+        return {
+            "mode": "empty", "trade_date": "", "prev_date": "", "snap_time": "",
+            "notice": "暂未获取到有效开盘快照。",
+            "scanned": 0, "items": [], "sectors": [],
+        }
+    trade_date = max(active_dates.items(), key=lambda kv: kv[1])[0]
+    for s in snaps.values():
+        if s.get("date") == trade_date and not s.get("is_delisted"):
+            qts = str(s.get("quote_ts") or "")
+            if len(qts) >= 12:
+                hm = qts[8:12]
+                hhmm_counts[hm] = hhmm_counts.get(hm, 0) + 1
+    snap_hhmm = max(hhmm_counts.items(), key=lambda kv: kv[1])[0] if hhmm_counts else "1500"
+    snap_time_str = f"{snap_hhmm[:2]}:{snap_hhmm[2:]}" if len(snap_hhmm) == 4 else ""
+
+    # 09:15~09:24 为撮合前阶段，09:20 前可撤单，此时拒绝产出失真榜单
+    if "0915" <= snap_hhmm < "0925":
+        return {
+            "mode": "pre_match",
+            "trade_date": trade_date,
+            "prev_date": "",
+            "snap_time": snap_time_str,
+            "notice": f"当前处于集合竞价撮合前（{snap_time_str}），挂单尚未锁定（09:20 前可撤单），请待 09:25:00 后点击「立即扫描」。",
+            "scanned": len(snaps),
+            "items": [],
+            "sectors": [],
+        }
+
+    prev_date, prev_map = db.prev_day_summary(trade_date)
+    if not prev_map:
+        return {
+            "mode": "no_history",
+            "trade_date": trade_date,
+            "prev_date": "",
+            "snap_time": snap_time_str,
+            "notice": f"本地数据库缺少 {trade_date} 之前的昨日日线数据，无法计算竞价爆量比，请先在「数据缓存」执行增量同步。",
+            "scanned": len(snaps),
+            "items": [],
+            "sectors": [],
+        }
+
+    is_live_auction = ("0925" <= snap_hhmm < "0930")
+
+    # 读取双榜人气热榜（若缓存未热且耗时可控，静默尝试拉取一次以便标记人气共振）
+    hot_dual_codes, hot_single_codes = set(), set()
+    try:
+        hot_data = fetch_hot_ranks(force=False)
+        hot_dual_codes = {x["code"] for x in (hot_data.get("dual") or [])}
+        hot_single_codes = {x["code"] for x in (hot_data.get("ths") or [])} | {
+            x["code"] for x in (hot_data.get("em") or [])
+        }
+    except Exception:
+        pass
+
+    # 第一步：全市场甜点高开 + 昨日流动性过滤（严格排除 ST、一字封板、僵尸股）
+    candidates = []
+    for code, snap in snaps.items():
+        if snap.get("is_delisted") or snap.get("date") != trade_date:
+            continue
+        name = (snap.get("name") or "").strip() or code
+        is_st = "ST" in name.upper()
+        if exclude_st and is_st:
+            continue
+        is_20cm = code.startswith(("sh.688", "sh.689", "sz.300", "sz.301"))
+        if exclude_gem and is_20cm:
+            continue
+        prev_row = prev_map.get(code)
+        if not prev_row or prev_row["amount"] < 5e7:
+            continue  # 昨日全天成交额不足 5000 万的冷门股不纳入竞价抢筹
+        op = float(snap.get("open") or 0.0)
+        pc = float(snap.get("prev_close") or 0.0)
+        if op <= 0 or pc <= 0:
+            continue
+        lim_up = _calc_limit_up(code, name, snap)
+        if lim_up > 0 and op >= lim_up - 0.001:
+            continue  # 竞价直接一字涨停买不进，排除
+        open_pct = (op / pc - 1.0) * 100.0
+        gap_lo, gap_hi = (2.0, 10.5) if is_20cm else ((1.0, 3.5) if is_st else (1.5, 6.5))
+        if not (gap_lo <= open_pct <= gap_hi):
+            continue
+        candidates.append((code, name, is_20cm, snap, prev_row, op, pc, open_pct, lim_up))
+
+    # 第二步：获取精确 09:25 竞价成交额（09:25~09:29 直取 snap["amount"]；09:30 后精确取 09:30 首根分时竞价帧）
+    exact_auc_amt = {}
+    if is_live_auction:
+        for code, _n, _20, snap, _pr, _op, _pc, _opct, _lu in candidates:
+            exact_auc_amt[code] = float(snap.get("amount") or 0.0)
+    else:
+        # 盘后/盘中复盘：优先按「人气热榜 + 当日成交额」挑选最具流动性的前 65 只，并发拉取 09:30 首分钟真实竞价额
+        candidates.sort(
+            key=lambda x: (
+                1 if x[0] in hot_dual_codes else (0.5 if x[0] in hot_single_codes else 0),
+                float(x[3].get("amount") or 0.0),
+            ),
+            reverse=True,
+        )
+        probe_list = candidates[:65]
+
+        def _probe_0930_amt(item):
+            c = item[0]
+            try:
+                intra = fetch_intraday_minute(c)
+                if intra and intra.get("date") == trade_date and intra.get("points"):
+                    p0 = intra["points"][0]
+                    if p0.get("hhmm") == "09:30" and float(p0.get("vol") or 0.0) > 0:
+                        return c, float(p0["price"]) * float(p0["vol"])
+            except Exception:
+                pass
+            return c, 0.0
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            for c, amt_0930 in pool.map(_probe_0930_amt, probe_list):
+                if amt_0930 > 0:
+                    exact_auc_amt[c] = amt_0930
+        candidates = [x for x in probe_list if x[0] in exact_auc_amt]
+
+    # 第三步：按精确竞价金额与昨额占比过滤，补齐所属行业板块并统计板块共振
+    matched = []
+    min_amt_yuan = float(min_amt_wan) * 10000.0
+    for code, name, is_20cm, snap, prev_row, op, pc, open_pct, lim_up in candidates:
+        auc_amt = exact_auc_amt.get(code, 0.0)
+        if auc_amt < min_amt_yuan:
+            continue
+        auc_ratio = (auc_amt / prev_row["amount"]) * 100.0
+        if auc_ratio < min_ratio_pct:
+            continue
+        auc_amt_wan = round(auc_amt / 10000.0, 1)
+        pattern = _classify_auction_pattern(prev_row, open_pct, auc_amt_wan, auc_ratio, min_amt_wan)
+        cl = float(snap.get("close") or op)
+        day_pct = float(snap.get("pctChg") or open_pct)
+        vs_open = ((cl / op - 1.0) * 100.0) if (not is_live_auction and op > 0 and cl > 0) else None
+        is_lim_up = bool(not is_live_auction and lim_up > 0 and cl >= lim_up - 0.001)
+        matched.append({
+            "code": code,
+            "name": name,
+            "is_20cm": is_20cm,
+            "open": round(op, 2),
+            "prev_close": round(pc, 2),
+            "open_pct": round(open_pct, 2),
+            "auc_amt_wan": auc_amt_wan,
+            "prev_amt_yi": round(prev_row["amount"] / 1e8, 2),
+            "auc_ratio": round(auc_ratio, 2),
+            "prev_pct": round(float(prev_row["pctChg"]), 2),
+            "gain_5d": prev_row.get("gain_5d"),
+            "pattern": pattern,
+            "hot_dual": code in hot_dual_codes,
+            "hot_single": code in hot_single_codes,
+            "close": round(cl, 2),
+            "pctChg": round(day_pct, 2),
+            "vs_open_pct": round(vs_open, 2) if vs_open is not None else None,
+            "is_limit_up": is_lim_up,
+        })
+
+    # 读取/按需补齐命中标的的一级行业板块（优先本地 SQLite 缓存，最多补拉 20 只未缓存标的）
+    matched_codes = [m["code"] for m in matched]
+    ind_map = db.stock_profile_industries_map(matched_codes)
+    missing_ind = [c for c in matched_codes if c not in ind_map][:20]
+    if missing_ind:
+        def _fill_ind(c):
+            prof = fetch_stock_profile(c, force=False)
+            return c, (prof.get("industries") or []) if prof.get("available") else []
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for c, inds in pool.map(_fill_ind, missing_ind):
+                if inds:
+                    ind_map[c] = inds
+
+    sector_counts = {}
+    for m in matched:
+        inds = ind_map.get(m["code"]) or []
+        sec = inds[1] if len(inds) >= 2 else (inds[0] if inds else "")
+        m["sector"] = sec
+        if sec:
+            sector_counts[sec] = sector_counts.get(sec, 0) + 1
+
+    # 第四步：计算 5 维透明竞价强度分并排序
+    for m in matched:
+        sec_cnt = sector_counts.get(m["sector"], 1) if m["sector"] else 1
+        sc, det = _calc_auction_score(
+            open_pct=m["open_pct"],
+            is_20cm=m["is_20cm"],
+            auc_amt_wan=m["auc_amt_wan"],
+            auc_ratio=m["auc_ratio"],
+            pattern=m["pattern"],
+            in_hot_dual=m["hot_dual"],
+            in_hot_single=m["hot_single"],
+            sector_cnt=sec_cnt,
+            gain_5d=m["gain_5d"],
+        )
+        m["sector_cnt"] = sec_cnt
+        m["auc_score"] = sc
+        m["score_detail"] = det
+
+    matched.sort(key=lambda x: (x["auc_score"], x["auc_ratio"], x["auc_amt_wan"]), reverse=True)
+    top_items = matched[:60]
+
+    # 09:25 实时竞价时段自动冻结落库；盘后同步回填收盘表现用于 30 日复盘统计
+    try:
+        if is_live_auction and top_items:
+            db.auction_log_save(trade_date, top_items[:50])
+        elif not is_live_auction:
+            close_updates = [
+                (
+                    round(float(snaps[m["code"]]["close"]), 2),
+                    round(float(snaps[m["code"]]["pctChg"]), 2),
+                    1 if m["is_limit_up"] else 0,
+                    trade_date,
+                    m["code"],
+                )
+                for m in top_items
+                if m["code"] in snaps and float(snaps[m["code"]].get("close") or 0) > 0
+            ]
+            if top_items:
+                db.auction_log_save(trade_date, top_items[:50])
+            if close_updates:
+                db.auction_log_update_close(trade_date, close_updates)
+    except Exception:
+        pass
+
+    sectors_summary = [
+        {"sector": sec, "count": cnt}
+        for sec, cnt in sorted(sector_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        if cnt >= 2
+    ][:8]
+
+    if is_live_auction:
+        mode = "live_auction"
+        notice = f"09:25 真实竞价已锁定（{trade_date} {snap_time_str} · 对比昨日 {prev_date} 全天成交额）· 命中 {len(top_items)} 只"
+    else:
+        mode = "post_open_exact"
+        notice = f"已还原 {trade_date} 09:30 首帧真实竞价成交额（对比昨日 {prev_date}，绝不用全天额冒充）· 可直接对照盘中/收盘检验胜率"
+
+    res = {
+        "mode": mode,
+        "trade_date": trade_date,
+        "prev_date": prev_date,
+        "snap_time": snap_time_str,
+        "notice": notice,
+        "scanned": len(snaps),
+        "items": top_items,
+        "sectors": sectors_summary,
+    }
+    with _AUCTION_LOCK:
+        _AUCTION_CACHE[cache_key] = (time.monotonic(), res)
+    return res

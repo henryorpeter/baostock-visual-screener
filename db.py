@@ -77,6 +77,14 @@ def _init_cache():
             conn.execute("""CREATE TABLE IF NOT EXISTS stock_profile (
                 code TEXT PRIMARY KEY, industries_json TEXT, region TEXT,
                 concepts_json TEXT, themes_json TEXT, updated_at TEXT)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS auction_log (
+                day TEXT NOT NULL, code TEXT NOT NULL, name TEXT,
+                open_px REAL, prev_close REAL, open_pct REAL,
+                auc_amt_wan REAL, prev_amt_yi REAL, auc_ratio REAL,
+                pattern TEXT, sector TEXT, auc_score REAL,
+                close_px REAL, day_pct REAL, hit_limit INTEGER DEFAULT 0,
+                PRIMARY KEY (day, code))""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_auction_day ON auction_log(day)")
             # 主键 (code, date) 已覆盖该组合索引，移除冗余索引并补建 date 索引以加速区间查询与 MAX(date)
             conn.execute("DROP INDEX IF EXISTS idx_daily_code_date")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_date ON daily(date)")
@@ -376,3 +384,161 @@ def stock_profile_save(code, profile):
                 today_str,
             ),
         )
+
+
+def stock_profile_industries_map(codes):
+    """批量读取已缓存个股的一级/二级行业映射（纯本地 SQLite，不发网络请求）。"""
+    if not codes:
+        return {}
+    _init_cache()
+    out = {}
+    code_list = list(dict.fromkeys(codes))
+    with connect(timeout=30) as conn:
+        for offset in range(0, len(code_list), 500):
+            chunk = code_list[offset:offset + 500]
+            ph = ",".join("?" * len(chunk))
+            rows = conn.execute(
+                f"SELECT code, industries_json FROM stock_profile WHERE code IN ({ph})",
+                chunk,
+            ).fetchall()
+            for c, raw in rows:
+                try:
+                    inds = json.loads(raw or "[]")
+                    if inds:
+                        out[c] = inds
+                except Exception:
+                    pass
+    return out
+
+
+def prev_day_summary(before_date):
+    """严格查询 before_date 之前最近一个交易日全市场行情及 5 日前收盘价（防当日库覆盖昨日）。"""
+    _init_cache()
+    with connect(timeout=30) as conn:
+        dates = [
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT date FROM daily WHERE date < ? ORDER BY date DESC LIMIT 6",
+                (before_date,),
+            ).fetchall()
+        ]
+        if not dates:
+            return "", {}
+        prev_date = dates[0]
+        prev5_date = dates[-1] if len(dates) >= 5 else None
+        rows = conn.execute(
+            "SELECT code, open, high, low, close, volume, amount, turn, pctChg FROM daily WHERE date = ?",
+            (prev_date,),
+        ).fetchall()
+        prev5_map = {}
+        if prev5_date and prev5_date != prev_date:
+            prev5_map = {
+                r[0]: float(r[1])
+                for r in conn.execute(
+                    "SELECT code, close FROM daily WHERE date = ? AND close > 0",
+                    (prev5_date,),
+                ).fetchall()
+                if r[1] is not None
+            }
+    data = {}
+    for code, op, hi, lo, cl, vol, amt, turn, pct in rows:
+        try:
+            cl_f = float(cl or 0.0)
+            amt_f = float(amt or 0.0)
+            op_f = float(op or 0.0)
+            hi_f = float(hi or 0.0)
+            lo_f = float(lo or 0.0)
+            pct_f = float(pct) if pct not in (None, "") else 0.0
+        except (TypeError, ValueError):
+            continue
+        if cl_f <= 0:
+            continue
+        p5 = prev5_map.get(code)
+        gain_5d = ((cl_f / p5 - 1.0) * 100.0) if (p5 and p5 > 0) else None
+        data[code] = {
+            "open": op_f,
+            "high": hi_f,
+            "low": lo_f,
+            "close": cl_f,
+            "volume": float(vol or 0.0),
+            "amount": amt_f,
+            "turn": float(turn) if turn not in (None, "") else None,
+            "pctChg": pct_f,
+            "gain_5d": round(gain_5d, 2) if gain_5d is not None else None,
+        }
+    return prev_date, data
+
+
+def auction_log_save(day, items):
+    """持久化 09:25 真实竞价选股记录，供当日盘后追踪与 30 日复盘统计。"""
+    if not items:
+        return
+    _init_cache()
+    rows = [
+        (
+            day, r["code"], r.get("name"), r.get("open"), r.get("prev_close"), r.get("open_pct"),
+            r.get("auc_amt_wan"), r.get("prev_amt_yi"), r.get("auc_ratio"),
+            r.get("pattern"), r.get("sector"), r.get("auc_score"),
+            r.get("close"), r.get("pctChg"), 1 if r.get("is_limit_up") else 0,
+        )
+        for r in items
+    ]
+    with connect(timeout=30) as conn:
+        conn.executemany(
+            "INSERT OR IGNORE INTO auction_log "
+            "(day,code,name,open_px,prev_close,open_pct,auc_amt_wan,prev_amt_yi,auc_ratio,"
+            "pattern,sector,auc_score,close_px,day_pct,hit_limit) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+
+
+def auction_log_update_close(day, updates):
+    """回填当日竞价选股的收盘价、全日涨幅与真实封板状态，updates=[(close_px, day_pct, hit_limit, day, code)]。"""
+    if not updates:
+        return
+    _init_cache()
+    with connect(timeout=30) as conn:
+        conn.executemany(
+            "UPDATE auction_log SET close_px=?, day_pct=?, hit_limit=? WHERE day=? AND code=?",
+            updates,
+        )
+
+
+def auction_log_stats(days=30):
+    """按竞价形态统计近 N 日实盘复盘：样本数、开盘买入至收盘胜率/均收益、当日封板率。"""
+    _init_cache()
+    cutoff = (date.today() - timedelta(days=int(days))).strftime("%Y-%m-%d")
+    with connect(timeout=30) as conn:
+        rows = conn.execute(
+            "SELECT pattern, open_px, close_px, day_pct, hit_limit FROM auction_log "
+            "WHERE day >= ? AND open_px > 0",
+            (cutoff,),
+        ).fetchall()
+    agg = {}
+    for pat, op, cl, day_pct, hit_lim in rows:
+        key = pat or "高开强攻"
+        ent = agg.setdefault(key, {"n": 0, "lim": 0, "vs_open": [], "day_pcts": []})
+        ent["n"] += 1
+        if hit_lim:
+            ent["lim"] += 1
+        if cl and float(cl) > 0:
+            ent["vs_open"].append((float(cl) / float(op) - 1.0) * 100.0)
+        if day_pct is not None:
+            ent["day_pcts"].append(float(day_pct))
+    order = ("弱转强", "爆量抢筹", "高开强攻")
+    out = []
+    for pat in sorted(agg, key=lambda k: order.index(k) if k in order else 99):
+        e = agg[pat]
+        vo = e["vs_open"]
+        dp = e["day_pcts"]
+        out.append({
+            "pattern": pat,
+            "n": e["n"],
+            "limit_hits": e["lim"],
+            "limit_rate": round(100.0 * e["lim"] / e["n"], 1) if e["n"] else None,
+            "open_win": round(100.0 * sum(1 for x in vo if x > 0) / len(vo), 1) if vo else None,
+            "open_avg": round(sum(vo) / len(vo), 2) if vo else None,
+            "day_avg": round(sum(dp) / len(dp), 2) if dp else None,
+        })
+    return out

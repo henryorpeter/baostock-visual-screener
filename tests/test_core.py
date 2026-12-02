@@ -1178,3 +1178,52 @@ def test_radar_auto_all_persistence_and_autostart(isolated_db, monkeypatch):
     fresh_radar2 = sync.IntradayRadar()
     restored2 = fresh_radar2.apply_saved_autostart()
     assert restored2["auto_all"] is False and restored2["enabled"] is False and restored2["min_delta_wan"] == 500
+
+
+def test_call_auction_screener_accuracy_and_modes(isolated_db, monkeypatch):
+    import json
+    import web_server
+
+    # 准备两日历史日线（2026-12-01 为昨日，2026-12-02 模拟当日已同步但 prev_day_summary 必须严格取 < 2026-12-02 的昨日！）
+    df_rows = [
+        {"date": "2026-12-01", "code": "sz.002261", "open": 28.5, "high": 29.1, "low": 27.5, "close": 27.91, "volume": 5e7, "amount": 1.4e9, "turn": 10.0, "pctChg": -1.2, "isST": "0"},
+        {"date": "2026-12-01", "code": "sh.600111", "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.0, "volume": 2e7, "amount": 2.0e8, "turn": 5.0, "pctChg": 1.0, "isST": "0"},
+        {"date": "2026-12-01", "code": "sz.002222", "open": 20.0, "high": 20.5, "low": 19.8, "close": 20.0, "volume": 1e7, "amount": 2.0e8, "turn": 4.0, "pctChg": 0.5, "isST": "0"},
+        # 故意写入当日 2026-12-02 的更大数据，验证 prev_day_summary 绝不误拿当日当昨日
+        {"date": "2026-12-02", "code": "sz.002261", "open": 29.5, "high": 30.7, "low": 29.2, "close": 30.7, "volume": 3e8, "amount": 9.0e9, "turn": 26.5, "pctChg": 10.0, "isST": "0"},
+    ]
+    db._cache_write(pd.DataFrame(df_rows))
+    db.cache_universe_save(pd.DataFrame([
+        {"code": "sz.002261", "code_name": "拓维信息"},
+        {"code": "sh.600111", "code_name": "一字封板股"},
+        {"code": "sz.002222", "code_name": "缩量高开股"},
+    ]))
+    db.stock_profile_save("sz.002261", {"industries": ["计算机", "软件开发"], "region": "湖南", "concepts": ["华为昇腾"], "themes": []})
+    sync._AUCTION_CACHE.clear()
+    monkeypatch.setattr(sync, "fetch_hot_ranks", lambda force=False: {"dual": [{"code": "sz.002261"}], "ths": [], "em": []})
+
+    # 1. 09:18 撮合前必须拒绝返回虚假榜单
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, progress=None: {
+        "sz.002261": {"date": "2026-12-02", "name": "拓维信息", "open": 29.5, "close": 29.5, "prev_close": 27.91, "amount": 2.1e8, "limit_up": 30.7, "quote_ts": "20261202091800", "is_delisted": False},
+    })
+    pre = sync.scan_call_auction(force=True)
+    assert pre["mode"] == "pre_match" and pre["items"] == []
+
+    # 2. 09:26 实时竞价锁定：拓维信息(高开+5.70%、竞价2.1亿占昨额15%、昨日收阴 -> 弱转强)命中；一字板(11.0==涨停)和缩量高开(占比1%)严格排除
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, progress=None: {
+        "sz.002261": {"date": "2026-12-02", "name": "拓维信息", "open": 29.5, "close": 29.5, "prev_close": 27.91, "pctChg": 5.7, "amount": 2.1e8, "limit_up": 30.7, "quote_ts": "20261202092600", "is_delisted": False},
+        "sh.600111": {"date": "2026-12-02", "name": "一字封板股", "open": 11.0, "close": 11.0, "prev_close": 10.0, "pctChg": 10.0, "amount": 5.0e7, "limit_up": 11.0, "quote_ts": "20261202092600", "is_delisted": False},
+        "sz.002222": {"date": "2026-12-02", "name": "缩量高开股", "open": 20.6, "close": 20.6, "prev_close": 20.0, "pctChg": 3.0, "amount": 2.0e6, "limit_up": 22.0, "quote_ts": "20261202092600", "is_delisted": False},
+    })
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/auction", "min_amt=1500&min_ratio=5&force=1")
+    assert st == 200
+    res = json.loads(raw)
+    assert res["mode"] == "live_auction" and res["prev_date"] == "2026-12-01"
+    assert len(res["items"]) == 1
+    top = res["items"][0]
+    assert top["code"] == "sz.002261" and top["pattern"] == "弱转强"
+    assert abs(top["auc_ratio"] - 15.0) < 0.05 and top["sector"] == "软件开发" and top["hot_dual"] is True
+
+    # 3. 复盘统计接口正常返回
+    st, _, raw_s = _asgi_call(web_server.web_app, "GET", "/api/auction/stats", "days=30")
+    assert st == 200 and json.loads(raw_s)["stats"][0]["pattern"] == "弱转强"

@@ -81,7 +81,14 @@
     hotQuery: "",
     hotLoading: false,
     hotScrollTop: 0,
-    openedFromHot: false,
+    openedFromView: null, // "hot" | "auction" | null
+    aucData: null,
+    aucStats: null,
+    aucShowStats: false,
+    aucSector: "",
+    aucExcludeGem: false,
+    aucLoading: false,
+    aucScrollTop: 0,
     radar: {
       enabled: false,
       scope: "focus",
@@ -369,6 +376,7 @@
     });
     if (view === "cache") refreshSyncStatus();
     if (view === "hot") loadHotRanks(false);
+    if (view === "auction" && !state.aucData) loadCallAuction(false);
     if (view === "terminal" && state.chart) {
       requestAnimationFrame(() => {
         if (state.interval === "分时" && state.intradayCtx) {
@@ -596,13 +604,14 @@
       if (state.klineData) renderChart(state.klineData);
     });
 
-    // Watchlist star & back-to-hot button in ticker strip
+    // Watchlist star & back-to-source button in ticker strip
     $("btnToggleWatchlist").addEventListener("click", toggleCurrentWatchlist);
     $("btnBackHot").addEventListener("click", () => {
-      switchView("hot");
+      const target = state.openedFromView === "auction" ? "auction" : "hot";
+      switchView(target);
       requestAnimationFrame(() => {
-        const wrap = $("view-hot")?.querySelector(".page-wrap");
-        if (wrap) wrap.scrollTop = state.hotScrollTop || 0;
+        const wrap = $(`view-${target}`)?.querySelector(".page-wrap");
+        if (wrap) wrap.scrollTop = target === "auction" ? (state.aucScrollTop || 0) : (state.hotScrollTop || 0);
       });
     });
 
@@ -814,6 +823,22 @@
       renderHotTable();
     });
     $("btnHotRefresh").addEventListener("click", () => loadHotRanks(true));
+
+    // Call auction screener view events
+    $("btnAucScan").addEventListener("click", () => loadCallAuction(true));
+    $("aucMinAmt").addEventListener("change", () => loadCallAuction(false));
+    $("aucMinRatio").addEventListener("change", () => loadCallAuction(false));
+    $("btnAucExcludeGem").addEventListener("click", () => {
+      state.aucExcludeGem = !state.aucExcludeGem;
+      $("btnAucExcludeGem").classList.toggle("active", state.aucExcludeGem);
+      loadCallAuction(false);
+    });
+    $("btnAucStats").addEventListener("click", () => {
+      state.aucShowStats = !state.aucShowStats;
+      $("btnAucStats").classList.toggle("active", state.aucShowStats);
+      if (state.aucShowStats) loadAuctionStats();
+      else renderCallAuction();
+    });
 
     // Keyboard shortcuts: / search, Esc close popovers, Up/Down step stock
     document.addEventListener("keydown", (e) => {
@@ -1504,7 +1529,7 @@
       if (nextIdx < 0) nextIdx = list.length - 1;
       if (nextIdx >= list.length) nextIdx = 0;
       const target = list[nextIdx];
-      openStock(target.code, target.name, { useScanRange: false, fromHot: state.openedFromHot });
+      openStock(target.code, target.name, { useScanRange: false, fromView: state.openedFromView });
       const cardEl = $("hotDockList")?.querySelector(`.hot-dock-item[data-code="${target.code}"]`);
       if (cardEl) cardEl.scrollIntoView({ block: "nearest" });
       return;
@@ -1531,6 +1556,7 @@
     updateWatchlistStarUI();
     renderEmptyWatchlistRow();
     if (state.view === "hot" && state.hotData) renderHotTable();
+    if (state.view === "auction" && state.aucData) renderCallAuction();
   }
 
   function renderEmptyWatchlistRow() {
@@ -1661,8 +1687,13 @@
     state.currentCode = code;
     state.currentName = name || code;
     state.klineUseScanRange = Boolean(opts.useScanRange);
-    state.openedFromHot = Boolean(opts.fromHot);
-    $("btnBackHot")?.classList.toggle("hidden", !state.openedFromHot);
+    state.openedFromView = opts.fromView || (opts.fromHot ? "hot" : null);
+    const backBtn = $("btnBackHot");
+    if (backBtn) {
+      backBtn.classList.toggle("hidden", !state.openedFromView);
+      if (state.openedFromView === "auction") backBtn.textContent = "← 竞价";
+      else if (state.openedFromView === "hot") backBtn.textContent = "← 热榜";
+    }
     $("emptyStage").classList.add("hidden");
     $("chartStage").classList.remove("hidden");
     syncToolbarModeUI();
@@ -3245,6 +3276,229 @@
         syncToolbarModeUI();
       }
       openStock(card.dataset.code, card.dataset.name, { useScanRange: false });
+    };
+  }
+
+  // ==================== 09:25 CALL AUCTION SCREENER VIEW ====================
+  async function loadCallAuction(force = false) {
+    if (state.aucLoading) return;
+    state.aucLoading = true;
+    const btn = $("btnAucScan");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "扫描中…";
+    }
+    if (!state.aucData || force) {
+      $("aucTableBody").innerHTML = `<tr><td colspan="8" class="hot-empty">正在扫描全市场 09:25 真实竞价数据与昨日量能对比…</td></tr>`;
+    }
+    try {
+      const qs = new URLSearchParams({
+        min_amt: $("aucMinAmt")?.value || "1500",
+        min_ratio: $("aucMinRatio")?.value || "5",
+        exclude_st: state.excludeSt ? "1" : "0",
+        exclude_gem: state.aucExcludeGem ? "1" : "0",
+        force: force ? "1" : "0",
+      });
+      const data = await apiJson(`/api/auction?${qs.toString()}`);
+      state.aucData = data;
+      state.aucSector = "";
+      $("aucNotice").textContent = data.notice || "";
+      renderCallAuction();
+    } catch (err) {
+      showToast("竞价扫描失败：" + err.message, true);
+      $("aucTableBody").innerHTML = `<tr><td colspan="8" class="hot-empty">竞价扫描失败：${escHtml(err.message)}</td></tr>`;
+    } finally {
+      state.aucLoading = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "立即扫描";
+      }
+    }
+  }
+
+  async function loadAuctionStats() {
+    try {
+      const res = await apiJson("/api/auction/stats?days=30");
+      state.aucStats = res.stats || [];
+    } catch (err) {
+      showToast(err.message, true);
+      state.aucStats = [];
+    }
+    renderCallAuction();
+  }
+
+  function renderCallAuction() {
+    const statsWrap = $("aucStatsWrap");
+    const tableWrap = $("aucTableWrap");
+    const secWrap = $("aucSectors");
+
+    if (state.aucShowStats) {
+      statsWrap.classList.remove("hidden");
+      tableWrap.classList.add("hidden");
+      secWrap.classList.add("hidden");
+      const rows = state.aucStats || [];
+      if (!rows.length) {
+        statsWrap.innerHTML = `<div class="hot-empty">暂无竞价复盘记录<br/>在 09:25 竞价时段或盘后扫描命中标的，系统会自动记录并统计近 30 日开盘买至收盘胜率与封板率</div>`;
+      } else {
+        const body = rows
+          .map(
+            (r) => `
+          <tr>
+            <td><strong>${escHtml(r.pattern)}</strong></td>
+            <td class="num mono">${r.n}</td>
+            <td class="num mono ${pctClass(r.open_avg)}">${r.open_avg !== null ? fmtPct(r.open_avg) : "--"}</td>
+            <td class="num mono">${r.open_win !== null ? Number(r.open_win).toFixed(1) + "%" : "--"}</td>
+            <td class="num mono ${pctClass(r.day_avg)}">${r.day_avg !== null ? fmtPct(r.day_avg) : "--"}</td>
+            <td class="num mono ${r.limit_rate >= 25 ? "up" : ""}">${r.limit_rate !== null ? Number(r.limit_rate).toFixed(1) + "% (" + r.limit_hits + "/" + r.n + ")" : "--"}</td>
+          </tr>`
+          )
+          .join("");
+        statsWrap.innerHTML = `
+          <table class="hot-table">
+            <thead>
+              <tr><th>竞价形态</th><th class="num">样本数</th><th class="num">开盘至收盘均收益</th><th class="num">较开盘胜率</th><th class="num">全日平均涨幅</th><th class="num">当日封板率</th></tr>
+            </thead>
+            <tbody>${body}</tbody>
+          </table>`;
+      }
+      return;
+    }
+
+    statsWrap.classList.add("hidden");
+    tableWrap.classList.remove("hidden");
+    const data = state.aucData;
+    const tbody = $("aucTableBody");
+    if (!data || !tbody) return;
+
+    const secs = data.sectors || [];
+    if (secs.length) {
+      secWrap.classList.remove("hidden");
+      secWrap.innerHTML =
+        `<span class="auc-sec-label">板块竞价共振：</span>` +
+        `<button class="auc-sec-pill${state.aucSector === "" ? " active" : ""}" data-sec="" type="button">全部 (${(data.items || []).length})</button>` +
+        secs
+          .map(
+            (s) =>
+              `<button class="auc-sec-pill${state.aucSector === s.sector ? " active" : ""}" data-sec="${escHtml(s.sector)}" type="button">${escHtml(s.sector)} (${s.count})</button>`
+          )
+          .join("");
+      secWrap.onclick = (e) => {
+        const b = e.target.closest(".auc-sec-pill");
+        if (!b) return;
+        state.aucSector = b.dataset.sec || "";
+        renderCallAuction();
+      };
+    } else {
+      secWrap.classList.add("hidden");
+    }
+
+    let items = data.items || [];
+    if (state.aucSector) {
+      items = items.filter((x) => x.sector === state.aucSector);
+    }
+    if (!items.length) {
+      const msg =
+        data.mode === "pre_match" || data.mode === "no_history" || data.mode === "empty" || data.mode === "error"
+          ? data.notice
+          : "当前筛选门槛下暂无符合条件的竞价强票，可适当放宽「竞价额」或「昨额占比」后重新扫描";
+      tbody.innerHTML = `<tr><td colspan="8" class="hot-empty">${escHtml(msg)}</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = items
+      .map((r, idx) => {
+        const rk = idx + 1;
+        const rkCls = rk === 1 ? "rk-1" : rk === 2 ? "rk-2" : rk === 3 ? "rk-3" : "";
+        const patCls = r.pattern === "弱转强" ? "pat-turn" : r.pattern === "爆量抢筹" ? "pat-surge" : "pat-open";
+        const scCls = r.auc_score >= 75 ? "sc-high" : r.auc_score >= 58 ? "sc-mid" : "sc-low";
+        const hotBadge = r.hot_dual
+          ? `<span class="hot-dual-pill">双榜</span>`
+          : r.hot_single
+            ? `<span class="hot-pop-pill">热榜</span>`
+            : "";
+        const warnBadge =
+          r.gain_5d !== null && r.gain_5d !== undefined && r.gain_5d >= 30
+            ? `<span class="auc-warn-pill" title="近 5 个交易日已累计大涨，注意高位兑现风险">近5日+${Number(r.gain_5d).toFixed(0)}%</span>`
+            : "";
+        const limBadge = r.is_limit_up ? `<span class="limit-pill limit-up">涨停</span>` : "";
+        const amtTxt = r.auc_amt_wan >= 10000 ? `${(r.auc_amt_wan / 10000).toFixed(2)}亿` : `${Math.round(r.auc_amt_wan)}万`;
+        const secTxt = r.sector ? `${r.sector}${r.sector_cnt >= 2 ? ` (${r.sector_cnt})` : ""}` : "--";
+        const liveCell =
+          data.mode === "live_auction"
+            ? `<span class="muted">待开盘</span>`
+            : `<div><strong class="${pctClass(r.pctChg)}">${fmtNum(r.close, 2)}</strong> <span class="${pctClass(r.pctChg)}">${fmtPct(r.pctChg)}</span></div>
+               <div class="hot-stock-sub ${pctClass(r.vs_open_pct)}" style="justify-content:flex-end">较开盘 ${fmtPct(r.vs_open_pct)}</div>`;
+        const starred = state.watchlistCodes.has(r.code);
+        return `
+          <tr class="hot-row" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}">
+            <td class="col-rk"><span class="hot-rk-num mono ${rkCls}">${rk}</span></td>
+            <td>
+              <div class="hot-stock-cell">
+                <div class="hot-stock-top">
+                  <span class="hot-stock-name">${escHtml(r.name)}</span>
+                  <span class="auc-pat-pill ${patCls}">${escHtml(r.pattern)}</span>
+                  ${limBadge}${hotBadge}${warnBadge}
+                </div>
+                <div class="hot-stock-sub mono">
+                  <span>${escHtml(shortCode(r.code))}</span>
+                  <span>昨${fmtPct(r.prev_pct)} · 昨额${fmtNum(r.prev_amt_yi, 2)}亿</span>
+                </div>
+              </div>
+            </td>
+            <td class="num"><span class="radar-score ${scCls}" title="${escHtml(r.score_detail || "")}">${r.auc_score}</span></td>
+            <td class="num mono up">
+              <div><strong>${fmtNum(r.open, 2)}</strong></div>
+              <div class="hot-stock-sub up" style="justify-content:flex-end">${fmtPct(r.open_pct)}</div>
+            </td>
+            <td class="num mono">
+              <div><strong>${escHtml(amtTxt)}</strong></div>
+              <div class="hot-stock-sub" style="justify-content:flex-end">占昨 ${fmtNum(r.auc_ratio, 1)}%</div>
+            </td>
+            <td><span class="profile-chip">${escHtml(secTxt)}</span></td>
+            <td class="num mono">${liveCell}</td>
+            <td class="col-act">
+              <button class="hot-star-btn${starred ? " starred" : ""}" data-star-code="${escHtml(r.code)}" data-star-name="${escHtml(r.name)}" type="button">${starred ? "★" : "☆"}</button>
+            </td>
+          </tr>`;
+      })
+      .join("");
+
+    tbody.onclick = async (e) => {
+      const starBtn = e.target.closest(".hot-star-btn");
+      if (starBtn) {
+        e.stopPropagation();
+        const code = starBtn.dataset.starCode;
+        const name = starBtn.dataset.starName;
+        if (state.watchlistCodes.has(code)) {
+          await removeWatchlist(code);
+        } else {
+          try {
+            const res = await apiJson("/api/watchlist", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ code, name }),
+            });
+            setWatchlist(res.items);
+            showToast(`已将 ${name} 加入自选池`);
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        }
+        return;
+      }
+      const tr = e.target.closest(".hot-row");
+      if (!tr) return;
+      const wrap = $("view-auction")?.querySelector(".page-wrap");
+      state.aucScrollTop = wrap ? wrap.scrollTop : 0;
+      switchView("terminal");
+      if (state.interval !== "分时") {
+        state.interval = "分时";
+        $("intervalGroup").querySelectorAll(".tb-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.interval === "分时");
+        });
+        syncToolbarModeUI();
+      }
+      openStock(tr.dataset.code, tr.dataset.name, { useScanRange: false, fromView: "auction" });
     };
   }
 

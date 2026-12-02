@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=36" />
+  <link rel="stylesheet" href="/static/app.css?v=37" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=36" defer></script>
+  <script src="/static/app.js?v=37" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -26,6 +26,7 @@
 
       <nav class="nav-tabs" id="navTabs">
         <button class="nav-tab active" data-view="terminal" type="button">行情终端</button>
+        <button class="nav-tab" data-view="auction" type="button" title="09:25 集合竞价爆量抢筹与弱转强选股">竞价选股</button>
         <button class="nav-tab" data-view="hot" type="button">人气热榜</button>
         <button class="nav-tab" data-view="strategies" type="button">策略矩阵</button>
         <button class="nav-tab" data-view="cache" type="button">数据缓存</button>
@@ -233,7 +234,7 @@
           <!-- Ticker Strip -->
           <div class="ticker-strip" id="tickerStrip">
             <div class="ticker-id">
-              <button class="btn-back-hot hidden" id="btnBackHot" type="button" title="返回人气热榜大页（保留上次滚动位置）">← 热榜</button>
+              <button class="btn-back-hot hidden" id="btnBackHot" type="button" title="返回来源榜单大页（保留上次滚动位置）">← 热榜</button>
               <button class="btn-star" id="btnToggleWatchlist" type="button" title="加入 / 移出自选池">☆</button>
               <div class="ticker-title-wrap">
                 <span class="ticker-name" id="tickerName">--</span>
@@ -473,7 +474,66 @@
     </div>
   </main>
 
-  <!-- ==================== VIEW 2: HOT STOCK RANKINGS ==================== -->
+  <!-- ==================== VIEW 2: 09:25 CALL AUCTION SCREENER ==================== -->
+  <main class="view" id="view-auction">
+    <div class="page-wrap">
+      <div class="page-head">
+        <div>
+          <h2 class="page-title">09:25 集合竞价选股</h2>
+          <p class="page-sub" id="aucNotice">卡准 09:25 撮合锁定后筛选甜点高开 + 竞价爆量 + 弱转强 + 板块共振（盘后自动还原 09:30 首帧真实竞价额复盘）</p>
+        </div>
+        <div class="hot-head-actions">
+          <label class="radar-thresh">
+            <span>竞价额≥</span>
+            <select class="dock-select" id="aucMinAmt">
+              <option value="500">500万</option>
+              <option value="1000">1000万</option>
+              <option value="1500" selected>1500万</option>
+              <option value="3000">3000万</option>
+              <option value="5000">5000万</option>
+            </select>
+          </label>
+          <label class="radar-thresh">
+            <span>昨额占比≥</span>
+            <select class="dock-select" id="aucMinRatio">
+              <option value="3">3%</option>
+              <option value="5" selected>5%</option>
+              <option value="8">8%</option>
+              <option value="10">10%</option>
+            </select>
+          </label>
+          <button class="btn-secondary" id="btnAucExcludeGem" type="button" title="排除 300/301 创业板与 688/689 科创板">排除双创</button>
+          <button class="btn-secondary" id="btnAucStats" type="button" title="查看近 30 日竞价选股开盘买至收盘胜率与封板率">复盘统计</button>
+          <button class="btn-primary" id="btnAucScan" type="button">立即扫描</button>
+        </div>
+      </div>
+
+      <div class="auc-sectors hidden" id="aucSectors"></div>
+      <div class="hot-table-wrap hidden" id="aucStatsWrap"></div>
+
+      <div class="hot-table-wrap" id="aucTableWrap">
+        <table class="hot-table">
+          <thead>
+            <tr>
+              <th class="col-rk">#</th>
+              <th>股票与竞价形态</th>
+              <th class="num">竞价分</th>
+              <th class="num">开盘 / 高开%</th>
+              <th class="num">竞价额 / 昨额占比</th>
+              <th>行业板块</th>
+              <th class="num">现价 / 较开盘</th>
+              <th class="col-act">自选</th>
+            </tr>
+          </thead>
+          <tbody id="aucTableBody">
+            <tr><td colspan="8" class="hot-empty">点击右上角「立即扫描」，自动筛选 09:25 真实竞价强票…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+
+  <!-- ==================== VIEW 3: HOT STOCK RANKINGS ==================== -->
   <main class="view" id="view-hot">
     <div class="page-wrap">
       <div class="page-head">

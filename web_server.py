@@ -733,6 +733,39 @@ async def api_hot(request):
     return JSONResponse(data)
 
 
+async def api_auction(request):
+    """09:25 集合竞价选股接口（09:25~09:29 实时全扫；09:30 后精确还原 09:30 首帧真实竞价额复盘）。"""
+    min_amt, err1 = _parse_bounded_int(request.query_params.get("min_amt"), 1500, 100, 50000, "min_amt")
+    if err1:
+        return JSONResponse({"error": err1}, status_code=400)
+    try:
+        min_ratio = float(request.query_params.get("min_ratio") or 5.0)
+        if not (1.0 <= min_ratio <= 50.0):
+            return JSONResponse({"error": "参数 min_ratio 超出有效范围 (1~50)"}, status_code=400)
+    except ValueError:
+        return JSONResponse({"error": "参数 min_ratio 必须是数字"}, status_code=400)
+    exclude_st = str(request.query_params.get("exclude_st", "1")).strip().lower() not in ("0", "false", "no")
+    exclude_gem = str(request.query_params.get("exclude_gem", "0")).strip().lower() in ("1", "true", "yes")
+    force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
+    data = await asyncio.to_thread(
+        sync.scan_call_auction,
+        min_amt_wan=min_amt,
+        min_ratio_pct=min_ratio,
+        exclude_st=exclude_st,
+        exclude_gem=exclude_gem,
+        force=force,
+    )
+    return JSONResponse(data)
+
+
+async def api_auction_stats(request):
+    days, err_msg = _parse_bounded_int(request.query_params.get("days"), 30, 1, 120, "days")
+    if err_msg:
+        return JSONResponse({"error": err_msg}, status_code=400)
+    stats = await asyncio.to_thread(db.auction_log_stats, days)
+    return JSONResponse({"days": days, "stats": stats})
+
+
 async def api_market_index(_request):
     """返回上证指数 (sh.000001) 实时行情摘要，供顶栏常驻实时跳动展示。"""
     data = await asyncio.to_thread(sync.fetch_index_quote, "sh.000001")
@@ -932,6 +965,8 @@ routes = [
     Route("/api/intraday/{code:path}", api_intraday),
     Route("/api/profile/{code:path}", api_profile),
     Route("/api/hot", api_hot),
+    Route("/api/auction", api_auction),
+    Route("/api/auction/stats", api_auction_stats),
     Route("/api/index", api_market_index),
     Route("/api/watchlist", api_watchlist_list, methods=["GET"]),
     Route("/api/watchlist", api_watchlist_add, methods=["POST"]),
