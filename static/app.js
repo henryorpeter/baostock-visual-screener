@@ -2049,29 +2049,22 @@
     };
 
     const xMid = secToX(300); // 09:20 不可撤单分界线
-    // 1. 双阶段背景分区着色（09:15~09:20 可撤单试盘区 vs 09:20~09:25 不可撤单真实博弈区）
-    g.fillStyle = dark ? "rgba(99, 102, 241, 0.055)" : "rgba(99, 102, 241, 0.045)";
+    // 1. 极淡双阶段背景分区（不抢视觉）
+    g.fillStyle = dark ? "rgba(148, 163, 184, 0.025)" : "rgba(100, 116, 139, 0.03)";
     g.fillRect(0, 0, xMid, volBot);
-    g.fillStyle = dark ? "rgba(246, 70, 93, 0.05)" : "rgba(225, 29, 72, 0.04)";
+    g.fillStyle = dark ? "rgba(217, 83, 103, 0.025)" : "rgba(207, 58, 82, 0.025)";
     g.fillRect(xMid, 0, w - xMid, volBot);
 
-    // 2. 09:20 不可撤单垂直虚线与阶段水印
+    // 2. 09:20 不可撤单垂直虚线
     g.save();
-    g.strokeStyle = dark ? "rgba(167, 139, 250, 0.34)" : "rgba(124, 58, 237, 0.28)";
+    g.strokeStyle = dark ? "rgba(148, 163, 184, 0.22)" : "rgba(100, 116, 139, 0.24)";
     g.lineWidth = 1;
     g.setLineDash([3, 3]);
     g.beginPath();
-    g.moveTo(Math.round(xMid) + 0.5, 26);
+    g.moveTo(Math.round(xMid) + 0.5, 4);
     g.lineTo(Math.round(xMid) + 0.5, volBot);
     g.stroke();
     g.restore();
-
-    g.font = "10px 'Inter', -apple-system, 'PingFang SC', sans-serif";
-    g.fillStyle = dark ? "rgba(148, 163, 184, 0.52)" : "rgba(100, 116, 139, 0.65)";
-    g.textAlign = "center";
-    g.fillText("可撤单", padL + (xMid - padL) * 0.5, 34);
-    g.fillStyle = dark ? "rgba(251, 113, 133, 0.62)" : "rgba(225, 29, 72, 0.62)";
-    g.fillText("不可撤单", xMid + (w - padR - xMid) * 0.5, 34);
 
     // 3. 水平参考线（昨收 / 涨停 / 跌停，与右侧主图严丝合缝）
     const drawHLine = (val, color, dash, label) => {
@@ -2095,16 +2088,14 @@
       g.restore();
     };
     drawHLine(ctx.prevClose, p.crosshair, [3, 3], "");
-    drawHLine(ctx.limitUp, dark ? "rgba(246, 70, 93, 0.68)" : "rgba(220, 38, 38, 0.62)", [3, 3], "");
-    drawHLine(ctx.limitDown, dark ? "rgba(14, 203, 129, 0.68)" : "rgba(5, 150, 105, 0.62)", [3, 3], "");
+    drawHLine(ctx.limitUp, dark ? "rgba(217, 83, 103, 0.45)" : "rgba(207, 58, 82, 0.45)", [3, 3], "");
+    drawHLine(ctx.limitDown, dark ? "rgba(34, 181, 126, 0.45)" : "rgba(21, 153, 103, 0.45)", [3, 3], "");
 
-    // 4. 绘制集合竞价价格曲线（水上红 / 水下绿双层柔光 + 立体渐变填充，与右侧分时线浑然一体）
+    // 4. 绘制集合竞价价格曲线（克制柔和红绿细线 + 极淡渐变，不刺眼、不臃肿）
     const pts = ctx.aucPts;
     const yPrev = priceToY(ctx.prevClose || pts[0].price);
-    const upLine = dark ? "#ff4d67" : "#e11d48";
-    const dnLine = dark ? "#10e895" : "#059669";
-    const upGlow = dark ? "rgba(255, 77, 103, 0.34)" : "rgba(225, 29, 72, 0.18)";
-    const dnGlow = dark ? "rgba(16, 232, 149, 0.30)" : "rgba(5, 150, 105, 0.18)";
+    const upLine = dark ? "#d95367" : "#cf3a52";
+    const dnLine = dark ? "#22b57e" : "#159967";
     const coords = pts.map((pt) => ({ x: secToX(pt.sec), y: priceToY(pt.price), pt }));
 
     if (coords.length >= 2) {
@@ -2119,99 +2110,63 @@
         g.lineTo(coords[0].x, yPrev);
         g.closePath();
       };
-      // 上半区（涨：红色渐变 + 发光红线）
+      // 上半区（涨：柔和暗红渐变 + 1.5px 细线）
       g.save();
       g.beginPath();
       g.rect(0, 0, w, Math.max(0, Math.min(p0H, yPrev)));
       g.clip();
       const gradUp = g.createLinearGradient(0, 0, 0, yPrev);
-      gradUp.addColorStop(0, dark ? "rgba(255, 77, 103, 0.34)" : "rgba(225, 29, 72, 0.24)");
-      gradUp.addColorStop(1, "rgba(255, 77, 103, 0.02)");
+      gradUp.addColorStop(0, dark ? "rgba(217, 83, 103, 0.12)" : "rgba(207, 58, 82, 0.10)");
+      gradUp.addColorStop(1, "rgba(217, 83, 103, 0.0)");
       traceArea();
       g.fillStyle = gradUp;
       g.fill();
       tracePath();
-      g.strokeStyle = upGlow;
-      g.lineWidth = 5;
-      g.lineJoin = "round";
-      g.stroke();
-      tracePath();
       g.strokeStyle = upLine;
-      g.lineWidth = 2.2;
+      g.lineWidth = 1.5;
       g.lineJoin = "round";
       g.stroke();
       g.restore();
 
-      // 下半区（跌：绿色渐变 + 发光绿线）
+      // 下半区（跌：柔和青绿渐变 + 1.5px 细线）
       g.save();
       g.beginPath();
       g.rect(0, Math.max(0, Math.min(p0H, yPrev)), w, p0H);
       g.clip();
       const gradDn = g.createLinearGradient(0, yPrev, 0, p0H);
-      gradDn.addColorStop(0, "rgba(16, 232, 149, 0.02)");
-      gradDn.addColorStop(1, dark ? "rgba(16, 232, 149, 0.30)" : "rgba(5, 150, 105, 0.22)");
+      gradDn.addColorStop(0, "rgba(34, 181, 126, 0.0)");
+      gradDn.addColorStop(1, dark ? "rgba(34, 181, 126, 0.12)" : "rgba(21, 153, 103, 0.10)");
       traceArea();
       g.fillStyle = gradDn;
       g.fill();
       tracePath();
-      g.strokeStyle = dnGlow;
-      g.lineWidth = 5;
-      g.lineJoin = "round";
-      g.stroke();
-      tracePath();
       g.strokeStyle = dnLine;
-      g.lineWidth = 2.2;
+      g.lineWidth = 1.5;
       g.lineJoin = "round";
       g.stroke();
       g.restore();
     } else if (coords.length === 1) {
-      // 仅 09:25 单点兜底时画醒目的撮合水平标尺 + 柱标，不留孤立小点
       const c0 = coords[0];
       const col = c0.pt.price >= ctx.prevClose ? upLine : dnLine;
       g.save();
       g.strokeStyle = col;
-      g.lineWidth = 1.8;
+      g.lineWidth = 1.4;
       g.setLineDash([4, 3]);
       g.beginPath();
       g.moveTo(padL, c0.y);
       g.lineTo(c0.x, c0.y);
       g.stroke();
-      g.fillStyle = dark ? "rgba(148,163,184,0.68)" : "rgba(100,116,139,0.8)";
-      g.font = "10px 'Inter', sans-serif";
-      g.textAlign = "center";
-      g.fillText("仅返回09:25撮合", w * 0.5, Math.min(p0H - 12, Math.max(52, c0.y - 10)));
       g.restore();
     }
 
-    // 5. 09:25 最终撮合点高亮光圈 + 价格标签
+    // 5. 09:25 终点极小圆点（不再画大光圈和大红价格浮标，保持画面干净）
     const lastC = coords[coords.length - 1];
     const lastCol = lastC.pt.price >= ctx.prevClose ? upLine : dnLine;
     g.save();
-    g.fillStyle = lastC.pt.price >= ctx.prevClose ? upGlow : dnGlow;
-    g.beginPath();
-    g.arc(lastC.x, lastC.y, 7, 0, Math.PI * 2);
-    g.fill();
     g.fillStyle = lastCol;
     g.beginPath();
-    g.arc(lastC.x, lastC.y, 3.4, 0, Math.PI * 2);
+    g.arc(lastC.x, lastC.y, 2.2, 0, Math.PI * 2);
     g.fill();
-    g.strokeStyle = dark ? "#0f131c" : "#ffffff";
-    g.lineWidth = 1.4;
-    g.stroke();
-
-    // 价格浮标（靠右贴近 09:25 终点，自动防裁剪）
-    const tagTxt = fmtNum(lastC.pt.price, 2);
-    g.font = "bold 10.5px 'JetBrains Mono', Consolas, monospace";
-    const tw = g.measureText(tagTxt).width + 10;
-    const tx = Math.max(padL, lastC.x - tw - 7);
-    const ty = Math.min(p0H - 22, Math.max(26, lastC.y - 9));
-    g.fillStyle = lastCol;
-    g.beginPath();
-    g.roundRect(tx, ty, tw, 17, 3);
-    g.fill();
-    g.fillStyle = "#ffffff";
-    g.textAlign = "center";
-    g.fillText(tagTxt, tx + tw / 2, ty + 12);
     g.restore();
 
     // 6. 副图分隔线 + 09:15~09:25 累计匹配量柱状图
@@ -2224,7 +2179,7 @@
 
     const maxVol = Math.max(1, ...pts.map((pt) => Number(pt.vol || 0)));
     const volBarMaxH = Math.max(14, volBot - volTop - 22);
-    const barW = coords.length >= 2 ? Math.max(2, Math.min(8, (plotW / coords.length) * 0.76)) : 16;
+    const barW = coords.length >= 2 ? Math.max(2, Math.min(7, (plotW / coords.length) * 0.72)) : 14;
     coords.forEach((c, idx) => {
       const v = Number(c.pt.vol || 0);
       if (v <= 0) return;
@@ -2233,7 +2188,7 @@
       const isUp = c.pt.price >= ctx.prevClose;
       g.fillStyle = isFinal
         ? (isUp ? upLine : dnLine)
-        : (isUp ? (dark ? "rgba(255, 77, 103, 0.52)" : "rgba(225, 29, 72, 0.45)") : (dark ? "rgba(16, 232, 149, 0.50)" : "rgba(5, 150, 105, 0.42)"));
+        : (isUp ? (dark ? "rgba(217, 83, 103, 0.36)" : "rgba(207, 58, 82, 0.32)") : (dark ? "rgba(34, 181, 126, 0.36)" : "rgba(21, 153, 103, 0.32)"));
       const bx = coords.length === 1 ? c.x - barW : c.x - barW / 2;
       g.fillRect(bx, volBot - bh, barW, bh);
     });
@@ -2264,7 +2219,7 @@
     g.textAlign = "right";
     g.fillText("09:25", w - padR + 4, h - 8);
 
-    // 8. 鼠标悬停十字星
+    // 8. 鼠标悬停十字星（精致小圆点）
     if (ctx.aucHoverIdx !== null && ctx.aucHoverIdx >= 0 && ctx.aucHoverIdx < coords.length) {
       const hc = coords[ctx.aucHoverIdx];
       g.save();
@@ -2280,12 +2235,11 @@
       g.setLineDash([]);
       g.fillStyle = hc.pt.price >= ctx.prevClose ? upLine : dnLine;
       g.beginPath();
-      g.arc(hc.x, hc.y, 4.5, 0, Math.PI * 2);
+      g.arc(hc.x, hc.y, 2.8, 0, Math.PI * 2);
       g.fill();
-      g.strokeStyle = "#ffffff";
-      g.lineWidth = 1.5;
+      g.strokeStyle = dark ? "#0f131c" : "#ffffff";
+      g.lineWidth = 1;
       g.stroke();
-      // 底部时间高亮标签
       const tLbl = hc.pt.time || hc.pt.hhmm;
       g.font = "10.5px 'JetBrains Mono', Consolas, monospace";
       const ltw = g.measureText(tLbl).width + 10;
@@ -2389,15 +2343,8 @@
       mount.classList.add("intraday-split");
       aucPaneEl = document.createElement("div");
       aucPaneEl.className = "auction-pane";
-      aucPaneEl.innerHTML = `
-        <div class="auction-pane-head">
-          <span class="auction-pane-tag">集合竞价</span>
-          <span class="auction-pane-stat mono"></span>
-        </div>
-        <canvas class="auction-canvas"></canvas>
-      `;
+      aucPaneEl.innerHTML = `<canvas class="auction-canvas"></canvas>`;
       aucCanvas = aucPaneEl.querySelector(".auction-canvas");
-      aucStatEl = aucPaneEl.querySelector(".auction-pane-stat");
       chartHost = document.createElement("div");
       chartHost.className = "intraday-main-pane";
       mount.appendChild(aucPaneEl);
@@ -2459,15 +2406,13 @@
     });
     state.chart = chart;
 
-    // 双层柔光立体分时线：底层 5px 柔光外晕 + 顶层 2.2px 锐利主线 + 立体深度渐变（水上红/水下绿，收口到昨收线）
-    const topLine = dark ? "#ff4d67" : "#e11d48";
-    const botLine = dark ? "#10e895" : "#059669";
-    const topGlow = dark ? "rgba(255, 77, 103, 0.28)" : "rgba(225, 29, 72, 0.16)";
-    const botGlow = dark ? "rgba(16, 232, 149, 0.26)" : "rgba(5, 150, 105, 0.15)";
-    const topFill1 = dark ? "rgba(255, 77, 103, 0.30)" : "rgba(225, 29, 72, 0.22)";
-    const topFill2 = dark ? "rgba(255, 77, 103, 0.02)" : "rgba(225, 29, 72, 0.02)";
-    const botFill1 = dark ? "rgba(16, 232, 149, 0.02)" : "rgba(5, 150, 105, 0.02)";
-    const botFill2 = dark ? "rgba(16, 232, 149, 0.28)" : "rgba(5, 150, 105, 0.20)";
+    // 克制柔和的分时主线（去掉刺眼荧光红和 5px 粗光晕，改为精致 1.5px 锐利细线 + 极淡渐变）
+    const topLine = dark ? "#d95367" : "#cf3a52";
+    const botLine = dark ? "#22b57e" : "#159967";
+    const topFill1 = dark ? "rgba(217, 83, 103, 0.12)" : "rgba(207, 58, 82, 0.10)";
+    const topFill2 = "rgba(217, 83, 103, 0.0)";
+    const botFill1 = "rgba(34, 181, 126, 0.0)";
+    const botFill2 = dark ? "rgba(34, 181, 126, 0.12)" : "rgba(21, 153, 103, 0.10)";
     const basePrice = built.prevClose > 0 ? built.prevClose : (built.latestPt?.price || 0);
     const liveAnim =
       data.is_live && LightweightCharts.LastPriceAnimationMode
@@ -2510,25 +2455,6 @@
       0
     );
 
-    ctx.glowSeries = chart.addSeries(
-      LightweightCharts.BaselineSeries,
-      {
-        baseValue: { type: "price", price: basePrice },
-        topLineColor: topGlow,
-        topFillColor1: "rgba(0,0,0,0)",
-        topFillColor2: "rgba(0,0,0,0)",
-        bottomLineColor: botGlow,
-        bottomFillColor1: "rgba(0,0,0,0)",
-        bottomFillColor2: "rgba(0,0,0,0)",
-        lineWidth: 5,
-        priceLineVisible: false,
-        lastValueVisible: false,
-        crosshairMarkerVisible: false,
-        autoscaleInfoProvider: () => null,
-      },
-      0
-    );
-
     ctx.priceSeries = chart.addSeries(
       LightweightCharts.BaselineSeries,
       {
@@ -2539,7 +2465,8 @@
         bottomLineColor: botLine,
         bottomFillColor1: botFill1,
         bottomFillColor2: botFill2,
-        lineWidth: 2.2,
+        lineWidth: 1.5,
+        crosshairMarkerRadius: 3,
         lastPriceAnimation: liveAnim,
         priceFormat: { type: "price", precision: 2, minMove: 0.01 },
         autoscaleInfoProvider: () => ({ priceRange: { minValue: ctx.yMin, maxValue: ctx.yMax } }),
@@ -2550,8 +2477,8 @@
     ctx.avgSeries = chart.addSeries(
       LightweightCharts.LineSeries,
       {
-        color: dark ? "#fbbf24" : "#d97706",
-        lineWidth: 1.6,
+        color: dark ? "#e5a93b" : "#c78512",
+        lineWidth: 1.2,
         priceLineVisible: false,
         lastValueVisible: false,
         crosshairMarkerVisible: false,
@@ -2571,7 +2498,6 @@
     );
 
     ctx.anchorSeries.setData(built.anchorData);
-    ctx.glowSeries.setData(built.priceData);
     ctx.priceSeries.setData(built.priceData);
     ctx.avgSeries.setData(built.avgData);
     ctx.volSeries.setData(built.volData);
