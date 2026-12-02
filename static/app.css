@@ -1832,7 +1832,7 @@ body {
 
 /* ==================== RIGHT SIGNAL / WATCHLIST DOCK ==================== */
 .right-dock {
-  width: 368px;
+  width: 428px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -2025,7 +2025,7 @@ body {
 .list-cols {
   flex-shrink: 0;
   display: grid;
-  grid-template-columns: 1.25fr 62px 0.85fr 0.78fr;
+  grid-template-columns: minmax(168px, 1.65fr) 54px 0.78fr 0.72fr;
   padding: 5px 10px;
   border-bottom: 1px solid var(--border);
   font-size: 10.5px;
@@ -2049,7 +2049,7 @@ body {
 .stock-row {
   position: relative;
   display: grid;
-  grid-template-columns: 1.25fr 62px 0.85fr 0.78fr;
+  grid-template-columns: minmax(168px, 1.65fr) 54px 0.78fr 0.72fr;
   align-items: center;
   padding: 8px 10px;
   border-bottom: 1px solid var(--border);
