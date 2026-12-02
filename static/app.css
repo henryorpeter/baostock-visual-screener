@@ -2097,6 +2097,29 @@ body {
   color: var(--up);
 }
 
+.hot-fuse-badge {
+  flex-shrink: 0;
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 0 4px;
+  border-radius: 2px;
+  background: rgba(245, 158, 11, 0.16);
+  color: #f59e0b;
+}
+
+.hot-fuse-badge.dual {
+  background: rgba(167, 139, 250, 0.18);
+  color: #a78bfa;
+}
+
+[data-theme="light"] .hot-fuse-badge {
+  color: #b45309;
+}
+
+[data-theme="light"] .hot-fuse-badge.dual {
+  color: #6d28d9;
+}
+
 .sr-sub {
   margin-top: 2px;
   font-size: 10.5px;

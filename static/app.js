@@ -656,6 +656,7 @@
       syncHotBoardButtons();
       renderHotTable();
       renderHotDock();
+      if (state.dockTab === "signals" && state.dockMode === "hot_fuse") renderDockList();
     });
     $("btnHotDockFull").addEventListener("click", () => {
       switchView("hot");
@@ -732,12 +733,25 @@
       state.dockMode = "agg";
       $("modeAggBtn").classList.add("active");
       $("modeAllBtn").classList.remove("active");
+      $("modeHotBtn").classList.remove("active");
       renderDockList();
     });
     $("modeAllBtn").addEventListener("click", () => {
       state.dockMode = "all";
       $("modeAllBtn").classList.add("active");
       $("modeAggBtn").classList.remove("active");
+      $("modeHotBtn").classList.remove("active");
+      renderDockList();
+    });
+    $("modeHotBtn").addEventListener("click", async () => {
+      state.dockMode = "hot_fuse";
+      $("modeHotBtn").classList.add("active");
+      $("modeAggBtn").classList.remove("active");
+      $("modeAllBtn").classList.remove("active");
+      if (!state.hotData) {
+        renderDockList();
+        await loadHotRanks(false);
+      }
       renderDockList();
     });
     $("dockSortSelect").addEventListener("change", (e) => {
@@ -793,6 +807,7 @@
       syncHotBoardButtons();
       renderHotTable();
       renderHotDock();
+      if (state.dockTab === "signals" && state.dockMode === "hot_fuse") renderDockList();
     });
     $("hotSearchInput").addEventListener("input", (e) => {
       state.hotQuery = e.target.value.trim().toLowerCase();
@@ -1271,6 +1286,45 @@
     }
   }
 
+  function buildHotLookup() {
+    // 聚合双榜人气映射：code -> { dual, ths_rank, em_rank, best_rank, label }
+    const map = new Map();
+    const hd = state.hotData;
+    if (!hd) return map;
+    for (const item of hd.dual || []) {
+      map.set(item.code, {
+        dual: true,
+        ths_rank: item.ths_rank,
+        em_rank: item.em_rank,
+        best_rank: item.rank,
+        label: `双榜#${item.rank}`,
+      });
+    }
+    for (const item of hd.ths || []) {
+      if (!map.has(item.code)) {
+        map.set(item.code, {
+          dual: false,
+          ths_rank: item.rank,
+          em_rank: null,
+          best_rank: item.rank,
+          label: `同#${item.rank}`,
+        });
+      }
+    }
+    for (const item of hd.em || []) {
+      if (!map.has(item.code)) {
+        map.set(item.code, {
+          dual: false,
+          ths_rank: null,
+          em_rank: item.rank,
+          best_rank: item.rank,
+          label: `东#${item.rank}`,
+        });
+      }
+    }
+    return map;
+  }
+
   function computeVisibleRows() {
     const q = state.dockQuery;
     if (state.dockTab === "watchlist") {
@@ -1281,10 +1335,16 @@
       return rows;
     }
 
-    let rows = state.dockMode === "agg" ? state.aggregated.slice() : state.signals.slice();
+    const isFuse = state.dockMode === "hot_fuse";
+    const isAggLike = state.dockMode === "agg" || isFuse;
+    let rows = isAggLike ? state.aggregated.slice() : state.signals.slice();
+    if (isFuse) {
+      const hotMap = buildHotLookup();
+      rows = rows.filter((r) => hotMap.has(r.code)).map((r) => ({ ...r, _hot: hotMap.get(r.code) }));
+    }
     if (state.dockStrategy) {
       rows = rows.filter((r) =>
-        state.dockMode === "agg" ? (r.strategies || []).includes(state.dockStrategy) : r.strategy === state.dockStrategy
+        isAggLike ? (r.strategies || []).includes(state.dockStrategy) : r.strategy === state.dockStrategy
       );
     }
     if (q) {
@@ -1300,6 +1360,15 @@
       rows.sort((a, b) => numOr(b.turn, -1) - numOr(a.turn, -1));
     } else if (state.dockSort === "amount_desc") {
       rows.sort((a, b) => numOr(b.amount_yi, -1) - numOr(a.amount_yi, -1));
+    } else if (isFuse) {
+      // 热榜融合默认排序：双榜共振优先 -> 技术策略共振数 -> 热榜名次
+      rows.sort((a, b) => {
+        const dDiff = (b._hot?.dual ? 1 : 0) - (a._hot?.dual ? 1 : 0);
+        if (dDiff !== 0) return dDiff;
+        const cDiff = (b.count || 1) - (a.count || 1);
+        if (cDiff !== 0) return cDiff;
+        return (a._hot?.best_rank || 999) - (b._hot?.best_rank || 999);
+      });
     } else {
       rows.sort((a, b) => {
         const cDiff = (b.count || 1) - (a.count || 1);
@@ -1311,20 +1380,24 @@
 
   function buildDockRowHtml(r, idx, isWl) {
     const active = r.code === state.currentCode ? " active" : "";
-    const badge = !isWl && state.dockMode === "agg" && r.count > 1
+    const isAggLike = state.dockMode === "agg" || state.dockMode === "hot_fuse";
+    const badge = !isWl && isAggLike && r.count > 1
       ? `<span class="sr-res-badge">×${r.count}</span>`
+      : "";
+    const hotBadge = !isWl && r._hot
+      ? `<span class="hot-fuse-badge${r._hot.dual ? " dual" : ""}" title="今日人气热榜 ${escHtml(r._hot.label)}">${escHtml(r._hot.label)}</span>`
       : "";
     const subText = isWl
       ? `${escHtml(shortCode(r.code))} ${r.date ? "· " + escHtml(r.date.slice(5)) : ""}`
-      : state.dockMode === "agg"
+      : isAggLike
         ? `${escHtml(shortCode(r.code))} · ${escHtml(shortStrat((r.strategies || [])[0]))}`
         : `${escHtml(shortCode(r.code))} · ${escHtml(shortStrat(r.strategy))}`;
     const tipStrats = isWl
       ? r.code
-      : state.dockMode === "agg"
+      : isAggLike
         ? (r.strategies || []).join(" / ")
         : (r.strategy || "");
-    const rowTitle = `${r.name} (${r.code})${tipStrats && !isWl ? " · " + tipStrats : ""}`;
+    const rowTitle = `${r.name} (${r.code})${r._hot ? " · " + r._hot.label : ""}${tipStrats && !isWl ? " · " + tipStrats : ""}`;
     const sparkHtml = isWl
       ? `<button class="row-wl-del" data-del-wl="${escHtml(r.code)}" type="button" title="移出自选池">×</button>`
       : renderSparkline(r.spark, r.pctChg);
@@ -1338,7 +1411,7 @@
         <div class="sr-main">
           <div class="sr-top">
             <span class="sr-name">${escHtml(r.name)}</span>
-            ${badge}
+            ${badge}${hotBadge}
           </div>
           <div class="sr-sub mono">${subText}</div>
         </div>
@@ -1378,6 +1451,10 @@
         listEl.innerHTML = `<div class="dock-empty">自选池为空<br/>打开任意股票 K 线后点击左上角 ☆ 收藏</div>`;
       } else if (!state.scanStats) {
         listEl.innerHTML = `<div class="dock-empty">暂无选股结果<br/>选择策略后点击上方「开始选股」</div>`;
+      } else if (state.dockMode === "hot_fuse") {
+        listEl.innerHTML = state.hotLoading
+          ? `<div class="dock-empty">正在拉取今日人气热榜并融合匹配…</div>`
+          : `<div class="dock-empty">本次选股命中 ${state.aggregated.length} 只标的中<br/>暂未匹配到今日人气热榜股票</div>`;
       } else {
         listEl.innerHTML = `<div class="dock-empty">当前筛选条件下无匹配信号</div>`;
       }
@@ -3282,6 +3359,7 @@
       syncHotBoardButtons();
       renderHotTable();
       renderHotDock();
+      if (state.dockTab === "signals" && state.dockMode === "hot_fuse") renderDockList();
     } catch (err) {
       showToast("热榜加载失败：" + err.message, true);
       if (!state.hotData) {
