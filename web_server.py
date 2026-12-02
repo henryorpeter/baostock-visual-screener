@@ -726,6 +726,13 @@ async def api_profile(request):
     return JSONResponse(data)
 
 
+async def api_hot(request):
+    """获取同花顺 + 东方财富实时人气热榜与双榜共振龙头（30 秒缓存）。"""
+    force = str(request.query_params.get("force") or "").strip().lower() in ("1", "true", "yes")
+    data = await asyncio.to_thread(sync.fetch_hot_ranks, force=force)
+    return JSONResponse(data)
+
+
 async def api_market_index(_request):
     """返回上证指数 (sh.000001) 实时行情摘要，供顶栏常驻实时跳动展示。"""
     data = await asyncio.to_thread(sync.fetch_index_quote, "sh.000001")
@@ -920,6 +927,7 @@ routes = [
     Route("/api/kline/{code:path}", api_kline),
     Route("/api/intraday/{code:path}", api_intraday),
     Route("/api/profile/{code:path}", api_profile),
+    Route("/api/hot", api_hot),
     Route("/api/index", api_market_index),
     Route("/api/watchlist", api_watchlist_list, methods=["GET"]),
     Route("/api/watchlist", api_watchlist_add, methods=["POST"]),

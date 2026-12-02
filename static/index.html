@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=30" />
+  <link rel="stylesheet" href="/static/app.css?v=31" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=30" defer></script>
+  <script src="/static/app.js?v=31" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -26,6 +26,7 @@
 
       <nav class="nav-tabs" id="navTabs">
         <button class="nav-tab active" data-view="terminal" type="button">行情终端</button>
+        <button class="nav-tab" data-view="hot" type="button">人气热榜</button>
         <button class="nav-tab" data-view="strategies" type="button">策略矩阵</button>
         <button class="nav-tab" data-view="cache" type="button">数据缓存</button>
       </nav>
@@ -441,7 +442,47 @@
     </div>
   </main>
 
-  <!-- ==================== VIEW 2: STRATEGY MATRIX ==================== -->
+  <!-- ==================== VIEW 2: HOT STOCK RANKINGS ==================== -->
+  <main class="view" id="view-hot">
+    <div class="page-wrap">
+      <div class="page-head">
+        <div>
+          <h2 class="page-title">全市场人气热榜</h2>
+          <p class="page-sub" id="hotMetaSub">聚合「同花顺热榜 + 东方财富人气榜」实时龙头 · 点击任意标的立即打开分时看盘</p>
+        </div>
+        <div class="hot-head-actions">
+          <div class="seg-mini hot-seg" id="hotBoardSeg">
+            <button class="seg-btn active" data-board="dual" type="button">双榜共振 <span class="mono" id="hotCntDual">0</span></button>
+            <button class="seg-btn" data-board="ths" type="button">同花顺热榜 <span class="mono" id="hotCntThs">0</span></button>
+            <button class="seg-btn" data-board="em" type="button">东财人气榜 <span class="mono" id="hotCntEm">0</span></button>
+          </div>
+          <input class="dock-search hot-search" id="hotSearchInput" type="text" placeholder="过滤代码 / 名称 / 概念" />
+          <button class="btn-secondary" id="btnHotRefresh" type="button">刷新</button>
+        </div>
+      </div>
+
+      <div class="hot-table-wrap">
+        <table class="hot-table">
+          <thead>
+            <tr>
+              <th class="col-rk">#</th>
+              <th>股票</th>
+              <th class="num">现价</th>
+              <th class="num">涨跌幅</th>
+              <th class="num">换手 / 额</th>
+              <th>概念与上榜亮点</th>
+              <th class="col-act">自选</th>
+            </tr>
+          </thead>
+          <tbody id="hotTableBody">
+            <tr><td colspan="7" class="hot-empty">正在加载实时人气热榜…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+
+  <!-- ==================== VIEW 3: STRATEGY MATRIX ==================== -->
   <main class="view" id="view-strategies">
     <div class="page-wrap">
       <div class="page-head">

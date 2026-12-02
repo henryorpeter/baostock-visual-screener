@@ -1043,3 +1043,44 @@ def test_radar_day_rollover_and_pclose_write_throttle(isolated_db, monkeypatch):
     # 跨交易日自动清零旧预警、历史窗口与冷却
     radar._process_snapshots(_mk("2026-12-02", 10.40, 0.9, 1000, 200_000, 150_000, "d2_1"), 5000.0, day2)
     assert len(radar._alerts) == 0 and len(radar._cooldown) == 0 and len(radar._history["sz.002501"]) == 1
+
+
+def test_hot_ranks_dual_merge_and_api(isolated_db, monkeypatch):
+    import json
+    import web_server
+
+    assert sync._norm_ashare_code("000158") == "sz.000158"
+    assert sync._norm_ashare_code("SH600410") == "sh.600410"
+    assert sync._norm_ashare_code("688981") == "sh.688981"
+    assert sync._norm_ashare_code("830001") is None  # 非沪深 A 股跳过
+
+    sync._HOT_CACHE["ts"] = 0.0
+    sync._HOT_CACHE["data"] = None
+    monkeypatch.setattr(sync, "_fetch_ths_hot", lambda limit=50: [
+        {"rank": 1, "code": "sz.000158", "name": "常山北明", "pctChg": 10.01, "rank_chg": 2,
+         "hot_val": "115.8万", "concepts": ["华为概念", "信创"], "pop_tag": "持续上榜", "reason": "昇腾生态合作"},
+        {"rank": 2, "code": "sh.600410", "name": "华胜天成", "pctChg": 7.02, "rank_chg": -1,
+         "hot_val": "95.9万", "concepts": ["云计算"], "pop_tag": "", "reason": ""},
+    ])
+    monkeypatch.setattr(sync, "_fetch_em_hot", lambda limit=50: [
+        {"rank": 1, "code": "sz.000158", "name": "sz.000158", "pctChg": None, "rank_chg": 0,
+         "hot_val": "", "concepts": [], "pop_tag": "", "reason": ""},
+        {"rank": 2, "code": "sz.002261", "name": "sz.002261", "pctChg": None, "rank_chg": 3,
+         "hot_val": "", "concepts": [], "pop_tag": "", "reason": ""},
+    ])
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, progress=None: {
+        "sz.000158": {"name": "常山北明", "close": 22.00, "prev_close": 20.00, "pctChg": 10.0, "turn": 15.2, "amount": 3.5e9, "limit_up": 22.00},
+        "sh.600410": {"name": "华胜天成", "close": 11.20, "prev_close": 10.46, "pctChg": 7.07, "turn": 12.1, "amount": 1.8e9, "limit_up": 11.51},
+        "sz.002261": {"name": "拓维信息", "close": 30.80, "prev_close": 28.00, "pctChg": 10.0, "turn": 18.0, "amount": 4.2e9, "limit_up": 30.80},
+    })
+
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/hot", "force=1")
+    assert st == 200
+    data = json.loads(raw)
+    assert data["sources"] == {"ths_ok": True, "em_ok": True}
+    assert len(data["ths"]) == 2 and len(data["em"]) == 2
+    assert len(data["dual"]) == 1 and data["dual"][0]["code"] == "sz.000158"
+    assert data["dual"][0]["is_limit_up"] is True and data["dual"][0]["ths_rank"] == 1 and data["dual"][0]["em_rank"] == 1
+    # 东财榜的共振股自动补全了同花顺的概念与名称
+    assert data["em"][0]["name"] == "常山北明" and data["em"][0]["concepts"] == ["华为概念", "信创"]
+    assert data["em"][1]["name"] == "拓维信息" and data["em"][1]["amount_yi"] == 42.0

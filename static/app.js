@@ -75,6 +75,10 @@
     radarSettingsOpen: false,
     radarListSig: "",
     radarStats: null,
+    hotData: null,
+    hotBoard: "dual",
+    hotQuery: "",
+    hotLoading: false,
     radar: {
       enabled: false,
       scope: "focus",
@@ -361,6 +365,7 @@
       el.classList.toggle("active", el.id === `view-${view}`);
     });
     if (view === "cache") refreshSyncStatus();
+    if (view === "hot") loadHotRanks(false);
     if (view === "terminal" && state.chart) {
       requestAnimationFrame(() => {
         if (state.interval === "分时" && state.intradayCtx) {
@@ -735,6 +740,22 @@
     $("navSyncBtn").addEventListener("click", triggerSync);
     $("btnManualSync").addEventListener("click", triggerSync);
     $("btnSaveSyncConfig").addEventListener("click", saveSyncConfig);
+
+    // Hot rank view events
+    $("hotBoardSeg").addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn || !btn.dataset.board) return;
+      state.hotBoard = btn.dataset.board;
+      $("hotBoardSeg").querySelectorAll(".seg-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.board === state.hotBoard);
+      });
+      renderHotTable();
+    });
+    $("hotSearchInput").addEventListener("input", (e) => {
+      state.hotQuery = e.target.value.trim().toLowerCase();
+      renderHotTable();
+    });
+    $("btnHotRefresh").addEventListener("click", () => loadHotRanks(true));
 
     // Keyboard shortcuts: / search, Esc close popovers, Up/Down step stock
     document.addEventListener("keydown", (e) => {
@@ -1369,6 +1390,7 @@
     updateDockTabsUI();
     updateWatchlistStarUI();
     renderEmptyWatchlistRow();
+    if (state.view === "hot" && state.hotData) renderHotTable();
   }
 
   function renderEmptyWatchlistRow() {
@@ -3057,6 +3079,174 @@
         syncToolbarModeUI();
       }
       openStock(card.dataset.code, card.dataset.name, { useScanRange: false });
+    };
+  }
+
+  // ==================== HOT STOCK RANKINGS VIEW ====================
+  async function loadHotRanks(force = false) {
+    if (state.hotLoading) return;
+    state.hotLoading = true;
+    const btn = $("btnHotRefresh");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "刷新中…";
+    }
+    if (!state.hotData) {
+      $("hotTableBody").innerHTML = `<tr><td colspan="7" class="hot-empty">正在聚合实时人气热榜…</td></tr>`;
+    }
+    try {
+      const data = await apiJson(`/api/hot${force ? "?force=1" : ""}`);
+      state.hotData = data;
+      $("hotCntDual").textContent = String((data.dual || []).length);
+      $("hotCntThs").textContent = String((data.ths || []).length);
+      $("hotCntEm").textContent = String((data.em || []).length);
+      const srcNote = [
+        data.sources?.ths_ok ? "同花顺热榜" : null,
+        data.sources?.em_ok ? "东方财富人气榜" : null,
+      ].filter(Boolean).join(" + ") || "暂无可用榜单";
+      $("hotMetaSub").textContent = `已同步 ${srcNote}（更新于 ${data.updated_at || "--"}）· 点击任意标的立即看分时与板块概念`;
+      // 若双榜共振为空则自动落到有数据的单榜
+      if (state.hotBoard === "dual" && !(data.dual || []).length) {
+        state.hotBoard = (data.ths || []).length ? "ths" : "em";
+        $("hotBoardSeg").querySelectorAll(".seg-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.board === state.hotBoard);
+        });
+      }
+      renderHotTable();
+    } catch (err) {
+      showToast("热榜加载失败：" + err.message, true);
+      if (!state.hotData) {
+        $("hotTableBody").innerHTML = `<tr><td colspan="7" class="hot-empty">热榜加载失败，请稍后点右上角刷新重试</td></tr>`;
+      }
+    } finally {
+      state.hotLoading = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "刷新";
+      }
+    }
+  }
+
+  function renderHotTable() {
+    const tbody = $("hotTableBody");
+    if (!tbody || !state.hotData) return;
+    let rows = state.hotData[state.hotBoard] || [];
+    if (state.hotQuery) {
+      const q = state.hotQuery;
+      rows = rows.filter(
+        (r) =>
+          (r.name || "").toLowerCase().includes(q) ||
+          (r.code || "").toLowerCase().includes(q) ||
+          (r.concepts || []).some((c) => c.toLowerCase().includes(q)) ||
+          (r.pop_tag || "").toLowerCase().includes(q)
+      );
+    }
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="hot-empty">${
+        state.hotQuery ? "未匹配到符合条件的热榜股票" : "暂无热榜数据，请稍后刷新"
+      }</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = rows
+      .map((r) => {
+        const rkCls = r.rank === 1 ? "rk-1" : r.rank === 2 ? "rk-2" : r.rank === 3 ? "rk-3" : "";
+        const chgHtml =
+          r.rank_chg > 0
+            ? `<span class="hot-rk-chg mono up" title="排名上升 ${r.rank_chg} 位">↑${r.rank_chg}</span>`
+            : r.rank_chg < 0
+              ? `<span class="hot-rk-chg mono down" title="排名下降 ${Math.abs(r.rank_chg)} 位">↓${Math.abs(r.rank_chg)}</span>`
+              : "";
+        const cls = pctClass(r.pctChg);
+        const limBadge = r.is_limit_up
+          ? `<span class="limit-pill limit-up">涨停</span>`
+          : r.is_limit_down
+            ? `<span class="limit-pill limit-down">跌停</span>`
+            : "";
+        const dualTxt =
+          state.hotBoard === "dual"
+            ? `同#${r.ths_rank} · 东#${r.em_rank}`
+            : r.dual
+              ? r.em_rank
+                ? `双榜 · 东#${r.em_rank}`
+                : `双榜 · 同#${r.ths_rank}`
+              : "";
+        const dualBadge = dualTxt ? `<span class="hot-dual-pill">${escHtml(dualTxt)}</span>` : "";
+        const popBadge = r.pop_tag ? `<span class="hot-pop-pill">${escHtml(r.pop_tag)}</span>` : "";
+        const conceptChips = (r.concepts || []).map((c) => `<span class="profile-chip">${escHtml(c)}</span>`).join("");
+        const heatTxt = r.hot_val ? `热度 ${r.hot_val}` : "";
+        const turnTxt = r.turn !== null && r.turn !== undefined ? `${fmtNum(r.turn, 2)}%` : "--";
+        const amtTxt = r.amount_yi !== null && r.amount_yi !== undefined ? `${fmtNum(r.amount_yi, 2)}亿` : "--";
+        const starred = state.watchlistCodes.has(r.code);
+        const reasonHtml = r.reason ? `<div class="hot-reason" title="${escHtml(r.reason)}">${escHtml(r.reason)}</div>` : "";
+        return `
+          <tr class="hot-row" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}">
+            <td class="col-rk"><span class="hot-rk-num mono ${rkCls}">${r.rank}</span>${chgHtml}</td>
+            <td>
+              <div class="hot-stock-cell">
+                <div class="hot-stock-top">
+                  <span class="hot-stock-name">${escHtml(r.name)}</span>
+                  ${limBadge}${dualBadge}
+                </div>
+                <div class="hot-stock-sub mono">
+                  <span>${escHtml(shortCode(r.code))}</span>
+                  ${heatTxt ? `<span>${escHtml(heatTxt)}</span>` : ""}
+                </div>
+              </div>
+            </td>
+            <td class="num mono ${cls}"><strong>${fmtNum(r.price, 2)}</strong></td>
+            <td class="num mono ${cls}"><strong>${fmtPct(r.pctChg)}</strong></td>
+            <td class="num mono">
+              <div>${escHtml(turnTxt)}</div>
+              <div class="hot-stock-sub" style="justify-content:flex-end">${escHtml(amtTxt)}</div>
+            </td>
+            <td>
+              <div class="hot-tags-cell">
+                <div class="hot-chips-row">${popBadge}${conceptChips || (!reasonHtml ? '<span class="muted">--</span>' : "")}</div>
+                ${reasonHtml}
+              </div>
+            </td>
+            <td class="col-act">
+              <button class="hot-star-btn${starred ? " starred" : ""}" data-star-code="${escHtml(r.code)}" data-star-name="${escHtml(r.name)}" type="button" title="${starred ? "移出自选池" : "加入自选池"}">${starred ? "★" : "☆"}</button>
+            </td>
+          </tr>`;
+      })
+      .join("");
+
+    tbody.onclick = async (e) => {
+      const starBtn = e.target.closest(".hot-star-btn");
+      if (starBtn) {
+        e.stopPropagation();
+        const code = starBtn.dataset.starCode;
+        const name = starBtn.dataset.starName;
+        if (state.watchlistCodes.has(code)) {
+          await removeWatchlist(code);
+        } else {
+          try {
+            const res = await apiJson("/api/watchlist", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ code, name }),
+            });
+            setWatchlist(res.items);
+            showToast(`已将 ${name} 加入自选池`);
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        }
+        return;
+      }
+      const tr = e.target.closest(".hot-row");
+      if (!tr) return;
+      switchView("terminal");
+      if (state.interval !== "分时") {
+        state.interval = "分时";
+        $("intervalGroup").querySelectorAll(".tb-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.interval === "分时");
+        });
+        syncToolbarModeUI();
+      }
+      openStock(tr.dataset.code, tr.dataset.name, { useScanRange: false });
     };
   }
 

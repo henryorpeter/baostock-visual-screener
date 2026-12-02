@@ -2073,3 +2073,236 @@ def fetch_stock_profile(code, force=False):
             _PROFILE_CACHE.clear()
         _PROFILE_CACHE[code] = profile
     return profile
+
+
+# ==================== 全市场人气热榜（同花顺 + 东方财富双榜聚合 · 30秒缓存） ====================
+
+_HOT_LOCK = threading.Lock()
+_HOT_CACHE = {"ts": 0.0, "data": None}
+_HOT_TTL = 30.0
+
+
+def _norm_ashare_code(raw_code):
+    """将 6 位数字或 SH/SZ 前缀代码规范为 sh.xxxxxx / sz.xxxxxx；非沪深 A 股返回 None。"""
+    s = re.sub(r"[^0-9A-Za-z]", "", str(raw_code or "")).upper()
+    m = re.search(r"(\d{6})$", s)
+    if not m:
+        return None
+    num = m.group(1)
+    if num.startswith(("60", "68")):
+        return f"sh.{num}"
+    if num.startswith(("00", "30")):
+        return f"sz.{num}"
+    return None
+
+
+def _fmt_hot_heat(val):
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return ""
+    if v >= 1e8:
+        return f"{v / 1e8:.2f}亿"
+    if v >= 1e4:
+        return f"{v / 1e4:.1f}万"
+    return str(int(round(v))) if v > 0 else ""
+
+
+def _fetch_ths_hot(limit=50):
+    """拉取同花顺实时人气热榜（含概念标签、人气亮点与异动原因）。"""
+    payload = _https_json(
+        "https://dq.10jqka.com.cn/fuyao/hot_list_data/out/hot_list/v1/stock",
+        {"stock_type": "a", "type": "hour", "list_type": "normal"},
+        "https://eq.10jqka.com.cn/",
+        timeout=6,
+        retries=1,
+    )
+    items = ((payload or {}).get("data") or {}).get("stock_list") or []
+    out = []
+    seen = set()
+    for idx, row in enumerate(items, 1):
+        code = _norm_ashare_code(row.get("code"))
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        tag_obj = row.get("tag") or {}
+        concepts = [str(c).strip() for c in (tag_obj.get("concept_tag") or []) if str(c).strip()][:4]
+        pop_tag = str(tag_obj.get("popularity_tag") or "").strip()
+        raw_reason = str(row.get("analyse_title") or row.get("analyse") or "").strip()
+        reason = re.sub(r"\s+", " ", raw_reason)
+        if len(reason) > 160:
+            reason = reason[:160] + "…"
+        try:
+            rank_chg = int(row.get("hot_rank_chg") or 0)
+        except (TypeError, ValueError):
+            rank_chg = 0
+        try:
+            pct = float(row.get("rise_and_fall"))
+        except (TypeError, ValueError):
+            pct = None
+        out.append({
+            "rank": int(row.get("order") or idx),
+            "code": code,
+            "name": str(row.get("name") or "").strip() or code,
+            "pctChg": round(pct, 2) if pct is not None else None,
+            "rank_chg": rank_chg,
+            "hot_val": _fmt_hot_heat(row.get("rate")),
+            "concepts": concepts,
+            "pop_tag": pop_tag,
+            "reason": reason,
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _fetch_em_hot(limit=50):
+    """拉取东方财富人气热榜（前 50 名及排名变动）。"""
+    session = _http_session()
+    resp = session.post(
+        "https://emappdata.eastmoney.com/stockrank/getAllCurrentList",
+        json={
+            "appId": "appId01",
+            "globalId": "786e4c21-70dc-435a-93bb-38",
+            "marketType": "",
+            "pageNo": 1,
+            "pageSize": max(50, limit),
+        },
+        headers={"Referer": "https://guba.eastmoney.com/rank/"},
+        timeout=6,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    items = (payload or {}).get("data") or []
+    out = []
+    seen = set()
+    for idx, row in enumerate(items, 1):
+        code = _norm_ashare_code(row.get("sc"))
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        try:
+            rk = int(row.get("rk") or idx)
+        except (TypeError, ValueError):
+            rk = idx
+        try:
+            rc = int(row.get("hisRc") or 0)
+        except (TypeError, ValueError):
+            rc = 0
+        out.append({
+            "rank": rk,
+            "code": code,
+            "name": code,
+            "pctChg": None,
+            "rank_chg": rc,
+            "hot_val": "",
+            "concepts": [],
+            "pop_tag": "",
+            "reason": "",
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_hot_ranks(force=False):
+    """并发拉取同花顺 + 东方财富人气热榜，并批量补齐实时行情、换手/成交额与双榜共振标记。"""
+    now = time.monotonic()
+    if not force:
+        with _HOT_LOCK:
+            if _HOT_CACHE["data"] is not None and (now - _HOT_CACHE["ts"]) < _HOT_TTL:
+                return _HOT_CACHE["data"]
+
+    ths_list, em_list = [], []
+    ths_ok = em_ok = False
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_ths = pool.submit(_fetch_ths_hot, 50)
+        f_em = pool.submit(_fetch_em_hot, 50)
+        try:
+            ths_list = f_ths.result()
+            ths_ok = bool(ths_list)
+        except Exception:
+            ths_list = []
+        try:
+            em_list = f_em.result()
+            em_ok = bool(em_list)
+        except Exception:
+            em_list = []
+
+    all_codes = list(dict.fromkeys([x["code"] for x in ths_list] + [x["code"] for x in em_list]))
+    snaps = {}
+    if all_codes:
+        try:
+            snaps = _fetch_tencent_snapshots(all_codes, progress=None)
+        except Exception:
+            snaps = {}
+
+    ths_by_code = {x["code"]: x for x in ths_list}
+    em_by_code = {x["code"]: x for x in em_list}
+
+    def _enrich(item, peer_map, peer_key):
+        code = item["code"]
+        snap = snaps.get(code) or {}
+        peer = peer_map.get(code)
+        price = float(snap.get("close") or 0.0) if snap else 0.0
+        pct = snap.get("pctChg") if snap else item.get("pctChg")
+        turn = snap.get("turn") if snap else None
+        if turn is not None and (isinstance(turn, float) and not np.isfinite(turn)):
+            turn = None
+        amt_yuan = float(snap.get("amount") or 0.0) if snap else 0.0
+        name = (snap.get("name") or "").strip() or item.get("name") or code
+        lim_up = _calc_limit_up(code, name, snap) if snap else 0.0
+        prev_c = float(snap.get("prev_close") or 0.0) if snap else 0.0
+        ratio = 0.20 if code.startswith(("sh.688", "sh.689", "sz.300", "sz.301")) else (0.05 if "ST" in name.upper() else 0.10)
+        lim_dn = round(prev_c * (1.0 - ratio), 2) if prev_c > 0 else 0.0
+        concepts = item.get("concepts") or (peer.get("concepts") if peer else []) or []
+        pop_tag = item.get("pop_tag") or (peer.get("pop_tag") if peer else "") or ""
+        reason = item.get("reason") or (peer.get("reason") if peer else "") or ""
+        return {
+            "rank": item["rank"],
+            "code": code,
+            "name": name,
+            "price": round(price, 2) if price > 0 else None,
+            "pctChg": round(float(pct), 2) if pct is not None else None,
+            "turn": round(float(turn), 2) if turn is not None else None,
+            "amount_yi": round(amt_yuan / 1e8, 2) if amt_yuan > 0 else None,
+            "rank_chg": int(item.get("rank_chg") or 0),
+            "hot_val": item.get("hot_val") or (peer.get("hot_val") if peer else "") or "",
+            "concepts": concepts,
+            "pop_tag": pop_tag,
+            "reason": reason,
+            "is_limit_up": bool(price > 0 and lim_up > 0 and price >= lim_up - 0.001),
+            "is_limit_down": bool(price > 0 and lim_dn > 0 and price <= lim_dn + 0.001),
+            "dual": peer is not None,
+            peer_key: peer["rank"] if peer else None,
+        }
+
+    ths_out = [_enrich(x, em_by_code, "em_rank") for x in ths_list]
+    em_out = [_enrich(x, ths_by_code, "ths_rank") for x in em_list]
+
+    # 双榜共振：同时登上同花顺与东方财富前 50 名的市场核心人气龙头，按两榜平均排名排序
+    dual_out = []
+    for item in ths_out:
+        if item["dual"] and item["em_rank"] is not None:
+            avg_rk = (item["rank"] + item["em_rank"]) / 2.0
+            dual_out.append({
+                **item,
+                "ths_rank": item["rank"],
+                "avg_rank": round(avg_rk, 1),
+            })
+    dual_out.sort(key=lambda x: (x["avg_rank"], x["ths_rank"]))
+    for i, item in enumerate(dual_out, 1):
+        item["rank"] = i
+
+    res = {
+        "updated_at": datetime.now().strftime("%H:%M:%S"),
+        "ths": ths_out,
+        "em": em_out,
+        "dual": dual_out,
+        "sources": {"ths_ok": ths_ok, "em_ok": em_ok},
+    }
+    if ths_ok or em_ok:
+        with _HOT_LOCK:
+            _HOT_CACHE["ts"] = time.monotonic()
+            _HOT_CACHE["data"] = res
+    return res
