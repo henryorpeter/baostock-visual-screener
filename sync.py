@@ -2258,7 +2258,7 @@ def _fmt_hot_heat(val):
     return str(int(round(v))) if v > 0 else ""
 
 
-def _fetch_ths_hot(limit=50):
+def _fetch_ths_hot(limit=100):
     """拉取同花顺实时人气热榜（含概念标签、人气亮点与异动原因）。"""
     payload = _https_json(
         "https://dq.10jqka.com.cn/fuyao/hot_list_data/out/hot_list/v1/stock",
@@ -2306,8 +2306,8 @@ def _fetch_ths_hot(limit=50):
     return out
 
 
-def _fetch_em_hot(limit=50):
-    """拉取东方财富人气热榜（前 50 名及排名变动）。"""
+def _fetch_em_hot(limit=100):
+    """拉取东方财富人气热榜（前 100 名及排名变动）。"""
     session = _http_session()
     resp = session.post(
         "https://emappdata.eastmoney.com/stockrank/getAllCurrentList",
@@ -2316,7 +2316,7 @@ def _fetch_em_hot(limit=50):
             "globalId": "786e4c21-70dc-435a-93bb-38",
             "marketType": "",
             "pageNo": 1,
-            "pageSize": max(50, limit),
+            "pageSize": max(100, limit),
         },
         headers={"Referer": "https://guba.eastmoney.com/rank/"},
         timeout=6,
@@ -2366,8 +2366,8 @@ def fetch_hot_ranks(force=False):
     ths_list, em_list = [], []
     ths_ok = em_ok = False
     with ThreadPoolExecutor(max_workers=2) as pool:
-        f_ths = pool.submit(_fetch_ths_hot, 50)
-        f_em = pool.submit(_fetch_em_hot, 50)
+        f_ths = pool.submit(_fetch_ths_hot, 100)
+        f_em = pool.submit(_fetch_em_hot, 100)
         try:
             ths_list = f_ths.result()
             ths_ok = bool(ths_list)
