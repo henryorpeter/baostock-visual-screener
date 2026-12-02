@@ -1084,3 +1084,17 @@ def test_hot_ranks_dual_merge_and_api(isolated_db, monkeypatch):
     # 东财榜的共振股自动补全了同花顺的概念与名称
     assert data["em"][0]["name"] == "常山北明" and data["em"][0]["concepts"] == ["华为概念", "信创"]
     assert data["em"][1]["name"] == "拓维信息" and data["em"][1]["amount_yi"] == 42.0
+
+
+def test_ifzq_mirror_failover_on_501(monkeypatch):
+    seen = []
+
+    def _fake(url, params, referer, timeout=6, retries=1):
+        seen.append(url)
+        if len(seen) == 1:
+            raise RuntimeError("501 Server Error")
+        return {"ok": True, "url": url}
+
+    monkeypatch.setattr(sync, "_https_json", _fake)
+    out = sync._ifzq_json("/appstock/app/minute/query", {"code": "sh603711"})
+    assert out["ok"] is True and len(seen) == 2 and seen[0] != seen[1]

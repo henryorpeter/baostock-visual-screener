@@ -275,13 +275,32 @@ def _history(code, start, end):
     return frame.dropna(subset=["close"]).sort_values("date")
 
 
+_IFZQ_MIRRORS = (
+    "https://proxy.finance.qq.com/ifzqgtimg",
+    "https://ifzq.gtimg.cn",
+    "https://web.ifzq.gtimg.cn",
+)
+
+
+def _ifzq_json(path, params, timeout=6, retries=1):
+    """分时与多周期 K 线三节点容灾拉取：任一节点返回 501/超时时自动切换备用节点。"""
+    last_err = None
+    for base in _IFZQ_MIRRORS:
+        try:
+            return _https_json(f"{base}{path}", params, "https://gu.qq.com/", timeout=timeout, retries=retries)
+        except Exception as exc:
+            last_err = exc
+    raise last_err or RuntimeError("行情接口所有节点均不可达")
+
+
 def _history_http(code, start, end, name=""):
     market, symbol = code.split(".")
     days = min(1000, max(60, (pd.Timestamp(end) - pd.Timestamp(start)).days + 30))
-    payload = _https_json(
-        "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+    payload = _ifzq_json(
+        "/appstock/app/fqkline/get",
         {"param": f"{market}{symbol},day,,,{days},qfq"},
-        "https://gu.qq.com/",
+        timeout=10,
+        retries=1,
     )
     payload = (payload.get("data") or {}).get(f"{market}{symbol}", {})
     raw_rows = payload.get("qfqday") or payload.get("day") or []
@@ -340,12 +359,11 @@ def fetch_kline_history(code, interval="日线", end_str=None):
     if base_df is None:
         sym = f"{market}{symbol}"
         try:
-            payload = _https_json(
-                "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+            payload = _ifzq_json(
+                "/appstock/app/fqkline/get",
                 {"param": f"{sym},{period_key},,,{count},qfq"},
-                "https://gu.qq.com/",
-                timeout=8,
-                retries=2,
+                timeout=6,
+                retries=1,
             )
             node = (payload.get("data") or {}).get(sym) or {}
             raw_rows = node.get(f"qfq{period_key}") or node.get(period_key) or []
@@ -402,16 +420,15 @@ def fetch_intraday_minute(code):
             return None
 
     try:
-        payload = _https_json(
-            "https://web.ifzq.gtimg.cn/appstock/app/minute/query",
+        payload = _ifzq_json(
+            "/appstock/app/minute/query",
             {"code": sym},
-            "https://gu.qq.com/",
             timeout=4,
             retries=1,
         )
     except Exception:
         with _INTRADAY_LOCK:
-            _INTRADAY_OFFLINE_UNTIL = time.monotonic() + 30.0
+            _INTRADAY_OFFLINE_UNTIL = time.monotonic() + 10.0
         return None
 
     node = (payload.get("data") or {}).get(sym) or {}
@@ -809,14 +826,8 @@ def _recent_trade_days(end_str, now=None):
     global BAOSTOCK_AVAILABLE
     days = []
     try:
-        resp = _http_session().get(
-            "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
-            params={"param": "sh000001,day,,,20,qfq"},
-            headers={"Referer": "https://gu.qq.com/"},
-            timeout=10,
-        )
-        resp.raise_for_status()
-        node = (resp.json().get("data") or {}).get("sh000001") or {}
+        payload = _ifzq_json("/appstock/app/fqkline/get", {"param": "sh000001,day,,,20,qfq"}, timeout=6, retries=1)
+        node = (payload.get("data") or {}).get("sh000001") or {}
         rows = node.get("qfqday") or node.get("day") or []
         days = sorted({row[0] for row in rows if len(row) >= 1 and row[0] <= end_str})
     except Exception:
