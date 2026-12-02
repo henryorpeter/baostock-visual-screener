@@ -1589,6 +1589,8 @@ class IntradayRadar:
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._enabled = False
+        self._auto_all = False
+        self._auto_triggered_day = ""
         self._scope = "focus"  # "focus" (自选+选股池) | "all" (全市场)
         self._min_delta_wan = 1000
         self._exclude_st = True
@@ -1631,14 +1633,25 @@ class IntradayRadar:
             self._thread = threading.Thread(target=self._loop, name="klineradar-intraday-radar", daemon=True)
             self._thread.start()
 
-    def configure(self, enabled=None, scope=None, min_delta_wan=None, exclude_st=None, focus_codes=None):
+    def configure(self, enabled=None, scope=None, min_delta_wan=None, exclude_st=None, focus_codes=None, auto_all=None):
+        persist_auto = None
+        persist_delta = None
         with self._lock:
             reset_hist = False
+            if auto_all is not None:
+                self._auto_all = bool(auto_all)
+                persist_auto = self._auto_all
+                if self._auto_all:
+                    if scope is None:
+                        scope = "all"
+                    if enabled is None:
+                        enabled = True
             if scope in ("focus", "all") and scope != self._scope:
                 self._scope = scope
                 reset_hist = True
             if min_delta_wan is not None:
                 self._min_delta_wan = max(100, min(50000, int(min_delta_wan)))
+                persist_delta = self._min_delta_wan
             if exclude_st is not None:
                 self._exclude_st = bool(exclude_st)
             if focus_codes is not None:
@@ -1651,15 +1664,35 @@ class IntradayRadar:
                     self._error = ""
                     self._fail_streak = 0
                     self._status_text = "正在建立盘中基线…" if new_en else "已关闭（默认不占后台资源）"
+                if new_en:
+                    self._auto_triggered_day = datetime.now().strftime("%Y-%m-%d")
+                elif self._auto_all:
+                    # 当日手动暂停后，今天内不再自动重启，次日开盘自动恢复
+                    self._auto_triggered_day = datetime.now().strftime("%Y-%m-%d")
             if reset_hist:
                 self._history.clear()
                 self._rounds = 0
-            should_run = self._enabled
-        if not should_run:
+            should_run = self._enabled or self._auto_all
+            running_now = self._enabled
+        if persist_auto is not None or persist_delta is not None:
+            try:
+                db.save_radar_auto_config(auto_all=persist_auto, min_delta_wan=persist_delta)
+            except Exception:
+                pass
+        if not running_now:
             self._flush_pending_pclose()
         if should_run:
             self._ensure_thread()
         self._wake.set()
+        return self.snapshot()
+
+    def apply_saved_autostart(self):
+        """服务启动时读取本地保存的「开盘自动全市」配置，开启后在非盘中零占用休眠、开盘自动监测全市场。"""
+        cfg = db.get_radar_auto_config()
+        if cfg["auto_all"]:
+            return self.configure(enabled=True, scope="all", min_delta_wan=cfg["min_delta_wan"], auto_all=True)
+        with self._lock:
+            self._min_delta_wan = cfg["min_delta_wan"]
         return self.snapshot()
 
     def clear_alerts(self):
@@ -1952,17 +1985,27 @@ class IntradayRadar:
     def _loop(self):
         while True:
             self._wake.clear()
+            now_dt = datetime.now()
+            today_s = now_dt.strftime("%Y-%m-%d")
             with self._lock:
+                if not self._enabled and self._auto_all and _is_radar_trading_time(now_dt) and self._auto_triggered_day != today_s:
+                    # 勾选了「开盘自动全市」且进入新交易日盘中时段：自动开启全市场监测
+                    self._enabled = True
+                    self._scope = "all"
+                    self._auto_triggered_day = today_s
+                    self._history.clear()
+                    self._rounds = 0
+                    self._error = ""
+                    self._fail_streak = 0
+                    self._status_text = "开盘自动开启 · 正在建立全市场基线…"
                 enabled = self._enabled
                 scope = self._scope
             if not enabled:
                 self._wake.wait(timeout=30.0)
                 continue
 
-            now_dt = datetime.now()
             if not _is_radar_trading_time(now_dt):
                 self._flush_pending_pclose()
-                today_s = now_dt.strftime("%Y-%m-%d")
                 with self._lock:
                     if self._in_session:
                         # 离开连续竞价（11:30 午休或 14:57 收盘）清空滑动窗口，确保午后/次日干净建基线
@@ -2030,6 +2073,7 @@ class IntradayRadar:
                 incremental = True
             return {
                 "enabled": self._enabled,
+                "auto_all": self._auto_all,
                 "scope": self._scope,
                 "min_delta_wan": self._min_delta_wan,
                 "exclude_st": self._exclude_st,

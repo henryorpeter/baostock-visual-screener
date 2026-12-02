@@ -122,6 +122,23 @@ def save_auto_sync_config(enabled, sync_time):
         _setting_set("auto_sync_time", sync_time)
 
 
+def get_radar_auto_config():
+    """读取盘中雷达「开盘自动全市」与大资金门槛持久化配置。"""
+    auto_all = _setting_get("radar_auto_all", "0") == "1"
+    try:
+        min_delta_wan = max(100, min(50000, int(_setting_get("radar_min_delta_wan", "1000"))))
+    except (TypeError, ValueError):
+        min_delta_wan = 1000
+    return {"auto_all": auto_all, "min_delta_wan": min_delta_wan}
+
+
+def save_radar_auto_config(auto_all=None, min_delta_wan=None):
+    if auto_all is not None:
+        _setting_set("radar_auto_all", "1" if auto_all else "0")
+    if min_delta_wan is not None:
+        _setting_set("radar_min_delta_wan", str(max(100, min(50000, int(min_delta_wan)))))
+
+
 def _cache_read(code, start, end):
     _init_cache()
     with connect(timeout=30) as conn:

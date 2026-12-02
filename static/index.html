@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=32" />
+  <link rel="stylesheet" href="/static/app.css?v=33" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=32" defer></script>
+  <script src="/static/app.js?v=33" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -414,19 +414,25 @@
             </div>
           </div>
           <div class="radar-settings hidden" id="radarSettings">
-            <label class="radar-thresh">
-              <span>大资金≥</span>
-              <select class="dock-select" id="radarMinDelta">
-                <option value="500">500万</option>
-                <option value="1000" selected>1000万</option>
-                <option value="2000">2000万</option>
-                <option value="5000">5000万</option>
-              </select>
-            </label>
-            <div class="radar-actions">
-              <button class="btn-mini" id="btnRadarSound" type="button" title="新异动提示音开关">静音</button>
-              <button class="btn-mini" id="btnRadarClear" type="button" title="清空当前异动记录">清空</button>
+            <div class="radar-settings-row">
+              <label class="radar-thresh">
+                <span>大资金≥</span>
+                <select class="dock-select" id="radarMinDelta">
+                  <option value="500">500万</option>
+                  <option value="1000" selected>1000万</option>
+                  <option value="2000">2000万</option>
+                  <option value="5000">5000万</option>
+                </select>
+              </label>
+              <div class="radar-actions">
+                <button class="btn-mini" id="btnRadarSound" type="button" title="新异动提示音开关">静音</button>
+                <button class="btn-mini" id="btnRadarClear" type="button" title="清空当前异动记录">清空</button>
+              </div>
             </div>
+            <label class="radar-auto-row" title="开启后每次启动软件自动待命，09:33 / 13:00 开盘自动盯紧全市场，休市与午休零请求休眠">
+              <input type="checkbox" id="radarAutoAll" />
+              <span>开盘自动盯紧全市（09:33 / 13:00 自动启动 · 休市零占用）</span>
+            </label>
           </div>
           <div class="radar-filter-bar" id="radarFilterBar">
             <button class="radar-pill active" data-tag="ALL" type="button">全部 <span class="rp-cnt">0</span></button>

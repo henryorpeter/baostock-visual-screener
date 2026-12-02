@@ -1148,3 +1148,33 @@ def test_radar_rush_score_accuracy_and_causal_hit_limit(isolated_db):
     radar._process_snapshots(_mk(11.00, 11.00, 10.0, 9500, 2_500_000, 1_150_000, "x4"), 180.0, now)
     stats1 = {s["tag"]: s for s in db.radar_log_stats(30)}
     assert stats1["急速拉升"]["limit_hits"] == 1 and stats1["急速拉升"]["limit_rate"] == 100.0
+
+
+def test_radar_auto_all_persistence_and_autostart(isolated_db, monkeypatch):
+    import json
+    import web_server
+
+    radar = sync.IntradayRadar()
+    monkeypatch.setattr(sync, "_RADAR_SINGLETON", radar)
+    # 屏蔽真实后台线程启动，仅验证配置持久化与重启恢复逻辑
+    monkeypatch.setattr(sync.IntradayRadar, "_ensure_thread", lambda self: None)
+
+    assert radar.snapshot()["auto_all"] is False
+    st, _, raw = _asgi_call(
+        web_server.web_app, "POST", "/api/radar/config",
+        json_body={"auto_all": True, "min_delta_wan": 500},
+    )
+    assert st == 200
+    snap = json.loads(raw)["radar"]
+    assert snap["auto_all"] is True and snap["scope"] == "all" and snap["enabled"] is True and snap["min_delta_wan"] == 500
+
+    # 模拟重启服务：新实例调用 apply_saved_autostart() 自动恢复为全市场 + 500万门槛
+    fresh_radar = sync.IntradayRadar()
+    restored = fresh_radar.apply_saved_autostart()
+    assert restored["auto_all"] is True and restored["scope"] == "all" and restored["enabled"] is True and restored["min_delta_wan"] == 500
+
+    # 关闭开盘自动开启后，下次重启保持默认关闭
+    fresh_radar.configure(auto_all=False, enabled=False)
+    fresh_radar2 = sync.IntradayRadar()
+    restored2 = fresh_radar2.apply_saved_autostart()
+    assert restored2["auto_all"] is False and restored2["enabled"] is False and restored2["min_delta_wan"] == 500

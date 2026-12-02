@@ -651,6 +651,11 @@
     $("radarMinDelta").addEventListener("change", (e) => {
       updateRadarConfig({ min_delta_wan: Number(e.target.value) || 1000 });
     });
+    $("radarAutoAll").addEventListener("change", (e) => {
+      const checked = Boolean(e.target.checked);
+      updateRadarConfig(checked ? { auto_all: true, scope: "all", enabled: true } : { auto_all: false });
+      showToast(checked ? "已开启：开盘时间自动盯紧全市场（休市零占用）" : "已关闭开盘自动开启");
+    });
     $("btnRadarSound").addEventListener("click", () => {
       state.radarSound = !state.radarSound;
       savePrefs();
@@ -3003,6 +3008,8 @@
     $("radarScopeFocus").classList.toggle("active", r.scope !== "all");
     $("radarScopeAll").classList.toggle("active", r.scope === "all");
     if (r.min_delta_wan) $("radarMinDelta").value = String(r.min_delta_wan);
+    const autoEl = $("radarAutoAll");
+    if (autoEl) autoEl.checked = Boolean(r.auto_all);
 
     const statusBar = $("radarStatusBar");
     statusBar.classList.toggle("live", Boolean(r.enabled));

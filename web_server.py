@@ -840,6 +840,9 @@ async def api_radar_config(request):
     exclude_st = body.get("exclude_st")
     if exclude_st is not None:
         exclude_st = bool(exclude_st)
+    auto_all = body.get("auto_all")
+    if auto_all is not None:
+        auto_all = bool(auto_all)
     focus_codes = None
     if "focus_codes" in body and body.get("focus_codes") is not None:
         raw_fc = body.get("focus_codes")
@@ -854,6 +857,7 @@ async def api_radar_config(request):
         min_delta_wan=min_delta_wan,
         exclude_st=exclude_st,
         focus_codes=focus_codes,
+        auto_all=auto_all,
     )
     return JSONResponse({"ok": True, "radar": snap})
 
@@ -1010,6 +1014,7 @@ def run_server(host="0.0.0.0", port=8506, open_browser=False):
     _ensure_utf8_stdio()
     db._init_cache()
     sync.get_sync_manager_singleton()
+    sync.get_radar_singleton().apply_saved_autostart()
     if open_browser:
         threading.Timer(1.0, lambda: webbrowser.open(f"http://localhost:{port}")).start()
     uvicorn.run(web_app, host=host, port=port, log_level="warning")

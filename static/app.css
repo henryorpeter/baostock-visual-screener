@@ -2218,12 +2218,34 @@ body {
 
 .radar-settings {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
   gap: 6px;
   padding: 6px 10px;
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
+}
+
+.radar-settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.radar-auto-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.radar-auto-row input {
+  accent-color: var(--up);
+  margin: 0;
+  cursor: pointer;
 }
 
 .radar-thresh {
