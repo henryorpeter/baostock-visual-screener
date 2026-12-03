@@ -3291,6 +3291,38 @@ def _fmt_hhmmss_int(val):
     return f"{hh:02d}:{mm:02d}:{ss:02d}"
 
 
+_HYBK_FULL_MAP = {
+    "计算机设": "计算机设备",
+    "自动化设": "自动化设备",
+    "汽车零部": "汽车零部件",
+    "家电零部": "家电零部件",
+    "农产品加": "农产品加工",
+    "房地产开": "房地产开发",
+    "房地产服": "房地产服务",
+    "摩托车及": "摩托车及其他",
+    "电子化学": "电子化学品",
+    "调味发酵": "调味发酵品",
+    "金属新材": "金属新材料",
+    "非金属材": "非金属材料",
+    "其他电源": "其他电源设备",
+    "旅游及景": "旅游及景区",
+    "炼化及贸": "炼化及贸易",
+    "汽车服务": "汽车服务",
+    "医疗研发": "医疗研发外包",
+}
+
+
+def _normalize_hybk(raw):
+    """还原东财涨停池 4 字截断的申万二级行业全称，并去掉末尾罗马数字 Ⅱ/Ⅲ。"""
+    s = str(raw or "").strip()
+    if not s:
+        return "其他"
+    if s in _HYBK_FULL_MAP:
+        return _HYBK_FULL_MAP[s]
+    s = re.sub(r"[ⅡⅢ]+$", "", s).strip()
+    return _HYBK_FULL_MAP.get(s, s or "其他")
+
+
 def fetch_market_leaders(force=False):
     """拉取全市场真实涨停池，按连板高度、首封时间、换手率、封单额、成交额与双榜人气客观识别主线板块与真实龙头。"""
     global _LEADERS_CACHE
@@ -3364,7 +3396,7 @@ def fetch_market_leaders(force=False):
             continue
         code = f"{'sh' if mkt == 1 else 'sz'}.{sym}"
         name = str(row.get("n") or "").strip() or code
-        sector = str(row.get("hybk") or "").strip() or "其他"
+        sector = _normalize_hybk(row.get("hybk"))
         price = round(float(row.get("p") or 0.0) / 1000.0, 2)
         pct = round(float(row.get("zdp") or 0.0), 2)
         amt_yi = round(float(row.get("amount") or 0.0) / 1e8, 2)

@@ -1295,7 +1295,8 @@ def test_market_leaders_and_mainline_sectors_accuracy(monkeypatch):
     res = json.loads(raw)
     lmap = res["leader_map"]
     assert res["trade_date"] == "2026-12-03" and res["total_zt"] == 7 and res["max_lbc"] == 6
-    assert lmap["sz.000158"]["role"] == "空间总龙"
+    assert lmap["sz.000158"]["role"] == "空间总龙" and lmap["sz.000158"]["sector"] == "IT服务"
+    assert sync._normalize_hybk("计算机设") == "计算机设备" and sync._normalize_hybk("自动化设") == "自动化设备"
     assert lmap["sz.000034"]["role"] == "中军龙"
     assert lmap["sz.002226"]["role"] == "一字领涨"
     assert lmap["sh.600500"]["role"] == "换手龙头"
