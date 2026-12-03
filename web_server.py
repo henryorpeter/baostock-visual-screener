@@ -715,6 +715,8 @@ async def api_intraday(request):
         },
         "points": live["points"],
         "auction_points": live.get("auction_points") or [],
+        "orderbook": live.get("orderbook"),
+        "ticks": live.get("ticks") or [],
     })
 
 
