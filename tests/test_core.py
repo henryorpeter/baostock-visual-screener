@@ -1267,6 +1267,8 @@ def test_intraday_auction_curve_0915_to_0925_accuracy(monkeypatch):
 
 
 def test_market_leaders_and_mainline_sectors_accuracy(monkeypatch):
+    import json
+    import web_server
     sync._LEADERS_CACHE = None
     sample = {
         "data": {
