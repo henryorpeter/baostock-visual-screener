@@ -2196,24 +2196,26 @@ class IntradayRadar:
                         seal_sh = float(info_parts[1])
                         pct = float(info_parts[3]) * 100.0
                         amt_wan = int(round((price * seal_sh) / 10000.0))
-                        tag, level = "冲板封板", "limit"
-                        detail = f"秒级异动 · 封涨停板 · 封单约{amt_wan:,}万"
+                        tag, level = "冲板扫货", "high"
+                        detail = f"封涨停板 · 封单约{amt_wan:,}万"
                     elif ev_t == 8201 and len(info_parts) >= 3:
                         pct = float(info_parts[0]) * 100.0
                         price = float(info_parts[1])
                         d_pct = max(1.0, abs(float(info_parts[2]) * 100.0))
-                        tag, level = "急速拉升", "surge"
-                        detail = f"秒级异动 · 火箭发射 · 现涨{pct:+.2f}%"
+                        tag, level = "急速拉升", "mid"
+                        detail = f"火箭发射 · 实时急拉"
                     elif ev_t in (8193, 64) and len(info_parts) >= 4:
                         price = float(info_parts[1])
                         pct = float(info_parts[2]) * 100.0
+                        if pct < -1.0:
+                            continue  # 过滤深水下跌中的接飞刀大单，只保留偏多点火
                         amt_wan = int(round(float(info_parts[3]) / 10000.0))
                         floor_wan = max(300, int(min_wan * (0.5 if ev_t == 8193 else 0.6)))
                         if amt_wan < floor_wan:
                             continue
-                        tag, level = "大单扫货", "flow"
+                        tag, level = "放量点火", "low"
                         ev_name = "大笔买入" if ev_t == 8193 else "有大买盘"
-                        detail = f"秒级异动 · {ev_name} {amt_wan:,}万 · 现涨{pct:+.2f}%"
+                        detail = f"{ev_name} {amt_wan:,}万"
                     else:
                         continue
                 except (ValueError, IndexError):
@@ -2274,6 +2276,7 @@ class IntradayRadar:
                     "rush_score": rush_score,
                     "score_detail": f"秒级异动流({tag}) · 触发第{hit_rec['count']}次",
                     "detail": detail,
+                    "live_stream": True,
                 }
                 new_alerts.append(alert)
                 self._alerts.appendleft(alert)

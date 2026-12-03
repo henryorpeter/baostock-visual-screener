@@ -3523,7 +3523,7 @@
   }
 
   function formatRadarCompact(a) {
-    if (a.d_pct === undefined || a.buy_net_wan === undefined) return a.detail || "";
+    if (a.live_stream || a.d_pct === undefined || a.buy_net_wan === undefined) return a.detail || "";
     const dp = Number(a.d_pct);
     const parts = [`${dp >= 0 ? "+" : ""}${dp.toFixed(1)}%`];
     const netTxt = a.buy_net_wan >= 10000 ? `${(a.buy_net_wan / 10000).toFixed(1)}亿` : `${a.buy_net_wan}万`;

@@ -1317,7 +1317,7 @@ def test_radar_live_changes_stream_ingest_and_filters(isolated_db):
     ]
     n1 = radar._ingest_live_changes(rows, 1000.0, datetime(2026, 12, 3, 11, 4, 0), set())
     assert n1 == 2
-    tags = {a["code"]: a["tag"] for a in radar._alerts}
-    assert tags == {"sz.003007": "冲板封板", "sh.688629": "大单扫货"}
+    tags = {a["code"]: (a["tag"], a["level"]) for a in radar._alerts}
+    assert tags == {"sz.003007": ("冲板扫货", "high"), "sh.688629": ("放量点火", "low")}
     # 同批重复拉取应 100% 去重
     assert radar._ingest_live_changes(rows, 1002.5, datetime(2026, 12, 3, 11, 4, 3), set()) == 0
