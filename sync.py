@@ -411,8 +411,8 @@ _CCA_UT = "7eea3edcaed734bea9cbfc24409ed989"
 
 
 def _urllib_json(url, params, referer, timeout=4.5):
-    """使用标准库 urllib（按系统代理短连接请求）。"""
-    qs = urllib.parse.urlencode(params)
+    """使用标准库 urllib（按系统代理短连接请求；保留逗号不转义以兼容 push2ex 多类型参数）。"""
+    qs = urllib.parse.urlencode(params, safe=",")
     req = urllib.request.Request(
         f"{url}?{qs}",
         headers={
@@ -2157,8 +2157,10 @@ class IntradayRadar:
             scope = self._scope
             exclude_st = self._exclude_st
             min_wan = self._min_delta_wan
-            # 反序处理，保持最新事件排在最前
-            for item in reversed(rows):
+            # 先按最新到最旧解析（rows 本身按 tm 降序），同批同只股保留最新/最高优先级一条，避免旧事件抢占冷却把新事件吞掉
+            parsed_batch = []
+            batch_best = {}
+            for item in rows:
                 sym = str(item.get("c") or "").strip()
                 mkt = item.get("m")
                 if mkt not in (0, 1) or len(sym) != 6 or not sym.isdigit():
@@ -2221,6 +2223,14 @@ class IntradayRadar:
                     continue
 
                 prio = _RADAR_TAG_PRIORITY.get(tag, 1)
+                prev_best = batch_best.get(code)
+                if prev_best is not None and prio <= prev_best[0]:
+                    continue
+                batch_best[code] = (prio, tm_int)
+                parsed_batch.append((tm_int, code, name, ev_t, price, pct, amt_wan, d_pct, tag, level, detail, prio))
+
+            # 反序入队，使最新时间的事件最终排在 _alerts 最顶部
+            for tm_int, code, name, ev_t, price, pct, amt_wan, d_pct, tag, level, detail, prio in reversed(parsed_batch):
                 prev_cd = self._cooldown.get(code)
                 if prev_cd is not None and (now_mono - prev_cd[0]) < 45.0 and prio <= prev_cd[1]:
                     continue
