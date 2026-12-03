@@ -2317,93 +2317,159 @@
     const unit = state.bookUnit;
     const pxCls = (p) => (!p || !prevClose ? "" : p > prevClose ? "up" : p < prevClose ? "down" : "");
 
-    let levelsHtml = `<div class="dock-empty" style="padding:18px 8px">暂无盘口挂单</div>`;
-    let weibiHtml = "";
+    // 首次渲染搭建固定骨架，后续每 2 秒原地更新 DOM，让深度条丝滑伸缩 + 变动档位微闪 + 新成交逐笔从顶部滑入
+    if (!pane.dataset.obInit) {
+      pane.dataset.obInit = "1";
+      const makeRows = (side, labels) =>
+        labels
+          .map(
+            (lbl) => `
+          <div class="ob-row ${side}" data-lbl="${lbl}">
+            <span class="ob-depth" style="width:0%"></span>
+            <span class="ob-lbl">${lbl}</span>
+            <span class="ob-px">--</span>
+            <span class="ob-val">--</span>
+          </div>`
+          )
+          .join("");
+      pane.innerHTML = `
+        <div class="ob-head">
+          <span class="ob-title">五档盘口</span>
+          <div class="ob-unit-seg" role="group" aria-label="盘口显示单位">
+            <button class="ob-unit-btn" data-unit="amt" type="button">金额</button>
+            <button class="ob-unit-btn" data-unit="lots" type="button">手数</button>
+          </div>
+        </div>
+        <div class="ob-levels" data-side="ask">${makeRows("ask", ["卖5", "卖4", "卖3", "卖2", "卖1"])}</div>
+        <div class="ob-divider">
+          <div class="ob-weibi-meta">
+            <span>委比 <strong class="ob-weibi-val">--</strong></span>
+            <span class="ob-weibi-sum">--</span>
+          </div>
+          <div class="ob-bar-track">
+            <span class="ob-bar-bid" style="width:50%"></span>
+            <span class="ob-bar-ask" style="width:50%"></span>
+          </div>
+        </div>
+        <div class="ob-levels" data-side="bid">${makeRows("bid", ["买1", "买2", "买3", "买4", "买5"])}</div>
+        <div class="ob-ticks-head">
+          <span>成交明细</span>
+          <span class="ob-ticks-unit">金额</span>
+        </div>
+        <div class="ob-ticks-list"></div>
+      `;
+      pane.querySelector(".ob-unit-seg")?.addEventListener("click", (e) => {
+        const btn = e.target.closest(".ob-unit-btn");
+        if (!btn || !btn.dataset.unit || btn.dataset.unit === state.bookUnit) return;
+        state.bookUnit = btn.dataset.unit;
+        try { localStorage.setItem("kr_book_unit", state.bookUnit); } catch {}
+        ctx.prevBookMap = null;
+        renderOrderbookPane(ctx, state.intradayData || data);
+      });
+    }
+
+    // 同步单位按钮态
+    pane.querySelectorAll(".ob-unit-btn").forEach((b) => b.classList.toggle("active", b.dataset.unit === unit));
+    const unitLbl = pane.querySelector(".ob-ticks-unit");
+    if (unitLbl) unitLbl.textContent = unit === "amt" ? "金额" : "手数";
+
+    // 原地更新五档买卖盘口（触发宽度平滑过渡 + 数值变动微闪）
     if (ob) {
       const allLevels = [...(ob.asks || []), ...(ob.bids || [])];
       const maxMetric = Math.max(
         1,
         ...allLevels.map((x) => (unit === "lots" ? Number(x.lots || 0) : Number(x.amt_wan || 0)))
       );
-      const renderSide = (rows, sideCls) =>
-        (rows || [])
-          .map((r) => {
-            const metric = unit === "lots" ? Number(r.lots || 0) : Number(r.amt_wan || 0);
-            const pctW = Math.min(100, Math.round((metric / maxMetric) * 100));
-            const isBig = Number(r.amt_wan || 0) >= 200 || (metric > 0 && pctW >= 85 && allLevels.length > 2);
-            const pTxt = r.price > 0 ? fmtNum(r.price, 2) : "--";
-            return `
-              <div class="ob-row ${sideCls}${isBig ? " big-wall" : ""}">
-                <span class="ob-depth" style="width:${pctW}%"></span>
-                <span class="ob-lbl">${escHtml(r.label)}</span>
-                <span class="ob-px ${pxCls(r.price)}">${pTxt}</span>
-                <span class="ob-val">${fmtBookVal(r.amt_wan, r.lots, unit)}</span>
-              </div>`;
-          })
-          .join("");
+      const prevMap = ctx.prevBookMap || null;
+      const nextMap = new Map();
+
+      const patchRows = (rows, sideCls) => {
+        (rows || []).forEach((r) => {
+          const rowEl = pane.querySelector(`.ob-row[data-lbl="${r.label}"]`);
+          if (!rowEl) return;
+          const metric = unit === "lots" ? Number(r.lots || 0) : Number(r.amt_wan || 0);
+          const pctW = Math.min(100, Math.round((metric / maxMetric) * 100));
+          const isBig = Number(r.amt_wan || 0) >= 200 || (metric > 0 && pctW >= 85 && allLevels.length > 2);
+          rowEl.classList.toggle("big-wall", isBig);
+
+          const depthEl = rowEl.querySelector(".ob-depth");
+          const pxEl = rowEl.querySelector(".ob-px");
+          const valEl = rowEl.querySelector(".ob-val");
+          if (depthEl) depthEl.style.width = `${pctW}%`;
+          if (pxEl) {
+            pxEl.textContent = r.price > 0 ? fmtNum(r.price, 2) : "--";
+            pxEl.className = `ob-px ${pxCls(r.price)}`;
+          }
+          if (valEl) valEl.textContent = fmtBookVal(r.amt_wan, r.lots, unit);
+
+          nextMap.set(r.label, `${r.price}:${r.lots}`);
+          if (prevMap && prevMap.get(r.label) !== `${r.price}:${r.lots}`) {
+            const flashCls = sideCls === "bid" ? "ob-flash-up" : "ob-flash-dn";
+            rowEl.classList.remove("ob-flash-up", "ob-flash-dn");
+            void rowEl.offsetWidth;
+            rowEl.classList.add(flashCls);
+          }
+        });
+      };
+      patchRows(ob.asks, "ask");
+      patchRows(ob.bids, "bid");
+      ctx.prevBookMap = nextMap;
 
       const bidW = Number(ob.bid_total_wan || 0);
       const askW = Number(ob.ask_total_wan || 0);
       const totW = Math.max(0.01, bidW + askW);
       const bidPct = Math.round((bidW / totW) * 100);
       const wb = Number(ob.weibi || 0);
-      const wbCls = wb >= 0 ? "up" : "down";
-      weibiHtml = `
-        <div class="ob-divider">
-          <div class="ob-weibi-meta">
-            <span>委比 <strong class="${wbCls}">${wb >= 0 ? "+" : ""}${wb.toFixed(1)}%</strong></span>
-            <span>买${fmtBookVal(bidW, 0, "amt")} / 卖${fmtBookVal(askW, 0, "amt")}</span>
-          </div>
-          <div class="ob-bar-track">
-            <span class="ob-bar-bid" style="width:${bidPct}%"></span>
-            <span class="ob-bar-ask" style="width:${100 - bidPct}%"></span>
-          </div>
-        </div>`;
-
-      levelsHtml = `
-        <div class="ob-levels">${renderSide(ob.asks, "ask")}</div>
-        ${weibiHtml}
-        <div class="ob-levels">${renderSide(ob.bids, "bid")}</div>`;
+      const wbEl = pane.querySelector(".ob-weibi-val");
+      const sumEl = pane.querySelector(".ob-weibi-sum");
+      const barB = pane.querySelector(".ob-bar-bid");
+      const barA = pane.querySelector(".ob-bar-ask");
+      if (wbEl) {
+        wbEl.textContent = `${wb >= 0 ? "+" : ""}${wb.toFixed(1)}%`;
+        wbEl.className = `ob-weibi-val ${wb >= 0 ? "up" : "down"}`;
+      }
+      if (sumEl) sumEl.textContent = `买${fmtBookVal(bidW, 0, "amt")} / 卖${fmtBookVal(askW, 0, "amt")}`;
+      if (barB) barB.style.width = `${bidPct}%`;
+      if (barA) barA.style.width = `${100 - bidPct}%`;
     }
 
-    const ticksHtml = ticks.length
-      ? ticks
-          .map((t) => {
-            const dirCls = t.bs === 2 ? "up" : t.bs === 1 ? "down" : "muted";
-            const dirMark = t.bs === 2 ? "↑" : t.bs === 1 ? "↓" : "";
-            return `
-              <div class="ob-tick-row" title="${escHtml(t.time || t.hhmm)} · ${fmtNum(t.price, 2)} · ${t.lots}手 (${fmtBookVal(t.amt_wan, t.lots, "amt")})">
-                <span class="ob-tick-time">${escHtml((t.hhmm || t.time || "").slice(0, 5))}</span>
-                <span class="ob-tick-px ${pxCls(t.price)}">${fmtNum(t.price, 2)}</span>
-                <span class="ob-tick-val ${dirCls}">${fmtBookVal(t.amt_wan, t.lots, unit)}${dirMark}</span>
-              </div>`;
-          })
-          .join("")
-      : `<div class="dock-empty" style="padding:14px 8px">暂无逐笔明细</div>`;
+    // 实时逐笔成交明细：识别新到达的成交笔数并从顶部逐条丝滑滑入高亮
+    const listEl = pane.querySelector(".ob-ticks-list");
+    if (!listEl) return;
+    if (!ticks.length) {
+      listEl.innerHTML = `<div class="dock-empty" style="padding:14px 8px">暂无逐笔明细</div>`;
+      return;
+    }
+    const tickKey = (t) => `${t.time}|${t.price}|${t.lots}|${t.bs}`;
+    const prevTopKey = ctx.lastTopTickKey || null;
+    let newCount = 0;
+    if (prevTopKey) {
+      const idx = ticks.findIndex((t) => tickKey(t) === prevTopKey);
+      newCount = idx === -1 ? Math.min(4, ticks.length) : idx;
+    }
+    const nextTopKey = tickKey(ticks[0]);
+    if (prevTopKey === nextTopKey && listEl.dataset.unit === unit && listEl.children.length === ticks.length) {
+      return; // 无新成交且单位未变时不动 DOM，零闪烁
+    }
+    ctx.lastTopTickKey = nextTopKey;
+    listEl.dataset.unit = unit;
 
-    pane.innerHTML = `
-      <div class="ob-head">
-        <span class="ob-title">五档盘口</span>
-        <div class="ob-unit-seg" role="group" aria-label="盘口显示单位">
-          <button class="ob-unit-btn${unit === "amt" ? " active" : ""}" data-unit="amt" type="button">金额</button>
-          <button class="ob-unit-btn${unit === "lots" ? " active" : ""}" data-unit="lots" type="button">手数</button>
-        </div>
-      </div>
-      ${levelsHtml}
-      <div class="ob-ticks-head">
-        <span>成交明细</span>
-        <span>${unit === "amt" ? "金额" : "手数"}</span>
-      </div>
-      <div class="ob-ticks-list">${ticksHtml}</div>
-    `;
-
-    pane.querySelector(".ob-unit-seg")?.addEventListener("click", (e) => {
-      const btn = e.target.closest(".ob-unit-btn");
-      if (!btn || !btn.dataset.unit || btn.dataset.unit === state.bookUnit) return;
-      state.bookUnit = btn.dataset.unit;
-      try { localStorage.setItem("kr_book_unit", state.bookUnit); } catch {}
-      renderOrderbookPane(ctx, state.intradayData || data);
-    });
+    listEl.innerHTML = ticks
+      .map((t, i) => {
+        const dirCls = t.bs === 2 ? "up" : t.bs === 1 ? "down" : "muted";
+        const dirMark = t.bs === 2 ? "↑" : t.bs === 1 ? "↓" : "";
+        const isNew = i < newCount;
+        const newCls = isNew ? ` is-new ${t.bs === 2 ? "buy" : t.bs === 1 ? "sell" : ""}` : "";
+        const delayStyle = isNew ? ` style="animation-delay:${i * 45}ms"` : "";
+        const tDisp = (t.time || t.hhmm || "").slice(0, 8);
+        return `
+          <div class="ob-tick-row${newCls}"${delayStyle} title="${escHtml(tDisp)} · ${fmtNum(t.price, 2)} · ${t.lots}手 (${fmtBookVal(t.amt_wan, t.lots, "amt")})">
+            <span class="ob-tick-time">${escHtml(tDisp)}</span>
+            <span class="ob-tick-px ${pxCls(t.price)}">${fmtNum(t.price, 2)}</span>
+            <span class="ob-tick-val ${dirCls}">${fmtBookVal(t.amt_wan, t.lots, unit)}${dirMark}</span>
+          </div>`;
+      })
+      .join("");
   }
 
   function updateIntradayInPlace(data) {

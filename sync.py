@@ -745,6 +745,8 @@ def fetch_intraday_minute(code, include_auction=True):
         })
 
     if not points and price_now is None:
+        if ticks_pool:
+            ticks_pool.shutdown(wait=False)
         return None
 
     if price_now is None and points:

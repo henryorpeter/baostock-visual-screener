@@ -1890,6 +1890,25 @@ html[data-theme="light"] #btnToggleBook.active {
   right: 0;
   border-radius: 2px 0 0 2px;
   pointer-events: none;
+  transition: width 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ob-row.ob-flash-up {
+  animation: obFlashUp 0.55s ease-out;
+}
+
+.ob-row.ob-flash-dn {
+  animation: obFlashDn 0.55s ease-out;
+}
+
+@keyframes obFlashUp {
+  0% { background: rgba(224, 82, 99, 0.28); }
+  100% { background: transparent; }
+}
+
+@keyframes obFlashDn {
+  0% { background: rgba(34, 184, 126, 0.26); }
+  100% { background: transparent; }
 }
 
 .ob-row.ask .ob-depth {
@@ -1964,11 +1983,13 @@ html[data-theme="light"] #btnToggleBook.active {
 .ob-bar-bid {
   background: var(--up);
   height: 100%;
+  transition: width 0.36s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .ob-bar-ask {
   background: var(--down);
   height: 100%;
+  transition: width 0.36s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .ob-ticks-head {
@@ -1993,12 +2014,46 @@ html[data-theme="light"] #btnToggleBook.active {
 
 .ob-tick-row {
   display: grid;
-  grid-template-columns: 38px 1fr auto;
+  grid-template-columns: 52px 1fr auto;
   align-items: center;
   gap: 4px;
   height: 20px;
   padding: 0 8px;
   font-size: 11.5px;
+}
+
+.ob-tick-row.is-new {
+  animation: obTickSlide 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.ob-tick-row.is-new.buy {
+  animation: obTickSlideBuy 0.65s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.ob-tick-row.is-new.sell {
+  animation: obTickSlideSell 0.65s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes obTickSlide {
+  from { opacity: 0; transform: translateY(-7px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes obTickSlideBuy {
+  0% { opacity: 0; transform: translateY(-8px); background: rgba(224, 82, 99, 0.28); }
+  40% { opacity: 1; transform: translateY(0); background: rgba(224, 82, 99, 0.16); }
+  100% { opacity: 1; transform: translateY(0); background: transparent; }
+}
+
+@keyframes obTickSlideSell {
+  0% { opacity: 0; transform: translateY(-8px); background: rgba(34, 184, 126, 0.26); }
+  40% { opacity: 1; transform: translateY(0); background: rgba(34, 184, 126, 0.15); }
+  100% { opacity: 1; transform: translateY(0); background: transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ob-depth, .ob-bar-bid, .ob-bar-ask { transition: none; }
+  .ob-row.ob-flash-up, .ob-row.ob-flash-dn, .ob-tick-row.is-new { animation: none; }
 }
 
 .ob-tick-row:hover {

@@ -1346,3 +1346,17 @@ def test_intraday_orderbook_and_ticks_accuracy(monkeypatch):
     ticks = sync.fetch_intraday_ticks("sz.002361", limit=10)
     assert len(ticks) == 2 and ticks[0]["time"] == "11:30:00" and abs(ticks[0]["amt_wan"] - 11.07) < 0.02
     assert ticks[1]["bs"] == 2 and abs(ticks[1]["amt_wan"] - 6.64) < 0.02
+
+    # 端到端校验 /api/intraday 路由必须正确透传 orderbook 与 ticks
+    import json, web_server
+    monkeypatch.setattr(sync, "fetch_intraday_minute", lambda code, include_auction=True: {
+        "code": code, "name": "神剑股份", "date": "2026-12-03", "quote_time": "11:30:00",
+        "is_live": True, "prev_close": 8.31, "limit_up": 9.14, "limit_down": 7.48,
+        "quote": {"date": "2026-12-03", "open": 8.35, "high": 8.44, "low": 8.19, "close": 8.39, "pctChg": 0.96, "amp": 3.01, "turn": 3.94, "amount": 3.12e8, "volume": 37443500},
+        "points": [{"hhmm": "09:30", "price": 8.35, "avg": 8.35, "vol": 100000, "pct": 0.48}],
+        "auction_points": [], "orderbook": ob, "ticks": ticks,
+    })
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/intraday/sz.002361")
+    assert st == 200
+    body = json.loads(raw)
+    assert body["orderbook"]["bids"][0]["price"] == 8.38 and len(body["ticks"]) == 2
