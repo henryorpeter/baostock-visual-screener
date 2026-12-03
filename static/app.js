@@ -90,6 +90,12 @@
     aucExcludeGem: false,
     aucLoading: false,
     aucScrollTop: 0,
+    leadersData: null,
+    leadersLoading: false,
+    leadersSector: "",
+    leadersOnly: false,
+    leadersMulti: false,
+    leaderMap: {},
     radar: {
       enabled: false,
       scope: "focus",
@@ -361,6 +367,7 @@
       }
       startShIndexPolling();
       refreshRadarStatus(true);
+      loadLeaders(false, true);
     } catch (err) {
       showToast("初始化失败：" + err.message, true);
     }
@@ -377,6 +384,7 @@
     });
     if (view === "cache") refreshSyncStatus();
     if (view === "hot") loadHotRanks(false);
+    if (view === "leaders") loadLeaders(false);
     if (view === "auction" && !state.aucData) loadCallAuction(false);
     if (view === "terminal" && state.chart) {
       requestAnimationFrame(() => {
@@ -2711,19 +2719,25 @@
       )
       .join("");
 
-    // Compact single-line hit strategy pill (full list on hover tooltip) so ‹ › nav is never clipped
+    // Compact single-line hit strategy + leader pill (full list on hover tooltip) so ‹ › nav is never clipped
     const aggHit = state.aggregated.find((a) => a.code === data.code);
+    const ldr = state.leaderMap?.[data.code];
     const tagsHost = $("tickerTags");
+    const tagParts = [];
+    if (ldr && ldr.role) {
+      tagParts.push(
+        `<span class="leader-role-pill ${escHtml(ldr.role_cls || "role-sector")}" title="${escHtml(ldr.reason || "")}">${escHtml(ldr.sector)} · ${escHtml(ldr.role)}</span>`
+      );
+    }
     if (aggHit && aggHit.strategies?.length) {
       const first = aggHit.strategies[0];
       const extra = aggHit.strategies.length > 1 ? ` +${aggHit.strategies.length - 1}` : "";
       const tip = aggHit.strategies.join(" / ");
-      tagsHost.innerHTML = `<span class="hit-tag" title="${escHtml(tip)}">${escHtml(first)}${extra}</span>`;
+      tagParts.push(`<span class="hit-tag" title="${escHtml(tip)}">${escHtml(first)}${extra}</span>`);
     } else if (data.code === "sh.000001") {
-      tagsHost.innerHTML = `<span class="hit-tag index-ctx-tag">大盘指数</span>`;
-    } else {
-      tagsHost.innerHTML = "";
+      tagParts.push(`<span class="hit-tag index-ctx-tag">大盘指数</span>`);
     }
+    tagsHost.innerHTML = tagParts.join("");
   }
 
   function lineData(bars, key) {
@@ -4069,6 +4083,10 @@
                 : `双榜 · 同#${r.ths_rank}`
               : "";
         const dualBadge = dualTxt ? `<span class="hot-dual-pill">${escHtml(dualTxt)}</span>` : "";
+        const ldr = state.leaderMap?.[r.code];
+        const leaderBadge = ldr
+          ? `<span class="leader-role-pill ${escHtml(ldr.role_cls || "role-sector")}" title="${escHtml(ldr.reason || "")}">${escHtml(ldr.sector)}·${escHtml(ldr.role)}</span>`
+          : "";
         const popBadge = r.pop_tag ? `<span class="hot-pop-pill">${escHtml(r.pop_tag)}</span>` : "";
         const conceptChips = (r.concepts || []).map((c) => `<span class="profile-chip">${escHtml(c)}</span>`).join("");
         const heatTxt = r.hot_val ? `热度 ${r.hot_val}` : "";
@@ -4083,7 +4101,7 @@
               <div class="hot-stock-cell">
                 <div class="hot-stock-top">
                   <span class="hot-stock-name">${escHtml(r.name)}</span>
-                  ${limBadge}${dualBadge}
+                  ${leaderBadge}${limBadge}${dualBadge}
                 </div>
                 <div class="hot-stock-sub mono">
                   <span>${escHtml(shortCode(r.code))}</span>
@@ -4266,6 +4284,224 @@
       showToast(err.message, true);
     }
   }
+
+  // ==================== MAINLINE SECTORS & LEADERS VIEW ====================
+  async function loadLeaders(force = false, silent = false) {
+    if (state.leadersLoading) return;
+    state.leadersLoading = true;
+    const btn = $("btnLeadersRefresh");
+    if (btn && !silent) {
+      btn.disabled = true;
+      btn.textContent = "刷新中…";
+    }
+    try {
+      const data = await apiJson(`/api/leaders?force=${force ? "1" : "0"}`);
+      state.leadersData = data;
+      state.leaderMap = data.leader_map || {};
+      if (state.view === "leaders" || !silent) {
+        renderLeaders();
+      }
+      if (state.view === "hot" && state.hotData) {
+        renderHotRanks();
+      }
+    } catch (err) {
+      if (!silent) {
+        showToast("加载主线龙头失败：" + err.message, true);
+        const tb = $("leadersTableBody");
+        if (tb) tb.innerHTML = `<tr><td colspan="7" class="hot-empty">加载失败：${escHtml(err.message)}</td></tr>`;
+      }
+    } finally {
+      state.leadersLoading = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "刷新";
+      }
+    }
+  }
+
+  function openLeaderStock(code, name) {
+    if (!code) return;
+    switchView("terminal");
+    if (state.interval !== "分时") {
+      state.interval = "分时";
+      $("intervalGroup")?.querySelectorAll(".tb-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.interval === "分时");
+      });
+      syncToolbarModeUI();
+    }
+    openStock(code, name || code, { useScanRange: false });
+  }
+
+  function renderLeaders() {
+    const data = state.leadersData;
+    const kpi = $("leadersKpi");
+    const secWrap = $("leadersSectors");
+    const spot = $("leadersSpotlight");
+    const tbody = $("leadersTableBody");
+    const meta = $("leadersMeta");
+    if (!data || !tbody) return;
+
+    if (meta && data.trade_date) {
+      meta.textContent = `数据日期 ${data.trade_date} · 更新于 ${data.updated_at || ""} · 主线板块门槛 ≥3 家涨停，严格区分换手真龙与无量一字板`;
+    }
+
+    const itemsAll = data.items || [];
+    const secs = data.sectors || [];
+    const topSec = secs[0];
+    const spaceLdr = (data.core_leaders || []).find((x) => x.role === "空间总龙" || x.role === "一字空间板");
+
+    if (kpi && itemsAll.length) {
+      kpi.classList.remove("hidden");
+      kpi.innerHTML = `
+        <div class="kpi-cell"><div class="kpi-k">全市场涨停</div><div class="kpi-v mono up">${data.total_zt} 家</div></div>
+        <div class="kpi-cell"><div class="kpi-k">最高连板</div><div class="kpi-v mono up">${data.max_lbc} 连板${spaceLdr ? ` · ${escHtml(spaceLdr.name)}` : ""}</div></div>
+        <div class="kpi-cell"><div class="kpi-k">最强主线板块</div><div class="kpi-v mono">${topSec ? `${escHtml(topSec.sector)} (${topSec.count}家)` : "--"}</div></div>
+        <div class="kpi-cell"><div class="kpi-k">连板晋级 (≥2板)</div><div class="kpi-v mono">${data.multi_board_cnt} 家</div></div>
+      `;
+    } else if (kpi) {
+      kpi.classList.add("hidden");
+    }
+
+    if (secWrap && secs.length) {
+      secWrap.classList.remove("hidden");
+      secWrap.innerHTML =
+        `<span class="auc-sec-label">主线板块：</span>` +
+        `<button class="auc-sec-pill${state.leadersSector === "" ? " active" : ""}" data-sec="" type="button">全部 (${itemsAll.length})</button>` +
+        secs
+          .map(
+            (s) =>
+              `<button class="auc-sec-pill${state.leadersSector === s.sector ? " active" : ""}" data-sec="${escHtml(s.sector)}" type="button">${escHtml(s.sector)} (${s.count})</button>`
+          )
+          .join("");
+      secWrap.onclick = (e) => {
+        const b = e.target.closest(".auc-sec-pill");
+        if (!b) return;
+        state.leadersSector = b.dataset.sec || "";
+        renderLeaders();
+      };
+    } else if (secWrap) {
+      secWrap.classList.add("hidden");
+    }
+
+    const coreList = (data.core_leaders || []).filter(
+      (x) => !state.leadersSector || x.sector === state.leadersSector
+    );
+    if (spot && coreList.length) {
+      spot.classList.remove("hidden");
+      spot.innerHTML = coreList
+        .map((r) => {
+          const isSpace = r.role === "空间总龙";
+          const lbcCls = r.lbc >= 3 ? "lbc-high" : r.lbc >= 2 ? "lbc-mid" : "";
+          return `
+            <div class="leader-card${isSpace ? " is-space" : ""}" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}">
+              <div class="leader-card-top">
+                <div class="leader-card-name">
+                  <strong>${escHtml(r.name)}</strong>
+                  <span class="leader-role-pill ${escHtml(r.role_cls)}">${escHtml(r.role)}</span>
+                </div>
+                <span class="leader-lbc-pill ${lbcCls}">${escHtml(r.board_label)}</span>
+              </div>
+              <div class="leader-card-meta">
+                <span><span class="profile-chip">${escHtml(r.sector)}</span></span>
+                <span class="mono">封 ${fmtNum(r.seal_yi, 1)}亿 · 额 ${fmtNum(r.amt_yi, 1)}亿</span>
+              </div>
+              <div class="leader-card-reason" title="${escHtml(r.leader_reason)}">${escHtml(r.leader_reason)}</div>
+            </div>`;
+        })
+        .join("");
+      spot.onclick = (e) => {
+        const card = e.target.closest(".leader-card");
+        if (!card) return;
+        openLeaderStock(card.dataset.code, card.dataset.name);
+      };
+    } else if (spot) {
+      spot.classList.add("hidden");
+    }
+
+    let rows = itemsAll;
+    if (state.leadersSector) rows = rows.filter((x) => x.sector === state.leadersSector);
+    if (state.leadersOnly) rows = rows.filter((x) => Boolean(x.role));
+    if (state.leadersMulti) rows = rows.filter((x) => x.lbc >= 2);
+
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="hot-empty">${escHtml(data.notice || "当前筛选条件下暂无涨停标的")}</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = rows
+      .map((r) => {
+        const lbcCls = r.lbc >= 3 ? "lbc-high" : r.lbc >= 2 ? "lbc-mid" : "";
+        const roleBadge = r.role
+          ? `<span class="leader-role-pill ${escHtml(r.role_cls)}" title="${escHtml(r.leader_reason)}">${escHtml(r.role)}</span>`
+          : "";
+        const oneWordBadge =
+          r.is_one_word && !r.role ? `<span class="leader-role-pill role-oneword">一字板</span>` : "";
+        const dualBadge = r.hot_dual ? `<span class="hot-dual-pill">双榜</span>` : "";
+        const openTxt = r.open_times > 0 ? `炸${r.open_times}次` : "回封稳";
+        const starred = state.watchlistCodes.has(r.code);
+        return `
+          <tr class="hot-row" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}">
+            <td>
+              <div><span class="leader-lbc-pill ${lbcCls}">${escHtml(r.board_label)}</span></div>
+              ${r.multi_tag ? `<div class="hot-stock-sub" style="margin-top:3px">${escHtml(r.multi_tag)}</div>` : ""}
+            </td>
+            <td>
+              <div class="hot-stock-cell">
+                <div class="hot-stock-top">
+                  <span class="hot-stock-name">${escHtml(r.name)}</span>
+                  ${roleBadge}${oneWordBadge}${dualBadge}
+                </div>
+                <div class="hot-stock-sub">
+                  <span>${escHtml(shortCode(r.code))}</span>
+                  <span class="up">${fmtNum(r.price, 2)} (${fmtPct(r.pctChg)})</span>
+                  ${r.leader_reason ? `<span>· ${escHtml(r.leader_reason)}</span>` : ""}
+                </div>
+              </div>
+            </td>
+            <td><span class="profile-chip">${escHtml(r.sector)}</span></td>
+            <td class="num mono">
+              <div><strong>${escHtml(r.first_seal || "--")}</strong></div>
+              <div class="hot-stock-sub" style="justify-content:flex-end">${escHtml(openTxt)}</div>
+            </td>
+            <td class="num mono"><strong>${fmtNum(r.seal_yi, 2)}亿</strong></td>
+            <td class="num mono">
+              <div><strong>${fmtNum(r.amt_yi, 2)}亿</strong></div>
+              <div class="hot-stock-sub" style="justify-content:flex-end">换手 ${fmtNum(r.turn, 1)}%</div>
+            </td>
+            <td class="col-act">
+              <button class="hot-star-btn${starred ? " starred" : ""}" data-star-code="${escHtml(r.code)}" data-star-name="${escHtml(r.name)}" type="button">${starred ? "★" : "☆"}</button>
+            </td>
+          </tr>`;
+      })
+      .join("");
+
+    tbody.onclick = async (e) => {
+      const starBtn = e.target.closest(".hot-star-btn");
+      if (starBtn) {
+        e.stopPropagation();
+        await toggleWatchlist(starBtn.dataset.starCode, starBtn.dataset.starName);
+        renderLeaders();
+        return;
+      }
+      const tr = e.target.closest(".hot-row");
+      if (!tr) return;
+      openLeaderStock(tr.dataset.code, tr.dataset.name);
+    };
+  }
+
+  document.addEventListener("DOMContentLoaded", () => {
+    $("btnLeadersRefresh")?.addEventListener("click", () => loadLeaders(true));
+    $("btnLeadersOnly")?.addEventListener("click", (e) => {
+      state.leadersOnly = !state.leadersOnly;
+      e.currentTarget.classList.toggle("active", state.leadersOnly);
+      renderLeaders();
+    });
+    $("btnLeadersMulti")?.addEventListener("click", (e) => {
+      state.leadersMulti = !state.leadersMulti;
+      e.currentTarget.classList.toggle("active", state.leadersMulti);
+      renderLeaders();
+    });
+  });
 
   document.addEventListener("DOMContentLoaded", init);
 })();

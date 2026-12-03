@@ -2947,3 +2947,255 @@ def scan_call_auction(min_amt_wan=1500, min_ratio_pct=5.0, exclude_st=True, excl
     with _AUCTION_LOCK:
         _AUCTION_CACHE[cache_key] = (time.monotonic(), res)
     return res
+
+
+_LEADERS_LOCK = threading.Lock()
+_LEADERS_CACHE = None  # (mono, payload)
+_LEADERS_TTL = 20.0
+_ZT_POOL_URL = "https://push2ex.eastmoney.com/getTopicZTPool"
+
+
+def _fmt_hhmmss_int(val):
+    try:
+        iv = int(val or 0)
+    except (TypeError, ValueError):
+        return ""
+    if iv <= 0:
+        return ""
+    hh = iv // 10000
+    mm = (iv // 100) % 100
+    ss = iv % 100
+    return f"{hh:02d}:{mm:02d}:{ss:02d}"
+
+
+def fetch_market_leaders(force=False):
+    """拉取全市场真实涨停池，按连板高度、首封时间、换手率、封单额、成交额与双榜人气客观识别主线板块与真实龙头。"""
+    global _LEADERS_CACHE
+    now_mono = time.monotonic()
+    if not force:
+        with _LEADERS_LOCK:
+            if _LEADERS_CACHE is not None and (now_mono - _LEADERS_CACHE[0]) < _LEADERS_TTL:
+                return _LEADERS_CACHE[1]
+
+    pool_rows = []
+    qdate = ""
+    today = date.today()
+    for offset in range(8):
+        day_s = (today - timedelta(days=offset)).strftime("%Y%m%d")
+        params = {
+            "ut": _CCA_UT,
+            "dpt": "wz.ztzt",
+            "Pageindex": "0",
+            "pagesize": "200",
+            "sort": "lbc:desc",
+            "date": day_s,
+        }
+        try:
+            payload = _urllib_json(_ZT_POOL_URL, params, "https://quote.eastmoney.com/", timeout=5.0)
+        except Exception:
+            payload = None
+        dnode = (payload or {}).get("data") or {}
+        rows = dnode.get("pool") or []
+        if rows:
+            pool_rows = rows
+            qdate = str(dnode.get("qdate") or day_s)
+            break
+
+    if not pool_rows:
+        return {
+            "trade_date": "",
+            "updated_at": datetime.now().strftime("%H:%M:%S"),
+            "total_zt": 0,
+            "multi_board_cnt": 0,
+            "max_lbc": 0,
+            "sectors": [],
+            "core_leaders": [],
+            "items": [],
+            "leader_map": {},
+            "notice": "暂未获取到最新交易日涨停池数据，请稍后刷新重试。",
+        }
+
+    trade_date = f"{qdate[:4]}-{qdate[4:6]}-{qdate[6:8]}" if len(qdate) == 8 and qdate.isdigit() else qdate
+
+    hot_dual_codes, hot_rank_map = set(), {}
+    try:
+        hot_data = fetch_hot_ranks(force=False)
+        hot_dual_codes = {x["code"] for x in (hot_data.get("dual") or [])}
+        for idx, x in enumerate(hot_data.get("dual") or [], 1):
+            hot_rank_map[x["code"]] = idx
+        for src_key in ("ths", "em"):
+            for idx, x in enumerate(hot_data.get(src_key) or [], 1):
+                c = x["code"]
+                if c not in hot_rank_map or idx < hot_rank_map[c]:
+                    hot_rank_map[c] = idx
+    except Exception:
+        pass
+
+    items = []
+    for row in pool_rows:
+        sym = str(row.get("c") or "").strip()
+        mkt = row.get("m")
+        if mkt not in (0, 1) or len(sym) != 6 or not sym.isdigit():
+            continue
+        if not sym.startswith(("00", "30", "60", "68")):
+            continue
+        code = f"{'sh' if mkt == 1 else 'sz'}.{sym}"
+        name = str(row.get("n") or "").strip() or code
+        sector = str(row.get("hybk") or "").strip() or "其他"
+        price = round(float(row.get("p") or 0.0) / 1000.0, 2)
+        pct = round(float(row.get("zdp") or 0.0), 2)
+        amt_yi = round(float(row.get("amount") or 0.0) / 1e8, 2)
+        seal_yi = round(float(row.get("fund") or 0.0) / 1e8, 2)
+        cap_yi = round(float(row.get("ltsz") or 0.0) / 1e8, 1)
+        turn = round(float(row.get("hs") or 0.0), 2)
+        lbc = max(1, int(row.get("lbc") or 1))
+        fbt_int = int(row.get("fbt") or 150000)
+        lbt_int = int(row.get("lbt") or fbt_int)
+        zbc = max(0, int(row.get("zbc") or 0))
+        zttj = row.get("zttj") or {}
+        z_days = int(zttj.get("days") or lbc)
+        z_ct = int(zttj.get("ct") or lbc)
+        # 严格区分无量一字板与真实换手龙头：09:25 竞价一字封死、全天零炸板且换手 < 3%
+        is_one_word = bool(fbt_int <= 92505 and zbc == 0 and turn < 3.0)
+        board_label = f"{lbc}连板" if lbc >= 2 else "首板"
+        multi_tag = f"{z_days}天{z_ct}板" if z_ct > lbc else ""
+        items.append({
+            "code": code,
+            "name": name,
+            "sector": sector,
+            "price": price,
+            "pctChg": pct,
+            "lbc": lbc,
+            "board_label": board_label,
+            "multi_tag": multi_tag,
+            "first_seal": _fmt_hhmmss_int(fbt_int),
+            "last_seal": _fmt_hhmmss_int(lbt_int),
+            "fbt_int": fbt_int,
+            "open_times": zbc,
+            "seal_yi": seal_yi,
+            "amt_yi": amt_yi,
+            "turn": turn,
+            "cap_yi": cap_yi,
+            "is_one_word": is_one_word,
+            "hot_dual": code in hot_dual_codes,
+            "hot_rank": hot_rank_map.get(code),
+            "role": "",
+            "role_cls": "",
+            "leader_reason": "",
+        })
+
+    # 1. 按真实涨停家数聚类主线板块（>=3 家涨停才认定为主线，绝不给孤立涨停贴假龙头）
+    sec_groups = {}
+    for it in items:
+        sec_groups.setdefault(it["sector"], []).append(it)
+
+    sectors = []
+    for sec_name, grp in sec_groups.items():
+        max_lbc_s = max(x["lbc"] for x in grp)
+        tot_amt = round(sum(x["amt_yi"] for x in grp), 1)
+        tot_seal = round(sum(x["seal_yi"] for x in grp), 1)
+        sectors.append({
+            "sector": sec_name,
+            "count": len(grp),
+            "max_lbc": max_lbc_s,
+            "total_amt_yi": tot_amt,
+            "total_seal_yi": tot_seal,
+            "is_mainline": len(grp) >= 3,
+        })
+    sectors.sort(key=lambda s: (-s["count"], -s["max_lbc"], -s["total_seal_yi"]))
+
+    def _rank_key(x):
+        return (
+            x["lbc"],
+            1 if x["hot_dual"] else 0,
+            -x["fbt_int"],
+            round(x["seal_yi"] + x["amt_yi"] * 0.25, 3),
+        )
+
+    # 2. 客观认定「空间总龙」（全市场最高连板，且区分换手真总龙 vs 无量一字空间板）
+    max_lbc = max((x["lbc"] for x in items), default=0)
+    if max_lbc >= 2:
+        turn_candidates = [x for x in items if not x["is_one_word"] and x["lbc"] >= 2]
+        top_all = max(items, key=_rank_key)
+        if top_all["is_one_word"]:
+            top_all["role"] = "一字空间板"
+            top_all["role_cls"] = "role-oneword"
+            top_all["leader_reason"] = f"全市场最高{top_all['lbc']}连板(无量一字) · 封单{top_all['seal_yi']:.1f}亿"
+            if turn_candidates:
+                space_turn = max(turn_candidates, key=_rank_key)
+                space_turn["role"] = "空间总龙"
+                space_turn["role_cls"] = "role-space"
+                space_turn["leader_reason"] = f"换手最高{space_turn['lbc']}连板 · 成交{space_turn['amt_yi']:.1f}亿 · {space_turn['sector']}"
+        else:
+            top_all["role"] = "空间总龙"
+            top_all["role_cls"] = "role-space"
+            mt = f"({top_all['multi_tag']})" if top_all["multi_tag"] else ""
+            top_all["leader_reason"] = f"全市场最高{top_all['lbc']}连板{mt} · 封单{top_all['seal_yi']:.1f}亿 · 成交{top_all['amt_yi']:.1f}亿"
+
+    # 3. 逐个主线板块（涨停 >= 3 家）认定「板块龙头 / 换手龙头」与「中军龙（成交额 >= 15 亿）」
+    for sec in sectors:
+        if not sec["is_mainline"]:
+            continue
+        grp = sec_groups[sec["sector"]]
+        sec_cnt = sec["count"]
+        top_sec = max(grp, key=_rank_key)
+        if not top_sec["role"]:
+            if top_sec["is_one_word"]:
+                top_sec["role"] = "一字领涨"
+                top_sec["role_cls"] = "role-oneword"
+                top_sec["leader_reason"] = f"{sec['sector']}({sec_cnt}涨停)一字领封 · 封单{top_sec['seal_yi']:.1f}亿"
+                turn_grp = [x for x in grp if not x["is_one_word"]]
+                if turn_grp:
+                    t_lead = max(turn_grp, key=_rank_key)
+                    if not t_lead["role"]:
+                        t_lead["role"] = "换手龙头"
+                        t_lead["role_cls"] = "role-sector"
+                        t_lead["leader_reason"] = f"{sec['sector']}({sec_cnt}涨停)换手身位龙 · {t_lead['board_label']} · {t_lead['first_seal'][:5]}封"
+            else:
+                top_sec["role"] = "板块龙头"
+                top_sec["role_cls"] = "role-sector"
+                top_sec["leader_reason"] = f"{sec['sector']}({sec_cnt}涨停)身位龙 · {top_sec['board_label']} · {top_sec['first_seal'][:5]}封 · 封单{top_sec['seal_yi']:.1f}亿"
+
+        # 中军容量龙：主线板块内成交额 >= 15 亿且最大的大容量核心
+        cap_cands = [x for x in grp if not x["role"] and x["amt_yi"] >= 15.0]
+        if cap_cands:
+            mid_lead = max(cap_cands, key=lambda x: (x["amt_yi"], x["lbc"], 1 if x["hot_dual"] else 0))
+            mid_lead["role"] = "中军龙"
+            mid_lead["role_cls"] = "role-mid"
+            mt = f" · {mid_lead['multi_tag']}" if mid_lead["multi_tag"] else ""
+            mid_lead["leader_reason"] = f"{sec['sector']}容量中军 · 成交{mid_lead['amt_yi']:.1f}亿 · 封单{mid_lead['seal_yi']:.1f}亿{mt}"
+
+    # 排序：连板高 -> 有龙头角色 -> 首封早 -> 封单大
+    role_order = {"空间总龙": 5, "板块龙头": 4, "换手龙头": 4, "中军龙": 3, "一字空间板": 2, "一字领涨": 1, "": 0}
+    items.sort(key=lambda x: (-x["lbc"], -role_order.get(x["role"], 0), x["fbt_int"], -x["seal_yi"]))
+
+    core_leaders = [x for x in items if x["role"]]
+    core_leaders.sort(key=lambda x: (-role_order.get(x["role"], 0), -x["lbc"], -x["amt_yi"]))
+
+    leader_map = {
+        x["code"]: {
+            "role": x["role"],
+            "role_cls": x["role_cls"],
+            "sector": x["sector"],
+            "lbc": x["lbc"],
+            "board_label": x["board_label"],
+            "reason": x["leader_reason"],
+        }
+        for x in core_leaders
+    }
+
+    res = {
+        "trade_date": trade_date,
+        "updated_at": datetime.now().strftime("%H:%M:%S"),
+        "total_zt": len(items),
+        "multi_board_cnt": sum(1 for x in items if x["lbc"] >= 2),
+        "max_lbc": max_lbc,
+        "sectors": sectors[:12],
+        "core_leaders": core_leaders,
+        "items": items,
+        "leader_map": leader_map,
+        "notice": "",
+    }
+    with _LEADERS_LOCK:
+        _LEADERS_CACHE = (time.monotonic(), res)
+    return res

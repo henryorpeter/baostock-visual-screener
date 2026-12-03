@@ -1264,3 +1264,38 @@ def test_intraday_auction_curve_0915_to_0925_accuracy(monkeypatch):
     intra = sync.fetch_intraday_minute("sz.002261", include_auction=True)
     assert len(intra["auction_points"]) == 1 and intra["auction_points"][0]["hhmm"] == "09:25"
     assert intra["auction_points"][0]["price"] == 29.5 and intra["auction_points"][0]["vol"] == 7436700.0
+
+
+def test_market_leaders_and_mainline_sectors_accuracy(monkeypatch):
+    sync._LEADERS_CACHE = None
+    sample = {
+        "data": {
+            "qdate": "20261203",
+            "pool": [
+                # 空间总龙（IT服务Ⅱ, 6连板, 换手充分）
+                {"c": "000158", "m": 0, "n": "常山北明", "p": 22360, "zdp": 9.99, "amount": 61.19e8, "ltsz": 350e8, "hs": 17.25, "lbc": 6, "fbt": 92500, "lbt": 93336, "fund": 12.0e8, "zbc": 1, "hybk": "IT服务Ⅱ", "zttj": {"days": 12, "ct": 7}},
+                # 同板块中军龙（成交45亿）
+                {"c": "000034", "m": 0, "n": "神州数码", "p": 28790, "zdp": 10.01, "amount": 45.16e8, "ltsz": 160e8, "hs": 18.9, "lbc": 2, "fbt": 95212, "lbt": 100118, "fund": 5.2e8, "zbc": 2, "hybk": "IT服务Ⅱ", "zttj": {"days": 5, "ct": 4}},
+                {"c": "002065", "m": 0, "n": "东华软件", "p": 7380, "zdp": 9.99, "amount": 5.4e8, "ltsz": 210e8, "hs": 2.6, "lbc": 2, "fbt": 93121, "lbt": 93121, "fund": 3.3e8, "zbc": 0, "hybk": "IT服务Ⅱ", "zttj": {"days": 5, "ct": 3}},
+                # 化学制品主线（3家涨停：1只一字板 + 1只换手龙头 + 1只中军）
+                {"c": "002226", "m": 0, "n": "江南化工", "p": 6100, "zdp": 10.0, "amount": 1.0e8, "ltsz": 150e8, "hs": 0.65, "lbc": 1, "fbt": 92500, "lbt": 92500, "fund": 12.2e8, "zbc": 0, "hybk": "化学制品", "zttj": {"days": 1, "ct": 1}},
+                {"c": "600500", "m": 1, "n": "中化国际", "p": 4800, "zdp": 10.02, "amount": 2.5e8, "ltsz": 160e8, "hs": 3.8, "lbc": 1, "fbt": 93009, "lbt": 93009, "fund": 2.3e8, "zbc": 0, "hybk": "化学制品", "zttj": {"days": 1, "ct": 1}},
+                {"c": "002407", "m": 0, "n": "多氟多", "p": 14500, "zdp": 10.0, "amount": 26.5e8, "ltsz": 140e8, "hs": 16.0, "lbc": 1, "fbt": 102448, "lbt": 102448, "fund": 13.2e8, "zbc": 0, "hybk": "化学制品", "zttj": {"days": 1, "ct": 1}},
+                # 孤立首板（仅1家，绝不贴假龙头标签）
+                {"c": "000564", "m": 0, "n": "供销大集", "p": 1420, "zdp": 10.08, "amount": 7.8e8, "ltsz": 200e8, "hs": 3.7, "lbc": 1, "fbt": 94730, "lbt": 104824, "fund": 3.3e8, "zbc": 2, "hybk": "一般零售", "zttj": {"days": 1, "ct": 1}},
+            ],
+        }
+    }
+    monkeypatch.setattr(sync, "_urllib_json", lambda url, params, referer, timeout=5.0: sample)
+    monkeypatch.setattr(sync, "fetch_hot_ranks", lambda force=False: {"dual": [{"code": "sz.000158"}], "ths": [], "em": []})
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/leaders", "force=1")
+    assert st == 200
+    res = json.loads(raw)
+    lmap = res["leader_map"]
+    assert res["trade_date"] == "2026-12-03" and res["total_zt"] == 7 and res["max_lbc"] == 6
+    assert lmap["sz.000158"]["role"] == "空间总龙"
+    assert lmap["sz.000034"]["role"] == "中军龙"
+    assert lmap["sz.002226"]["role"] == "一字领涨"
+    assert lmap["sh.600500"]["role"] == "换手龙头"
+    assert lmap["sz.002407"]["role"] == "中军龙"
+    assert "sz.000564" not in lmap  # 孤立首板绝不虚标龙头

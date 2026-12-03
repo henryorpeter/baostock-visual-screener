@@ -767,6 +767,13 @@ async def api_auction_stats(request):
     return JSONResponse({"days": days, "stats": stats})
 
 
+async def api_leaders(request):
+    """全市场实时涨停天梯、主线板块与真实龙头识别接口。"""
+    force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
+    data = await asyncio.to_thread(sync.fetch_market_leaders, force=force)
+    return JSONResponse(data)
+
+
 async def api_market_index(_request):
     """返回上证指数 (sh.000001) 实时行情摘要，供顶栏常驻实时跳动展示。"""
     data = await asyncio.to_thread(sync.fetch_index_quote, "sh.000001")
@@ -968,6 +975,7 @@ routes = [
     Route("/api/hot", api_hot),
     Route("/api/auction", api_auction),
     Route("/api/auction/stats", api_auction_stats),
+    Route("/api/leaders", api_leaders),
     Route("/api/index", api_market_index),
     Route("/api/watchlist", api_watchlist_list, methods=["GET"]),
     Route("/api/watchlist", api_watchlist_add, methods=["POST"]),

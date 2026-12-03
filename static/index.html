@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=41" />
+  <link rel="stylesheet" href="/static/app.css?v=42" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=41" defer></script>
+  <script src="/static/app.js?v=42" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -26,6 +26,7 @@
 
       <nav class="nav-tabs" id="navTabs">
         <button class="nav-tab active" data-view="terminal" type="button">行情终端</button>
+        <button class="nav-tab" data-view="leaders" type="button" title="全市场实时涨停天梯、主线板块与真实龙头识别">主线龙头</button>
         <button class="nav-tab" data-view="auction" type="button" title="09:25 集合竞价爆量抢筹与弱转强选股">竞价选股</button>
         <button class="nav-tab" data-view="hot" type="button">人气热榜</button>
         <button class="nav-tab" data-view="strategies" type="button">策略矩阵</button>
@@ -472,6 +473,46 @@
           <div class="radar-list" id="radarAlertList"></div>
         </div>
       </aside>
+    </div>
+  </main>
+
+  <!-- ==================== VIEW 1.5: MAINLINE SECTORS & LEADERS ==================== -->
+  <main class="view" id="view-leaders">
+    <div class="page-wrap">
+      <div class="page-head">
+        <div>
+          <h2 class="page-title">主线板块与龙头天梯</h2>
+          <p class="page-sub" id="leadersMeta">实时涨停池聚类主线板块（≥3涨停）· 严格区分空间总龙 / 板块龙头 / 换手龙头 / 中军龙 / 一字板</p>
+        </div>
+        <div class="hot-head-actions">
+          <button class="btn-secondary" id="btnLeadersOnly" type="button" title="仅显示被认定为龙头的标的">仅看龙头</button>
+          <button class="btn-secondary" id="btnLeadersMulti" type="button" title="仅显示 2 连板及以上连板股">仅看连板</button>
+          <button class="btn-primary" id="btnLeadersRefresh" type="button">刷新</button>
+        </div>
+      </div>
+
+      <div class="kpi-strip hidden" id="leadersKpi"></div>
+      <div class="auc-sectors hidden" id="leadersSectors"></div>
+      <div class="leaders-grid hidden" id="leadersSpotlight"></div>
+
+      <div class="hot-table-wrap" id="leadersTableWrap">
+        <table class="hot-table">
+          <thead>
+            <tr>
+              <th style="width:94px">连板 / 基因</th>
+              <th>股票与龙头角色</th>
+              <th>所属板块</th>
+              <th class="num">首封 / 炸板</th>
+              <th class="num">封单额</th>
+              <th class="num">成交额 / 换手</th>
+              <th class="col-act">自选</th>
+            </tr>
+          </thead>
+          <tbody id="leadersTableBody">
+            <tr><td colspan="7" class="hot-empty">正在加载全市场实时涨停天梯与主线龙头…</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </main>
 
