@@ -3,57 +3,57 @@
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
-  --bg-base: #0b0e11;
-  --bg-panel: #131722;
-  --bg-elevated: #1a1f2c;
-  --bg-hover: #1e2433;
-  --bg-active: #232a3b;
-  --bg-input: #0f131b;
-  --border: #222736;
-  --border-strong: #32394c;
+  --bg-base: #0d0f12;
+  --bg-panel: #12151b;
+  --bg-elevated: #181c24;
+  --bg-hover: #1e232d;
+  --bg-active: #252c38;
+  --bg-input: #0f1217;
+  --border: #212632;
+  --border-strong: #31394a;
 
-  --text-primary: #eaecef;
-  --text-secondary: #a2adbf;
-  --text-muted: #687387;
+  --text-primary: #f0f2f5;
+  --text-secondary: #939cae;
+  --text-muted: #616a7b;
 
-  /* A股红涨绿跌（柔和护眼暗红 / 翡翠绿） */
+  /* A股红涨绿跌（克制暗珊瑚红 / 翡翠绿 / 暖琥珀，仅用于行情与主操作） */
   --up: #e05263;
   --up-hover: #cc4253;
-  --up-soft: rgba(224, 82, 99, 0.13);
-  --up-border: rgba(224, 82, 99, 0.38);
+  --up-soft: rgba(224, 82, 99, 0.12);
+  --up-border: rgba(224, 82, 99, 0.36);
   --down: #22b87e;
-  --down-soft: rgba(34, 184, 126, 0.12);
-  --gold: #eab308;
+  --down-soft: rgba(34, 184, 126, 0.11);
+  --gold: #d99b26;
 
-  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.55);
-  --scrollbar: #272e3f;
-  --scrollbar-hover: #3a4358;
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.52);
+  --scrollbar: #272e3d;
+  --scrollbar-hover: #3a4459;
 }
 
 [data-theme="light"] {
   color-scheme: light;
-  --bg-base: #edf1f6;
+  --bg-base: #f2f4f8;
   --bg-panel: #ffffff;
-  --bg-elevated: #f6f8fb;
-  --bg-hover: #f1f5f9;
-  --bg-active: #e9eff6;
-  --bg-input: #f4f6f9;
-  --border: #e2e8f0;
-  --border-strong: #cbd5e1;
+  --bg-elevated: #f7f9fc;
+  --bg-hover: #f1f4f9;
+  --bg-active: #e7ecf4;
+  --bg-input: #f5f7fa;
+  --border: #e5e9f0;
+  --border-strong: #cdd5e1;
 
-  --text-primary: #0f172a;
-  --text-secondary: #475569;
-  --text-muted: #7c899e;
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #7b8494;
 
-  --up: #e11d48;
-  --up-hover: #be123c;
-  --up-soft: rgba(225, 29, 72, 0.09);
-  --up-border: rgba(225, 29, 72, 0.36);
-  --down: #059669;
-  --down-soft: rgba(5, 150, 105, 0.10);
-  --gold: #d97706;
+  --up: #cf3a52;
+  --up-hover: #b52d43;
+  --up-soft: rgba(207, 58, 82, 0.08);
+  --up-border: rgba(207, 58, 82, 0.32);
+  --down: #159967;
+  --down-soft: rgba(21, 153, 103, 0.09);
+  --gold: #c78512;
 
-  --shadow-pop: 0 10px 28px rgba(15, 23, 42, 0.12);
+  --shadow-pop: 0 10px 28px rgba(15, 23, 42, 0.10);
   --scrollbar: #cbd5e1;
   --scrollbar-hover: #94a3b8;
 }
@@ -589,8 +589,8 @@ body {
 }
 
 .group-chip.active {
-  background: var(--up-soft);
-  color: var(--up);
+  background: var(--bg-active);
+  color: var(--text-primary);
   font-weight: 600;
 }
 
@@ -662,10 +662,10 @@ body {
 }
 
 .toggle-chip.active {
-  border-color: var(--up-border);
-  background: var(--up-soft);
-  color: var(--up);
-  font-weight: 500;
+  border-color: var(--border-strong);
+  background: var(--bg-active);
+  color: var(--text-primary);
+  font-weight: 600;
 }
 
 .inline-field {
@@ -1200,8 +1200,9 @@ body {
 }
 
 .ticker-name {
-  font-size: 14.5px;
+  font-size: 16.5px;
   font-weight: 700;
+  letter-spacing: -0.01em;
   line-height: 1.2;
   white-space: nowrap;
 }
@@ -1238,7 +1239,7 @@ body {
 }
 
 .ticker-price {
-  font-size: 18px;
+  font-size: 21px;
   font-weight: 700;
   letter-spacing: -0.02em;
 }
@@ -1419,36 +1420,36 @@ body {
   align-items: center;
   gap: 4px;
   padding: 2px 7px;
-  border-radius: 3px;
-  background: rgba(56, 189, 248, 0.14);
-  border: 1px solid rgba(56, 189, 248, 0.34);
-  color: #38bdf8;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
 }
 
 [data-theme="light"] .profile-ind {
-  background: rgba(2, 132, 199, 0.1);
-  border-color: rgba(2, 132, 199, 0.28);
-  color: #0369a1;
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
 }
 
 .profile-region {
   padding: 2px 6px;
-  border-radius: 3px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  border: 1px solid transparent;
   color: var(--text-muted);
-  font-size: 10.5px;
+  font-size: 11px;
   white-space: nowrap;
   flex-shrink: 0;
 }
 
 .profile-sep {
   width: 1px;
-  height: 12px;
+  height: 11px;
   background: var(--border);
   flex-shrink: 0;
 }
@@ -1469,13 +1470,17 @@ body {
 
 .profile-chip {
   padding: 1px 6px;
-  border-radius: 3px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid transparent;
   color: var(--text-secondary);
-  font-size: 10.5px;
+  font-size: 11px;
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+[data-theme="light"] .profile-chip {
+  background: var(--bg-elevated);
 }
 
 .profile-more-btn {
@@ -1738,7 +1743,7 @@ body {
   flex: 0 0 228px;
   width: 228px;
   position: relative;
-  border-right: 1px dashed var(--border-strong);
+  border-right: 1px solid var(--border);
   background: var(--bg-panel);
   user-select: none;
   overflow: hidden;
@@ -1788,16 +1793,17 @@ html[data-theme="light"] .auction-pane-tag {
 
 #btnToggleAuction.active,
 #btnToggleBook.active {
-  color: #e9d5ff;
-  border-color: rgba(167, 139, 250, 0.45);
-  background: rgba(124, 58, 237, 0.24);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--bg-active);
+  font-weight: 600;
 }
 
 html[data-theme="light"] #btnToggleAuction.active,
 html[data-theme="light"] #btnToggleBook.active {
-  color: #6d28d9;
-  border-color: rgba(124, 58, 237, 0.35);
-  background: rgba(124, 58, 237, 0.12);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--bg-active);
 }
 
 /* Right-side 5-Level Orderbook & Live Ticks (Intraday only) */
