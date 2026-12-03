@@ -3404,12 +3404,12 @@
 
   function startRadarPolling() {
     if (state.radarTimer) return;
-    // 2 秒增量拉取（仅返回比已知 id 更新的异动），新信号最迟 2 秒内出现在界面
+    // 1.5 秒增量拉取（仅返回比已知 id 更新的异动），配合后端 2.5 秒服务端异动流实现秒级弹窗
     state.radarTimer = setInterval(() => {
       if (!document.hidden && state.radar.enabled) {
         refreshRadarStatus(false);
       }
-    }, 2000);
+    }, 1500);
   }
 
   async function refreshRadarStatus(silent = false) {

@@ -1747,6 +1747,8 @@ class IntradayRadar:
         self._in_session = False
         self._history = {}       # code -> deque[(mono, price, pct, amount, outer, inner, quote_ts, bid_strong)]
         self._cooldown = {}      # code -> (last_alert_mono, priority)
+        self._seen_changes = OrderedDict()  # (tm, code, t) -> None，秒级异动流去重
+        self._last_snap_mono = 0.0
         self._day_hits = {}      # code -> {"count": int, "max_prio": int, "tags": set[str]}
         self._alerts = deque(maxlen=120)
         self._tracking = {}      # uid -> {"code", "t0", "done", "pclose_px", "pclose_at", "pclose_dirty"}
@@ -2123,6 +2125,158 @@ class IntradayRadar:
             pass  # 复盘表写入失败不影响实时监测
         return new_alerts
 
+    def _fetch_live_changes(self):
+        """拉取服务端已算好的全市场秒级盘口异动流（火箭发射 / 大笔买入 / 封涨停板 / 有大买盘，~200ms/次）。"""
+        params = {
+            "type": "8201,8193,4,64",
+            "ut": _CCA_UT,
+            "pageindex": "0",
+            "pagesize": "40",
+            "dpt": "wzchanges",
+        }
+        payload = _urllib_json("https://push2ex.eastmoney.com/getAllStockChanges", params, "https://quote.eastmoney.com/", timeout=3.5)
+        return ((payload or {}).get("data") or {}).get("allstock") or []
+
+    def _ingest_live_changes(self, rows, now_mono, now_dt, focus_set):
+        """将秒级盘口异动流过滤去重并写入雷达列表（不等待基线、2秒级出信号）。"""
+        if not rows:
+            return 0
+        today_str = now_dt.strftime("%Y-%m-%d")
+        hot_dual_codes, hot_single_codes = set(), set()
+        with _HOT_LOCK:
+            hot_cached = _HOT_CACHE.get("data")
+        if hot_cached:
+            hot_dual_codes = {x["code"] for x in (hot_cached.get("dual") or [])}
+            hot_single_codes = {x["code"] for x in (hot_cached.get("ths") or [])} | {
+                x["code"] for x in (hot_cached.get("em") or [])
+            }
+        new_alerts = []
+
+        with self._lock:
+            self._active_day = today_str
+            scope = self._scope
+            exclude_st = self._exclude_st
+            min_wan = self._min_delta_wan
+            # 反序处理，保持最新事件排在最前
+            for item in reversed(rows):
+                sym = str(item.get("c") or "").strip()
+                mkt = item.get("m")
+                if mkt not in (0, 1) or len(sym) != 6 or not sym.isdigit():
+                    continue
+                if not sym.startswith(("00", "30", "60", "68")):
+                    continue
+                code = f"{'sh' if mkt == 1 else 'sz'}.{sym}"
+                if scope == "focus" and focus_set and code not in focus_set:
+                    continue
+                name = str(item.get("n") or "").strip() or code
+                if exclude_st and "ST" in name.upper():
+                    continue
+                ev_t = int(item.get("t") or 0)
+                tm_int = int(item.get("tm") or 0)
+                dedupe_key = (tm_int, code, ev_t)
+                if dedupe_key in self._seen_changes:
+                    continue
+                self._seen_changes[dedupe_key] = None
+                while len(self._seen_changes) > 500:
+                    self._seen_changes.popitem(last=False)
+
+                info_parts = str(item.get("i") or "").split(",")
+                price = 0.0
+                pct = 0.0
+                amt_wan = 0
+                d_pct = 0.0
+                tag = ""
+                level = ""
+                detail = ""
+                try:
+                    if ev_t == 4 and len(info_parts) >= 4:
+                        price = float(info_parts[0])
+                        seal_sh = float(info_parts[1])
+                        pct = float(info_parts[3]) * 100.0
+                        amt_wan = int(round((price * seal_sh) / 10000.0))
+                        tag, level = "冲板封板", "limit"
+                        detail = f"秒级异动 · 封涨停板 · 封单约{amt_wan:,}万"
+                    elif ev_t == 8201 and len(info_parts) >= 3:
+                        pct = float(info_parts[0]) * 100.0
+                        price = float(info_parts[1])
+                        d_pct = max(1.0, abs(float(info_parts[2]) * 100.0))
+                        tag, level = "急速拉升", "surge"
+                        detail = f"秒级异动 · 火箭发射 · 现涨{pct:+.2f}%"
+                    elif ev_t in (8193, 64) and len(info_parts) >= 4:
+                        price = float(info_parts[1])
+                        pct = float(info_parts[2]) * 100.0
+                        amt_wan = int(round(float(info_parts[3]) / 10000.0))
+                        floor_wan = max(300, int(min_wan * (0.5 if ev_t == 8193 else 0.6)))
+                        if amt_wan < floor_wan:
+                            continue
+                        tag, level = "大单扫货", "flow"
+                        ev_name = "大笔买入" if ev_t == 8193 else "有大买盘"
+                        detail = f"秒级异动 · {ev_name} {amt_wan:,}万 · 现涨{pct:+.2f}%"
+                    else:
+                        continue
+                except (ValueError, IndexError):
+                    continue
+
+                if price <= 0:
+                    continue
+
+                prio = _RADAR_TAG_PRIORITY.get(tag, 1)
+                prev_cd = self._cooldown.get(code)
+                if prev_cd is not None and (now_mono - prev_cd[0]) < 45.0 and prio <= prev_cd[1]:
+                    continue
+                self._cooldown[code] = (now_mono, prio)
+
+                hit_rec = self._day_hits.get(code)
+                if hit_rec is None:
+                    hit_rec = {"count": 1, "max_prio": prio, "tags": {tag}}
+                    self._day_hits[code] = hit_rec
+                else:
+                    hit_rec["count"] += 1
+                    hit_rec["max_prio"] = max(hit_rec["max_prio"], prio)
+                    hit_rec["tags"].add(tag)
+
+                bonus = (8 if code in hot_dual_codes else (4 if code in hot_single_codes else 0)) + (4 if code in focus_set else 0)
+                if ev_t == 4:
+                    rush_score = min(99, 88 + bonus)
+                elif ev_t == 8201:
+                    rush_score = min(96, 72 + min(12, int(max(0.0, pct))) + bonus)
+                else:
+                    rush_score = min(95, 62 + min(20, int(amt_wan / max(100, min_wan * 0.25))) + bonus)
+
+                self._seq += 1
+                t_str = _fmt_hhmmss_int(tm_int) or now_dt.strftime("%H:%M:%S")
+                uid = f"{today_str}-{t_str.replace(':', '')}-{code}-{self._seq}"
+                alert = {
+                    "id": self._seq,
+                    "uid": uid,
+                    "time": t_str,
+                    "code": code,
+                    "name": name,
+                    "tag": tag,
+                    "level": level,
+                    "price": round(price, 2),
+                    "pctChg": round(pct, 2),
+                    "d_pct": round(d_pct, 2),
+                    "d_amt_wan": amt_wan,
+                    "buy_net_wan": amt_wan,
+                    "abr": 75 if ev_t in (4, 8193, 64) else 65,
+                    "dist_limit": 0.0 if ev_t == 4 else None,
+                    "rush_score": rush_score,
+                    "score_detail": f"秒级异动流({tag}) · 触发第{hit_rec['count']}次",
+                    "detail": detail,
+                }
+                new_alerts.append(alert)
+                self._alerts.appendleft(alert)
+
+            self._last_poll = now_dt.strftime("%H:%M:%S")
+
+        try:
+            if new_alerts:
+                db.radar_log_insert(today_str, new_alerts)
+        except Exception:
+            pass
+        return len(new_alerts)
+
     def _loop(self):
         while True:
             self._wake.clear()
@@ -2179,19 +2333,40 @@ class IntradayRadar:
             base_interval = _RADAR_FOCUS_INTERVAL if scope == "focus" else _RADAR_ALL_INTERVAL
             t_start = time.monotonic()
             try:
-                snaps = _fetch_tencent_snapshots(targets, progress=None)
-                if not snaps:
-                    raise RuntimeError("未获取到实时快照")
-                self._process_snapshots(snaps, time.monotonic(), now_dt)
+                # 1. 优先拉取服务端秒级异动流（~200ms，2.5秒一轮，无需等基线即可出信号）
+                with self._lock:
+                    focus_set = set(self._focus_codes) if scope == "focus" else set()
+                live_ok = False
+                try:
+                    live_rows = self._fetch_live_changes()
+                    if live_rows:
+                        self._ingest_live_changes(live_rows, time.monotonic(), now_dt, focus_set)
+                        live_ok = True
+                except Exception:
+                    live_ok = False
+
+                # 2. 按原周期并行执行腾讯快照监测（支撑蓄势吸筹、5/15/30m 复盘追踪及兜底检测）
+                now_m = time.monotonic()
+                if (now_m - self._last_snap_mono) >= base_interval or not live_ok:
+                    snaps = _fetch_tencent_snapshots(targets, progress=None)
+                    if snaps:
+                        self._process_snapshots(snaps, time.monotonic(), now_dt)
+                        self._last_snap_mono = time.monotonic()
+                    elif not live_ok:
+                        raise RuntimeError("未获取到实时快照与异动流")
+
                 with self._lock:
                     self._fail_streak = 0
                     self._error = ""
-                    mode_lbl = "精准盯盘" if scope == "focus" else "全市场雷达"
-                    if self._rounds < 3:
+                    mode_lbl = "精准盯盘" if scope == "focus" else "全市场极速雷达"
+                    if live_ok:
+                        self._status_text = f"{mode_lbl} · 秒级异动流 2.5秒/轮（{len(targets):,} 只）"
+                    elif self._rounds < 3:
                         self._status_text = f"{mode_lbl} · 建立基线 {self._rounds}/2（{len(targets)} 只）"
                     else:
                         self._status_text = f"{mode_lbl} · 监测 {len(targets):,} 只 · {int(base_interval)}秒/轮"
-                wait_sec = max(0.5, base_interval - (time.monotonic() - t_start))
+                poll_pace = 2.5 if live_ok else base_interval
+                wait_sec = max(0.4, poll_pace - (time.monotonic() - t_start))
             except Exception as exc:
                 with self._lock:
                     self._fail_streak += 1

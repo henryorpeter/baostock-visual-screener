@@ -1301,3 +1301,23 @@ def test_market_leaders_and_mainline_sectors_accuracy(monkeypatch):
     assert lmap["sh.600500"]["role"] == "换手龙头"
     assert lmap["sz.002407"]["role"] == "中军龙"
     assert "sz.000564" not in lmap  # 孤立首板绝不虚标龙头
+
+
+def test_radar_live_changes_stream_ingest_and_filters(isolated_db):
+    from datetime import datetime
+    radar = sync.IntradayRadar()
+    radar._scope = "all"
+    radar._min_delta_wan = 1000
+    radar._exclude_st = True
+    rows = [
+        {"tm": 110339, "c": "003007", "m": 0, "n": "直真科技", "t": 4, "i": "40.70,67000,40.70,0.10"},
+        {"tm": 110334, "c": "688629", "m": 1, "n": "华丰科技", "t": 64, "i": "169163,147.05,0.032,24866980.99"},
+        {"tm": 110334, "c": "300998", "m": 0, "n": "宁波方正", "t": 8193, "i": "145800,27.03,0.01,2000000.00"},  # <500万应过滤
+        {"tm": 110330, "c": "000004", "m": 0, "n": "*ST国华", "t": 8201, "i": "0.04,10.0,0.03"},  # ST 应过滤
+    ]
+    n1 = radar._ingest_live_changes(rows, 1000.0, datetime(2026, 12, 3, 11, 4, 0), set())
+    assert n1 == 2
+    tags = {a["code"]: a["tag"] for a in radar._alerts}
+    assert tags == {"sz.003007": "冲板封板", "sh.688629": "大单扫货"}
+    # 同批重复拉取应 100% 去重
+    assert radar._ingest_live_changes(rows, 1002.5, datetime(2026, 12, 3, 11, 4, 3), set()) == 0
