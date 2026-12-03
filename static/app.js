@@ -1719,11 +1719,12 @@
         state.view === "terminal" &&
         state.currentCode &&
         !document.hidden &&
-        state.intradayData?.is_live
+        state.intradayData?.is_live &&
+        !state.intradayInFlight
       ) {
         loadIntraday(state.currentCode, state.currentName, true);
       }
-    }, 5000);
+    }, 2000);
   }
 
   async function openStock(code, name, opts = {}) {
@@ -1855,6 +1856,7 @@
 
   async function loadIntraday(code, name, silent = false) {
     const seq = ++state.klineReqSeq;
+    state.intradayInFlight = true;
     if (!silent) $("chartLoading").classList.remove("hidden");
 
     try {
@@ -1869,12 +1871,18 @@
       } else {
         renderIntradayChart(data);
       }
-      if (data.is_live) startIntradayPolling();
-      else stopIntradayPolling();
+      if (data.is_live) {
+        if (!state.intradayTimer) startIntradayPolling();
+      } else {
+        stopIntradayPolling();
+      }
     } catch (err) {
       if (seq === state.klineReqSeq && !silent) showToast(err.message, true);
     } finally {
-      if (seq === state.klineReqSeq && !silent) $("chartLoading").classList.add("hidden");
+      if (seq === state.klineReqSeq) {
+        state.intradayInFlight = false;
+        if (!silent) $("chartLoading").classList.add("hidden");
+      }
     }
   }
 
@@ -2019,7 +2027,7 @@
   }
 
   function formatIntradayInfoLine(data, built) {
-    const liveTxt = data.is_live ? `盘中实时 ${data.quote_time} · 5秒无闪烁刷新` : `${data.date} 分时回顾`;
+    const liveTxt = data.is_live ? `盘中实时 ${data.quote_time} · 2秒实时刷新` : `${data.date} 分时回顾`;
     const aucLast = built.aucPts.length ? built.aucPts[built.aucPts.length - 1] : null;
     const aucAmtTxt =
       aucLast && aucLast.amt > 0

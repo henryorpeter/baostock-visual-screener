@@ -401,7 +401,7 @@ def fetch_kline_history(code, interval="日线", end_str=None):
 _INTRADAY_LOCK = threading.Lock()
 _INTRADAY_CACHE = OrderedDict()
 _INTRADAY_OFFLINE_UNTIL = 0.0
-_INTRADAY_TTL = 3.0  # 3 秒实时缓存，配合前端 5 秒原地刷新，贴近 A 股 3 秒快照且防限流
+_INTRADAY_TTL = 1.5  # 1.5 秒实时缓存，配合前端 2 秒原地刷新，紧贴 A 股 3 秒逐笔快照且防并发重复拉取
 
 _CCA_LOCK = threading.Lock()
 _CCA_CACHE = OrderedDict()  # (code, trade_date) -> (mono, finalized, points)
@@ -515,7 +515,7 @@ def fetch_intraday_auction_curve(code, trade_date=None):
 
 _TICKS_LOCK = threading.Lock()
 _TICKS_CACHE = OrderedDict()  # code -> (mono, ticks)
-_TICKS_TTL = 3.0
+_TICKS_TTL = 1.5
 
 
 def fetch_intraday_ticks(code, limit=18):
@@ -641,6 +641,14 @@ def fetch_intraday_minute(code, include_auction=True):
         if now < _INTRADAY_OFFLINE_UNTIL:
             return None
 
+    # 并发拉取腾讯分时快照 + 东财最新逐笔明细（单次总耗时从 ~500ms 压到 ~250ms）
+    need_ticks = bool(include_auction and code != "sh.000001")
+    ticks_future = None
+    ticks_pool = None
+    if need_ticks:
+        ticks_pool = ThreadPoolExecutor(max_workers=1)
+        ticks_future = ticks_pool.submit(fetch_intraday_ticks, code, 18)
+
     try:
         payload = _ifzq_json(
             "/appstock/app/minute/query",
@@ -649,6 +657,8 @@ def fetch_intraday_minute(code, include_auction=True):
             retries=1,
         )
     except Exception:
+        if ticks_pool:
+            ticks_pool.shutdown(wait=False)
         with _INTRADAY_LOCK:
             _INTRADAY_OFFLINE_UNTIL = time.monotonic() + 10.0
         return None
@@ -782,7 +792,15 @@ def fetch_intraday_minute(code, include_auction=True):
             }]
 
     orderbook = _parse_orderbook_from_qt(qt) if (include_auction and code != "sh.000001") else None
-    ticks = fetch_intraday_ticks(code, limit=18) if (include_auction and code != "sh.000001") else []
+    ticks = []
+    if ticks_future is not None:
+        try:
+            ticks = ticks_future.result(timeout=2.5) or []
+        except Exception:
+            ticks = []
+        finally:
+            if ticks_pool:
+                ticks_pool.shutdown(wait=False)
 
     res = {
         "code": code,
