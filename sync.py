@@ -513,6 +513,116 @@ def fetch_intraday_auction_curve(code, trade_date=None):
     return pts
 
 
+_TICKS_LOCK = threading.Lock()
+_TICKS_CACHE = OrderedDict()  # code -> (mono, ticks)
+_TICKS_TTL = 3.0
+
+
+def fetch_intraday_ticks(code, limit=18):
+    """拉取个股最新逐笔成交明细（时间 / 成交价 / 手数 / 金额万 / 买卖方向），供分时右侧盘口明细展示。"""
+    if not isinstance(code, str) or code == "sh.000001" or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
+        return []
+    now = time.monotonic()
+    with _TICKS_LOCK:
+        cached = _TICKS_CACHE.get(code)
+        if cached is not None and (now - cached[0]) < _TICKS_TTL:
+            _TICKS_CACHE.move_to_end(code)
+            return cached[1]
+    market, symbol = code.split(".", 1)
+    mkt_num = "1" if market == "sh" else "0"
+    id_param = f"{symbol}{'1' if market == 'sh' else '2'}"
+    params = {
+        "pagesize": str(max(10, min(30, int(limit)))),
+        "ut": _CCA_UT,
+        "dpt": "wzfscj",
+        "pageindex": "0",
+        "id": id_param,
+        "sort": "2",
+        "ft": "1",
+        "code": symbol,
+        "market": mkt_num,
+    }
+    try:
+        payload = _urllib_json(_CCA_FENSHI_URL, params, "https://quote.eastmoney.com/", timeout=3.0)
+    except Exception:
+        payload = None
+    rows = ((payload or {}).get("data") or {}).get("data") or []
+    ticks = []
+    for item in rows[:limit]:
+        try:
+            t_int = int(item.get("t") or 0)
+            px = float(item.get("p") or 0.0) / 1000.0
+            vol_lots = float(item.get("v") or 0.0)
+            bs = int(item.get("bs") or 4)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if px <= 0 or vol_lots <= 0:
+            continue
+        t_str = _fmt_hhmmss_int(t_int)
+        ticks.append({
+            "time": t_str,
+            "hhmm": t_str[:5],
+            "price": round(px, 2),
+            "lots": round(vol_lots, 1) if vol_lots != int(vol_lots) else int(vol_lots),
+            "amt_wan": round(px * vol_lots / 100.0, 2),
+            "bs": bs,  # 2=买(红), 1=卖(绿), 4=中性
+        })
+    with _TICKS_LOCK:
+        _TICKS_CACHE[code] = (time.monotonic(), ticks)
+        _TICKS_CACHE.move_to_end(code)
+        while len(_TICKS_CACHE) > 64:
+            _TICKS_CACHE.popitem(last=False)
+    return ticks
+
+
+def _parse_orderbook_from_qt(qt):
+    """从腾讯实时快照 qt[9..28] 解析精确五档买卖盘口（价格 / 手数 / 挂单金额万 / 委比 / 内外盘）。"""
+    if not qt or len(qt) < 29:
+        return None
+
+    def _f(idx):
+        try:
+            v = float(qt[idx])
+            return v if np.isfinite(v) else 0.0
+        except (TypeError, ValueError, IndexError):
+            return 0.0
+
+    asks = []
+    bids = []
+    ask_lots_sum = 0.0
+    bid_lots_sum = 0.0
+    ask_wan_sum = 0.0
+    bid_wan_sum = 0.0
+    for i in range(4, -1, -1):
+        p = _f(19 + i * 2)
+        v = _f(20 + i * 2)
+        amt_w = round(p * v / 100.0, 2) if p > 0 and v > 0 else 0.0
+        ask_lots_sum += v
+        ask_wan_sum += amt_w
+        asks.append({"label": f"卖{i + 1}", "price": round(p, 2), "lots": int(round(v)), "amt_wan": amt_w})
+    for i in range(5):
+        p = _f(9 + i * 2)
+        v = _f(10 + i * 2)
+        amt_w = round(p * v / 100.0, 2) if p > 0 and v > 0 else 0.0
+        bid_lots_sum += v
+        bid_wan_sum += amt_w
+        bids.append({"label": f"买{i + 1}", "price": round(p, 2), "lots": int(round(v)), "amt_wan": amt_w})
+
+    if ask_lots_sum <= 0 and bid_lots_sum <= 0:
+        return None
+    tot_lots = ask_lots_sum + bid_lots_sum
+    weibi = round(((bid_lots_sum - ask_lots_sum) / tot_lots) * 100.0, 2) if tot_lots > 0 else 0.0
+    return {
+        "asks": asks,
+        "bids": bids,
+        "ask_total_wan": round(ask_wan_sum, 1),
+        "bid_total_wan": round(bid_wan_sum, 1),
+        "weibi": weibi,
+        "outer_vol": int(round(_f(7))),
+        "inner_vol": int(round(_f(8))),
+    }
+
+
 def fetch_intraday_minute(code, include_auction=True):
     """按需拉取单只 A 股当日实时分时（价格/均价VWAP/分时量）与盘口快照（含可选 09:15~09:25 竞价曲线）。"""
     global _INTRADAY_OFFLINE_UNTIL
@@ -671,6 +781,9 @@ def fetch_intraday_minute(code, include_auction=True):
                 "dir": 4,
             }]
 
+    orderbook = _parse_orderbook_from_qt(qt) if (include_auction and code != "sh.000001") else None
+    ticks = fetch_intraday_ticks(code, limit=18) if (include_auction and code != "sh.000001") else []
+
     res = {
         "code": code,
         "name": qt_name,
@@ -699,6 +812,8 @@ def fetch_intraday_minute(code, include_auction=True):
         "points": points,
         "auction_points": auc_pts,
         "auction_has_curve": has_auc_curve,
+        "orderbook": orderbook,
+        "ticks": ticks,
     }
     with _INTRADAY_LOCK:
         _INTRADAY_CACHE[cache_key] = (now, res)

@@ -1786,16 +1786,240 @@ html[data-theme="light"] .auction-pane-tag {
   background: rgba(19, 23, 34, 0.72);
 }
 
-#btnToggleAuction.active {
+#btnToggleAuction.active,
+#btnToggleBook.active {
   color: #e9d5ff;
   border-color: rgba(167, 139, 250, 0.45);
   background: rgba(124, 58, 237, 0.24);
 }
 
-html[data-theme="light"] #btnToggleAuction.active {
+html[data-theme="light"] #btnToggleAuction.active,
+html[data-theme="light"] #btnToggleBook.active {
   color: #6d28d9;
   border-color: rgba(124, 58, 237, 0.35);
   background: rgba(124, 58, 237, 0.12);
+}
+
+/* Right-side 5-Level Orderbook & Live Ticks (Intraday only) */
+.orderbook-pane {
+  flex: 0 0 192px;
+  width: 192px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--border);
+  background: var(--bg-panel);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  overflow: hidden;
+}
+
+.ob-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+  flex-shrink: 0;
+}
+
+.ob-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.ob-unit-seg {
+  display: inline-flex;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px;
+  gap: 1px;
+}
+
+.ob-unit-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-family: inherit;
+  padding: 1px 6px;
+  border-radius: 3px;
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.ob-unit-btn.active {
+  background: var(--bg-active);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.ob-levels {
+  display: flex;
+  flex-direction: column;
+  padding: 3px 0;
+  flex-shrink: 0;
+}
+
+.ob-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 30px 1fr auto;
+  align-items: center;
+  gap: 4px;
+  height: 21px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.ob-depth {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  right: 0;
+  border-radius: 2px 0 0 2px;
+  pointer-events: none;
+}
+
+.ob-row.ask .ob-depth {
+  background: rgba(34, 184, 126, 0.12);
+}
+
+.ob-row.bid .ob-depth {
+  background: rgba(224, 82, 99, 0.13);
+}
+
+.ob-row.big-wall.ask .ob-val {
+  background: rgba(34, 184, 126, 0.22);
+  border-radius: 3px;
+  padding: 0 3px;
+  font-weight: 600;
+}
+
+.ob-row.big-wall.bid .ob-val {
+  background: rgba(224, 82, 99, 0.22);
+  border-radius: 3px;
+  padding: 0 3px;
+  font-weight: 600;
+}
+
+.ob-lbl {
+  color: var(--text-muted);
+  font-size: 11px;
+  position: relative;
+  z-index: 1;
+}
+
+.ob-px {
+  text-align: right;
+  font-weight: 600;
+  position: relative;
+  z-index: 1;
+}
+
+.ob-val {
+  text-align: right;
+  min-width: 52px;
+  color: var(--text-primary);
+  position: relative;
+  z-index: 1;
+}
+
+.ob-divider {
+  padding: 4px 8px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.015);
+  flex-shrink: 0;
+}
+
+.ob-weibi-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-bottom: 3px;
+}
+
+.ob-bar-track {
+  display: flex;
+  height: 3px;
+  border-radius: 99px;
+  overflow: hidden;
+  background: var(--bg-elevated);
+}
+
+.ob-bar-bid {
+  background: var(--up);
+  height: 100%;
+}
+
+.ob-bar-ask {
+  background: var(--down);
+  height: 100%;
+}
+
+.ob-ticks-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 8px 4px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.ob-ticks-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 0;
+}
+
+.ob-tick-row {
+  display: grid;
+  grid-template-columns: 38px 1fr auto;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.ob-tick-row:hover {
+  background: var(--bg-hover);
+}
+
+.ob-tick-time {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.ob-tick-px {
+  text-align: right;
+  font-weight: 500;
+}
+
+.ob-tick-val {
+  text-align: right;
+  min-width: 54px;
+  font-weight: 500;
+}
+
+@media (max-width: 1180px) {
+  .orderbook-pane {
+    flex: 0 0 168px;
+    width: 168px;
+  }
 }
 
 html[data-theme="light"] .auction-pane-stat {

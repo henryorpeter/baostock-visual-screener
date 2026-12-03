@@ -1321,3 +1321,28 @@ def test_radar_live_changes_stream_ingest_and_filters(isolated_db):
     assert tags == {"sz.003007": ("冲板扫货", "high"), "sh.688629": ("放量点火", "low")}
     # 同批重复拉取应 100% 去重
     assert radar._ingest_live_changes(rows, 1002.5, datetime(2026, 12, 3, 11, 4, 3), set()) == 0
+
+
+def test_intraday_orderbook_and_ticks_accuracy(monkeypatch):
+    qt = [""] * 35
+    qt[7], qt[8] = "195003", "179432"
+    # 买1~买5 (qt[9..18]) 与 卖1~卖5 (qt[19..28])
+    bids = [(8.38, 1874), (8.37, 226), (8.36, 460), (8.35, 1510), (8.34, 673)]
+    asks = [(8.40, 471), (8.41, 274), (8.42, 763), (8.43, 981), (8.44, 2990)]
+    for i, (p, v) in enumerate(bids):
+        qt[9 + i * 2], qt[10 + i * 2] = str(p), str(v)
+    for i, (p, v) in enumerate(asks):
+        qt[19 + i * 2], qt[20 + i * 2] = str(p), str(v)
+    ob = sync._parse_orderbook_from_qt(qt)
+    assert ob is not None
+    assert ob["asks"][0]["label"] == "卖5" and ob["asks"][0]["price"] == 8.44 and abs(ob["asks"][0]["amt_wan"] - 252.36) < 0.05
+    assert ob["bids"][0]["label"] == "买1" and ob["bids"][0]["price"] == 8.38 and abs(ob["bids"][0]["amt_wan"] - 157.04) < 0.05
+    assert ob["weibi"] < 0  # 卖盘略大于买盘
+
+    sync._TICKS_CACHE.clear()
+    monkeypatch.setattr(sync, "_urllib_json", lambda url, params, referer, timeout=3.0: {
+        "data": {"data": [{"t": 113000, "p": 8390, "v": 132, "bs": 1}, {"t": 112957, "p": 8400, "v": 79, "bs": 2}]}
+    })
+    ticks = sync.fetch_intraday_ticks("sz.002361", limit=10)
+    assert len(ticks) == 2 and ticks[0]["time"] == "11:30:00" and abs(ticks[0]["amt_wan"] - 11.07) < 0.02
+    assert ticks[1]["bs"] == 2 and abs(ticks[1]["amt_wan"] - 6.64) < 0.02

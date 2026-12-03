@@ -50,6 +50,8 @@
     intradayCtx: null,
     intradayTimer: null,
     showAuction: localStorage.getItem("kr_show_auction") !== "0",
+    showBook: localStorage.getItem("kr_show_book") !== "0",
+    bookUnit: localStorage.getItem("kr_book_unit") === "lots" ? "lots" : "amt",
     barByTime: new Map(),
     prevCloseByTime: new Map(),
     chart: null,
@@ -562,6 +564,22 @@
       state.showAuction = !state.showAuction;
       try { localStorage.setItem("kr_show_auction", state.showAuction ? "1" : "0"); } catch {}
       syncAuctionToggleUI();
+      if (state.interval === "分时" && state.intradayData) {
+        renderIntradayChart(state.intradayData);
+      }
+    });
+
+    const syncBookToggleUI = () => {
+      const btn = $("btnToggleBook");
+      if (!btn) return;
+      btn.classList.toggle("active", state.showBook);
+      btn.textContent = state.showBook ? "隐藏盘口" : "显示盘口";
+    };
+    syncBookToggleUI();
+    $("btnToggleBook")?.addEventListener("click", () => {
+      state.showBook = !state.showBook;
+      try { localStorage.setItem("kr_show_book", state.showBook ? "1" : "0"); } catch {}
+      syncBookToggleUI();
       if (state.interval === "分时" && state.intradayData) {
         renderIntradayChart(state.intradayData);
       }
@@ -2268,11 +2286,124 @@
     ctx.aucStatEl.className = `auction-pane-stat mono ${last.price >= ctx.prevClose ? "up" : "down"}`;
   }
 
+  function fmtBookVal(amtWan, lots, unit) {
+    if (unit === "lots") {
+      const n = Number(lots || 0);
+      if (n <= 0) return "--";
+      return n >= 10000 ? `${(n / 10000).toFixed(2)}万手` : `${Math.round(n)}手`;
+    }
+    const w = Number(amtWan || 0);
+    if (w <= 0) return "--";
+    if (w >= 10000) return `${(w / 10000).toFixed(2)}亿`;
+    if (w >= 100) return `${Math.round(w)}万`;
+    if (w >= 10) return `${w.toFixed(1)}万`;
+    return `${w.toFixed(2)}万`;
+  }
+
+  function renderOrderbookPane(ctx, data) {
+    const pane = ctx?.bookPaneEl;
+    if (!pane) return;
+    const ob = data?.orderbook;
+    const ticks = data?.ticks || [];
+    const prevClose = Number(ctx.prevClose || 0);
+    const unit = state.bookUnit;
+    const pxCls = (p) => (!p || !prevClose ? "" : p > prevClose ? "up" : p < prevClose ? "down" : "");
+
+    let levelsHtml = `<div class="dock-empty" style="padding:18px 8px">暂无盘口挂单</div>`;
+    let weibiHtml = "";
+    if (ob) {
+      const allLevels = [...(ob.asks || []), ...(ob.bids || [])];
+      const maxMetric = Math.max(
+        1,
+        ...allLevels.map((x) => (unit === "lots" ? Number(x.lots || 0) : Number(x.amt_wan || 0)))
+      );
+      const renderSide = (rows, sideCls) =>
+        (rows || [])
+          .map((r) => {
+            const metric = unit === "lots" ? Number(r.lots || 0) : Number(r.amt_wan || 0);
+            const pctW = Math.min(100, Math.round((metric / maxMetric) * 100));
+            const isBig = Number(r.amt_wan || 0) >= 200 || (metric > 0 && pctW >= 85 && allLevels.length > 2);
+            const pTxt = r.price > 0 ? fmtNum(r.price, 2) : "--";
+            return `
+              <div class="ob-row ${sideCls}${isBig ? " big-wall" : ""}">
+                <span class="ob-depth" style="width:${pctW}%"></span>
+                <span class="ob-lbl">${escHtml(r.label)}</span>
+                <span class="ob-px ${pxCls(r.price)}">${pTxt}</span>
+                <span class="ob-val">${fmtBookVal(r.amt_wan, r.lots, unit)}</span>
+              </div>`;
+          })
+          .join("");
+
+      const bidW = Number(ob.bid_total_wan || 0);
+      const askW = Number(ob.ask_total_wan || 0);
+      const totW = Math.max(0.01, bidW + askW);
+      const bidPct = Math.round((bidW / totW) * 100);
+      const wb = Number(ob.weibi || 0);
+      const wbCls = wb >= 0 ? "up" : "down";
+      weibiHtml = `
+        <div class="ob-divider">
+          <div class="ob-weibi-meta">
+            <span>委比 <strong class="${wbCls}">${wb >= 0 ? "+" : ""}${wb.toFixed(1)}%</strong></span>
+            <span>买${fmtBookVal(bidW, 0, "amt")} / 卖${fmtBookVal(askW, 0, "amt")}</span>
+          </div>
+          <div class="ob-bar-track">
+            <span class="ob-bar-bid" style="width:${bidPct}%"></span>
+            <span class="ob-bar-ask" style="width:${100 - bidPct}%"></span>
+          </div>
+        </div>`;
+
+      levelsHtml = `
+        <div class="ob-levels">${renderSide(ob.asks, "ask")}</div>
+        ${weibiHtml}
+        <div class="ob-levels">${renderSide(ob.bids, "bid")}</div>`;
+    }
+
+    const ticksHtml = ticks.length
+      ? ticks
+          .map((t) => {
+            const dirCls = t.bs === 2 ? "up" : t.bs === 1 ? "down" : "muted";
+            const dirMark = t.bs === 2 ? "↑" : t.bs === 1 ? "↓" : "";
+            return `
+              <div class="ob-tick-row" title="${escHtml(t.time || t.hhmm)} · ${fmtNum(t.price, 2)} · ${t.lots}手 (${fmtBookVal(t.amt_wan, t.lots, "amt")})">
+                <span class="ob-tick-time">${escHtml((t.hhmm || t.time || "").slice(0, 5))}</span>
+                <span class="ob-tick-px ${pxCls(t.price)}">${fmtNum(t.price, 2)}</span>
+                <span class="ob-tick-val ${dirCls}">${fmtBookVal(t.amt_wan, t.lots, unit)}${dirMark}</span>
+              </div>`;
+          })
+          .join("")
+      : `<div class="dock-empty" style="padding:14px 8px">暂无逐笔明细</div>`;
+
+    pane.innerHTML = `
+      <div class="ob-head">
+        <span class="ob-title">五档盘口</span>
+        <div class="ob-unit-seg" role="group" aria-label="盘口显示单位">
+          <button class="ob-unit-btn${unit === "amt" ? " active" : ""}" data-unit="amt" type="button">金额</button>
+          <button class="ob-unit-btn${unit === "lots" ? " active" : ""}" data-unit="lots" type="button">手数</button>
+        </div>
+      </div>
+      ${levelsHtml}
+      <div class="ob-ticks-head">
+        <span>成交明细</span>
+        <span>${unit === "amt" ? "金额" : "手数"}</span>
+      </div>
+      <div class="ob-ticks-list">${ticksHtml}</div>
+    `;
+
+    pane.querySelector(".ob-unit-seg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".ob-unit-btn");
+      if (!btn || !btn.dataset.unit || btn.dataset.unit === state.bookUnit) return;
+      state.bookUnit = btn.dataset.unit;
+      try { localStorage.setItem("kr_book_unit", state.bookUnit); } catch {}
+      renderOrderbookPane(ctx, state.intradayData || data);
+    });
+  }
+
   function updateIntradayInPlace(data) {
     const ctx = state.intradayCtx;
     if (!ctx || !state.chart) return;
     const hasAucNow = Boolean(state.showAuction && data.auction_points && data.auction_points.length);
-    if (hasAucNow !== ctx.hasAuc) {
+    const hasBookNow = Boolean(state.showBook && (data.orderbook || (data.ticks && data.ticks.length)));
+    if (hasAucNow !== ctx.hasAuc || hasBookNow !== ctx.hasBook) {
       renderIntradayChart(data);
       return;
     }
@@ -2301,6 +2432,9 @@
     if (ctx.hasAuc) {
       updateAuctionHeadStat(ctx);
       requestAnimationFrame(() => drawAuctionCanvas(ctx));
+    }
+    if (ctx.hasBook) {
+      renderOrderbookPane(ctx, data);
     }
 
     const activePt =
@@ -2343,24 +2477,34 @@
     const wrapH = Math.max(280, scrollWrap.clientHeight);
     mount.style.height = wrapH + "px";
 
+    const hasBook = Boolean(state.showBook && (data.orderbook || (data.ticks && data.ticks.length)));
     let chartHost = mount;
     let aucPaneEl = null;
     let aucCanvas = null;
     let aucStatEl = null;
-    if (built.hasAuc) {
+    let bookPaneEl = null;
+    if (built.hasAuc || hasBook) {
       mount.classList.add("intraday-split");
-      aucPaneEl = document.createElement("div");
-      aucPaneEl.className = "auction-pane";
-      aucPaneEl.innerHTML = `<canvas class="auction-canvas"></canvas>`;
-      aucCanvas = aucPaneEl.querySelector(".auction-canvas");
+      if (built.hasAuc) {
+        aucPaneEl = document.createElement("div");
+        aucPaneEl.className = "auction-pane";
+        aucPaneEl.innerHTML = `<canvas class="auction-canvas"></canvas>`;
+        aucCanvas = aucPaneEl.querySelector(".auction-canvas");
+        mount.appendChild(aucPaneEl);
+      }
       chartHost = document.createElement("div");
       chartHost.className = "intraday-main-pane";
-      mount.appendChild(aucPaneEl);
       mount.appendChild(chartHost);
+      if (hasBook) {
+        bookPaneEl = document.createElement("div");
+        bookPaneEl.className = "orderbook-pane";
+        mount.appendChild(bookPaneEl);
+      }
     }
 
     const aucW = aucPaneEl ? aucPaneEl.getBoundingClientRect().width || 228 : 0;
-    const plotW = Math.max(240, scrollWrap.clientWidth - aucW - 68);
+    const bookW = bookPaneEl ? bookPaneEl.getBoundingClientRect().width || 192 : 0;
+    const plotW = Math.max(220, scrollWrap.clientWidth - aucW - bookW - 68);
 
     const fmtTs = (t) => {
       const hhmm = INTRADAY_SLOTS.byTs.get(Math.round(Number(t))) || "";
@@ -2439,6 +2583,8 @@
       aucCanvas,
       aucStatEl,
       aucHoverIdx: null,
+      hasBook,
+      bookPaneEl,
       ptByTs: built.ptByTs,
       yMin: built.yMin,
       yMax: built.yMax,
@@ -2595,6 +2741,9 @@
     }
 
     fitStandardDay();
+    if (ctx.hasBook) {
+      renderOrderbookPane(ctx, data);
+    }
 
     $("subpaneLegends").innerHTML = `<div class="pane-legend-badge" data-pane="1"><span class="pane-legend-vals"></span></div>`;
     state.paneSubMap = [{ paneIdx: 1, key: "VOL" }];
