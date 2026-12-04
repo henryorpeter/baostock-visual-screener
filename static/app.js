@@ -2783,6 +2783,7 @@
         lineWidth: 1.5,
         crosshairMarkerRadius: 3,
         priceLineVisible: false,
+        lastValueVisible: false,
         lastPriceAnimation: liveAnim,
         priceFormat: { type: "price", precision: 2, minMove: 0.01 },
         autoscaleInfoProvider: () => ({ priceRange: { minValue: ctx.yMin, maxValue: ctx.yMax } }),
