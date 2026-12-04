@@ -1372,3 +1372,10 @@ def test_intraday_orderbook_and_ticks_accuracy(monkeypatch):
     assert st_ob == 200
     ob_body = json.loads(raw_ob)
     assert ob_body["available"] is True and ob_body["orderbook"]["bids"][0]["price"] == 8.38 and len(ob_body["ticks"]) == 2
+
+    # 校验人气热榜缩略分时批量接口 POST /api/intraday/mini
+    sync._MINI_INTRA_CACHE.clear()
+    st_m, _, raw_m = _asgi_call(web_server.web_app, "POST", "/api/intraday/mini", json_body={"codes": ["sz.002361"]})
+    assert st_m == 200
+    m_body = json.loads(raw_m)
+    assert "sz.002361" in m_body["items"] and m_body["items"]["sz.002361"]["prev_close"] == 8.31

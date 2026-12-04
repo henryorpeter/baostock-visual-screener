@@ -720,6 +720,18 @@ async def api_intraday(request):
     })
 
 
+async def api_intraday_mini(request):
+    """批量返回多只股票的轻量缩略分时，供人气热榜每行懒加载迷你分时图。"""
+    body, body_err = await _read_json_dict(request)
+    if body_err is not None:
+        return JSONResponse({"error": body_err[0]}, status_code=body_err[1])
+    codes = body.get("codes")
+    if not isinstance(codes, list):
+        return JSONResponse({"error": "codes 必须是数组"}, status_code=400)
+    data = await asyncio.to_thread(sync.fetch_intraday_mini_batch, codes[:30])
+    return JSONResponse({"items": data})
+
+
 async def api_orderbook(request):
     """极速五档盘口与逐笔成交明细接口（供分时图右侧 1 秒高频刷新）。"""
     code = request.path_params["code"].strip()
@@ -986,6 +998,7 @@ routes = [
     Route("/api/screen", api_screen, methods=["POST"]),
     Route("/api/screen/stream", api_screen_stream, methods=["POST"]),
     Route("/api/kline/{code:path}", api_kline),
+    Route("/api/intraday/mini", api_intraday_mini, methods=["POST"]),
     Route("/api/intraday/{code:path}", api_intraday),
     Route("/api/orderbook/{code:path}", api_orderbook),
     Route("/api/profile/{code:path}", api_profile),

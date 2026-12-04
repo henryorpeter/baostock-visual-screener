@@ -704,6 +704,61 @@ def fetch_live_orderbook(code):
     return res
 
 
+_MINI_INTRA_LOCK = threading.Lock()
+_MINI_INTRA_CACHE = OrderedDict()  # code -> (mono, finalized, payload)
+
+
+def fetch_intraday_mini_batch(codes):
+    """批量并发拉取多只股票的轻量缩略分时（昨收 + 抽样 ~60 点价格序列），供人气热榜每行画真实迷你分时图。"""
+    valid = [c for c in dict.fromkeys(codes or []) if isinstance(c, str) and re.fullmatch(r"(?:sh|sz)\.\d{6}", c)][:30]
+    if not valid:
+        return {}
+    now_m = time.monotonic()
+    now_dt = datetime.now()
+    after_close = now_dt.strftime("%H:%M") >= "15:05" or now_dt.weekday() >= 5
+    result = {}
+    missing = []
+    with _MINI_INTRA_LOCK:
+        for c in valid:
+            ent = _MINI_INTRA_CACHE.get(c)
+            if ent is not None and (ent[1] or (now_m - ent[0]) < 45.0):
+                _MINI_INTRA_CACHE.move_to_end(c)
+                result[c] = ent[2]
+            else:
+                missing.append(c)
+
+    if not missing:
+        return result
+
+    def _one(code):
+        intra = fetch_intraday_minute(code, include_auction=False)
+        if not intra or not intra.get("points"):
+            return code, None
+        pts = intra["points"]
+        # 每 4 分钟抽 1 点并保留首尾，既保真当日分时波形又把单只体积压到 ~250 字节
+        step = max(1, len(pts) // 60)
+        sampled = [pts[i]["price"] for i in range(0, len(pts), step)]
+        if sampled[-1] != pts[-1]["price"]:
+            sampled.append(pts[-1]["price"])
+        return code, {
+            "prev_close": intra.get("prev_close") or sampled[0],
+            "prices": sampled,
+            "total_slots": 241,
+            "pts_count": len(pts),
+        }
+
+    with ThreadPoolExecutor(max_workers=min(10, len(missing))) as pool:
+        for c, item in pool.map(_one, missing):
+            if item is not None:
+                result[c] = item
+                with _MINI_INTRA_LOCK:
+                    _MINI_INTRA_CACHE[c] = (time.monotonic(), after_close, item)
+                    _MINI_INTRA_CACHE.move_to_end(c)
+                    while len(_MINI_INTRA_CACHE) > 260:
+                        _MINI_INTRA_CACHE.popitem(last=False)
+    return result
+
+
 def fetch_intraday_minute(code, include_auction=True):
     """按需拉取单只 A 股当日实时分时（价格/均价VWAP/分时量）与盘口快照（含可选 09:15~09:25 竞价曲线）。"""
     global _INTRADAY_OFFLINE_UNTIL

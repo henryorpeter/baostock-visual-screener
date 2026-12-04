@@ -84,6 +84,11 @@
     hotQuery: "",
     hotLoading: false,
     hotScrollTop: 0,
+    miniIntraCache: new Map(),
+    miniIntraObs: null,
+    miniIntraVisible: new Set(),
+    miniIntraInflight: new Set(),
+    miniIntraTimer: null,
     openedFromView: null, // "hot" | "auction" | null
     aucData: null,
     aucStats: null,
@@ -4210,6 +4215,7 @@
       })
       .join("");
 
+
     tbody.onclick = async (e) => {
       const starBtn = e.target.closest(".hot-star-btn");
       if (starBtn) {
@@ -4339,9 +4345,10 @@
       btn.textContent = "刷新中…";
     }
     if (!state.hotData) {
-      $("hotTableBody").innerHTML = `<tr><td colspan="7" class="hot-empty">正在聚合实时人气热榜…</td></tr>`;
+      $("hotTableBody").innerHTML = `<tr><td colspan="8" class="hot-empty">正在聚合实时人气热榜…</td></tr>`;
       renderHotDock();
     }
+    if (force) state.miniIntraCache.clear();
     try {
       const data = await apiJson(`/api/hot${force ? "?force=1" : ""}`);
       state.hotData = data;
@@ -4364,7 +4371,7 @@
     } catch (err) {
       showToast("热榜加载失败：" + err.message, true);
       if (!state.hotData) {
-        $("hotTableBody").innerHTML = `<tr><td colspan="7" class="hot-empty">热榜加载失败，请稍后点右上角刷新重试</td></tr>`;
+        $("hotTableBody").innerHTML = `<tr><td colspan="8" class="hot-empty">热榜加载失败，请稍后点右上角刷新重试</td></tr>`;
         renderHotDock();
       }
     } finally {
@@ -4374,6 +4381,133 @@
         btn.textContent = "刷新";
       }
     }
+  }
+
+  function renderMiniIntradaySvg(item, w = 102, h = 30) {
+    if (!item || !item.prices || item.prices.length < 2) {
+      return `<div class="hot-mini-placeholder"></div>`;
+    }
+    const pts = item.prices;
+    const prev = Number(item.prev_close || pts[0]);
+    let lo = prev;
+    let hi = prev;
+    for (const v of pts) {
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+    const span = Math.max(hi - lo, prev * 0.012, 0.01);
+    const padY = 2.5;
+    const usableH = h - padY * 2;
+    const toY = (v) => padY + ((hi - v) / span) * usableH;
+    const ratioX = Math.min(1, Math.max(0.08, (item.pts_count || pts.length) / (item.total_slots || 241)));
+    const maxX = Math.max(8, (w - 2) * ratioX);
+    const coords = pts.map((v, i) => [
+      1 + (i / (pts.length - 1)) * maxX,
+      toY(v),
+    ]);
+    const yPrev = toY(prev);
+    const isUp = pts[pts.length - 1] >= prev;
+    const dark = state.theme !== "light";
+    const stroke = isUp ? (dark ? "#e85d70" : "#cf3a52") : (dark ? "#26c281" : "#159967");
+    const fill = isUp ? (dark ? "rgba(232, 93, 112, 0.14)" : "rgba(207, 58, 82, 0.12)") : (dark ? "rgba(38, 194, 129, 0.14)" : "rgba(21, 153, 103, 0.12)");
+    const linePath = coords.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+    const areaPath = `${linePath} L${coords[coords.length - 1][0].toFixed(1)},${yPrev.toFixed(1)} L${coords[0][0].toFixed(1)},${yPrev.toFixed(1)} Z`;
+    return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true">
+      <line x1="1" y1="${yPrev.toFixed(1)}" x2="${w - 1}" y2="${yPrev.toFixed(1)}" stroke="${dark ? "rgba(148,163,184,0.28)" : "rgba(100,116,139,0.3)"}" stroke-width="0.8" stroke-dasharray="2,2"/>
+      <path d="${areaPath}" fill="${fill}"/>
+      <path d="${linePath}" fill="none" stroke="${stroke}" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    </svg>`;
+  }
+
+  async function flushHotMiniQueue() {
+    const batch = [];
+    for (const c of state.miniIntraVisible) {
+      if (!state.miniIntraCache.has(c) && !state.miniIntraInflight.has(c)) {
+        batch.push(c);
+        if (batch.length >= 30) break;
+      }
+    }
+    if (!batch.length) return;
+    batch.forEach((c) => state.miniIntraInflight.add(c));
+    try {
+      const res = await apiJson("/api/intraday/mini", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ codes: batch }),
+      });
+      const items = res?.items || {};
+      const tbody = $("hotTableBody");
+      for (const code of batch) {
+        const data = Object.prototype.hasOwnProperty.call(items, code) ? items[code] : null;
+        state.miniIntraCache.set(code, data);
+        state.miniIntraVisible.delete(code);
+        const host = tbody?.querySelector(`.hot-mini-wrap[data-mini-code="${CSS.escape(code)}"]`);
+        if (host) {
+          if (data) host.innerHTML = renderMiniIntradaySvg(data);
+          state.miniIntraObs?.unobserve(host);
+        }
+      }
+    } catch (_) {
+      // 静默忽略单批失败，下次可见时重试
+    } finally {
+      batch.forEach((c) => state.miniIntraInflight.delete(c));
+      const hasMore = Array.from(state.miniIntraVisible).some(
+        (c) => !state.miniIntraCache.has(c) && !state.miniIntraInflight.has(c)
+      );
+      if (hasMore) {
+        clearTimeout(state.miniIntraTimer);
+        state.miniIntraTimer = setTimeout(flushHotMiniQueue, 120);
+      }
+    }
+  }
+
+  function observeHotMiniIntraday(tbody) {
+    clearTimeout(state.miniIntraTimer);
+    state.miniIntraVisible.clear();
+    if (state.miniIntraObs) {
+      state.miniIntraObs.disconnect();
+      state.miniIntraObs = null;
+    }
+    const hosts = Array.from(tbody.querySelectorAll(".hot-mini-wrap[data-mini-code]"));
+    if (!hosts.length) return;
+    const schedule = () => {
+      if (!state.miniIntraVisible.size) return;
+      clearTimeout(state.miniIntraTimer);
+      // 首屏 40ms 快速触发，滚动期间 180ms 防抖，飞速划过中间行不发无效请求
+      state.miniIntraTimer = setTimeout(flushHotMiniQueue, state.miniIntraCache.size ? 180 : 40);
+    };
+    if (typeof IntersectionObserver === "undefined") {
+      hosts.slice(0, 30).forEach((el) => {
+        const c = el.dataset.miniCode;
+        if (c && !state.miniIntraCache.has(c)) state.miniIntraVisible.add(c);
+      });
+      schedule();
+      return;
+    }
+    state.miniIntraObs = new IntersectionObserver(
+      (entries) => {
+        for (const ent of entries) {
+          const c = ent.target.dataset.miniCode;
+          if (!c) continue;
+          if (ent.isIntersecting) {
+            if (state.miniIntraCache.has(c)) {
+              state.miniIntraObs?.unobserve(ent.target);
+            } else {
+              state.miniIntraVisible.add(c);
+            }
+          } else {
+            state.miniIntraVisible.delete(c);
+          }
+        }
+        schedule();
+      },
+      { rootMargin: "120px 0px" }
+    );
+    hosts.forEach((el) => {
+      if (!state.miniIntraCache.has(el.dataset.miniCode)) {
+        state.miniIntraObs.observe(el);
+      }
+    });
   }
 
   function renderHotTable() {
@@ -4391,7 +4525,7 @@
       );
     }
     if (!rows.length) {
-      tbody.innerHTML = `<tr><td colspan="7" class="hot-empty">${
+      tbody.innerHTML = `<tr><td colspan="8" class="hot-empty">${
         state.hotQuery ? "未匹配到符合条件的热榜股票" : "暂无热榜数据，请稍后刷新"
       }</td></tr>`;
       return;
@@ -4447,6 +4581,7 @@
                 </div>
               </div>
             </td>
+            <td><div class="hot-mini-wrap" data-mini-code="${escHtml(r.code)}">${renderMiniIntradaySvg(state.miniIntraCache.get(r.code))}</div></td>
             <td class="num mono ${cls}"><strong>${fmtNum(r.price, 2)}</strong></td>
             <td class="num mono ${cls}"><strong>${fmtPct(r.pctChg)}</strong></td>
             <td class="num mono">
@@ -4465,6 +4600,8 @@
           </tr>`;
       })
       .join("");
+
+    observeHotMiniIntraday(tbody);
 
     tbody.onclick = async (e) => {
       const starBtn = e.target.closest(".hot-star-btn");
@@ -4901,6 +5038,7 @@
           </tr>`;
       })
       .join("");
+
 
     tbody.onclick = async (e) => {
       const starBtn = e.target.closest(".hot-star-btn");
