@@ -1740,8 +1740,9 @@
         state.intradayData.orderbook = res.orderbook;
         state.intradayData.ticks = res.ticks;
       }
+      state.lastLiveOb = res;
       renderOrderbookPane(state.intradayCtx, res);
-      // 同步刷新顶部现价与涨跌幅，实现盘口 + 价格 1 秒极速跳动
+      // 同步刷新顶部现价、涨跌幅与分时线最新端点，确保盘口、现价、图例与分时线 100% 同拍一致
       const pEl = $("tickerPrice");
       const cEl = $("tickerChange");
       if (pEl && res.price > 0) {
@@ -1751,6 +1752,32 @@
       if (cEl && res.pctChg !== undefined && res.pctChg !== null) {
         cEl.textContent = fmtPct(res.pctChg);
         cEl.className = "ticker-pct mono " + pctClass(res.pctChg);
+      }
+      if (res.price > 0 && state.intradayCtx?.priceSeries) {
+        const curCtx = state.intradayCtx;
+        const hhmm = (res.quote_time || "").slice(0, 5);
+        const slotTs = INTRADAY_SLOTS.byHHMM.get(hhmm);
+        const lastPts = state.intradayData?.points;
+        const lastKnownTs = lastPts?.length ? INTRADAY_SLOTS.byHHMM.get(lastPts[lastPts.length - 1].hhmm) : undefined;
+        const targetTs = slotTs !== undefined && (lastKnownTs === undefined || slotTs >= lastKnownTs) ? slotTs : lastKnownTs;
+        if (targetTs !== undefined) {
+          if (res.price > curCtx.yMax) curCtx.yMax = res.price * 1.003;
+          if (res.price < curCtx.yMin) curCtx.yMin = res.price * 0.997;
+          curCtx.priceSeries.update({ time: targetTs, value: res.price });
+          const existing = curCtx.ptByTs.get(targetTs) || curCtx.latestPt || { avg: res.price, vol: 0 };
+          const updatedPt = {
+            ...existing,
+            hhmm: INTRADAY_SLOTS.byTs.get(targetTs) || hhmm || existing.hhmm,
+            price: res.price,
+            pct: res.pctChg ?? existing.pct,
+            isAuction: false,
+          };
+          curCtx.ptByTs.set(targetTs, updatedPt);
+          curCtx.latestPt = updatedPt;
+          if (curCtx.hoverTs === null && curCtx.aucHoverIdx === null) {
+            renderIntradayLegendBar(curCtx, updatedPt);
+          }
+        }
       }
     } catch (_) {
       // 静默忽略单次抖动，下一秒自动恢复
@@ -2548,6 +2575,15 @@
     if (built.prevClose > 0) {
       ctx.glowSeries?.applyOptions({ baseValue: { type: "price", price: built.prevClose } });
       ctx.priceSeries.applyOptions({ baseValue: { type: "price", price: built.prevClose } });
+    }
+    // 防止 ifzq 4秒分时包比 1秒 qt 盘口略旧导致分时线末端回跳：若盘口时间戳更新，保留最新实时价
+    const lob = state.lastLiveOb;
+    if (lob && lob.code === data.code && lob.price > 0 && lob.quote_time && data.quote_time && lob.quote_time > data.quote_time && built.priceData.length) {
+      const lastBar = built.priceData[built.priceData.length - 1];
+      lastBar.value = lob.price;
+      if (ctx.latestPt && !ctx.latestPt.isAuction) {
+        ctx.latestPt = { ...ctx.latestPt, price: lob.price, pct: lob.pctChg ?? ctx.latestPt.pct };
+      }
     }
     ctx.glowSeries?.setData(built.priceData);
     ctx.priceSeries.setData(built.priceData);
