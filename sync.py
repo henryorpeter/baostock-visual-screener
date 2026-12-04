@@ -519,6 +519,7 @@ _TICKS_TTL = 0.8
 _OB_LOCK = threading.Lock()
 _OB_CACHE = OrderedDict()  # code -> (mono, payload)
 _OB_TTL = 0.6
+_LIVE_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="live-io")
 
 
 def fetch_intraday_ticks(code, limit=18):
@@ -627,7 +628,7 @@ def _parse_orderbook_from_qt(qt):
 
 
 def fetch_live_orderbook(code):
-    """极速盘口接口：并发直连 qt.gtimg.cn (~45ms) + push2ex 逐笔 (~120ms)，0.6秒缓存，支撑前端 1 秒高频刷新。"""
+    """极速盘口接口：复用的长连接 qt.gtimg.cn (~10-16ms) + 并发 push2ex 逐笔 (~120ms)，0.6秒缓存，支撑前端 1 秒高频刷新。"""
     if not isinstance(code, str) or code == "sh.000001" or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
         return None
     now = time.monotonic()
@@ -641,44 +642,57 @@ def fetch_live_orderbook(code):
     sym = f"{market}{symbol}"
 
     def _get_qt():
-        req = urllib.request.Request(
-            f"https://qt.gtimg.cn/q={sym}",
-            headers={"User-Agent": "Mozilla/5.0"},
-        )
-        with urllib.request.urlopen(req, timeout=2.5) as resp:
-            raw = resp.read().decode("gbk", errors="ignore")
+        url = f"https://qt.gtimg.cn/q={sym}"
+        try:
+            r = _http_session().get(url, timeout=2.0)
+            r.raise_for_status()
+            raw = r.content.decode("gbk", errors="ignore")
+        except Exception:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                raw = resp.read().decode("gbk", errors="ignore")
         m = re.search(r'"([^"]*)"', raw)
         return m.group(1).split("~") if m else []
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        f_qt = pool.submit(_get_qt)
-        f_tk = pool.submit(fetch_intraday_ticks, code, 18)
-        try:
-            qt = f_qt.result(timeout=2.8)
-        except Exception:
-            qt = []
-        try:
-            ticks = f_tk.result(timeout=2.8) or []
-        except Exception:
-            ticks = []
+    f_qt = _LIVE_POOL.submit(_get_qt)
+    f_tk = _LIVE_POOL.submit(fetch_intraday_ticks, code, 18)
+    try:
+        qt = f_qt.result(timeout=2.5)
+    except Exception:
+        qt = []
+    try:
+        ticks = f_tk.result(timeout=2.5) or []
+    except Exception:
+        ticks = []
 
     if len(qt) < 33:
         return None
     ob = _parse_orderbook_from_qt(qt)
-    try:
-        price = round(float(qt[3]), 2)
-        prev_close = round(float(qt[4]), 2)
-        pct_chg = round(float(qt[32]), 2)
-    except (TypeError, ValueError):
+
+    def _qf(idx):
+        try:
+            v = float(qt[idx])
+            return v if np.isfinite(v) else None
+        except (TypeError, ValueError, IndexError):
+            return None
+
+    price = _qf(3)
+    prev_close = _qf(4)
+    pct_chg = _qf(32)
+    if price is None or prev_close is None or pct_chg is None:
         return None
+    limit_up = _qf(47)
+    limit_down = _qf(48)
     raw_ts = str(qt[30]).strip() if len(qt) > 30 else ""
     q_time = f"{raw_ts[8:10]}:{raw_ts[10:12]}:{raw_ts[12:14]}" if len(raw_ts) >= 14 else ""
     res = {
         "code": code,
         "quote_time": q_time,
-        "price": price,
-        "prev_close": prev_close,
-        "pctChg": pct_chg,
+        "price": round(price, 2),
+        "prev_close": round(prev_close, 2),
+        "pctChg": round(pct_chg, 2),
+        "limit_up": round(limit_up, 2) if (limit_up and limit_up > 0) else None,
+        "limit_down": round(limit_down, 2) if (limit_down and limit_down > 0) else None,
         "orderbook": ob,
         "ticks": ticks,
     }
@@ -708,13 +722,9 @@ def fetch_intraday_minute(code, include_auction=True):
         if now < _INTRADAY_OFFLINE_UNTIL:
             return None
 
-    # 并发拉取腾讯分时快照 + 东财最新逐笔明细（单次总耗时从 ~500ms 压到 ~250ms）
+    # 复用共享线程池并发拉取腾讯分时快照 + 东财最新逐笔明细（零线程创建开销）
     need_ticks = bool(include_auction and code != "sh.000001")
-    ticks_future = None
-    ticks_pool = None
-    if need_ticks:
-        ticks_pool = ThreadPoolExecutor(max_workers=1)
-        ticks_future = ticks_pool.submit(fetch_intraday_ticks, code, 18)
+    ticks_future = _LIVE_POOL.submit(fetch_intraday_ticks, code, 18) if need_ticks else None
 
     try:
         payload = _ifzq_json(
@@ -724,8 +734,6 @@ def fetch_intraday_minute(code, include_auction=True):
             retries=1,
         )
     except Exception:
-        if ticks_pool:
-            ticks_pool.shutdown(wait=False)
         with _INTRADAY_LOCK:
             _INTRADAY_OFFLINE_UNTIL = time.monotonic() + 10.0
         return None
@@ -812,8 +820,6 @@ def fetch_intraday_minute(code, include_auction=True):
         })
 
     if not points and price_now is None:
-        if ticks_pool:
-            ticks_pool.shutdown(wait=False)
         return None
 
     if price_now is None and points:
@@ -867,9 +873,6 @@ def fetch_intraday_minute(code, include_auction=True):
             ticks = ticks_future.result(timeout=2.5) or []
         except Exception:
             ticks = []
-        finally:
-            if ticks_pool:
-                ticks_pool.shutdown(wait=False)
 
     res = {
         "code": code,

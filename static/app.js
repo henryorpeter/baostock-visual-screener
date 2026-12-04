@@ -209,8 +209,8 @@
           sepHover: "rgba(224, 82, 99, 0.35)",
           up: "#e05263",
           down: "#22b87e",
-          upAlpha: "rgba(224, 82, 99, 0.48)",
-          downAlpha: "rgba(34, 184, 126, 0.48)",
+          upAlpha: "rgba(224, 82, 99, 0.38)",
+          downAlpha: "rgba(34, 184, 126, 0.38)",
           gold: "#d99b26",
           cyan: "#38bdf8",
           purple: "#e879f9",
@@ -1753,6 +1753,26 @@
         cEl.textContent = fmtPct(res.pctChg);
         cEl.className = "ticker-pct mono " + pctClass(res.pctChg);
       }
+      const limEl = $("tickerLimitBadge");
+      if (limEl && res.price > 0) {
+        const lu = Number(res.limit_up ?? state.intradayCtx?.limitUp);
+        const ld = Number(res.limit_down ?? state.intradayCtx?.limitDown);
+        if (lu > 0 && res.price >= lu - 0.001) {
+          limEl.textContent = "涨停";
+          limEl.className = "limit-pill limit-up";
+        } else if (ld > 0 && res.price <= ld + 0.001) {
+          limEl.textContent = "跌停";
+          limEl.className = "limit-pill limit-down";
+        } else {
+          limEl.textContent = "";
+          limEl.className = "limit-pill hidden";
+        }
+      }
+      const liveEl = $("tickerLiveBadge");
+      if (liveEl && res.quote_time) {
+        liveEl.textContent = `盘中 ${res.quote_time.slice(0, 5)}`;
+        liveEl.classList.remove("hidden");
+      }
       if (res.price > 0 && state.intradayCtx?.priceSeries) {
         const curCtx = state.intradayCtx;
         const hhmm = (res.quote_time || "").slice(0, 5);
@@ -1808,6 +1828,8 @@
   async function openStock(code, name, opts = {}) {
     state.currentCode = code;
     state.currentName = name || code;
+    state.lastLiveOb = null;
+    state.bookInFlight = false;
     state.klineUseScanRange = Boolean(opts.useScanRange);
     state.openedFromView = opts.fromView || (opts.fromHot ? "hot" : null);
     const backBtn = $("btnBackHot");
@@ -2203,11 +2225,11 @@
     drawHLine(ctx.limitUp, dark ? "rgba(217, 83, 103, 0.45)" : "rgba(207, 58, 82, 0.45)", [3, 3], "");
     drawHLine(ctx.limitDown, dark ? "rgba(34, 181, 126, 0.45)" : "rgba(21, 153, 103, 0.45)", [3, 3], "");
 
-    // 4. 绘制集合竞价价格曲线（克制柔和红绿细线 + 极淡渐变，不刺眼、不臃肿）
+    // 4. 绘制集合竞价价格曲线（精致 1.25px 细腻主线 + 轻盈柔和渐变，与右侧分时线浑然一体）
     const pts = ctx.aucPts;
     const yPrev = priceToY(ctx.prevClose || pts[0].price);
-    const upLine = dark ? "#d95367" : "#cf3a52";
-    const dnLine = dark ? "#22b57e" : "#159967";
+    const upLine = dark ? "#e85d70" : "#cf3a52";
+    const dnLine = dark ? "#26c281" : "#159967";
     const coords = pts.map((pt) => ({ x: secToX(pt.sec), y: priceToY(pt.price), pt }));
 
     if (coords.length >= 2) {
@@ -2222,38 +2244,38 @@
         g.lineTo(coords[0].x, yPrev);
         g.closePath();
       };
-      // 上半区（涨：柔和暗红渐变 + 1.5px 细线）
+      // 上半区（涨：轻盈暗红渐变 + 1.25px 细腻主线）
       g.save();
       g.beginPath();
       g.rect(0, 0, w, Math.max(0, Math.min(p0H, yPrev)));
       g.clip();
       const gradUp = g.createLinearGradient(0, 0, 0, yPrev);
-      gradUp.addColorStop(0, dark ? "rgba(217, 83, 103, 0.12)" : "rgba(207, 58, 82, 0.10)");
-      gradUp.addColorStop(1, "rgba(217, 83, 103, 0.0)");
+      gradUp.addColorStop(0, dark ? "rgba(232, 93, 112, 0.14)" : "rgba(207, 58, 82, 0.11)");
+      gradUp.addColorStop(1, "rgba(232, 93, 112, 0.0)");
       traceArea();
       g.fillStyle = gradUp;
       g.fill();
       tracePath();
       g.strokeStyle = upLine;
-      g.lineWidth = 1.5;
+      g.lineWidth = 1.25;
       g.lineJoin = "round";
       g.stroke();
       g.restore();
 
-      // 下半区（跌：柔和青绿渐变 + 1.5px 细线）
+      // 下半区（跌：轻盈翡翠渐变 + 1.25px 细腻主线）
       g.save();
       g.beginPath();
       g.rect(0, Math.max(0, Math.min(p0H, yPrev)), w, p0H);
       g.clip();
       const gradDn = g.createLinearGradient(0, yPrev, 0, p0H);
-      gradDn.addColorStop(0, "rgba(34, 181, 126, 0.0)");
-      gradDn.addColorStop(1, dark ? "rgba(34, 181, 126, 0.12)" : "rgba(21, 153, 103, 0.10)");
+      gradDn.addColorStop(0, "rgba(38, 194, 129, 0.0)");
+      gradDn.addColorStop(1, dark ? "rgba(38, 194, 129, 0.14)" : "rgba(21, 153, 103, 0.11)");
       traceArea();
       g.fillStyle = gradDn;
       g.fill();
       tracePath();
       g.strokeStyle = dnLine;
-      g.lineWidth = 1.5;
+      g.lineWidth = 1.25;
       g.lineJoin = "round";
       g.stroke();
       g.restore();
@@ -2595,7 +2617,11 @@
       requestAnimationFrame(() => drawAuctionCanvas(ctx));
     }
     if (ctx.hasBook) {
-      renderOrderbookPane(ctx, data);
+      // 若 1 秒极速盘口通道已有更新时间戳，避免被 4 秒 ifzq 旧快照覆盖回跳
+      const obStale = lob && lob.code === data.code && lob.quote_time && data.quote_time && lob.quote_time > data.quote_time;
+      if (!obStale) {
+        renderOrderbookPane(ctx, data);
+      }
     }
 
     const activePt =
@@ -2719,13 +2745,13 @@
     });
     state.chart = chart;
 
-    // 克制柔和的分时主线（去掉刺眼荧光红和 5px 粗光晕，改为精致 1.5px 锐利细线 + 极淡渐变）
-    const topLine = dark ? "#d95367" : "#cf3a52";
-    const botLine = dark ? "#22b57e" : "#159967";
-    const topFill1 = dark ? "rgba(217, 83, 103, 0.12)" : "rgba(207, 58, 82, 0.10)";
-    const topFill2 = "rgba(217, 83, 103, 0.0)";
-    const botFill1 = "rgba(34, 181, 126, 0.0)";
-    const botFill2 = dark ? "rgba(34, 181, 126, 0.12)" : "rgba(21, 153, 103, 0.10)";
+    // 极致细腻的机构级分时主线（1.25px 锐利细笔 + 轻盈收口渐变 + 1.0px 香槟金均线）
+    const topLine = dark ? "#e85d70" : "#cf3a52";
+    const botLine = dark ? "#26c281" : "#159967";
+    const topFill1 = dark ? "rgba(232, 93, 112, 0.14)" : "rgba(207, 58, 82, 0.11)";
+    const topFill2 = "rgba(232, 93, 112, 0.0)";
+    const botFill1 = "rgba(38, 194, 129, 0.0)";
+    const botFill2 = dark ? "rgba(38, 194, 129, 0.14)" : "rgba(21, 153, 103, 0.11)";
     const basePrice = built.prevClose > 0 ? built.prevClose : (built.latestPt?.price || 0);
     const liveAnim =
       data.is_live && LightweightCharts.LastPriceAnimationMode
@@ -2780,8 +2806,8 @@
         bottomLineColor: botLine,
         bottomFillColor1: botFill1,
         bottomFillColor2: botFill2,
-        lineWidth: 1.5,
-        crosshairMarkerRadius: 3,
+        lineWidth: 1.25,
+        crosshairMarkerRadius: 2.5,
         priceLineVisible: false,
         lastValueVisible: false,
         lastPriceAnimation: liveAnim,
@@ -2794,8 +2820,8 @@
     ctx.avgSeries = chart.addSeries(
       LightweightCharts.LineSeries,
       {
-        color: dark ? "#e5a93b" : "#c78512",
-        lineWidth: 1.2,
+        color: dark ? "#e5b454" : "#c98a1c",
+        lineWidth: 1,
         priceLineVisible: false,
         lastValueVisible: false,
         crosshairMarkerVisible: false,
