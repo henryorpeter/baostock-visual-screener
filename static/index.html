@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=48" />
+  <link rel="stylesheet" href="/static/app.css?v=49" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=48" defer></script>
+  <script src="/static/app.js?v=49" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -486,6 +486,11 @@
           <p class="page-sub" id="leadersMeta">实时涨停池聚类主线板块（≥3涨停）· 严格区分空间总龙 / 板块龙头 / 换手龙头 / 中军龙 / 一字板</p>
         </div>
         <div class="hot-head-actions">
+          <div class="seg-control" id="leadersDaysSeg" role="group" aria-label="主线统计周期">
+            <button class="seg-btn active" data-days="5" type="button">近5日主线</button>
+            <button class="seg-btn" data-days="10" type="button">近10日主线</button>
+            <button class="seg-btn" data-days="1" type="button">今日涨停</button>
+          </div>
           <button class="btn-secondary" id="btnLeadersOnly" type="button" title="仅显示被认定为龙头的标的">仅看龙头</button>
           <button class="btn-secondary" id="btnLeadersMulti" type="button" title="仅显示 2 连板及以上连板股">仅看连板</button>
           <button class="btn-primary" id="btnLeadersRefresh" type="button">刷新</button>
@@ -498,14 +503,14 @@
 
       <div class="hot-table-wrap" id="leadersTableWrap">
         <table class="hot-table">
-          <thead>
+          <thead id="leadersTableHead">
             <tr>
-              <th style="width:94px">连板 / 基因</th>
+              <th style="width:104px">高度 / 涨停</th>
               <th>股票与龙头角色</th>
               <th>所属板块</th>
-              <th class="num">首封 / 炸板</th>
-              <th class="num">封单额</th>
-              <th class="num">成交额 / 换手</th>
+              <th class="num">今日实时</th>
+              <th class="num">最近涨停</th>
+              <th class="num">峰值成交 / 封单</th>
               <th class="col-act">自选</th>
             </tr>
           </thead>

@@ -94,6 +94,7 @@
     aucScrollTop: 0,
     leadersData: null,
     leadersLoading: false,
+    leadersDays: 5,
     leadersSector: "",
     leadersOnly: false,
     leadersMulti: false,
@@ -4518,7 +4519,8 @@
       btn.textContent = "刷新中…";
     }
     try {
-      const data = await apiJson(`/api/leaders?force=${force ? "1" : "0"}`);
+      const days = state.leadersDays || 5;
+      const data = await apiJson(`/api/leaders?days=${days}&force=${force ? "1" : "0"}`);
       state.leadersData = data;
       state.leaderMap = data.leader_map || {};
       if (state.view === "leaders" || !silent) {
@@ -4560,27 +4562,42 @@
     const kpi = $("leadersKpi");
     const secWrap = $("leadersSectors");
     const spot = $("leadersSpotlight");
+    const thead = $("leadersTableHead");
     const tbody = $("leadersTableBody");
     const meta = $("leadersMeta");
     if (!data || !tbody) return;
 
+    const isMulti = Number(data.days || 1) > 1;
     if (meta && data.trade_date) {
-      meta.textContent = `数据日期 ${data.trade_date} · 更新于 ${data.updated_at || ""} · 主线板块门槛 ≥3 家涨停，严格区分换手真龙与无量一字板`;
+      meta.textContent = isMulti
+        ? `统计区间 ${data.date_range || data.trade_date}（近${data.days}个交易日持续主线 · 更新于 ${data.updated_at || ""}）· 联动今日实时涨跌，老龙头分歧休整也能一眼看清`
+        : `数据日期 ${data.trade_date} · 更新于 ${data.updated_at || ""} · 今日实时涨停池（主线门槛 ≥3 家涨停，区分换手真龙与一字板）`;
     }
 
     const itemsAll = data.items || [];
     const secs = data.sectors || [];
     const topSec = secs[0];
-    const spaceLdr = (data.core_leaders || []).find((x) => x.role === "空间总龙" || x.role === "一字空间板");
+    const spaceLdr = (data.core_leaders || []).find(
+      (x) => x.role === "周期总龙" || x.role === "空间总龙" || x.role === "一字空间板"
+    );
 
     if (kpi && itemsAll.length) {
       kpi.classList.remove("hidden");
-      kpi.innerHTML = `
-        <div class="kpi-cell"><div class="kpi-k">全市场涨停</div><div class="kpi-v mono up">${data.total_zt} 家</div></div>
-        <div class="kpi-cell"><div class="kpi-k">最高连板</div><div class="kpi-v mono up">${data.max_lbc} 连板${spaceLdr ? ` · ${escHtml(spaceLdr.name)}` : ""}</div></div>
-        <div class="kpi-cell"><div class="kpi-k">最强主线板块</div><div class="kpi-v mono">${topSec ? `${escHtml(topSec.sector)} (${topSec.count}家)` : "--"}</div></div>
-        <div class="kpi-cell"><div class="kpi-k">连板晋级 (≥2板)</div><div class="kpi-v mono">${data.multi_board_cnt} 家</div></div>
-      `;
+      if (isMulti) {
+        kpi.innerHTML = `
+          <div class="kpi-cell"><div class="kpi-k">当下最强主线</div><div class="kpi-v mono up">${topSec ? `${escHtml(topSec.sector)} (${topSec.count}板·${topSec.active_days}天)` : "--"}</div></div>
+          <div class="kpi-cell"><div class="kpi-k">周期总龙头</div><div class="kpi-v mono up">${spaceLdr ? `${escHtml(spaceLdr.name)} · 最高${data.max_lbc}板` : `${data.max_lbc} 连板`}</div></div>
+          <div class="kpi-cell"><div class="kpi-k">今日实时涨停</div><div class="kpi-v mono">${data.today_zt ?? 0} 家</div></div>
+          <div class="kpi-cell"><div class="kpi-k">近${data.days}日连板股 (≥2板)</div><div class="kpi-v mono">${data.multi_board_cnt} 只</div></div>
+        `;
+      } else {
+        kpi.innerHTML = `
+          <div class="kpi-cell"><div class="kpi-k">今日涨停（非ST）</div><div class="kpi-v mono up">${data.total_zt} 家</div></div>
+          <div class="kpi-cell"><div class="kpi-k">最高连板</div><div class="kpi-v mono up">${data.max_lbc} 连板${spaceLdr ? ` · ${escHtml(spaceLdr.name)}` : ""}</div></div>
+          <div class="kpi-cell"><div class="kpi-k">今日最强板块</div><div class="kpi-v mono">${topSec ? `${escHtml(topSec.sector)} (${topSec.count}家)` : "--"}</div></div>
+          <div class="kpi-cell"><div class="kpi-k">连板晋级 (≥2板)</div><div class="kpi-v mono">${data.multi_board_cnt} 家</div></div>
+        `;
+      }
     } else if (kpi) {
       kpi.classList.add("hidden");
     }
@@ -4591,10 +4608,10 @@
         `<span class="auc-sec-label">主线板块：</span>` +
         `<button class="auc-sec-pill${state.leadersSector === "" ? " active" : ""}" data-sec="" type="button">全部 (${itemsAll.length})</button>` +
         secs
-          .map(
-            (s) =>
-              `<button class="auc-sec-pill${state.leadersSector === s.sector ? " active" : ""}" data-sec="${escHtml(s.sector)}" type="button">${escHtml(s.sector)} (${s.count})</button>`
-          )
+          .map((s) => {
+            const lbl = isMulti ? `${s.sector} (${s.count}板·${s.active_days}天)` : `${s.sector} (${s.count})`;
+            return `<button class="auc-sec-pill${state.leadersSector === s.sector ? " active" : ""}" data-sec="${escHtml(s.sector)}" type="button">${escHtml(lbl)}</button>`;
+          })
           .join("");
       secWrap.onclick = (e) => {
         const b = e.target.closest(".auc-sec-pill");
@@ -4613,8 +4630,16 @@
       spot.classList.remove("hidden");
       spot.innerHTML = coreList
         .map((r) => {
-          const isSpace = r.role === "空间总龙";
+          const isSpace = r.role === "空间总龙" || r.role === "周期总龙";
           const lbcCls = r.lbc >= 3 ? "lbc-high" : r.lbc >= 2 ? "lbc-mid" : "";
+          const liveVal = r.live_pct !== null && r.live_pct !== undefined ? Number(r.live_pct) : null;
+          const liveBadge = isMulti
+            ? r.today_zt
+              ? `<span class="limit-pill limit-up">今日涨停</span>`
+              : liveVal !== null
+                ? `<span class="mono ${pctClass(liveVal)}">今${fmtPct(liveVal)}</span>`
+                : ""
+            : `<span class="mono">封 ${fmtNum(r.seal_yi, 1)}亿 · 额 ${fmtNum(r.amt_yi, 1)}亿</span>`;
           return `
             <div class="leader-card${isSpace ? " is-space" : ""}" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}">
               <div class="leader-card-top">
@@ -4626,7 +4651,7 @@
               </div>
               <div class="leader-card-meta">
                 <span><span class="profile-chip">${escHtml(r.sector)}</span></span>
-                <span class="mono">封 ${fmtNum(r.seal_yi, 1)}亿 · 额 ${fmtNum(r.amt_yi, 1)}亿</span>
+                <span>${liveBadge}</span>
               </div>
               <div class="leader-card-reason" title="${escHtml(r.leader_reason)}">${escHtml(r.leader_reason)}</div>
             </div>`;
@@ -4639,6 +4664,28 @@
       };
     } else if (spot) {
       spot.classList.add("hidden");
+    }
+
+    if (thead) {
+      thead.innerHTML = isMulti
+        ? `<tr>
+            <th style="width:104px">高度 / 涨停</th>
+            <th>股票与龙头角色</th>
+            <th>所属板块</th>
+            <th class="num">今日实时</th>
+            <th class="num">最近涨停</th>
+            <th class="num">峰值成交 / 封单</th>
+            <th class="col-act">自选</th>
+          </tr>`
+        : `<tr>
+            <th style="width:94px">连板 / 基因</th>
+            <th>股票与龙头角色</th>
+            <th>所属板块</th>
+            <th class="num">首封 / 炸板</th>
+            <th class="num">封单额</th>
+            <th class="num">成交额 / 换手</th>
+            <th class="col-act">自选</th>
+          </tr>`;
     }
 
     let rows = itemsAll;
@@ -4659,9 +4706,52 @@
           : "";
         const oneWordBadge =
           r.is_one_word && !r.role ? `<span class="leader-role-pill role-oneword">一字板</span>` : "";
+        const todayZtBadge = isMulti && r.today_zt ? `<span class="limit-pill limit-up">今日涨停</span>` : "";
         const dualBadge = r.hot_dual ? `<span class="hot-dual-pill">双榜</span>` : "";
-        const openTxt = r.open_times > 0 ? `炸${r.open_times}次` : "回封稳";
         const starred = state.watchlistCodes.has(r.code);
+
+        if (isMulti) {
+          const lp = r.live_price ?? r.price;
+          const lpct = r.live_pct ?? r.pctChg;
+          const lCls = pctClass(lpct);
+          return `
+            <tr class="hot-row" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}">
+              <td>
+                <div><span class="leader-lbc-pill ${lbcCls}">${escHtml(r.board_label)}</span></div>
+                ${r.multi_tag ? `<div class="hot-stock-sub" style="margin-top:3px">${escHtml(r.multi_tag)}</div>` : ""}
+              </td>
+              <td>
+                <div class="hot-stock-cell">
+                  <div class="hot-stock-top">
+                    <span class="hot-stock-name">${escHtml(r.name)}</span>
+                    ${roleBadge}${todayZtBadge}${oneWordBadge}${dualBadge}
+                  </div>
+                  <div class="hot-stock-sub">
+                    <span>${escHtml(shortCode(r.code))}</span>
+                    ${r.leader_reason ? `<span>· ${escHtml(r.leader_reason)}</span>` : ""}
+                  </div>
+                </div>
+              </td>
+              <td><span class="profile-chip">${escHtml(r.sector)}</span></td>
+              <td class="num mono ${lCls}">
+                <div><strong>${fmtNum(lp, 2)}</strong></div>
+                <div class="hot-stock-sub ${lCls}" style="justify-content:flex-end">${lpct !== null && lpct !== undefined ? fmtPct(lpct) : "--"}</div>
+              </td>
+              <td class="num mono">
+                <div>${escHtml((r.last_zt_date || "").slice(5) || "--")}</div>
+                <div class="hot-stock-sub" style="justify-content:flex-end">${r.zt_days || 1}次涨停</div>
+              </td>
+              <td class="num mono">
+                <div><strong>${fmtNum(r.amt_yi, 2)}亿</strong></div>
+                <div class="hot-stock-sub" style="justify-content:flex-end">封 ${fmtNum(r.seal_yi, 2)}亿</div>
+              </td>
+              <td class="col-act">
+                <button class="hot-star-btn${starred ? " starred" : ""}" data-star-code="${escHtml(r.code)}" data-star-name="${escHtml(r.name)}" type="button">${starred ? "★" : "☆"}</button>
+              </td>
+            </tr>`;
+        }
+
+        const openTxt = r.open_times > 0 ? `炸${r.open_times}次` : "回封稳";
         return `
           <tr class="hot-row" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}">
             <td>
@@ -4713,6 +4803,16 @@
   }
 
   document.addEventListener("DOMContentLoaded", () => {
+    $("leadersDaysSeg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn || !btn.dataset.days) return;
+      const d = Number(btn.dataset.days);
+      if (d === state.leadersDays) return;
+      state.leadersDays = d;
+      state.leadersSector = "";
+      $("leadersDaysSeg").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.days) === d));
+      loadLeaders(false);
+    });
     $("btnLeadersRefresh")?.addEventListener("click", () => loadLeaders(true));
     $("btnLeadersOnly")?.addEventListener("click", (e) => {
       state.leadersOnly = !state.leadersOnly;

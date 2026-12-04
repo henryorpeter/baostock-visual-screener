@@ -770,9 +770,12 @@ async def api_auction_stats(request):
 
 
 async def api_leaders(request):
-    """全市场实时涨停天梯、主线板块与真实龙头识别接口。"""
+    """全市场实时涨停天梯、多周期主线板块与真实龙头识别接口（days=5/10/1）。"""
+    days, err_msg = _parse_bounded_int(request.query_params.get("days"), 5, 1, 10, "days")
+    if err_msg:
+        return JSONResponse({"error": err_msg}, status_code=400)
     force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
-    data = await asyncio.to_thread(sync.fetch_market_leaders, force=force)
+    data = await asyncio.to_thread(sync.fetch_market_leaders, force=force, days=days)
     return JSONResponse(data)
 
 

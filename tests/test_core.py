@@ -1269,7 +1269,8 @@ def test_intraday_auction_curve_0915_to_0925_accuracy(monkeypatch):
 def test_market_leaders_and_mainline_sectors_accuracy(monkeypatch):
     import json
     import web_server
-    sync._LEADERS_CACHE = None
+    sync._LEADERS_CACHE.clear()
+    sync._ZT_DAY_CACHE.clear()
     sample = {
         "data": {
             "qdate": "20261203",
@@ -1290,7 +1291,7 @@ def test_market_leaders_and_mainline_sectors_accuracy(monkeypatch):
     }
     monkeypatch.setattr(sync, "_urllib_json", lambda url, params, referer, timeout=5.0: sample)
     monkeypatch.setattr(sync, "fetch_hot_ranks", lambda force=False: {"dual": [{"code": "sz.000158"}], "ths": [], "em": []})
-    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/leaders", "force=1")
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/leaders", "days=1&force=1")
     assert st == 200
     res = json.loads(raw)
     lmap = res["leader_map"]
