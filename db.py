@@ -542,34 +542,3 @@ def auction_log_stats(days=30):
             "day_avg": round(sum(dp) / len(dp), 2) if dp else None,
         })
     return out
-
-
-def recent_daily_batch(codes, lookback_days=130):
-    """一次 SQL 批量读取候选股近 N 个自然日日线（供游资趋势选股计算 MA5/10/20/60、MACD、量比与乖离）。"""
-    _init_cache()
-    code_list = [c for c in dict.fromkeys(codes or []) if c]
-    if not code_list:
-        return {}
-    start_s = (date.today() - timedelta(days=int(lookback_days))).strftime("%Y-%m-%d")
-    out = {}
-    with connect(timeout=30) as conn:
-        for i in range(0, len(code_list), 200):
-            chunk = code_list[i:i + 200]
-            ph = ",".join("?" * len(chunk))
-            rows = conn.execute(
-                f"SELECT code, date, open, high, low, close, volume, amount, pctChg "
-                f"FROM daily WHERE date >= ? AND code IN ({ph}) ORDER BY code, date",
-                [start_s, *chunk],
-            ).fetchall()
-            for r in rows:
-                out.setdefault(r[0], []).append({
-                    "date": r[1],
-                    "open": float(r[2] or 0.0),
-                    "high": float(r[3] or 0.0),
-                    "low": float(r[4] or 0.0),
-                    "close": float(r[5] or 0.0),
-                    "volume": float(r[6] or 0.0),
-                    "amount": float(r[7] or 0.0),
-                    "pctChg": float(r[8] or 0.0),
-                })
-    return out

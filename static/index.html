@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=50" />
+  <link rel="stylesheet" href="/static/app.css?v=51" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=50" defer></script>
+  <script src="/static/app.js?v=51" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -26,7 +26,6 @@
 
       <nav class="nav-tabs" id="navTabs">
         <button class="nav-tab active" data-view="terminal" type="button">行情终端</button>
-        <button class="nav-tab" data-view="youzi" type="button" title="四大游资流派 × 主线龙头 × 双榜人气 × 趋势买点选股">游资选股</button>
         <button class="nav-tab" data-view="leaders" type="button" title="全市场实时涨停天梯、主线板块与真实龙头识别">主线龙头</button>
         <button class="nav-tab" data-view="auction" type="button" title="09:25 集合竞价爆量抢筹与弱转强选股">竞价选股</button>
         <button class="nav-tab" data-view="hot" type="button">人气热榜</button>
@@ -475,45 +474,6 @@
           <div class="radar-list" id="radarAlertList"></div>
         </div>
       </aside>
-    </div>
-  </main>
-
-  <!-- ==================== VIEW 1.2: YOUZI PLAYBOOK SCREENER ==================== -->
-  <main class="view" id="view-youzi">
-    <div class="page-wrap">
-      <div class="page-head">
-        <div>
-          <h2 class="page-title">游资战法 · 主线龙头趋势选股</h2>
-          <p class="page-sub" id="youziMeta">融合近5日主线板块、龙头身位、双榜人气与均线多头趋势 · 自动剔除一字板与破位股，给出买点区间与 MA5/MA10 防守参考线</p>
-        </div>
-        <div class="hot-head-actions">
-          <button class="btn-secondary" id="btnYouziExcludeGem" type="button" title="排除 300/301 创业板与 688/689 科创板">排除双创</button>
-          <button class="btn-primary" id="btnYouziScan" type="button">刷新筛选</button>
-        </div>
-      </div>
-
-      <div class="youzi-style-grid" id="youziStyleGrid"></div>
-      <div class="auc-sectors hidden" id="youziMainlines"></div>
-
-      <div class="hot-table-wrap" id="youziTableWrap">
-        <table class="hot-table">
-          <thead>
-            <tr>
-              <th style="width:94px">综合分</th>
-              <th>股票 / 游资流派与逻辑</th>
-              <th>主线板块</th>
-              <th class="num">现价 / 涨幅</th>
-              <th>买点位置</th>
-              <th class="num">MA5 / MA10 防守</th>
-              <th class="num">成交额 / 换手</th>
-              <th class="col-act">自选</th>
-            </tr>
-          </thead>
-          <tbody id="youziTableBody">
-            <tr><td colspan="8" class="hot-empty">正在融合主线龙头、双榜人气与日线趋势…</td></tr>
-          </tbody>
-        </table>
-      </div>
     </div>
   </main>
 
