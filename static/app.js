@@ -99,6 +99,10 @@
     leadersOnly: false,
     leadersMulti: false,
     leaderMap: {},
+    youziData: null,
+    youziLoading: false,
+    youziStyle: "all",
+    youziExcludeGem: false,
     radar: {
       enabled: false,
       scope: "focus",
@@ -388,6 +392,7 @@
     if (view === "cache") refreshSyncStatus();
     if (view === "hot") loadHotRanks(false);
     if (view === "leaders") loadLeaders(false);
+    if (view === "youzi" && !state.youziData) loadYouzi(false);
     if (view === "auction" && !state.aucData) loadCallAuction(false);
     if (view === "terminal" && state.chart) {
       requestAnimationFrame(() => {
@@ -4824,7 +4829,168 @@
       e.currentTarget.classList.toggle("active", state.leadersMulti);
       renderLeaders();
     });
+    $("btnYouziScan")?.addEventListener("click", () => loadYouzi(true));
+    $("btnYouziExcludeGem")?.addEventListener("click", (e) => {
+      state.youziExcludeGem = !state.youziExcludeGem;
+      e.currentTarget.classList.toggle("active", state.youziExcludeGem);
+      loadYouzi(false);
+    });
   });
+
+  // ==================== YOUZI PLAYBOOK SCREENER VIEW ====================
+  async function loadYouzi(force = false) {
+    if (state.youziLoading) return;
+    state.youziLoading = true;
+    const btn = $("btnYouziScan");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "筛选中…";
+    }
+    try {
+      const qs = new URLSearchParams({
+        exclude_gem: state.youziExcludeGem ? "1" : "0",
+        force: force ? "1" : "0",
+      });
+      const data = await apiJson(`/api/youzi?${qs.toString()}`);
+      state.youziData = data;
+      renderYouzi();
+    } catch (err) {
+      showToast("游资选股加载失败：" + err.message, true);
+      const tb = $("youziTableBody");
+      if (tb) tb.innerHTML = `<tr><td colspan="8" class="hot-empty">加载失败：${escHtml(err.message)}</td></tr>`;
+    } finally {
+      state.youziLoading = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "刷新筛选";
+      }
+    }
+  }
+
+  function renderYouzi() {
+    const data = state.youziData;
+    const grid = $("youziStyleGrid");
+    const mlWrap = $("youziMainlines");
+    const tbody = $("youziTableBody");
+    const meta = $("youziMeta");
+    if (!data || !tbody) return;
+
+    const allItems = data.items || [];
+    if (meta && data.trade_date) {
+      meta.textContent = `数据日期 ${data.trade_date} · 更新于 ${data.updated_at || ""} · 共筛出 ${allItems.length} 只符合主线+人气+趋势的可买标的（仅供参考，破 MA10 防守线须严控风险）`;
+    }
+
+    if (grid) {
+      const styles = data.styles || [];
+      const counts = data.counts || {};
+      const cards = [
+        `<button class="youzi-style-card${state.youziStyle === "all" ? " active" : ""}" data-style="all" type="button">
+          <div class="youzi-style-top"><span class="youzi-style-name">全部精选</span><span class="youzi-style-cnt">${allItems.length} 只</span></div>
+          <div class="youzi-style-master">四大流派融合</div>
+          <div class="youzi-style-desc">按综合分排序，已过滤一字板、ST 与破位股</div>
+        </button>`,
+        ...styles.map(
+          (s) => `
+          <button class="youzi-style-card${state.youziStyle === s.key ? " active" : ""}" data-style="${escHtml(s.key)}" type="button">
+            <div class="youzi-style-top"><span class="youzi-style-name">${escHtml(s.name)}</span><span class="youzi-style-cnt">${counts[s.key] || 0} 只</span></div>
+            <div class="youzi-style-master">${escHtml(s.master)}</div>
+            <div class="youzi-style-desc">${escHtml(s.desc)}</div>
+          </button>`
+        ),
+      ];
+      grid.innerHTML = cards.join("");
+      grid.onclick = (e) => {
+        const card = e.target.closest(".youzi-style-card");
+        if (!card || !card.dataset.style) return;
+        state.youziStyle = card.dataset.style;
+        renderYouzi();
+      };
+    }
+
+    const mls = data.mainlines || [];
+    if (mlWrap && mls.length) {
+      mlWrap.classList.remove("hidden");
+      mlWrap.innerHTML =
+        `<span class="auc-sec-label">当前 5 日最强主线：</span>` +
+        mls.map((m) => `<span class="profile-chip">${escHtml(m.sector)} (${m.count}板·${m.active_days}天)</span>`).join("");
+    } else if (mlWrap) {
+      mlWrap.classList.add("hidden");
+    }
+
+    const rows = state.youziStyle === "all" ? allItems : allItems.filter((x) => (x.styles || []).includes(state.youziStyle));
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="8" class="hot-empty">${escHtml(data.notice || "当前流派暂无完全符合趋势与买点条件的标的（弱势震荡期宁缺毋滥）")}</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = rows
+      .map((r) => {
+        const scCls = r.score >= 82 ? "sc-high" : r.score >= 68 ? "sc-mid" : "sc-low";
+        const cls = pctClass(r.pctChg);
+        const roleBadge = r.role
+          ? `<span class="leader-role-pill ${escHtml(r.role_cls || "role-sector")}">${escHtml(r.role)}</span>`
+          : "";
+        const styleBadge = `<span class="auc-pat-pill pat-open">${escHtml(r.style_name)}</span>`;
+        const dualBadge = r.hot_dual ? `<span class="hot-dual-pill">双榜</span>` : "";
+        const warnBadge = r.warn ? `<span class="auc-warn-pill">${escHtml(r.warn)}</span>` : "";
+        const starred = state.watchlistCodes.has(r.code);
+        return `
+          <tr class="hot-row" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}">
+            <td>
+              <div class="auc-score-cell" style="justify-content:flex-start">
+                <span class="radar-score ${scCls}">${r.score}</span>
+                <span class="auc-score-bar"><span class="auc-score-fill ${scCls}" style="width:${Math.min(100, r.score)}%"></span></span>
+              </div>
+            </td>
+            <td>
+              <div class="hot-stock-cell">
+                <div class="hot-stock-top">
+                  <span class="hot-stock-name">${escHtml(r.name)}</span>
+                  ${styleBadge}${roleBadge}${dualBadge}${warnBadge}
+                </div>
+                <div class="hot-stock-sub">
+                  <span>${escHtml(shortCode(r.code))}</span>
+                  <span>· ${escHtml(r.reason)}</span>
+                </div>
+              </div>
+            </td>
+            <td><span class="profile-chip">${escHtml(r.sector)}</span></td>
+            <td class="num mono ${cls}">
+              <div><strong>${fmtNum(r.price, 2)}</strong></div>
+              <div class="hot-stock-sub ${cls}" style="justify-content:flex-end">${fmtPct(r.pctChg)}</div>
+            </td>
+            <td>
+              <div><span class="youzi-zone-pill ${escHtml(r.zone_cls)}">${escHtml(r.buy_zone)}</span></div>
+              <div class="hot-stock-sub" style="margin-top:3px">乖离MA5 ${r.bias_ma5 >= 0 ? "+" : ""}${fmtNum(r.bias_ma5, 1)}%</div>
+            </td>
+            <td class="num mono">
+              <div>MA5 <strong>${fmtNum(r.ma5, 2)}</strong></div>
+              <div class="hot-stock-sub" style="justify-content:flex-end">MA10 ${fmtNum(r.ma10, 2)}</div>
+            </td>
+            <td class="num mono">
+              <div><strong>${fmtNum(r.amt_yi, 2)}亿</strong></div>
+              <div class="hot-stock-sub" style="justify-content:flex-end">换手 ${fmtNum(r.turn, 1)}%</div>
+            </td>
+            <td class="col-act">
+              <button class="hot-star-btn${starred ? " starred" : ""}" data-star-code="${escHtml(r.code)}" data-star-name="${escHtml(r.name)}" type="button">${starred ? "★" : "☆"}</button>
+            </td>
+          </tr>`;
+      })
+      .join("");
+
+    tbody.onclick = async (e) => {
+      const starBtn = e.target.closest(".hot-star-btn");
+      if (starBtn) {
+        e.stopPropagation();
+        await toggleWatchlist(starBtn.dataset.starCode, starBtn.dataset.starName);
+        renderYouzi();
+        return;
+      }
+      const tr = e.target.closest(".hot-row");
+      if (!tr) return;
+      openLeaderStock(tr.dataset.code, tr.dataset.name);
+    };
+  }
 
   document.addEventListener("DOMContentLoaded", init);
 })();

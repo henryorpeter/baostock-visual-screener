@@ -1362,3 +1362,29 @@ def test_intraday_orderbook_and_ticks_accuracy(monkeypatch):
     assert st == 200
     body = json.loads(raw)
     assert body["orderbook"]["bids"][0]["price"] == 8.38 and len(body["ticks"]) == 2
+
+
+def test_youzi_picks_api_and_guardrails(monkeypatch):
+    import json, web_server
+    sync._YOUZI_CACHE.clear()
+    monkeypatch.setattr(sync, "fetch_market_leaders", lambda force=False, days=5: {
+        "trade_date": "2026-12-04",
+        "sectors": [{"sector": "IT服务", "count": 30, "active_days": 5, "is_mainline": True}],
+        "items": [{"code": "sz.000158", "name": "常山北明", "sector": "IT服务", "role": "周期总龙", "role_cls": "role-space", "max_lbc": 6, "zt_days": 4, "peak_amt_yi": 61.0}],
+    })
+    monkeypatch.setattr(sync, "fetch_hot_ranks", lambda force=False: {
+        "dual": [{"code": "sz.000158", "name": "常山北明"}], "ths": [], "em": []
+    })
+    # 构造 30 根多头趋势日线（MA5 > MA10 > MA20）
+    bars = [{"date": f"2026-11-{i+1:02d}", "open": 18.0 + i * 0.15, "high": 18.3 + i * 0.15, "low": 17.8 + i * 0.15, "close": 18.0 + i * 0.15, "volume": 1e7, "amount": 20e8, "pctChg": 1.0} for i in range(28)]
+    monkeypatch.setattr(db, "recent_daily_batch", lambda codes, lookback_days=130: {"sz.000158": bars})
+    monkeypatch.setattr(db, "stock_profile_industries_map", lambda codes: {})
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, progress=None: {
+        "sz.000158": {"date": "2026-12-04", "name": "常山北明", "open": 22.0, "high": 22.8, "low": 21.8, "close": 22.3, "pctChg": 1.8, "amount": 35e8, "turn": 12.0, "limit_up": 24.1, "limit_down": 19.7}
+    })
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/youzi", "force=1")
+    assert st == 200
+    res = json.loads(raw)
+    assert len(res["items"]) == 1
+    it = res["items"][0]
+    assert it["code"] == "sz.000158" and it["ma5"] > it["ma10"] and "low_suck" in it["styles"]

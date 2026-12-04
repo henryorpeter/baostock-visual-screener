@@ -3826,3 +3826,349 @@ def fetch_market_leaders(force=False, days=5):
     with _LEADERS_LOCK:
         _LEADERS_CACHE[1] = (time.monotonic(), res)
     return res
+
+
+_YOUZI_LOCK = threading.Lock()
+_YOUZI_CACHE = {}  # exclude_gem -> (mono, payload)
+_YOUZI_TTL = 25.0
+
+YOUZI_STYLES = {
+    "low_suck": {
+        "key": "low_suck",
+        "name": "龙头分歧低吸",
+        "master": "养家 / 赵老哥",
+        "desc": "主线核心龙头分歧承接、不追一字板，沿 MA5/MA10 寻找低吸买点",
+    },
+    "mid_trend": {
+        "key": "mid_trend",
+        "name": "主线中军趋势",
+        "master": "章盟主 / 方新侠",
+        "desc": "主线大容量中军（≥15亿）标准多头主升，沿 5/10 日线稳步推升",
+    },
+    "hot_break": {
+        "key": "hot_break",
+        "name": "人气共振突破",
+        "master": "陈小群 / 92科比",
+        "desc": "双榜前 35 高辨识度核心，放量突破近 10 日平台或弱转强加速",
+    },
+    "low_catch": {
+        "key": "low_catch",
+        "name": "主线低位补涨",
+        "master": "低位首启流派",
+        "desc": "前 5 主线板块内近 10 日涨幅 ≤22% 的低位趋势首启股，安全垫更厚",
+    },
+}
+
+
+def _calc_ema_last(vals, span):
+    if not vals:
+        return 0.0
+    k = 2.0 / (span + 1.0)
+    ema = vals[0]
+    for v in vals[1:]:
+        ema = v * k + ema * (1.0 - k)
+    return ema
+
+
+def scan_youzi_picks(exclude_gem=False, force=False):
+    """四大游资流派 × 主线龙头 × 双榜人气 × 日线趋势量化融合选股（全部基于真实数据，自动给出买点区间与 MA5/MA10 防守位）。"""
+    exclude_gem = bool(exclude_gem)
+    now_mono = time.monotonic()
+    if not force:
+        with _YOUZI_LOCK:
+            cached = _YOUZI_CACHE.get(exclude_gem)
+            if cached is not None and (now_mono - cached[0]) < _YOUZI_TTL:
+                return cached[1]
+
+    # 1. 并发获取近 5 日主线龙头 + 实时双榜人气热榜
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_ldr = pool.submit(fetch_market_leaders, force=force, days=5)
+        f_hot = pool.submit(fetch_hot_ranks, force=False)
+        ldr_data = f_ldr.result() or {}
+        hot_data = f_hot.result() or {}
+
+    mainline_secs = {s["sector"]: s for s in (ldr_data.get("sectors") or []) if s.get("is_mainline")}
+    top5_secs = {s["sector"] for s in (ldr_data.get("sectors") or [])[:5] if s.get("is_mainline")}
+    ldr_by_code = {x["code"]: x for x in (ldr_data.get("items") or [])}
+
+    hot_dual_rank = {}
+    hot_best_rank = {}
+    hot_meta = {}
+    for idx, x in enumerate(hot_data.get("dual") or [], 1):
+        c = x["code"]
+        hot_dual_rank[c] = idx
+        hot_best_rank[c] = idx
+        hot_meta[c] = x
+    for key in ("ths", "em"):
+        for idx, x in enumerate(hot_data.get(key) or [], 1):
+            c = x["code"]
+            if c not in hot_best_rank or idx < hot_best_rank[c]:
+                hot_best_rank[c] = idx
+            if c not in hot_meta:
+                hot_meta[c] = x
+
+    # 候选池：近 5 日主线/活跃涨停股 + 双榜全部 + 东财/同花顺前 80（约 180~240 只全市场最高辨识度标的）
+    cand_codes = []
+    seen_c = set()
+    for c in list(ldr_by_code.keys()) + list(hot_dual_rank.keys()) + [x["code"] for x in (hot_data.get("ths") or [])[:80]] + [x["code"] for x in (hot_data.get("em") or [])[:80]]:
+        if c in seen_c or c == "sh.000001" or not re.fullmatch(r"(?:sh|sz)\.\d{6}", c):
+            continue
+        if exclude_gem and c.startswith(("sh.688", "sh.689", "sz.300", "sz.301")):
+            continue
+        seen_c.add(c)
+        cand_codes.append(c)
+
+    if not cand_codes:
+        return {
+            "updated_at": datetime.now().strftime("%H:%M:%S"),
+            "trade_date": ldr_data.get("trade_date") or "",
+            "mainlines": [],
+            "styles": list(YOUZI_STYLES.values()),
+            "counts": {k: 0 for k in YOUZI_STYLES},
+            "items": [],
+            "notice": "暂未获取到主线与热榜候选数据，请稍后刷新重试。",
+        }
+
+    # 2. 一次批量拉取实时快照 + 一次批量 SQL 读取近 130 天日线 + 本地行业映射
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_snaps = pool.submit(_fetch_tencent_snapshots, cand_codes, None)
+        f_bars = pool.submit(db.recent_daily_batch, cand_codes, 130)
+        snaps = f_snaps.result() or {}
+        bars_map = f_bars.result() or {}
+    ind_map = db.stock_profile_industries_map(cand_codes)
+
+    picks = []
+    style_counts = {k: 0 for k in YOUZI_STYLES}
+
+    for code in cand_codes:
+        snap = snaps.get(code)
+        if not snap or snap.get("is_delisted"):
+            continue
+        name = (snap.get("name") or "").strip() or (ldr_by_code.get(code) or {}).get("name") or (hot_meta.get(code) or {}).get("name") or code
+        if "ST" in name.upper():
+            continue
+        px = float(snap.get("close") or 0.0)
+        op = float(snap.get("open") or 0.0)
+        hi = float(snap.get("high") or px)
+        lo = float(snap.get("low") or px)
+        pct = float(snap.get("pctChg") or 0.0)
+        amt_yi = float(snap.get("amount") or 0.0) / 1e8
+        turn = float(snap.get("turn") or 0.0)
+        snap_date = snap.get("date") or ""
+        if px <= 0 or op <= 0 or amt_yi < 1.5:
+            continue
+
+        # 严格排除已封死涨停（买不进）或跌停股
+        lim_up = _calc_limit_up(code, name, snap)
+        lim_dn = float(snap.get("limit_down") or 0.0)
+        if lim_up > 0 and px >= lim_up - 0.001:
+            continue
+        if lim_dn > 0 and px <= lim_dn + 0.001:
+            continue
+
+        hist = list(bars_map.get(code) or [])
+        if len(hist) < 20:
+            continue
+        # 若本地库尚未包含今日日线，将实时快照拼成最新一根日线参与 MA/MACD 计算
+        if snap_date and hist[-1]["date"] < snap_date:
+            hist.append({
+                "date": snap_date, "open": op, "high": hi, "low": lo,
+                "close": px, "volume": float(snap.get("volume") or 0.0),
+                "amount": amt_yi * 1e8, "pctChg": pct,
+            })
+        elif snap_date and hist[-1]["date"] == snap_date:
+            hist[-1] = {**hist[-1], "open": op, "high": max(hist[-1]["high"], hi), "low": min(hist[-1]["low"], lo) if hist[-1]["low"] > 0 else lo, "close": px, "amount": amt_yi * 1e8, "pctChg": pct}
+
+        closes = [b["close"] for b in hist if b["close"] > 0]
+        if len(closes) < 20:
+            continue
+        ma5 = sum(closes[-5:]) / 5.0
+        ma10 = sum(closes[-10:]) / 10.0
+        ma20 = sum(closes[-20:]) / 20.0
+        ma60 = sum(closes[-60:]) / 60.0 if len(closes) >= 60 else ma20
+
+        # 基础趋势护栏：跌破 MA10 超过 2.5% 且跌破 MA20 的破位股直接淘汰
+        if px < ma10 * 0.975 and px < ma20:
+            continue
+
+        bias_ma5 = (px / ma5 - 1.0) * 100.0 if ma5 > 0 else 0.0
+        bias_ma10 = (px / ma10 - 1.0) * 100.0 if ma10 > 0 else 0.0
+        high_10d = max(b["high"] for b in hist[-11:-1]) if len(hist) >= 11 else max(closes[-10:])
+        gain_5d = ((px / closes[-6]) - 1.0) * 100.0 if len(closes) >= 6 and closes[-6] > 0 else 0.0
+        gain_10d = ((px / closes[-11]) - 1.0) * 100.0 if len(closes) >= 11 and closes[-11] > 0 else gain_5d
+        avg_amt5 = sum(b["amount"] for b in hist[-6:-1]) / 5.0 if len(hist) >= 6 else amt_yi * 1e8
+        vol_ratio = (amt_yi * 1e8 / avg_amt5) if avg_amt5 > 0 else 1.0
+
+        # MACD 多头判定
+        ema12 = _calc_ema_last(closes[-40:], 12)
+        ema26 = _calc_ema_last(closes[-40:], 26)
+        dif = ema12 - ema26
+        macd_bull = dif >= 0
+
+        # 确定所属板块（优先主线涨停池申万二级，其次本地 profile 行业）
+        ldr = ldr_by_code.get(code)
+        sector = (ldr or {}).get("sector") or ""
+        if not sector:
+            inds = ind_map.get(code) or []
+            sector = _normalize_hybk(inds[1] if len(inds) >= 2 else (inds[0] if inds else ""))
+            if sector == "其他":
+                sector = ""
+        sec_info = mainline_secs.get(sector)
+        in_mainline = sec_info is not None
+
+        h_dual = code in hot_dual_rank
+        h_rank = hot_best_rank.get(code)
+        role = (ldr or {}).get("role") or ""
+        max_lbc = int((ldr or {}).get("max_lbc") or 0)
+        zt_days = int((ldr or {}).get("zt_days") or 0)
+        peak_amt = max(amt_yi, float((ldr or {}).get("peak_amt_yi") or 0.0))
+
+        # 逐一匹配 4 大游资流派（严格硬条件，不凑数）
+        matched_styles = []
+        # 1. 龙头分歧低吸（养家 / 赵老哥）
+        if (
+            in_mainline
+            and (role in ("周期总龙", "板块龙头", "中军龙") or max_lbc >= 2 or zt_days >= 2)
+            and (h_dual or (h_rank is not None and h_rank <= 60))
+            and ma5 > ma10 > ma20
+            and px >= ma10 * 0.988
+            and -5.5 <= pct <= 6.5
+            and -3.5 <= bias_ma5 <= 6.5
+        ):
+            matched_styles.append("low_suck")
+
+        # 2. 主线中军趋势（章盟主 / 方新侠）
+        if (
+            (in_mainline or (h_dual and hot_dual_rank[code] <= 40))
+            and peak_amt >= 15.0
+            and px >= ma5 * 0.992
+            and ma5 > ma10 > ma20
+            and ma20 >= ma60 * 0.98
+            and macd_bull
+            and -2.0 <= pct <= 7.5
+            and bias_ma5 <= 7.5
+        ):
+            matched_styles.append("mid_trend")
+
+        # 3. 人气共振突破（陈小群 / 92科比）
+        if (
+            (h_dual or (h_rank is not None and h_rank <= 35))
+            and (in_mainline or zt_days >= 1)
+            and 0.8 <= pct <= 8.5
+            and px > ma5
+            and ma5 > ma20
+            and (px >= high_10d * 0.97 or vol_ratio >= 1.15)
+            and bias_ma5 <= 9.0
+        ):
+            matched_styles.append("hot_break")
+
+        # 4. 主线低位补涨（低位首启）
+        if (
+            sector in top5_secs
+            and gain_10d <= 22.0
+            and 1.2 <= pct <= 8.5
+            and px > ma5
+            and ma5 >= ma10 * 0.99
+            and px > ma20
+            and amt_yi >= 2.0
+            and ((h_rank is not None and h_rank <= 100) or vol_ratio >= 1.25)
+        ):
+            matched_styles.append("low_catch")
+
+        if not matched_styles:
+            continue
+
+        # 买点位置客观判定
+        if -2.5 <= bias_ma5 <= 3.0:
+            buy_zone, zone_cls = "贴近MA5低吸", "zone-ideal"
+            zone_pts = 15
+        elif bias_ma5 < -2.5 and px >= ma10 * 0.988:
+            buy_zone, zone_cls = "回踩MA10支撑", "zone-ideal"
+            zone_pts = 14
+        elif 3.0 < bias_ma5 <= 6.5:
+            buy_zone, zone_cls = "沿趋势健康", "zone-ok"
+            zone_pts = 11
+        else:
+            buy_zone, zone_cls = "偏高慎追", "zone-warn"
+            zone_pts = 5
+
+        # 5 维透明综合决策分 (0~100)
+        s_main = min(25, 10 + (sec_info["active_days"] * 3 if sec_info else 0) + (min(5, sec_info["count"] // 6) if sec_info else 0)) if in_mainline else 8
+        s_ldr = 20 if role in ("周期总龙", "板块龙头") else (16 if role == "中军龙" else min(15, max_lbc * 4 + zt_days * 2))
+        s_hot = 20 if (h_dual and hot_dual_rank[code] <= 20) else (16 if h_dual else (12 if (h_rank and h_rank <= 50) else (8 if h_rank else 3)))
+        s_trend = (12 if (px >= ma5 and ma5 > ma10 > ma20) else 8) + (5 if ma20 >= ma60 else 2) + (3 if macd_bull else 0)
+        score = min(99, int(s_main + s_ldr + s_hot + s_trend + zone_pts))
+
+        primary_style = matched_styles[0]
+        for st_k in matched_styles:
+            style_counts[st_k] = style_counts.get(st_k, 0) + 1
+
+        # 透明入选理由 + 风险警示
+        reasons = []
+        if in_mainline:
+            reasons.append(f"{sector}({sec_info['active_days']}天主线·{sec_info['count']}板次)")
+        if role:
+            reasons.append(f"{role}(最高{max_lbc}板)")
+        elif zt_days >= 1:
+            reasons.append(f"近5日{zt_days}涨停")
+        if h_dual:
+            reasons.append(f"双榜#{hot_dual_rank[code]}")
+        elif h_rank:
+            reasons.append(f"热榜#{h_rank}")
+        reasons.append(f"均线多头·乖离MA5 {bias_ma5:+.1f}%")
+
+        warn = ""
+        if gain_5d >= 30.0:
+            warn = f"近5日+{gain_5d:.0f}%"
+        elif bias_ma5 > 6.5:
+            warn = f"偏离MA5 +{bias_ma5:.1f}%"
+
+        picks.append({
+            "code": code,
+            "name": name,
+            "sector": sector or "主线热点",
+            "in_mainline": in_mainline,
+            "role": role,
+            "role_cls": (ldr or {}).get("role_cls") or "",
+            "style": primary_style,
+            "style_name": YOUZI_STYLES[primary_style]["name"],
+            "style_master": YOUZI_STYLES[primary_style]["master"],
+            "styles": matched_styles,
+            "score": score,
+            "price": round(px, 2),
+            "pctChg": round(pct, 2),
+            "amt_yi": round(amt_yi, 2),
+            "turn": round(turn, 2),
+            "ma5": round(ma5, 2),
+            "ma10": round(ma10, 2),
+            "bias_ma5": round(bias_ma5, 1),
+            "gain_5d": round(gain_5d, 1),
+            "gain_10d": round(gain_10d, 1),
+            "buy_zone": buy_zone,
+            "zone_cls": zone_cls,
+            "hot_dual": h_dual,
+            "hot_rank": h_rank,
+            "max_lbc": max_lbc,
+            "zt_days": zt_days,
+            "warn": warn,
+            "reason": " · ".join(reasons),
+        })
+
+    picks.sort(key=lambda x: (-x["score"], -len(x["styles"]), -x["amt_yi"]))
+    mainline_list = [
+        {"sector": s["sector"], "count": s["count"], "active_days": s["active_days"]}
+        for s in (ldr_data.get("sectors") or [])[:6]
+        if s.get("is_mainline")
+    ]
+    res = {
+        "updated_at": datetime.now().strftime("%H:%M:%S"),
+        "trade_date": ldr_data.get("trade_date") or "",
+        "mainlines": mainline_list,
+        "styles": list(YOUZI_STYLES.values()),
+        "counts": style_counts,
+        "items": picks[:50],
+        "notice": "",
+    }
+    with _YOUZI_LOCK:
+        _YOUZI_CACHE[exclude_gem] = (time.monotonic(), res)
+    return res

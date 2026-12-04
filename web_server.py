@@ -779,6 +779,14 @@ async def api_leaders(request):
     return JSONResponse(data)
 
 
+async def api_youzi(request):
+    """四大游资流派 × 主线龙头 × 双榜人气 × 趋势买点量化选股接口。"""
+    exclude_gem = str(request.query_params.get("exclude_gem", "0")).strip().lower() in ("1", "true", "yes")
+    force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
+    data = await asyncio.to_thread(sync.scan_youzi_picks, exclude_gem=exclude_gem, force=force)
+    return JSONResponse(data)
+
+
 async def api_market_index(_request):
     """返回上证指数 (sh.000001) 实时行情摘要，供顶栏常驻实时跳动展示。"""
     data = await asyncio.to_thread(sync.fetch_index_quote, "sh.000001")
@@ -981,6 +989,7 @@ routes = [
     Route("/api/auction", api_auction),
     Route("/api/auction/stats", api_auction_stats),
     Route("/api/leaders", api_leaders),
+    Route("/api/youzi", api_youzi),
     Route("/api/index", api_market_index),
     Route("/api/watchlist", api_watchlist_list, methods=["GET"]),
     Route("/api/watchlist", api_watchlist_add, methods=["POST"]),
