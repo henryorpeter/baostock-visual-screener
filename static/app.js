@@ -1710,10 +1710,60 @@
       clearInterval(state.intradayTimer);
       state.intradayTimer = null;
     }
+    if (state.bookTimer) {
+      clearInterval(state.bookTimer);
+      state.bookTimer = null;
+    }
+  }
+
+  async function pollLiveOrderbook() {
+    const ctx = state.intradayCtx;
+    if (
+      !ctx ||
+      !ctx.hasBook ||
+      state.interval !== "分时" ||
+      state.view !== "terminal" ||
+      !state.currentCode ||
+      state.currentCode === "sh.000001" ||
+      document.hidden ||
+      !state.intradayData?.is_live ||
+      state.bookInFlight
+    ) {
+      return;
+    }
+    const code = state.currentCode;
+    state.bookInFlight = true;
+    try {
+      const res = await apiJson(`/api/orderbook/${encodeURIComponent(code)}`);
+      if (!res || !res.available || code !== state.currentCode || !state.intradayCtx) return;
+      if (state.intradayData) {
+        state.intradayData.orderbook = res.orderbook;
+        state.intradayData.ticks = res.ticks;
+      }
+      renderOrderbookPane(state.intradayCtx, res);
+      // 同步刷新顶部现价与涨跌幅，实现盘口 + 价格 1 秒极速跳动
+      const pEl = $("tickerPrice");
+      const cEl = $("tickerChange");
+      if (pEl && res.price > 0) {
+        pEl.textContent = fmtNum(res.price, 2);
+        pEl.className = "ticker-price mono " + pctClass(res.pctChg);
+      }
+      if (cEl && res.pctChg !== undefined && res.pctChg !== null) {
+        cEl.textContent = fmtPct(res.pctChg);
+        cEl.className = "ticker-pct mono " + pctClass(res.pctChg);
+      }
+    } catch (_) {
+      // 静默忽略单次抖动，下一秒自动恢复
+    } finally {
+      state.bookInFlight = false;
+    }
   }
 
   function startIntradayPolling() {
     stopIntradayPolling();
+    // 1 秒独立高频刷新五档盘口 + 逐笔明细 + 现价（紧贴交易所 3 秒 Level-1 逐笔节拍）
+    state.bookTimer = setInterval(pollLiveOrderbook, 1000);
+    // 4 秒刷新完整分时曲线
     state.intradayTimer = setInterval(() => {
       if (
         state.interval === "分时" &&
@@ -1725,7 +1775,7 @@
       ) {
         loadIntraday(state.currentCode, state.currentName, true);
       }
-    }, 2000);
+    }, 4000);
   }
 
   async function openStock(code, name, opts = {}) {
@@ -2028,7 +2078,7 @@
   }
 
   function formatIntradayInfoLine(data, built) {
-    const liveTxt = data.is_live ? `盘中实时 ${data.quote_time} · 2秒实时刷新` : `${data.date} 分时回顾`;
+    const liveTxt = data.is_live ? `盘中实时 ${data.quote_time} · 盘口1秒极速刷新` : `${data.date} 分时回顾`;
     const aucLast = built.aucPts.length ? built.aucPts[built.aucPts.length - 1] : null;
     const aucAmtTxt =
       aucLast && aucLast.amt > 0

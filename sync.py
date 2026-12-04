@@ -515,7 +515,10 @@ def fetch_intraday_auction_curve(code, trade_date=None):
 
 _TICKS_LOCK = threading.Lock()
 _TICKS_CACHE = OrderedDict()  # code -> (mono, ticks)
-_TICKS_TTL = 1.5
+_TICKS_TTL = 0.8
+_OB_LOCK = threading.Lock()
+_OB_CACHE = OrderedDict()  # code -> (mono, payload)
+_OB_TTL = 0.6
 
 
 def fetch_intraday_ticks(code, limit=18):
@@ -621,6 +624,70 @@ def _parse_orderbook_from_qt(qt):
         "outer_vol": int(round(_f(7))),
         "inner_vol": int(round(_f(8))),
     }
+
+
+def fetch_live_orderbook(code):
+    """极速盘口接口：并发直连 qt.gtimg.cn (~45ms) + push2ex 逐笔 (~120ms)，0.6秒缓存，支撑前端 1 秒高频刷新。"""
+    if not isinstance(code, str) or code == "sh.000001" or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
+        return None
+    now = time.monotonic()
+    with _OB_LOCK:
+        cached = _OB_CACHE.get(code)
+        if cached is not None and (now - cached[0]) < _OB_TTL:
+            _OB_CACHE.move_to_end(code)
+            return cached[1]
+
+    market, symbol = code.split(".", 1)
+    sym = f"{market}{symbol}"
+
+    def _get_qt():
+        req = urllib.request.Request(
+            f"https://qt.gtimg.cn/q={sym}",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            raw = resp.read().decode("gbk", errors="ignore")
+        m = re.search(r'"([^"]*)"', raw)
+        return m.group(1).split("~") if m else []
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_qt = pool.submit(_get_qt)
+        f_tk = pool.submit(fetch_intraday_ticks, code, 18)
+        try:
+            qt = f_qt.result(timeout=2.8)
+        except Exception:
+            qt = []
+        try:
+            ticks = f_tk.result(timeout=2.8) or []
+        except Exception:
+            ticks = []
+
+    if len(qt) < 33:
+        return None
+    ob = _parse_orderbook_from_qt(qt)
+    try:
+        price = round(float(qt[3]), 2)
+        prev_close = round(float(qt[4]), 2)
+        pct_chg = round(float(qt[32]), 2)
+    except (TypeError, ValueError):
+        return None
+    raw_ts = str(qt[30]).strip() if len(qt) > 30 else ""
+    q_time = f"{raw_ts[8:10]}:{raw_ts[10:12]}:{raw_ts[12:14]}" if len(raw_ts) >= 14 else ""
+    res = {
+        "code": code,
+        "quote_time": q_time,
+        "price": price,
+        "prev_close": prev_close,
+        "pctChg": pct_chg,
+        "orderbook": ob,
+        "ticks": ticks,
+    }
+    with _OB_LOCK:
+        _OB_CACHE[code] = (time.monotonic(), res)
+        _OB_CACHE.move_to_end(code)
+        while len(_OB_CACHE) > 32:
+            _OB_CACHE.popitem(last=False)
+    return res
 
 
 def fetch_intraday_minute(code, include_auction=True):

@@ -1362,3 +1362,13 @@ def test_intraday_orderbook_and_ticks_accuracy(monkeypatch):
     assert st == 200
     body = json.loads(raw)
     assert body["orderbook"]["bids"][0]["price"] == 8.38 and len(body["ticks"]) == 2
+
+    # 校验 1 秒极速盘口接口 /api/orderbook/{code}
+    monkeypatch.setattr(sync, "fetch_live_orderbook", lambda code: {
+        "code": code, "quote_time": "14:18:36", "price": 8.39, "prev_close": 8.31, "pctChg": 0.96,
+        "orderbook": ob, "ticks": ticks,
+    })
+    st_ob, _, raw_ob = _asgi_call(web_server.web_app, "GET", "/api/orderbook/sz.002361")
+    assert st_ob == 200
+    ob_body = json.loads(raw_ob)
+    assert ob_body["available"] is True and ob_body["orderbook"]["bids"][0]["price"] == 8.38 and len(ob_body["ticks"]) == 2

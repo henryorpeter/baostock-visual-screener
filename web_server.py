@@ -720,6 +720,17 @@ async def api_intraday(request):
     })
 
 
+async def api_orderbook(request):
+    """极速五档盘口与逐笔成交明细接口（供分时图右侧 1 秒高频刷新）。"""
+    code = request.path_params["code"].strip()
+    if not _valid_code(code):
+        return JSONResponse({"error": "股票代码格式无效"}, status_code=400)
+    data = await asyncio.to_thread(sync.fetch_live_orderbook, code)
+    if data is None:
+        return JSONResponse({"available": False, "code": code})
+    return JSONResponse({"available": True, **data})
+
+
 async def api_profile(request):
     """获取个股所属行业板块、地域与核心概念题材（本地缓存 7 天）。"""
     code = request.path_params["code"].strip()
@@ -976,6 +987,7 @@ routes = [
     Route("/api/screen/stream", api_screen_stream, methods=["POST"]),
     Route("/api/kline/{code:path}", api_kline),
     Route("/api/intraday/{code:path}", api_intraday),
+    Route("/api/orderbook/{code:path}", api_orderbook),
     Route("/api/profile/{code:path}", api_profile),
     Route("/api/hot", api_hot),
     Route("/api/auction", api_auction),
