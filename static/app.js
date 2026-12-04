@@ -1959,10 +1959,21 @@
     }
   }
 
+  function setChartLoading(show) {
+    clearTimeout(state.chartLoadingTimer);
+    if (!show) {
+      $("chartLoading")?.classList.add("hidden");
+      return;
+    }
+    state.chartLoadingTimer = setTimeout(() => {
+      $("chartLoading")?.classList.remove("hidden");
+    }, 120);
+  }
+
   async function loadIntraday(code, name, silent = false) {
     const seq = ++state.klineReqSeq;
     state.intradayInFlight = true;
-    if (!silent) $("chartLoading").classList.remove("hidden");
+    if (!silent) setChartLoading(true);
 
     try {
       const data = await apiJson(`/api/intraday/${encodeURIComponent(code)}`);
@@ -1986,7 +1997,7 @@
     } finally {
       if (seq === state.klineReqSeq) {
         state.intradayInFlight = false;
-        if (!silent) $("chartLoading").classList.add("hidden");
+        if (!silent) setChartLoading(false);
       }
     }
   }
@@ -2970,7 +2981,7 @@
 
   async function loadKline(code, name) {
     const seq = ++state.klineReqSeq;
-    $("chartLoading").classList.remove("hidden");
+    setChartLoading(true);
 
     const start = state.klineUseScanRange ? (state.scanRange?.start || state.startDate) : state.startDate;
     const end = state.klineUseScanRange ? (state.scanRange?.end || state.endDate) : fmtLocalDate(new Date());
@@ -2986,7 +2997,7 @@
     } catch (err) {
       if (seq === state.klineReqSeq) showToast(err.message, true);
     } finally {
-      if (seq === state.klineReqSeq) $("chartLoading").classList.add("hidden");
+      if (seq === state.klineReqSeq) setChartLoading(false);
     }
   }
 

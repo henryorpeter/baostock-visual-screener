@@ -2180,14 +2180,33 @@ html[data-theme="light"] .auction-pane-stat {
 
 .chart-loading {
   position: absolute;
-  inset: 0;
-  display: flex;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  display: inline-flex;
   align-items: center;
-  justify-content: center;
-  background: rgba(11, 14, 17, 0.45);
-  color: var(--text-secondary);
-  font-size: 12.5px;
+  gap: 8px;
+  padding: 7px 14px;
+  border-radius: 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-pop);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  pointer-events: none;
   z-index: 15;
+}
+
+.chart-loading::before {
+  content: "";
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--up);
+  animation: spin 0.7s linear infinite;
+  flex-shrink: 0;
 }
 
 /* Historical Forward Returns Drawer */
