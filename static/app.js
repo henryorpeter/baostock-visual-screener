@@ -2782,6 +2782,7 @@
         bottomFillColor2: botFill2,
         lineWidth: 1.5,
         crosshairMarkerRadius: 3,
+        priceLineVisible: false,
         lastPriceAnimation: liveAnim,
         priceFormat: { type: "price", precision: 2, minMove: 0.01 },
         autoscaleInfoProvider: () => ({ priceRange: { minValue: ctx.yMin, maxValue: ctx.yMax } }),
