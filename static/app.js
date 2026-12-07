@@ -1758,15 +1758,26 @@
     if (key === "fib") {
       return a.fib?.levels?.length ? { has: true, text: `${a.fib.levels.length}档` } : { has: false, text: "当前无" };
     }
+    if (key === "triangle") {
+      if (a.flag) return { has: true, text: a.flag.name };
+      if (a.triangle) return { has: true, text: a.triangle.name };
+      return { has: false, text: "当前无" };
+    }
     if (key === "pattern") {
       if (a.formations?.length) return { has: true, text: a.formations[0].name };
       if (a.abc) return { has: true, text: "ABC波段" };
       return { has: false, text: "当前无" };
     }
+    if (key === "gap") {
+      const n = a.gaps?.length || 0;
+      return n ? { has: true, text: `${n}个缺口` } : { has: false, text: "当前无" };
+    }
     if (key === "chan") {
       const nBi = a.chan?.bis?.length || 0;
-      const nZs = a.chan?.zhongshus?.length || 0;
-      return nBi ? { has: true, text: `${nBi}笔/${nZs}枢` } : { has: false, text: "当前无" };
+      const nSeg = a.chan?.segments?.length || 0;
+      const nTz = a.chan?.trend_zhongshus?.length || 0;
+      if (!nBi) return { has: false, text: "当前无" };
+      return { has: true, text: nTz ? `${nBi}笔/${nSeg}段/${nTz}大枢` : `${nBi}笔/${nSeg}段` };
     }
     return { has: true, text: "" };
   }
@@ -1840,7 +1851,13 @@
   }
 
   function hasProjectionDraw() {
-    return state.draws.has("trend") || state.draws.has("box") || state.draws.has("pattern") || state.draws.has("fib");
+    return (
+      state.draws.has("trend") ||
+      state.draws.has("box") ||
+      state.draws.has("triangle") ||
+      state.draws.has("pattern") ||
+      state.draws.has("fib")
+    );
   }
 
   function refreshChartDrawings() {
@@ -1929,25 +1946,58 @@
           g.rect(0, 0, W, H);
           g.clip();
 
-          // 右侧标签防重叠调度器（多图层叠加时自动垂直微调，保持清晰可读）
+          // 右侧标签防重叠调度器（多图层叠加时自动垂直微调，超出可见价区时加 ↑/↓ 提示）
           const usedRightY = [];
           const placeRightY = (rawY) => {
-            let y = Math.max(12, Math.min(H - 12, rawY));
-            const collides = (cy) => usedRightY.some((u) => Math.abs(u - cy) < 17);
+            let y = Math.max(16, Math.min(H - 14, rawY));
+            const collides = (cy) => usedRightY.some((u) => Math.abs(u - cy) < 19);
             if (collides(y)) {
-              for (let step = 1; step <= 8; step++) {
-                const up = y - step * 17;
-                if (up >= 12 && !collides(up)) { y = up; break; }
-                const dn = y + step * 17;
-                if (dn <= H - 12 && !collides(dn)) { y = dn; break; }
+              for (let step = 1; step <= 10; step++) {
+                const dn = y + step * 19;
+                if (dn <= H - 14 && !collides(dn)) { y = dn; break; }
+                const up = y - step * 19;
+                if (up >= 16 && !collides(up)) { y = up; break; }
               }
             }
             usedRightY.push(y);
             return y;
           };
           const drawRightTag = (text, x, y, bg, fg) => {
-            drawTag(g, text, Math.min(W - 4, x), placeRightY(y), bg, fg, "right");
+            const pfx = y < 6 ? "↑" : y > H - 6 ? "↓" : "";
+            drawTag(g, pfx + text, Math.min(W - 4, x), placeRightY(y), bg, fg, "right");
           };
+
+          // 0. 未回补跳空缺口带 (gap)
+          if (state.draws.has("gap") && analysis.gaps?.length) {
+            for (const gp of analysis.gaps) {
+              const x1 = xOf(gp.start_idx);
+              const x2 = xOf(gp.end_idx);
+              const yt = yOf(gp.top);
+              const yb = yOf(gp.bot);
+              if (x1 === null || x2 === null || yt === null || yb === null) continue;
+              const rx = Math.max(0, Math.min(x1, x2));
+              const rw = Math.max(4, Math.min(W - 4, Math.max(x1, x2)) - rx);
+              const ry = Math.min(yt, yb);
+              const rh = Math.max(2, Math.abs(yb - yt));
+              if (rw <= 0) continue;
+              const isUp = gp.kind === "up";
+              const col = isUp ? cUp : cDn;
+              g.fillStyle = isUp
+                ? (dark ? "rgba(232, 93, 112, 0.13)" : "rgba(207, 58, 82, 0.10)")
+                : (dark ? "rgba(38, 194, 129, 0.13)" : "rgba(21, 153, 103, 0.10)");
+              g.fillRect(rx, ry, rw, rh);
+              drawLineSeg(g, rx, yt, rx + rw, yt, col, 0.9, [3, 3]);
+              drawLineSeg(g, rx, yb, rx + rw, yb, col, 0.9, [3, 3]);
+              const tagTxt = `${isUp ? "上缺口" : "下缺口"}${gp.partial ? "(余)" : ""} ${gp.bot.toFixed(2)}-${gp.top.toFixed(2)}`;
+              drawRightTag(
+                tagTxt,
+                W - 4,
+                ry + rh / 2,
+                isUp ? (dark ? "rgba(224,82,99,0.24)" : "rgba(207,58,82,0.14)") : (dark ? "rgba(34,184,126,0.24)" : "rgba(21,153,103,0.14)"),
+                col
+              );
+            }
+          }
 
           // 1. 箱体震荡区间 (box)
           if (state.draws.has("box") && analysis.box) {
@@ -2083,7 +2133,88 @@
             }
           }
 
-          // 5. 形态识别（双顶/双底/头肩顶底）与 ABC 波段 (pattern)
+          // 4b. 收敛三角形 / 楔形 & 牛熊旗形 (triangle)
+          if (state.draws.has("triangle")) {
+            const fl = analysis.flag;
+            const trRaw = analysis.triangle;
+            const trOverlapsFlag = fl && trRaw && Math.min(fl.end_idx, trRaw.end_idx) > Math.max(fl.start_idx, trRaw.start_idx);
+            const tr = trOverlapsFlag ? null : trRaw;
+            if (tr) {
+              const x1 = xOf(tr.start_idx), x2 = xOf(tr.end_idx), xa = xOf(tr.apex_idx);
+              const yh1 = yOf(tr.hi_start), yl1 = yOf(tr.lo_start);
+              const yh2 = yOf(tr.hi_end), yl2 = yOf(tr.lo_end), ya = yOf(tr.apex_px);
+              const col = tr.direction === "up" ? cUp : tr.direction === "down" ? cDn : cGold;
+              if (x1 !== null && x2 !== null && yh1 !== null && yl1 !== null && yh2 !== null && yl2 !== null) {
+                g.save();
+                g.fillStyle = tr.direction === "up"
+                  ? (dark ? "rgba(232, 93, 112, 0.08)" : "rgba(207, 58, 82, 0.06)")
+                  : tr.direction === "down"
+                    ? (dark ? "rgba(38, 194, 129, 0.08)" : "rgba(21, 153, 103, 0.06)")
+                    : (dark ? "rgba(240, 180, 67, 0.08)" : "rgba(184, 116, 9, 0.06)");
+                g.beginPath();
+                g.moveTo(x1, yh1);
+                g.lineTo(x2, yh2);
+                g.lineTo(x2, yl2);
+                g.lineTo(x1, yl1);
+                g.closePath();
+                g.fill();
+                g.restore();
+                drawLineSeg(g, x1, yh1, x2, yh2, col, 1.5);
+                drawLineSeg(g, x1, yl1, x2, yl2, col, 1.5);
+                if (xa !== null && ya !== null && xa > x2) {
+                  drawLineSeg(g, x2, yh2, xa, ya, col, 1.0, [3, 3]);
+                  drawLineSeg(g, x2, yl2, xa, ya, col, 1.0, [3, 3]);
+                }
+                const tx = Math.min(W - 110, Math.max(6, x1 + 4));
+                const ty = Math.max(12, Math.min(yh1, yh2) - 10);
+                drawTag(g, `${tr.name}·${tr.status}`, tx, ty, dark ? "rgba(18,21,27,0.88)" : "rgba(255,255,255,0.92)", col, "left");
+                if (tr.target && !tr.reached) {
+                  const xp = xOf(tr.proj_idx) ?? Math.min(W - 6, x2 + 60);
+                  const yt = yOf(tr.target);
+                  if (yt !== null) {
+                    drawLineSeg(g, x2, tr.direction === "up" ? yh2 : yl2, xp, yt, col, 1.25, [4, 3]);
+                    drawRightTag(`${tr.name}目标 ${tr.target.toFixed(2)}`, xp, yt, col, "#fff");
+                  }
+                }
+              }
+            }
+            if (fl) {
+              const px1 = xOf(fl.pole_start_idx), py1 = yOf(fl.pole_start_px);
+              const px2 = xOf(fl.pole_end_idx), py2 = yOf(fl.pole_end_px);
+              const fx1 = xOf(fl.start_idx), fx2 = xOf(fl.end_idx);
+              const yh1 = yOf(fl.hi_start), yl1 = yOf(fl.lo_start);
+              const yh2 = yOf(fl.hi_end), yl2 = yOf(fl.lo_end);
+              const col = fl.direction === "up" ? cUp : cDn;
+              if (fx1 !== null && fx2 !== null && yh1 !== null && yl1 !== null && yh2 !== null && yl2 !== null) {
+                drawLineSeg(g, px1, py1, px2, py2, col, 2.1);
+                g.save();
+                g.fillStyle = fl.direction === "up"
+                  ? (dark ? "rgba(232, 93, 112, 0.10)" : "rgba(207, 58, 82, 0.08)")
+                  : (dark ? "rgba(38, 194, 129, 0.10)" : "rgba(21, 153, 103, 0.08)");
+                g.beginPath();
+                g.moveTo(fx1, yh1);
+                g.lineTo(fx2, yh2);
+                g.lineTo(fx2, yl2);
+                g.lineTo(fx1, yl1);
+                g.closePath();
+                g.fill();
+                g.restore();
+                drawLineSeg(g, fx1, yh1, fx2, yh2, col, 1.35, [4, 2]);
+                drawLineSeg(g, fx1, yl1, fx2, yl2, col, 1.35, [4, 2]);
+                drawTag(g, `${fl.name}·${fl.status}`, Math.min(W - 110, Math.max(6, fx1 + 4)), Math.max(12, Math.min(yh1, yh2) - 10), col, "#fff", "left");
+                if (fl.target && !fl.reached) {
+                  const xp = xOf(fl.proj_idx) ?? Math.min(W - 6, fx2 + 60);
+                  const yt = yOf(fl.target);
+                  if (yt !== null) {
+                    drawLineSeg(g, fx2, fl.direction === "up" ? yh2 : yl2, xp, yt, col, 1.25, [4, 3]);
+                    drawRightTag(`${fl.name}目标 ${fl.target.toFixed(2)}`, xp, yt, col, "#fff");
+                  }
+                }
+              }
+            }
+          }
+
+          // 5. 形态识别（双顶/双底/三重顶底/头肩顶底/杯柄）与 ABC 波段 (pattern)
           if (state.draws.has("pattern")) {
             const abc = analysis.abc;
             if (abc && abc.points?.length >= 3) {
@@ -2117,8 +2248,29 @@
             for (const fm of analysis.formations || []) {
               const col = fm.direction === "up" ? cUp : cDn;
               const pts = fm.points || [];
-              for (let i = 0; i < pts.length - 1; i++) {
-                drawLineSeg(g, xOf(pts[i].idx), yOf(pts[i].px), xOf(pts[i + 1].idx), yOf(pts[i + 1].px), col, 1.8);
+              if (fm.kind === "cup_handle" && pts.length === 4) {
+                const x0 = xOf(pts[0].idx), y0 = yOf(pts[0].px);
+                const x1 = xOf(pts[1].idx), y1 = yOf(pts[1].px);
+                const x2 = xOf(pts[2].idx), y2 = yOf(pts[2].px);
+                const x3 = xOf(pts[3].idx), y3 = yOf(pts[3].px);
+                if (x0 !== null && y0 !== null && x1 !== null && y1 !== null && x2 !== null && y2 !== null) {
+                  // 精确二次贝塞尔控制点，使圆弧底部在 t=0.5 处精准穿过杯底 (x1, y1)
+                  const ctrlX = 2 * x1 - 0.5 * (x0 + x2);
+                  const ctrlY = 2 * y1 - 0.5 * (y0 + y2);
+                  g.save();
+                  g.strokeStyle = col;
+                  g.lineWidth = 1.9;
+                  g.beginPath();
+                  g.moveTo(x0, y0);
+                  g.quadraticCurveTo(ctrlX, ctrlY, x2, y2);
+                  g.stroke();
+                  g.restore();
+                }
+                drawLineSeg(g, x2, y2, x3, y3, col, 1.7);
+              } else {
+                for (let i = 0; i < pts.length - 1; i++) {
+                  drawLineSeg(g, xOf(pts[i].idx), yOf(pts[i].px), xOf(pts[i + 1].idx), yOf(pts[i + 1].px), col, 1.8);
+                }
               }
               for (const pt of pts) {
                 const pxX = xOf(pt.idx), pxY = yOf(pt.px);
@@ -2142,10 +2294,41 @@
             }
           }
 
-          // 6. 标准缠论（笔 + 笔中枢 + 1/2/3 买卖点）(chan)
+          // 6. 递归缠论（笔 + 笔中枢 + 特征序列线段 + 高阶走势中枢 + 双级别 1/2/3 买卖点）(chan)
           if (state.draws.has("chan") && analysis.chan) {
             const ch = analysis.chan;
-            // 笔中枢半透明矩形框
+            const cSegUp = dark ? "#f472b6" : "#db2777";
+            const cSegDn = dark ? "#22d3ee" : "#0891b2";
+
+            // 6a. 高阶走势中枢 / 扩展升级中枢（level=2，紫色外框，先绘制在底层）
+            for (const tzs of ch.trend_zhongshus || []) {
+              const x1 = xOf(tzs.start_idx);
+              const x2 = xOf(tzs.end_idx);
+              const yzg = yOf(tzs.zg);
+              const yzd = yOf(tzs.zd);
+              if (x1 !== null && x2 !== null && yzg !== null && yzd !== null) {
+                const rx = Math.min(x1, x2);
+                const rw = Math.max(6, Math.abs(x2 - x1));
+                const ry = Math.min(yzg, yzd);
+                const rh = Math.max(4, Math.abs(yzd - yzg));
+                if (rx + rw >= 0 && rx <= W) {
+                  g.save();
+                  g.fillStyle = dark ? "rgba(167, 139, 250, 0.11)" : "rgba(124, 58, 237, 0.08)";
+                  g.fillRect(rx, ry, rw, rh);
+                  g.strokeStyle = dark ? "rgba(192, 132, 252, 0.80)" : "rgba(124, 58, 237, 0.78)";
+                  g.lineWidth = 1.6;
+                  if (tzs.expanded) g.setLineDash([6, 3]);
+                  g.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1);
+                  g.restore();
+                  if (rw >= 36) {
+                    const zLbl = tzs.expanded ? "扩展中枢" : tzs.upgraded ? "升级中枢" : "走势中枢";
+                    drawTag(g, `${zLbl} ${tzs.zd.toFixed(2)}-${tzs.zg.toFixed(2)}`, Math.max(6, rx + 4), Math.max(12, ry - 9), dark ? "rgba(88, 28, 135, 0.88)" : "rgba(124, 58, 237, 0.90)", "#fff", "left");
+                  }
+                }
+              }
+            }
+
+            // 6b. 笔中枢（level=1，琥珀色半透明矩形框）
             for (const zs of ch.zhongshus || []) {
               const x1 = xOf(zs.start_idx);
               const x2 = xOf(zs.end_idx);
@@ -2157,32 +2340,58 @@
                 const ry = Math.min(yzg, yzd);
                 const rh = Math.max(2, Math.abs(yzd - yzg));
                 if (rx + rw >= 0 && rx <= W) {
-                  g.fillStyle = dark ? "rgba(240, 180, 67, 0.11)" : "rgba(199, 133, 18, 0.10)";
+                  g.fillStyle = dark ? "rgba(240, 180, 67, 0.10)" : "rgba(199, 133, 18, 0.09)";
                   g.fillRect(rx, ry, rw, rh);
-                  g.strokeStyle = dark ? "rgba(240, 180, 67, 0.52)" : "rgba(184, 116, 9, 0.55)";
+                  g.strokeStyle = dark ? "rgba(240, 180, 67, 0.50)" : "rgba(184, 116, 9, 0.52)";
                   g.lineWidth = 1;
                   g.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1);
-                  if (rw >= 28) {
-                    drawTag(g, `中枢 ${zs.zd.toFixed(2)}-${zs.zg.toFixed(2)}`, Math.max(6, rx + 3), Math.max(12, ry + 10), dark ? "rgba(18,21,27,0.78)" : "rgba(255,255,255,0.85)", cGold, "left");
+                  if (rw >= 32) {
+                    const bTagY = rh >= 24 ? Math.min(H - 12, ry + rh - 9) : Math.max(12, ry + 10);
+                    drawTag(g, `笔枢 ${zs.zd.toFixed(2)}-${zs.zg.toFixed(2)}`, Math.max(6, rx + 3), bTagY, dark ? "rgba(18,21,27,0.84)" : "rgba(255,255,255,0.90)", cGold, "left");
                   }
                 }
               }
             }
-            // 严格笔连线（已确认实线，末尾延伸未确认虚线）
+
+            // 6c. 严格笔连线（细线，已确认实线、末尾延伸虚线）
+            const hasSegs = (ch.segments || []).length > 0;
             for (const b of ch.bis || []) {
               const x1 = xOf(b.start_idx), y1 = yOf(b.start_px);
               const x2 = xOf(b.end_idx), y2 = yOf(b.end_px);
-              drawLineSeg(g, x1, y1, x2, y2, b.dir > 0 ? cGold : cSky, b.forming ? 1.25 : 1.55, b.forming ? [4, 3] : []);
+              const biW = b.forming ? 1.05 : (hasSegs ? 1.2 : 1.5);
+              drawLineSeg(g, x1, y1, x2, y2, b.dir > 0 ? cGold : cSky, biW, b.forming ? [4, 3] : []);
             }
-            // 1/2/3 类买卖点标记
+
+            // 6d. 特征序列线段连线（加粗高亮线 + 拐点圆点，清晰区分于笔）
+            for (const s of ch.segments || []) {
+              const x1 = xOf(s.start_idx), y1 = yOf(s.start_px);
+              const x2 = xOf(s.end_idx), y2 = yOf(s.end_px);
+              const scol = s.dir > 0 ? cSegUp : cSegDn;
+              drawLineSeg(g, x1, y1, x2, y2, scol, s.forming ? 1.85 : 2.35, s.forming ? [6, 4] : []);
+              if (!s.forming && x2 !== null && y2 !== null) {
+                g.save();
+                g.fillStyle = scol;
+                g.beginPath();
+                g.arc(x2, y2, 3.0, 0, Math.PI * 2);
+                g.fill();
+                g.restore();
+              }
+            }
+
+            // 6e. 双级别 1/2/3 类买卖点标记（笔级 + 线段级，同根共振自动错位）
+            const sigOccupied = new Set();
             for (const sig of ch.signals || []) {
               const sx = xOf(sig.idx);
               const sy = yOf(sig.px);
               if (sx === null || sy === null) continue;
               const isBuy = sig.side === "buy";
-              const bg = isBuy ? cUp : cDn;
-              const ty = isBuy ? Math.min(H - 10, sy + 16) : Math.max(10, sy - 16);
-              drawLineSeg(g, sx, sy, sx, isBuy ? ty - 7 : ty + 7, bg, 1.1);
+              const isL2 = sig.level === 2;
+              const occKey = `${sig.idx}:${sig.side}`;
+              const extraDy = sigOccupied.has(occKey) ? 19 : 0;
+              sigOccupied.add(occKey);
+              const bg = isL2 ? (isBuy ? "#be123c" : "#047857") : (isBuy ? cUp : cDn);
+              const ty = isBuy ? Math.min(H - 10, sy + 16 + extraDy) : Math.max(10, sy - 16 - extraDy);
+              drawLineSeg(g, sx, sy, sx, isBuy ? ty - 7 : ty + 7, bg, isL2 ? 1.4 : 1.1);
               drawTag(g, sig.label, sx, ty, bg, "#fff", "center");
             }
           }

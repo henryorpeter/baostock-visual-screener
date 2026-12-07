@@ -8,9 +8,11 @@ DRAW_LAYERS = [
     {"key": "sr", "label": "水平支撑/阻力", "desc": "密集成交与拐点聚类，标出距现价空间"},
     {"key": "trend", "label": "趋势线与通道", "desc": "防刺穿趋势线、平行轨道与右侧虚线延伸"},
     {"key": "box", "label": "箱体震荡区间", "desc": "横盘收敛矩形框及突破等幅目标位"},
-    {"key": "fib", "label": "斐波那契回撤", "desc": "主波段 0.236~0.786 回调位与 1.272/1.618 扩展"},
-    {"key": "pattern", "label": "形态与ABC波段", "desc": "双顶/双底、头肩顶底、ABC 波段与颈线量度预测"},
-    {"key": "chan", "label": "缠论(笔/中枢/买卖点)", "desc": "K线包含处理、严格笔、笔中枢与 1/2/3 买卖点"},
+    {"key": "fib", "label": "斐波那契回撤", "desc": "主波段 0.236~0.786 回调与 1.272/1.618 扩展"},
+    {"key": "triangle", "label": "三角/楔形/旗形", "desc": "上升/下降/对称三角、楔形收敛与牛熊旗目标"},
+    {"key": "pattern", "label": "经典形态与ABC", "desc": "双顶底、三重顶底、头肩、杯柄与 ABC 推演"},
+    {"key": "gap", "label": "未补跳空缺口", "desc": "追踪未完全回补的向上/向下缺口支撑压力带"},
+    {"key": "chan", "label": "缠论(笔/段/走势中枢)", "desc": "严格笔、特征序列线段、双级中枢与 1/2/3 买卖点"},
 ]
 
 
@@ -459,6 +461,360 @@ def _detect_fib(high, low, offset):
     }
 
 
+def _detect_triangle_wedge_flag(high, low, close, atr_arr, atr_now, offset, interval):
+    """自动识别收敛三角形（上升/下降/对称）、楔形（上升/下降）及旗形（牛旗/熊旗）与突破等幅目标。"""
+    n = len(close)
+    if n < 22:
+        return None, None
+    last_c = float(close[-1])
+    proj_ext = 12
+
+    # ---------- 1. 收敛三角形 & 楔形 ----------
+    win = min(n, 140)
+    s0 = n - win
+    lr = 3 if (win >= 50 and interval != "月线") else 2
+    sh_raw, sl_raw = _swing_points(high[s0:], low[s0:], lr)
+    sh = [(i + s0, p) for i, p in sh_raw]
+    sl = [(i + s0, p) for i, p in sl_raw]
+
+    best_tri = None
+    hi_pairs = []
+    for a in range(len(sh)):
+        for b in range(a + 1, len(sh)):
+            i1, p1 = sh[a]
+            i2, p2 = sh[b]
+            if i2 - i1 >= 6 and i2 >= n - 55:
+                hi_pairs.append((i1, p1, i2, p2, (p2 - p1) / float(i2 - i1)))
+    lo_pairs = []
+    for a in range(len(sl)):
+        for b in range(a + 1, len(sl)):
+            i1, p1 = sl[a]
+            i2, p2 = sl[b]
+            if i2 - i1 >= 6 and i2 >= n - 55:
+                lo_pairs.append((i1, p1, i2, p2, (p2 - p1) / float(i2 - i1)))
+
+    # 限制组合规模以保 O(1) 毫秒级耗时（只取最近的 14 条候选上下边）
+    hi_pairs = hi_pairs[-14:]
+    lo_pairs = lo_pairs[-14:]
+
+    for hi1, hp1, hi2, hp2, kh in hi_pairs:
+        for li1, lp1, li2, lp2, kl in lo_pairs:
+            pat_s = min(hi1, li1)
+            pat_e = max(hi2, li2)
+            span = pat_e - pat_s
+            if span < 14 or span > 110 or pat_e < n - 24:
+                continue
+            ov = min(hi2, li2) - max(hi1, li1)
+            if ov < max(4, int(0.35 * span)):
+                continue
+            # 两条边起点不能过于错位，避免反向外推落入无 K 线的空白区域
+            if abs(hi1 - li1) > max(8, int(0.40 * span)):
+                continue
+            # 必须向右收敛：kl > kh
+            if kl - kh <= 1e-9:
+                continue
+            hi_s = hp1 + kh * (pat_s - hi1)
+            lo_s = lp1 + kl * (pat_s - li1)
+            hi_e = hp1 + kh * (pat_e - hi1)
+            lo_e = lp1 + kl * (pat_e - li1)
+            w_start = hi_s - lo_s
+            w_end = hi_e - lo_e
+            if lo_s <= 0 or w_start <= 0 or w_end <= 0:
+                continue
+            if lo_s < float(np.min(low[pat_s : pat_e + 1])) - 1.5 * atr_now or hi_s > float(np.max(high[pat_s : pat_e + 1])) + 1.5 * atr_now:
+                continue
+            if w_start / lo_s < 0.05 or w_start / lo_s > 0.55:
+                continue
+            if not (0.12 <= w_end / w_start <= 0.65):
+                continue
+            # 交点必须在右侧合理范围内
+            apex_x = pat_e + w_end / (kl - kh)
+            if apex_x <= pat_e or apex_x > pat_e + max(40, span * 1.5):
+                continue
+
+            # 收敛区间内部防刺穿校验
+            xs = np.arange(pat_s, pat_e + 1, dtype=np.float64)
+            hi_ys = hp1 + kh * (xs - hi1)
+            lo_ys = lp1 + kl * (xs - li1)
+            atrs = atr_arr[pat_s : pat_e + 1]
+            c_seg = close[pat_s : pat_e + 1]
+            viol_up = int(np.sum(c_seg > hi_ys + 0.5 * atrs))
+            viol_dn = int(np.sum(c_seg < lo_ys - 0.5 * atrs))
+            max_v = max(1, int(0.04 * (span + 1)))
+            if viol_up > max_v or viol_dn > max_v:
+                continue
+
+            t_up = int(np.sum(np.abs(high[pat_s : pat_e + 1] - hi_ys) <= 0.65 * atrs))
+            t_dn = int(np.sum(np.abs(low[pat_s : pat_e + 1] - lo_ys) <= 0.65 * atrs))
+            if t_up < 2 or t_dn < 2 or (t_up + t_dn) < 5:
+                continue
+
+            # 精确分类：归一化斜率 (总斜移 / 开口高度)
+            nk_h = (kh * span) / w_start
+            nk_l = (kl * span) / w_start
+            if abs(nk_h) <= 0.22 and nk_l > 0.22:
+                kind, name, bias = "asc_triangle", "上升三角形", "up"
+            elif abs(nk_l) <= 0.22 and nk_h < -0.22:
+                kind, name, bias = "desc_triangle", "下降三角形", "down"
+            elif nk_h < -0.22 and nk_l > 0.22:
+                kind, name, bias = "sym_triangle", "对称三角形", "neutral"
+            elif nk_h > 0.22 and nk_l > 0.22 and (nk_l - nk_h) >= 0.32 and w_end / w_start <= 0.56 and span >= 18:
+                kind, name, bias = "rising_wedge", "上升楔形", "down"
+            elif nk_h < -0.22 and nk_l < -0.22 and (nk_l - nk_h) >= 0.32 and w_end / w_start <= 0.56 and span >= 18:
+                kind, name, bias = "falling_wedge", "下降楔形", "up"
+            else:
+                continue
+
+            # 评估突破状态与延伸终点
+            eval_e = min(n - 1, int(math.floor(apex_x)) - 1)
+            if eval_e < pat_e:
+                eval_e = pat_e
+            hi_now = hp1 + kh * (eval_e - hi1)
+            lo_now = lp1 + kl * (eval_e - li1)
+            if hi_now <= lo_now:
+                eval_e = pat_e
+                hi_now, lo_now = hi_e, lo_e
+
+            # 校验 pat_e 之后至 n-1 的突破/失效
+            if last_c > hi_now + 0.25 * atr_now:
+                # 突破后若又大幅砸回下沿下方则视为失效
+                if eval_e < n - 1 and float(np.min(close[pat_e:])) < lo_e - 0.6 * atr_now:
+                    continue
+                direction = "up"
+                target = round(hi_now + w_start, 2)
+                reached = last_c >= target
+                status = "突破达标" if reached else "向上突破"
+            elif last_c < lo_now - 0.25 * atr_now:
+                if eval_e < n - 1 and float(np.max(close[pat_e:])) > hi_e + 0.6 * atr_now:
+                    continue
+                direction = "down"
+                target = round(max(0.01, lo_now - w_start), 2)
+                reached = last_c <= target
+                status = "破位达标" if reached else "向下破位"
+            else:
+                direction = bias
+                target = None
+                reached = False
+                status = "收敛整理"
+                eval_e = min(n - 1, int(math.floor(apex_x)) - 1) if apex_x > n - 1 else pat_e
+                hi_now = hp1 + kh * (eval_e - hi1)
+                lo_now = lp1 + kl * (eval_e - li1)
+
+            conv_score = (1.0 - w_end / w_start) * 4.0
+            recency = (pat_e / max(1, n - 1)) * 4.0
+            score = (t_up + t_dn) * 1.5 + conv_score + recency - (viol_up + viol_dn) * 2.0 + (1.5 if status in ("收敛整理", "向上突破", "向下破位") else 0.0)
+            if best_tri is None or score > best_tri["_score"]:
+                apex_clamped = min(float(n - 1 + proj_ext), apex_x)
+                apex_px = hp1 + kh * (apex_clamped - hi1)
+                best_tri = {
+                    "_score": score,
+                    "kind": kind,
+                    "name": name,
+                    "direction": direction,
+                    "status": status,
+                    "reached": reached,
+                    "start_idx": int(pat_s + offset),
+                    "end_idx": int(eval_e + offset),
+                    "hi_start": round(hi_s, 2),
+                    "lo_start": round(lo_s, 2),
+                    "hi_end": round(hi_now, 2),
+                    "lo_end": round(lo_now, 2),
+                    "apex_idx": round(float(apex_clamped + offset), 1),
+                    "apex_px": round(max(0.01, apex_px), 2),
+                    "target": target,
+                    "proj_idx": int(n - 1 + proj_ext + offset),
+                }
+
+    tri_out = {k: v for k, v in best_tri.items() if not k.startswith("_")} if best_tri else None
+
+    # ---------- 2. 旗形整理（牛旗 / 熊旗） ----------
+    valid_c = close[close > 0]
+    med_atr_pct = float(np.nanmedian(atr_arr[close > 0] / valid_c)) if valid_c.size else 0.025
+    if not math.isfinite(med_atr_pct) or med_atr_pct <= 0:
+        med_atr_pct = 0.025
+    min_pole_pct = max(0.11, min(0.24, 3.8 * med_atr_pct))
+
+    best_flag = None
+    for tail_off in (0, 1, 2, 3, 5, 7):
+        e_i = n - 1 - tail_off
+        if e_i < 16:
+            continue
+        for fw in (20, 14, 10, 7):
+            f_s = e_i - fw + 1
+            if f_s < 6:
+                continue
+            for pl in (15, 10, 6):
+                p_s = f_s - pl
+                if p_s < 0:
+                    continue
+                h_flag = high[f_s : e_i + 1]
+                l_flag = low[f_s : e_i + 1]
+                c_flag = close[f_s : e_i + 1]
+                xf = np.arange(fw, dtype=np.float64)
+                xm = xf - xf.mean()
+                denom = float(np.dot(xm, xm))
+                if denom <= 0:
+                    continue
+                f_slope = float(np.dot(xm, c_flag - c_flag.mean()) / denom)
+                fit = c_flag.mean() + f_slope * xm
+                up_off = float(np.percentile(h_flag - fit, 92))
+                dn_off = float(np.percentile(fit - l_flag, 92))
+                ch_h = up_off + dn_off
+                if ch_h <= 0:
+                    continue
+
+                # 牛旗：急涨旗杆 + 温和回撤平行旗面
+                pole_lo_rel = int(np.argmin(low[p_s : f_s + 1]))
+                pole_hi_rel = int(np.argmax(high[p_s : f_s + 1]))
+                pole_lo = float(low[p_s + pole_lo_rel])
+                pole_hi = float(high[p_s + pole_hi_rel])
+                if pole_lo > 0 and pole_hi_rel > pole_lo_rel and (f_s - (p_s + pole_hi_rel)) <= 2:
+                    pole_h = pole_hi - pole_lo
+                    if pole_h / pole_lo >= min_pole_pct:
+                        flag_lo = float(np.min(l_flag))
+                        flag_hi = float(np.max(h_flag))
+                        retrace = (pole_hi - flag_lo) / pole_h
+                        pole_slope = pole_h / max(1.0, float(pole_hi_rel - pole_lo_rel))
+                        if (
+                            0.08 <= retrace <= 0.48
+                            and -0.45 * pole_slope <= f_slope <= 0.08 * atr_now
+                            and ch_h <= 0.46 * pole_h
+                            and flag_hi <= pole_hi + 0.5 * atr_now
+                        ):
+                            hi_s_f = float(fit[0] + up_off)
+                            hi_e_f = float(fit[-1] + up_off)
+                            lo_s_f = float(fit[0] - dn_off)
+                            lo_e_f = float(fit[-1] - dn_off)
+                            if tail_off == 0 or last_c > hi_e_f:
+                                broken = last_c > hi_e_f + 0.15 * atr_now
+                                target = round(flag_lo + pole_h, 2)
+                                reached = last_c >= target
+                                status = "突破达标" if (broken and reached) else ("向上突破" if broken else "旗面蓄势")
+                                sc = (pole_h / pole_lo) * 10.0 + (1.0 - retrace) * 3.0 - tail_off * 0.4
+                                if best_flag is None or sc > best_flag["_score"]:
+                                    best_flag = {
+                                        "_score": sc,
+                                        "kind": "bull_flag",
+                                        "name": "牛旗整理",
+                                        "direction": "up",
+                                        "status": status,
+                                        "reached": reached,
+                                        "pole_start_idx": int(p_s + pole_lo_rel + offset),
+                                        "pole_start_px": round(pole_lo, 2),
+                                        "pole_end_idx": int(p_s + pole_hi_rel + offset),
+                                        "pole_end_px": round(pole_hi, 2),
+                                        "start_idx": int(f_s + offset),
+                                        "end_idx": int(e_i + offset),
+                                        "hi_start": round(hi_s_f, 2),
+                                        "lo_start": round(lo_s_f, 2),
+                                        "hi_end": round(hi_e_f, 2),
+                                        "lo_end": round(lo_e_f, 2),
+                                        "target": target,
+                                        "proj_idx": int(n - 1 + proj_ext + offset),
+                                    }
+
+                # 熊旗：急跌旗杆 + 温和反弹平行旗面
+                if pole_hi > 0 and pole_lo_rel > pole_hi_rel and (f_s - (p_s + pole_lo_rel)) <= 2:
+                    pole_h = pole_hi - pole_lo
+                    if pole_h / pole_hi >= min_pole_pct:
+                        flag_lo = float(np.min(l_flag))
+                        flag_hi = float(np.max(h_flag))
+                        retrace = (flag_hi - pole_lo) / pole_h
+                        pole_slope = pole_h / max(1.0, float(pole_lo_rel - pole_hi_rel))
+                        if (
+                            0.08 <= retrace <= 0.48
+                            and -0.08 * atr_now <= f_slope <= 0.45 * pole_slope
+                            and ch_h <= 0.46 * pole_h
+                            and flag_lo >= pole_lo - 0.5 * atr_now
+                        ):
+                            hi_s_f = float(fit[0] + up_off)
+                            hi_e_f = float(fit[-1] + up_off)
+                            lo_s_f = float(fit[0] - dn_off)
+                            lo_e_f = float(fit[-1] - dn_off)
+                            if tail_off == 0 or last_c < lo_e_f:
+                                broken = last_c < lo_e_f - 0.15 * atr_now
+                                target = round(max(0.01, flag_hi - pole_h), 2)
+                                reached = last_c <= target
+                                status = "破位达标" if (broken and reached) else ("向下破位" if broken else "旗面整理")
+                                sc = (pole_h / pole_hi) * 10.0 + (1.0 - retrace) * 3.0 - tail_off * 0.4
+                                if best_flag is None or sc > best_flag["_score"]:
+                                    best_flag = {
+                                        "_score": sc,
+                                        "kind": "bear_flag",
+                                        "name": "熊旗整理",
+                                        "direction": "down",
+                                        "status": status,
+                                        "reached": reached,
+                                        "pole_start_idx": int(p_s + pole_hi_rel + offset),
+                                        "pole_start_px": round(pole_hi, 2),
+                                        "pole_end_idx": int(p_s + pole_lo_rel + offset),
+                                        "pole_end_px": round(pole_lo, 2),
+                                        "start_idx": int(f_s + offset),
+                                        "end_idx": int(e_i + offset),
+                                        "hi_start": round(hi_s_f, 2),
+                                        "lo_start": round(lo_s_f, 2),
+                                        "hi_end": round(hi_e_f, 2),
+                                        "lo_end": round(lo_e_f, 2),
+                                        "target": target,
+                                        "proj_idx": int(n - 1 + proj_ext + offset),
+                                    }
+
+    flag_out = {k: v for k, v in best_flag.items() if not k.startswith("_")} if best_flag else None
+    return tri_out, flag_out
+
+
+def _detect_gaps(high, low, close, atr_arr, offset):
+    """自动识别尚未完全回补的向上/向下跳空缺口带（实时扣减部分回补后的剩余有效缺口区）。"""
+    n = len(close)
+    if n < 5:
+        return []
+    win = min(n, 160)
+    s0 = n - win
+    up_gaps, dn_gaps = [], []
+    # 从最新一根反向扫描并实时维护后缀极值，O(n) 精确追踪剩余未补缺口
+    suf_min_low = float(low[-1])
+    suf_max_high = float(high[-1])
+
+    for i in range(n - 1, max(0, s0), -1):
+        prev_h = float(high[i - 1])
+        prev_l = float(low[i - 1])
+        prev_c = float(close[i - 1])
+        cur_h = float(high[i])
+        cur_l = float(low[i])
+        min_gap = max(0.004 * prev_c, 0.25 * float(atr_arr[i]))
+        if cur_l > prev_h and (cur_l - prev_h) >= min_gap:
+            if suf_min_low > prev_h:
+                rem_hi = min(cur_l, suf_min_low)
+                if rem_hi - prev_h >= min_gap * 0.4:
+                    up_gaps.append({
+                        "kind": "up",
+                        "start_idx": int(i - 1 + offset),
+                        "end_idx": int(n - 1 + offset),
+                        "bot": round(prev_h, 2),
+                        "top": round(rem_hi, 2),
+                        "partial": rem_hi < cur_l - 1e-6,
+                    })
+        elif cur_h < prev_l and (prev_l - cur_h) >= min_gap:
+            if suf_max_high < prev_l:
+                rem_lo = max(cur_h, suf_max_high)
+                if prev_l - rem_lo >= min_gap * 0.4:
+                    dn_gaps.append({
+                        "kind": "down",
+                        "start_idx": int(i - 1 + offset),
+                        "end_idx": int(n - 1 + offset),
+                        "bot": round(rem_lo, 2),
+                        "top": round(prev_l, 2),
+                        "partial": rem_lo > cur_h + 1e-6,
+                    })
+        if cur_l < suf_min_low:
+            suf_min_low = cur_l
+        if cur_h > suf_max_high:
+            suf_max_high = cur_h
+
+    # 最多保留最近 2 个向上未补缺口（支撑）+ 2 个向下未补缺口（压力），保持图面清爽
+    return up_gaps[:2] + dn_gaps[:2]
+
+
 def _zigzag(high, low, min_pct):
     """自适应严格交替 ZigZag 拐点引擎，输出 [{idx, px, type: 'H'|'L'}]。"""
     n = len(high)
@@ -595,11 +951,17 @@ def _detect_patterns_and_abc(high, low, close, atr_arr, offset):
             # 头肩顶
             if ls["type"] == "H" and n1["type"] == "L" and hd["type"] == "H" and n2["type"] == "L" and rs["type"] == "H":
                 sh_max = max(ls["px"], rs["px"])
+                n_avg = (n1["px"] + n2["px"]) / 2.0
+                hd_h = hd["px"] - n_avg
+                sh_h = min(ls["px"], rs["px"]) - n_avg
                 if (
                     hd["px"] > sh_max * 1.02
                     and abs(ls["px"] - rs["px"]) / sh_max <= 0.06
                     and abs(n1["px"] - n2["px"]) / max(n1["px"], n2["px"]) <= 0.05
                     and n2["idx"] > n1["idx"]
+                    and (n1["idx"] - ls["idx"]) >= 4
+                    and (rs["idx"] - n2["idx"]) >= 3
+                    and hd_h > 0 and sh_h >= 0.28 * hd_h
                 ):
                     nslope = (n2["px"] - n1["px"]) / float(n2["idx"] - n1["idx"])
                     neck_now = n1["px"] + nslope * (n - 1 - n1["idx"])
@@ -633,11 +995,17 @@ def _detect_patterns_and_abc(high, low, close, atr_arr, offset):
             # 头肩底
             if ls["type"] == "L" and n1["type"] == "H" and hd["type"] == "L" and n2["type"] == "H" and rs["type"] == "L":
                 sh_min = min(ls["px"], rs["px"])
+                n_avg = (n1["px"] + n2["px"]) / 2.0
+                hd_d = n_avg - hd["px"]
+                sh_d = n_avg - max(ls["px"], rs["px"])
                 if (
                     hd["px"] < sh_min * 0.98
                     and abs(ls["px"] - rs["px"]) / max(ls["px"], rs["px"]) <= 0.06
                     and abs(n1["px"] - n2["px"]) / max(n1["px"], n2["px"]) <= 0.05
                     and n2["idx"] > n1["idx"]
+                    and (n1["idx"] - ls["idx"]) >= 4
+                    and (rs["idx"] - n2["idx"]) >= 3
+                    and hd_d > 0 and sh_d >= 0.28 * hd_d
                 ):
                     nslope = (n2["px"] - n1["px"]) / float(n2["idx"] - n1["idx"])
                     neck_now = n1["px"] + nslope * (n - 1 - n1["idx"])
@@ -668,8 +1036,165 @@ def _detect_patterns_and_abc(high, low, close, atr_arr, offset):
                         "proj_idx": proj_idx,
                     })
                     break
+            # 三重顶：三高点相近（<=3.5%）+ 两低点相近（<=5%）；若第3顶仍在末端创出新高放量突破则属于三重底突破而非三重顶
+            if ls["type"] == "H" and n1["type"] == "L" and hd["type"] == "H" and n2["type"] == "L" and rs["type"] == "H":
+                t_max = max(ls["px"], hd["px"], rs["px"])
+                t_min = min(ls["px"], hd["px"], rs["px"])
+                n_avg = (n1["px"] + n2["px"]) / 2.0
+                if (
+                    (t_max - t_min) / t_max <= 0.035
+                    and abs(n1["px"] - n2["px"]) / max(n1["px"], n2["px"]) <= 0.05
+                    and (t_max - n_avg) / t_max >= 0.05
+                    and n2["idx"] > n1["idx"]
+                ):
+                    if last_c > t_max * 1.03 or (rs["idx"] >= n - 2 and last_c > max(ls["px"], hd["px"])):
+                        continue
+                    nslope = (n2["px"] - n1["px"]) / float(n2["idx"] - n1["idx"])
+                    neck_now = n1["px"] + nslope * (n - 1 - n1["idx"])
+                    height = (ls["px"] + hd["px"] + rs["px"]) / 3.0 - n_avg
+                    target = round(max(0.01, neck_now - height), 2)
+                    reached = last_c <= target
+                    formations.append({
+                        "kind": "triple_top",
+                        "name": "三重顶",
+                        "direction": "down",
+                        "status": "已达目标" if reached else ("已跌破颈线" if last_c < neck_now else "颈线观察"),
+                        "reached": reached,
+                        "points": [
+                            {"idx": int(ls["idx"] + offset), "px": round(ls["px"], 2), "label": "顶1"},
+                            {"idx": int(n1["idx"] + offset), "px": round(n1["px"], 2), "label": ""},
+                            {"idx": int(hd["idx"] + offset), "px": round(hd["px"], 2), "label": "顶2"},
+                            {"idx": int(n2["idx"] + offset), "px": round(n2["px"], 2), "label": ""},
+                            {"idx": int(rs["idx"] + offset), "px": round(rs["px"], 2), "label": "顶3"},
+                        ],
+                        "neckline": {
+                            "i1": int(n1["idx"] + offset), "p1": round(n1["px"], 2),
+                            "i2": int(n - 1 + offset), "p2": round(neck_now, 2),
+                        },
+                        "target": target,
+                        "proj_idx": proj_idx,
+                    })
+                    break
+            # 三重底：三低点相近（<=3.5%）+ 两高点相近（<=5%）；若第3底仍在末端创新低破位则属三重顶破位而非三重底
+            if ls["type"] == "L" and n1["type"] == "H" and hd["type"] == "L" and n2["type"] == "H" and rs["type"] == "L":
+                b_max = max(ls["px"], hd["px"], rs["px"])
+                b_min = min(ls["px"], hd["px"], rs["px"])
+                n_avg = (n1["px"] + n2["px"]) / 2.0
+                if (
+                    (b_max - b_min) / b_max <= 0.035
+                    and abs(n1["px"] - n2["px"]) / max(n1["px"], n2["px"]) <= 0.05
+                    and (n_avg - b_min) / n_avg >= 0.05
+                    and n2["idx"] > n1["idx"]
+                ):
+                    if last_c < b_min * 0.97 or (rs["idx"] >= n - 2 and last_c < min(ls["px"], hd["px"])):
+                        continue
+                    nslope = (n2["px"] - n1["px"]) / float(n2["idx"] - n1["idx"])
+                    neck_now = n1["px"] + nslope * (n - 1 - n1["idx"])
+                    height = n_avg - (ls["px"] + hd["px"] + rs["px"]) / 3.0
+                    target = round(neck_now + height, 2)
+                    reached = last_c >= target
+                    formations.append({
+                        "kind": "triple_bottom",
+                        "name": "三重底",
+                        "direction": "up",
+                        "status": "已达目标" if reached else ("已突破颈线" if last_c > neck_now else "颈线观察"),
+                        "reached": reached,
+                        "points": [
+                            {"idx": int(ls["idx"] + offset), "px": round(ls["px"], 2), "label": "底1"},
+                            {"idx": int(n1["idx"] + offset), "px": round(n1["px"], 2), "label": ""},
+                            {"idx": int(hd["idx"] + offset), "px": round(hd["px"], 2), "label": "底2"},
+                            {"idx": int(n2["idx"] + offset), "px": round(n2["px"], 2), "label": ""},
+                            {"idx": int(rs["idx"] + offset), "px": round(rs["px"], 2), "label": "底3"},
+                        ],
+                        "neckline": {
+                            "i1": int(n1["idx"] + offset), "p1": round(n1["px"], 2),
+                            "i2": int(n - 1 + offset), "p2": round(neck_now, 2),
+                        },
+                        "target": target,
+                        "proj_idx": proj_idx,
+                    })
+                    break
 
-    # 若未命中头肩形态，检测最近双顶(M头)/双底(W底)
+    # 2.5 杯柄形态（Cup & Handle）：在未跌破颈线的双顶之前优先识别真正的圆弧杯底+浅回撤柄部（避免把杯柄误判为看跌M头）
+    if not formations and n >= 32:
+        win_c = min(n, 160)
+        s_c = n - win_c
+        best_ch = None
+        for h_len in range(4, min(23, n - 24)):
+            i_r_cand_s = max(s_c + 18, n - 1 - h_len - 2)
+            i_r_cand_e = min(n - 4, n - 1 - h_len + 2)
+            if i_r_cand_s > i_r_cand_e:
+                continue
+            i_r = i_r_cand_s + int(np.argmax(high[i_r_cand_s : i_r_cand_e + 1]))
+            hr = float(high[i_r])
+            if hr <= 0 or n - 1 - i_r < 3:
+                continue
+            l_s = max(s_c, i_r - 115)
+            l_e = i_r - 16
+            if l_s >= l_e:
+                continue
+            i_l = l_s + int(np.argmax(high[l_s : l_e + 1]))
+            hl = float(high[i_l])
+            if hl <= 0 or abs(hr - hl) / max(hl, hr) > 0.06:
+                continue
+            cup_len = i_r - i_l
+            if cup_len < 18:
+                continue
+            b_s = i_l + max(4, cup_len // 6)
+            b_e = i_r - max(4, cup_len // 6)
+            if b_s >= b_e:
+                continue
+            i_b = b_s + int(np.argmin(low[b_s : b_e + 1]))
+            hb = float(low[i_b])
+            rim = max(hl, hr)
+            depth = rim - hb
+            depth_pct = depth / rim
+            if not (0.12 <= depth_pct <= 0.48):
+                continue
+            if float(np.max(high[i_l + 2 : i_r - 1])) > rim * 1.03:
+                continue
+            q1 = i_l + cup_len // 4
+            q3 = i_r - cup_len // 4
+            if float(np.median(close[q1 : q3 + 1])) > rim - 0.30 * depth:
+                continue
+            hdl_lows = low[i_r + 1 :]
+            hdl_rel = int(np.argmin(hdl_lows))
+            i_hdl = i_r + 1 + hdl_rel
+            h_lo = float(hdl_lows[hdl_rel])
+            hdl_depth = hr - h_lo
+            if hdl_depth <= 0 or hdl_depth > 0.42 * depth or h_lo < hb + 0.50 * depth:
+                continue
+            if last_c < h_lo * 0.97:
+                continue
+            target = round(rim + depth, 2)
+            reached = last_c >= target
+            broken = last_c > rim
+            sc = cup_len * 0.1 + (1.0 - hdl_depth / depth) * 4.0 - abs(hr - hl) / rim * 20.0
+            if best_ch is None or sc > best_ch["_score"]:
+                best_ch = {
+                    "_score": sc,
+                    "kind": "cup_handle",
+                    "name": "杯柄形态",
+                    "direction": "up",
+                    "status": "已达目标" if reached else ("已突破杯口" if broken else "柄部蓄势"),
+                    "reached": reached,
+                    "points": [
+                        {"idx": int(i_l + offset), "px": round(hl, 2), "label": "左杯沿"},
+                        {"idx": int(i_b + offset), "px": round(hb, 2), "label": "杯底"},
+                        {"idx": int(i_r + offset), "px": round(hr, 2), "label": "右杯沿"},
+                        {"idx": int(i_hdl + offset), "px": round(h_lo, 2), "label": "柄底"},
+                    ],
+                    "neckline": {
+                        "i1": int(i_l + offset), "p1": round(rim, 2),
+                        "i2": int(n - 1 + offset), "p2": round(rim, 2),
+                    },
+                    "target": target,
+                    "proj_idx": proj_idx,
+                }
+        if best_ch is not None:
+            formations.append({k: v for k, v in best_ch.items() if not k.startswith("_")})
+
+    # 若未命中头肩/三重/杯柄形态，检测最近双顶(M头)/双底(W底)
     if not formations and len(pivs) >= 3:
         for start in range(len(pivs) - 3, max(-1, len(pivs) - 7), -1):
             p1, nk, p2 = pivs[start : start + 3]
@@ -678,7 +1203,7 @@ def _detect_patterns_and_abc(high, low, close, atr_arr, offset):
             if p1["type"] == "H" and nk["type"] == "L" and p2["type"] == "H":
                 top_max = max(p1["px"], p2["px"])
                 if abs(p1["px"] - p2["px"]) / top_max <= 0.035 and (top_max - nk["px"]) / top_max >= 0.05:
-                    if last_c > top_max * 1.03:
+                    if last_c > top_max * 1.005:
                         continue  # 现价已突破双顶高点，旧 M 头失效
                     neck = nk["px"]
                     height = (p1["px"] + p2["px"]) / 2.0 - neck
@@ -706,7 +1231,7 @@ def _detect_patterns_and_abc(high, low, close, atr_arr, offset):
             if p1["type"] == "L" and nk["type"] == "H" and p2["type"] == "L":
                 bot_min = min(p1["px"], p2["px"])
                 if abs(p1["px"] - p2["px"]) / max(p1["px"], p2["px"]) <= 0.035 and (nk["px"] - bot_min) / nk["px"] >= 0.05:
-                    if last_c < bot_min * 0.97:
+                    if last_c < bot_min * 0.995:
                         continue  # 现价已跌破双底低点，旧 W 底失效
                     neck = nk["px"]
                     height = neck - (p1["px"] + p2["px"]) / 2.0
@@ -769,16 +1294,349 @@ def _chan_merge_bars(high, low):
     return merged
 
 
+def _chan_merge_char_seq(elems, merge_dir):
+    """标准缠论特征序列包含关系处理（遵循第71课：新极值吞噬前一特征元素时不跨转折点合并，避免制造假缺口）。"""
+    merged = []
+    for el in elems:
+        cur = dict(el)
+        if not merged:
+            merged.append(cur)
+            continue
+        prev = merged[-1]
+        # 新极值元素向外吞噬前元素（即一笔强反向突破前特征元素）：保留为独立第二元素，不跨转折合并
+        if merge_dir > 0 and cur["h"] > prev["h"] and cur["l"] < prev["l"]:
+            merged.append(cur)
+            continue
+        if merge_dir < 0 and cur["l"] < prev["l"] and cur["h"] > prev["h"]:
+            merged.append(cur)
+            continue
+        contained = (cur["h"] <= prev["h"] and cur["l"] >= prev["l"]) or (prev["h"] <= cur["h"] and prev["l"] >= cur["l"])
+        if not contained:
+            merged.append(cur)
+            continue
+        if merge_dir > 0:
+            if cur["h"] >= prev["h"]:
+                prev["h"] = cur["h"]
+                prev["ext_bi"] = cur["ext_bi"]
+            if cur["l"] > prev["l"]:
+                prev["l"] = cur["l"]
+        else:
+            if cur["h"] < prev["h"]:
+                prev["h"] = cur["h"]
+            if cur["l"] <= prev["l"]:
+                prev["l"] = cur["l"]
+                prev["ext_bi"] = cur["ext_bi"]
+        prev["bi_end"] = cur["bi_end"]
+    return merged
+
+
+def _chan_has_reverse_fractal(bis_raw, rev_start_bi, rev_dir, ref_extreme_px):
+    """缠论线段破坏第二种情况（特征序列存在缺口）：反向特征序列在未破前极值前形成反向分型。"""
+    nb = len(bis_raw)
+    rev_elems = []
+    for k in range(rev_start_bi + 1, nb, 2):
+        # 校验此前的笔是否已突破原线段极值（若突破则原线段延续，非破坏）
+        prev_b = bis_raw[k - 1]
+        cur_b = bis_raw[k]
+        if rev_dir < 0 and (prev_b["hi"] > ref_extreme_px or cur_b["hi"] > ref_extreme_px):
+            break
+        if rev_dir > 0 and (prev_b["lo"] < ref_extreme_px or cur_b["lo"] < ref_extreme_px):
+            break
+        rev_elems.append({"h": cur_b["hi"], "l": cur_b["lo"], "ext_bi": k, "bi_end": k})
+    if len(rev_elems) < 3:
+        return False
+    merged = _chan_merge_char_seq(rev_elems, rev_dir)
+    for m_i in range(1, len(merged) - 1):
+        p, c, nx = merged[m_i - 1], merged[m_i], merged[m_i + 1]
+        if rev_dir < 0:
+            if c["l"] < p["l"] and c["l"] < nx["l"] and c["h"] < p["h"] and c["h"] < nx["h"]:
+                return True
+        else:
+            if c["h"] > p["h"] and c["h"] > nx["h"] and c["l"] > p["l"] and c["l"] > nx["l"]:
+                return True
+    return False
+
+
+def _chan_detect_segments(bis_raw, macd_fn):
+    """标准特征序列线段划分：至少 3 笔成段、顶底严格交替、支持无缺口(情况一)与有缺口反向分型(情况二)。"""
+    nb = len(bis_raw)
+    if nb < 3:
+        return [], []
+
+    segs_confirmed = []
+    start_bi = 0
+    fallback_start = 0
+    while start_bi + 2 < nb:
+        seg_dir = bis_raw[start_bi]["dir"]
+        start_px = bis_raw[start_bi]["start_px"]
+        # 初始段起点校正：窗口首笔若只是截断残笔（次笔即破起点，或尚未成段即被反向击穿），向后顺延寻找真实段起点
+        if not segs_confirmed:
+            b1_end = bis_raw[start_bi + 1]["end_px"]
+            if (seg_dir > 0 and b1_end < start_px) or (seg_dir < 0 and b1_end > start_px):
+                start_bi += 1
+                fallback_start = start_bi
+                continue
+
+        # 构造本方向线段的特征序列（方向与线段相反的所有笔：start_bi+1, +3, +5, ...）
+        char_elems = [
+            {"h": bis_raw[k]["hi"], "l": bis_raw[k]["lo"], "ext_bi": k, "bi_end": k}
+            for k in range(start_bi + 1, nb, 2)
+        ]
+        if len(char_elems) < 3:
+            if not segs_confirmed and start_bi + 3 < nb:
+                start_bi += 1
+                continue
+            break
+        merged = _chan_merge_char_seq(char_elems, seg_dir)
+        found_end = None
+        for m_i in range(1, len(merged) - 1):
+            p, c, nx = merged[m_i - 1], merged[m_i], merged[m_i + 1]
+            if seg_dir > 0:
+                std_fx = c["h"] > p["h"] and c["h"] > nx["h"] and c["l"] > p["l"] and c["l"] > nx["l"]
+                engulf_fx = (
+                    c["h"] > p["h"] and c["l"] < p["l"]
+                    and nx["h"] < c["h"] and (nx["l"] < c["l"] or nx["h"] < p["l"])
+                )
+                is_fx = std_fx or engulf_fx
+                no_gap = engulf_fx or (p["h"] >= c["l"])
+            else:
+                std_fx = c["l"] < p["l"] and c["l"] < nx["l"] and c["h"] < p["h"] and c["h"] < nx["h"]
+                engulf_fx = (
+                    c["l"] < p["l"] and c["h"] > p["h"]
+                    and nx["l"] > c["l"] and (nx["h"] > c["h"] or nx["l"] > p["h"])
+                )
+                is_fx = std_fx or engulf_fx
+                no_gap = engulf_fx or (p["l"] <= c["h"])
+            if not is_fx:
+                continue
+            end_bi = c["ext_bi"] - 1
+            if end_bi < start_bi + 2:
+                continue
+            end_px = bis_raw[end_bi]["end_px"]
+            if (seg_dir > 0 and end_px <= start_px) or (seg_dir < 0 and end_px >= start_px):
+                continue
+            if no_gap or _chan_has_reverse_fractal(bis_raw, c["ext_bi"], -seg_dir, end_px):
+                found_end = end_bi
+                break
+
+        if found_end is None:
+            # 尚未确认任何线段时，若后续笔已击穿 start_px，说明当前 start_bi 只是窗口截断余笔，顺延起点重试
+            if not segs_confirmed and start_bi + 3 < nb:
+                breached = any(
+                    (bis_raw[q]["lo"] < start_px) if seg_dir > 0 else (bis_raw[q]["hi"] > start_px)
+                    for q in range(start_bi + 1, nb)
+                )
+                if breached:
+                    start_bi += 1
+                    fallback_start = start_bi
+                    continue
+            break
+
+        b_s, b_e = bis_raw[start_bi], bis_raw[found_end]
+        area, peak = macd_fn(b_s["start_local"], b_e["end_local"], seg_dir)
+        segs_confirmed.append({
+            "start_bi": start_bi,
+            "end_bi": found_end,
+            "start_local": b_s["start_local"],
+            "end_local": b_e["end_local"],
+            "start_idx": b_s["start_idx"],
+            "end_idx": b_e["end_idx"],
+            "start_px": b_s["start_px"],
+            "end_px": b_e["end_px"],
+            "hi": max(b_s["start_px"], b_e["end_px"]),
+            "lo": min(b_s["start_px"], b_e["end_px"]),
+            "dir": seg_dir,
+            "bi_count": found_end - start_bi + 1,
+            "macd_area": area,
+            "peak_dif": peak,
+            "forming": False,
+        })
+        start_bi = found_end + 1
+
+    # 末尾延伸中的未确认线段（虚线，至少包含 1 笔同向极值延伸）
+    segs_all = list(segs_confirmed)
+    tail_start = start_bi if segs_confirmed else min(fallback_start, nb - 1)
+    if tail_start < nb:
+        seg_dir = bis_raw[tail_start]["dir"]
+        cands = [k for k in range(tail_start, nb) if bis_raw[k]["dir"] == seg_dir]
+        if cands:
+            ext_k = max(cands, key=lambda k: bis_raw[k]["end_px"]) if seg_dir > 0 else min(cands, key=lambda k: bis_raw[k]["end_px"])
+            b_s, b_e = bis_raw[tail_start], bis_raw[ext_k]
+            if (seg_dir > 0 and b_e["end_px"] > b_s["start_px"]) or (seg_dir < 0 and b_e["end_px"] < b_s["start_px"]):
+                segs_all.append({
+                    "start_bi": tail_start,
+                    "end_bi": ext_k,
+                    "start_local": b_s["start_local"],
+                    "end_local": b_e["end_local"],
+                    "start_idx": b_s["start_idx"],
+                    "end_idx": b_e["end_idx"],
+                    "start_px": b_s["start_px"],
+                    "end_px": b_e["end_px"],
+                    "hi": max(b_s["start_px"], b_e["end_px"]),
+                    "lo": min(b_s["start_px"], b_e["end_px"]),
+                    "dir": seg_dir,
+                    "bi_count": ext_k - tail_start + 1,
+                    "macd_area": 0.0,
+                    "peak_dif": 0.0,
+                    "forming": True,
+                })
+    return segs_confirmed, segs_all
+
+
+def _chan_zhongshu_and_signals(items, level=1):
+    """通用递归缠论中枢与 1/2/3 类买卖点判定器（level=1 笔中枢，level=2 线段走势中枢）。"""
+    nb = len(items)
+    zhongshus_raw = []
+    i = 0
+    while i + 2 < nb:
+        b0, b1, b2 = items[i], items[i + 1], items[i + 2]
+        zg = min(b0["hi"], b1["hi"], b2["hi"])
+        zd = max(b0["lo"], b1["lo"], b2["lo"])
+        if zg > zd:
+            gg = max(b0["hi"], b1["hi"], b2["hi"])
+            dd = min(b0["lo"], b1["lo"], b2["lo"])
+            end_i = i + 2
+            j = i + 3
+            while j < nb:
+                bj = items[j]
+                if bj["lo"] <= zg and bj["hi"] >= zd:
+                    end_i = j
+                    gg = max(gg, bj["hi"])
+                    dd = min(dd, bj["lo"])
+                    j += 1
+                else:
+                    break
+            cnt = end_i - i + 1
+            zhongshus_raw.append({
+                "start_pos": i,
+                "end_pos": end_i,
+                "start_idx": items[i]["start_idx"],
+                "end_idx": items[end_i]["end_idx"],
+                "zg": round(zg, 2),
+                "zd": round(zd, 2),
+                "gg": round(gg, 2),
+                "dd": round(dd, 2),
+                "count": cnt,
+                "level": level,
+                "upgraded": cnt >= 9,
+                "expanded": False,
+            })
+            i = end_i + 1
+        else:
+            i += 1
+
+    lbl_pre = "" if level == 1 else "段"
+    kind_pre = "" if level == 1 else "S"
+    signals_by_key = {}
+
+    def _add_sig(pos, code, zh_lbl, is_buy):
+        b = items[pos]
+        side = "buy" if is_buy else "sell"
+        kind = f"{kind_pre}{code}"
+        label = f"{lbl_pre}{zh_lbl}"
+        key = (b["end_idx"], side, level)
+        if key not in signals_by_key:
+            signals_by_key[key] = {
+                "idx": b["end_idx"],
+                "px": b["end_px"],
+                "kind": kind,
+                "label": label,
+                "side": side,
+                "level": level,
+                "_labels": [label],
+            }
+        elif label not in signals_by_key[key]["_labels"]:
+            signals_by_key[key]["_labels"].append(label)
+            signals_by_key[key]["_labels"].sort()
+            signals_by_key[key]["label"] = "/".join(signals_by_key[key]["_labels"])
+
+    for zs in zhongshus_raw:
+        s_pos = zs["start_pos"]
+        e_pos = zs["end_pos"]
+        zg, zd = zs["zg"], zs["zd"]
+
+        cand_exit = []
+        if e_pos + 1 < nb:
+            cand_exit.append(e_pos + 1)
+        cand_exit.append(e_pos)
+
+        # 三买 / 三卖
+        for ex_i in cand_exit:
+            ex = items[ex_i]
+            if ex["dir"] == 1 and ex["end_px"] > zg and ex_i + 1 < nb:
+                pb = items[ex_i + 1]
+                if pb["dir"] == -1 and pb["end_px"] > zg:
+                    _add_sig(ex_i + 1, "3B", "3买", True)
+                    break
+            if ex["dir"] == -1 and ex["end_px"] < zd and ex_i + 1 < nb:
+                pb = items[ex_i + 1]
+                if pb["dir"] == 1 and pb["end_px"] < zd:
+                    _add_sig(ex_i + 1, "3S", "3卖", False)
+                    break
+
+        # 一买 / 二买（底背驰）
+        dn_exits = [k for k in range(s_pos + 2, min(nb, e_pos + 2)) if items[k]["dir"] == -1 and items[k]["end_px"] < zd]
+        if dn_exits:
+            ex_i = min(dn_exits, key=lambda k: items[k]["end_px"])
+            ex = items[ex_i]
+            enter_cands = [items[k] for k in range(max(0, s_pos - 1), ex_i) if items[k]["dir"] == -1]
+            ref = enter_cands[0] if enter_cands else None
+            if ref is not None and ex["end_px"] < ref["end_px"]:
+                area_div = ref["macd_area"] > 0 and ex["macd_area"] < ref["macd_area"] * 0.88
+                dif_div = ex["peak_dif"] > ref["peak_dif"] and (
+                    ref["macd_area"] <= 0 or ex["macd_area"] <= ref["macd_area"] * 1.05
+                )
+                if area_div or dif_div:
+                    _add_sig(ex_i, "1B", "1买", True)
+                    if ex_i + 2 < nb:
+                        b2 = items[ex_i + 2]
+                        if b2["dir"] == -1 and b2["end_px"] > ex["end_px"]:
+                            _add_sig(ex_i + 2, "2B", "2买", True)
+
+        # 一卖 / 二卖（顶背驰）
+        up_exits = [k for k in range(s_pos + 2, min(nb, e_pos + 2)) if items[k]["dir"] == 1 and items[k]["end_px"] > zg]
+        if up_exits:
+            ex_i = max(up_exits, key=lambda k: items[k]["end_px"])
+            ex = items[ex_i]
+            enter_cands = [items[k] for k in range(max(0, s_pos - 1), ex_i) if items[k]["dir"] == 1]
+            ref = enter_cands[0] if enter_cands else None
+            if ref is not None and ex["end_px"] > ref["end_px"]:
+                area_div = ref["macd_area"] > 0 and ex["macd_area"] < ref["macd_area"] * 0.88
+                dif_div = ex["peak_dif"] < ref["peak_dif"] and (
+                    ref["macd_area"] <= 0 or ex["macd_area"] <= ref["macd_area"] * 1.05
+                )
+                if area_div or dif_div:
+                    _add_sig(ex_i, "1S", "1卖", False)
+                    if ex_i + 2 < nb:
+                        s2 = items[ex_i + 2]
+                        if s2["dir"] == 1 and s2["end_px"] < ex["end_px"]:
+                            _add_sig(ex_i + 2, "2S", "2卖", False)
+
+    return zhongshus_raw, [
+        {k: v for k, v in s.items() if not k.startswith("_")}
+        for s in sorted(signals_by_key.values(), key=lambda x: x["idx"])
+    ]
+
+
 def _detect_chanlun(high, low, macd_hist, dif, offset):
-    """标准缠论引擎：包含处理 -> 顶底分型 -> 严格笔(>=5根非包含K线) -> 笔中枢[ZD,ZG] -> MACD背驰与1/2/3类买卖点。"""
+    """完整递归缠论引擎：包含处理 -> 分型 -> 严格笔 -> 笔中枢 -> 特征序列线段 -> 走势中枢(高阶) -> 双级别1/2/3买卖点。"""
+    empty_chan = {
+        "bis": [],
+        "segments": [],
+        "zhongshus": [],
+        "trend_zhongshus": [],
+        "signals": [],
+        "merged_count": len(high),
+    }
     n = len(high)
     if n < 12:
-        return {"bis": [], "zhongshus": [], "signals": [], "merged_count": n}
+        return empty_chan
 
     merged = _chan_merge_bars(high, low)
     m = len(merged)
     if m < 7:
-        return {"bis": [], "zhongshus": [], "signals": [], "merged_count": m}
+        empty_chan["merged_count"] = m
+        return empty_chan
 
     # 1. 识别顶分型 / 底分型
     fractals = []
@@ -789,7 +1647,7 @@ def _detect_chanlun(high, low, macd_hist, dif, offset):
         elif c["l"] < p["l"] and c["l"] < nx["l"] and c["h"] < p["h"] and c["h"] < nx["h"]:
             fractals.append({"k": k, "type": "bot", "h": c["h"], "l": c["l"], "px": c["l"], "orig": c["lo_idx"]})
 
-    # 2. 严格笔：顶底交替、合并索引距 >= 4（含两端至少 5 根非包含 K 线，顶底分型间至少 1 根独立 K 线）且高低不互相包含
+    # 2. 严格笔：顶底交替、合并索引距 >= 4（含两端至少 5 根非包含 K 线）且高低不互相包含
     confirmed = []
     for fx in fractals:
         if not confirmed:
@@ -800,23 +1658,21 @@ def _detect_chanlun(high, low, macd_hist, dif, offset):
             if (fx["type"] == "top" and fx["px"] >= last["px"]) or (fx["type"] == "bot" and fx["px"] <= last["px"]):
                 confirmed[-1] = fx
             continue
-        # 反向分型：校验严格成笔条件
         if fx["k"] - last["k"] < 4:
             continue
         if fx["type"] == "top":
-            # 向上笔：顶分型最高 > 底分型最高 且 顶分型最低 > 底分型最低
             if fx["h"] <= last["h"] or fx["l"] <= last["l"]:
                 continue
         else:
-            # 向下笔：底分型最低 < 顶分型最低 且 底分型最高 < 顶分型最高
             if fx["l"] >= last["l"] or fx["h"] >= last["h"]:
                 continue
         confirmed.append(fx)
 
     if len(confirmed) < 2:
-        return {"bis": [], "zhongshus": [], "signals": [], "merged_count": m}
+        empty_chan["merged_count"] = m
+        return empty_chan
 
-    def _bi_macd(s_i, e_i, direction):
+    def _span_macd(s_i, e_i, direction):
         a, b = min(s_i, e_i), max(s_i, e_i) + 1
         h_seg = macd_hist[a:b]
         d_seg = dif[a:b]
@@ -832,7 +1688,7 @@ def _detect_chanlun(high, low, macd_hist, dif, offset):
     for idx_b in range(len(confirmed) - 1):
         a, b = confirmed[idx_b], confirmed[idx_b + 1]
         direction = 1 if b["type"] == "top" else -1
-        area, peak = _bi_macd(a["orig"], b["orig"], direction)
+        area, peak = _span_macd(a["orig"], b["orig"], direction)
         bis_raw.append({
             "start_local": a["orig"],
             "end_local": b["orig"],
@@ -847,123 +1703,54 @@ def _detect_chanlun(high, low, macd_hist, dif, offset):
             "peak_dif": peak,
         })
 
-    # 3. 笔中枢（连续 3 笔价格重叠 [ZD, ZG]，后续与 [ZD, ZG] 重叠的笔延伸中枢但不改核心区间）
-    zhongshus_raw = []
-    i = 0
-    nb = len(bis_raw)
-    while i + 2 < nb:
-        b0, b1, b2 = bis_raw[i], bis_raw[i + 1], bis_raw[i + 2]
-        zg = min(b0["hi"], b1["hi"], b2["hi"])
-        zd = max(b0["lo"], b1["lo"], b2["lo"])
-        if zg > zd:
-            gg = max(b0["hi"], b1["hi"], b2["hi"])
-            dd = min(b0["lo"], b1["lo"], b2["lo"])
-            end_bi = i + 2
-            j = i + 3
-            while j < nb:
-                bj = bis_raw[j]
-                if bj["lo"] <= zg and bj["hi"] >= zd:
-                    end_bi = j
-                    gg = max(gg, bj["hi"])
-                    dd = min(dd, bj["lo"])
-                    j += 1
+    # 3. 笔中枢（level=1）与笔级 1/2/3 买卖点
+    zs_bi_raw, sigs_bi = _chan_zhongshu_and_signals(bis_raw, level=1)
+
+    # 4. 特征序列线段递归（segments）与更高阶走势中枢（level=2）及线段级 1/2/3 买卖点
+    segs_confirmed, segs_all = _chan_detect_segments(bis_raw, _span_macd)
+    zs_trend_raw, sigs_seg = _chan_zhongshu_and_signals(segs_confirmed, level=2)
+
+    # 缠论中枢扩展/九笔升级：若暂未走出 3 段递归中枢，但存在相邻笔中枢 [DD, GG] 重叠或单中枢 >=9 笔，自动升级为高阶扩展中枢
+    if not zs_trend_raw and zs_bi_raw:
+        k_z = 0
+        while k_z < len(zs_bi_raw):
+            z1 = zs_bi_raw[k_z]
+            if z1["upgraded"]:
+                zs_trend_raw.append({
+                    "start_idx": z1["start_idx"],
+                    "end_idx": z1["end_idx"],
+                    "zg": z1["zg"],
+                    "zd": z1["zd"],
+                    "gg": z1["gg"],
+                    "dd": z1["dd"],
+                    "count": z1["count"],
+                    "level": 2,
+                    "upgraded": True,
+                    "expanded": False,
+                })
+                k_z += 1
+            elif k_z + 1 < len(zs_bi_raw):
+                z2 = zs_bi_raw[k_z + 1]
+                ov_hi = min(z1["gg"], z2["gg"])
+                ov_lo = max(z1["dd"], z2["dd"])
+                if ov_hi > ov_lo:
+                    zs_trend_raw.append({
+                        "start_idx": z1["start_idx"],
+                        "end_idx": z2["end_idx"],
+                        "zg": round(max(z1["zg"], z2["zg"]), 2),
+                        "zd": round(min(z1["zd"], z2["zd"]), 2),
+                        "gg": round(max(z1["gg"], z2["gg"]), 2),
+                        "dd": round(min(z1["dd"], z2["dd"]), 2),
+                        "count": z1["count"] + z2["count"],
+                        "level": 2,
+                        "upgraded": False,
+                        "expanded": True,
+                    })
+                    k_z += 2
                 else:
-                    break
-            zhongshus_raw.append({
-                "start_bi": i,
-                "end_bi": end_bi,
-                "start_idx": bis_raw[i]["start_idx"],
-                "end_idx": bis_raw[end_bi]["end_idx"],
-                "zg": round(zg, 2),
-                "zd": round(zd, 2),
-                "gg": round(gg, 2),
-                "dd": round(dd, 2),
-            })
-            i = end_bi + 1
-        else:
-            i += 1
-
-    # 4. 一买/二买/三买 & 一卖/二卖/三卖 判定（同根同向共振自动合并标签，如「2买/3买」）
-    signals_by_key = {}
-    def _add_sig(bi_idx, kind, label, is_buy):
-        b = bis_raw[bi_idx]
-        side = "buy" if is_buy else "sell"
-        key = (b["end_idx"], side)
-        if key not in signals_by_key:
-            signals_by_key[key] = {
-                "idx": b["end_idx"],
-                "px": b["end_px"],
-                "kind": kind,
-                "label": label,
-                "side": side,
-                "_labels": [label],
-            }
-        elif label not in signals_by_key[key]["_labels"]:
-            signals_by_key[key]["_labels"].append(label)
-            signals_by_key[key]["_labels"].sort()
-            signals_by_key[key]["label"] = "/".join(signals_by_key[key]["_labels"])
-
-    for zs in zhongshus_raw:
-        s_bi = zs["start_bi"]
-        e_bi = zs["end_bi"]
-        zg, zd = zs["zg"], zs["zd"]
-
-        # 离开中枢的下一笔（或末笔本身已跌破 ZD / 突破 ZG）
-        cand_exit = []
-        if e_bi + 1 < nb:
-            cand_exit.append(e_bi + 1)
-        cand_exit.append(e_bi)
-
-        # 三买 / 三卖：向上离开突破 ZG 后下一向下笔低点 > ZG -> 3买；向下离开跌破 ZD 后下一向上笔高点 < ZD -> 3卖
-        for ex_i in cand_exit:
-            ex = bis_raw[ex_i]
-            if ex["dir"] == 1 and ex["end_px"] > zg and ex_i + 1 < nb:
-                pb = bis_raw[ex_i + 1]
-                if pb["dir"] == -1 and pb["end_px"] > zg:
-                    _add_sig(ex_i + 1, "3B", "3买", True)
-                    break
-            if ex["dir"] == -1 and ex["end_px"] < zd and ex_i + 1 < nb:
-                pb = bis_raw[ex_i + 1]
-                if pb["dir"] == 1 and pb["end_px"] < zd:
-                    _add_sig(ex_i + 1, "3S", "3卖", False)
-                    break
-
-        # 一买 / 一卖（背驰）：扫描中枢尾部离开段中跌破 ZD 最深（或突破 ZG 最高）的一笔，与进入段同向笔比 MACD 力度
-        dn_exits = [k for k in range(s_bi + 2, min(nb, e_bi + 2)) if bis_raw[k]["dir"] == -1 and bis_raw[k]["end_px"] < zd]
-        if dn_exits:
-            ex_i = min(dn_exits, key=lambda k: bis_raw[k]["end_px"])
-            ex = bis_raw[ex_i]
-            enter_cands = [bis_raw[k] for k in range(max(0, s_bi - 1), ex_i) if bis_raw[k]["dir"] == -1]
-            ref = enter_cands[0] if enter_cands else None
-            if ref is not None and ex["end_px"] < ref["end_px"]:
-                area_div = ref["macd_area"] > 0 and ex["macd_area"] < ref["macd_area"] * 0.88
-                dif_div = ex["peak_dif"] > ref["peak_dif"] and (
-                    ref["macd_area"] <= 0 or ex["macd_area"] <= ref["macd_area"] * 1.05
-                )
-                if area_div or dif_div:
-                    _add_sig(ex_i, "1B", "1买", True)
-                    if ex_i + 2 < nb:
-                        b2 = bis_raw[ex_i + 2]
-                        if b2["dir"] == -1 and b2["end_px"] > ex["end_px"]:
-                            _add_sig(ex_i + 2, "2B", "2买", True)
-
-        up_exits = [k for k in range(s_bi + 2, min(nb, e_bi + 2)) if bis_raw[k]["dir"] == 1 and bis_raw[k]["end_px"] > zg]
-        if up_exits:
-            ex_i = max(up_exits, key=lambda k: bis_raw[k]["end_px"])
-            ex = bis_raw[ex_i]
-            enter_cands = [bis_raw[k] for k in range(max(0, s_bi - 1), ex_i) if bis_raw[k]["dir"] == 1]
-            ref = enter_cands[0] if enter_cands else None
-            if ref is not None and ex["end_px"] > ref["end_px"]:
-                area_div = ref["macd_area"] > 0 and ex["macd_area"] < ref["macd_area"] * 0.88
-                dif_div = ex["peak_dif"] < ref["peak_dif"] and (
-                    ref["macd_area"] <= 0 or ex["macd_area"] <= ref["macd_area"] * 1.05
-                )
-                if area_div or dif_div:
-                    _add_sig(ex_i, "1S", "1卖", False)
-                    if ex_i + 2 < nb:
-                        s2 = bis_raw[ex_i + 2]
-                        if s2["dir"] == 1 and s2["end_px"] < ex["end_px"]:
-                            _add_sig(ex_i + 2, "2S", "2卖", False)
+                    k_z += 1
+            else:
+                k_z += 1
 
     bis_out = [
         {
@@ -1007,6 +1794,18 @@ def _detect_chanlun(high, low, macd_hist, dif, offset):
                     "forming": True,
                 })
 
+    segs_out = [
+        {
+            "start_idx": s["start_idx"],
+            "end_idx": s["end_idx"],
+            "start_px": s["start_px"],
+            "end_px": s["end_px"],
+            "dir": s["dir"],
+            "bi_count": s["bi_count"],
+            "forming": s["forming"],
+        }
+        for s in segs_all
+    ]
     zs_out = [
         {
             "start_idx": z["start_idx"],
@@ -1015,17 +1814,31 @@ def _detect_chanlun(high, low, macd_hist, dif, offset):
             "zd": z["zd"],
             "gg": z["gg"],
             "dd": z["dd"],
+            "level": 1,
         }
-        for z in zhongshus_raw
+        for z in zs_bi_raw
     ]
-    sigs_out = [
-        {k: v for k, v in s.items() if not k.startswith("_")}
-        for s in sorted(signals_by_key.values(), key=lambda x: x["idx"])
+    tzs_out = [
+        {
+            "start_idx": z["start_idx"],
+            "end_idx": z["end_idx"],
+            "zg": z["zg"],
+            "zd": z["zd"],
+            "gg": z["gg"],
+            "dd": z["dd"],
+            "level": 2,
+            "expanded": bool(z.get("expanded")),
+            "upgraded": bool(z.get("upgraded")),
+        }
+        for z in zs_trend_raw
     ]
+    sigs_all = sorted(sigs_bi + sigs_seg, key=lambda x: (x["idx"], x["level"]))
     return {
         "bis": bis_out,
+        "segments": segs_out,
         "zhongshus": zs_out,
-        "signals": sigs_out,
+        "trend_zhongshus": tzs_out,
+        "signals": sigs_all,
         "merged_count": m,
     }
 
@@ -1038,9 +1851,12 @@ def analyze_kline(kdf, interval="日线"):
         "channel": None,
         "box": None,
         "fib": None,
+        "triangle": None,
+        "flag": None,
+        "gaps": [],
         "abc": None,
         "formations": [],
-        "chan": {"bis": [], "zhongshus": [], "signals": [], "merged_count": 0},
+        "chan": {"bis": [], "segments": [], "zhongshus": [], "trend_zhongshus": [], "signals": [], "merged_count": 0},
         "summary": [],
     }
     if kdf is None or len(kdf) < 12:
@@ -1063,15 +1879,22 @@ def analyze_kline(kdf, interval="日线"):
     atr_arr = np.where(np.isfinite(atr_arr) & (atr_arr > 0), atr_arr, fallback_atr)
     atr_now = float(atr_arr[-1])
 
-    macd_hist = sub["macd_hist"].to_numpy(dtype=np.float64) if "macd_hist" in sub.columns else np.zeros(len(sub))
-    dif = sub["dif"].to_numpy(dtype=np.float64) if "dif" in sub.columns else np.zeros(len(sub))
+    # 缠论递归支持更长回看窗口（最多 600 根），便于形成完整的线段与高阶走势中枢
+    chan_start = max(0, n_all - 600)
+    sub_c = kdf.iloc[chan_start:]
+    c_high = sub_c["high"].to_numpy(dtype=np.float64)
+    c_low = sub_c["low"].to_numpy(dtype=np.float64)
+    c_hist = sub_c["macd_hist"].to_numpy(dtype=np.float64) if "macd_hist" in sub_c.columns else np.zeros(len(sub_c))
+    c_dif = sub_c["dif"].to_numpy(dtype=np.float64) if "dif" in sub_c.columns else np.zeros(len(sub_c))
 
     sr = _detect_sr(high, low, close, atr_now, win_start, interval)
     trendlines, channel = _detect_trend_and_channel(high, low, close, atr_arr, atr_now, win_start, interval)
     box = _detect_box(high, low, close, atr_now, win_start, interval)
     fib = _detect_fib(high, low, win_start)
+    triangle, flag = _detect_triangle_wedge_flag(high, low, close, atr_arr, atr_now, win_start, interval)
+    gaps = _detect_gaps(high, low, close, atr_arr, win_start)
     abc, formations = _detect_patterns_and_abc(high, low, close, atr_arr, win_start)
-    chan = _detect_chanlun(high, low, macd_hist, dif, win_start)
+    chan = _detect_chanlun(c_high, c_low, c_hist, c_dif, chan_start)
 
     summary = []
     n_sup = sum(1 for x in sr if x["kind"] == "support")
@@ -1084,17 +1907,26 @@ def analyze_kline(kdf, interval="日线"):
         summary.append("上升趋势线" if trendlines[0]["kind"] == "up" else "下降趋势线")
     if box:
         summary.append(f"{box['status']}" + (f"(目标{box['target']:.2f})" if box.get("target") else ""))
+    if flag:
+        summary.append(f"{flag['name']}·{flag['status']}")
+    elif triangle:
+        summary.append(f"{triangle['name']}·{triangle['status']}")
     if formations:
         f0 = formations[0]
         summary.append(f"{f0['name']}·{f0['status']}(目标{f0['target']:.2f})")
     elif abc:
         summary.append(f"{'看涨' if abc['direction'] == 'up' else '看跌'}ABC(1:1={abc['target_100']:.2f})")
+    if gaps:
+        summary.append(f"{len(gaps)}个未补缺口")
     if chan["signals"]:
         ls = chan["signals"][-1]
         summary.append(f"缠论{ls['label']}@{ls['px']:.2f}")
+    elif chan["trend_zhongshus"]:
+        lt = chan["trend_zhongshus"][-1]
+        summary.append(f"走势中枢[{lt['zd']:.2f}-{lt['zg']:.2f}]")
     elif chan["zhongshus"]:
         lz = chan["zhongshus"][-1]
-        summary.append(f"缠论中枢[{lz['zd']:.2f}-{lz['zg']:.2f}]")
+        summary.append(f"笔中枢[{lz['zd']:.2f}-{lz['zg']:.2f}]")
 
     return {
         "sr": sr,
@@ -1102,6 +1934,9 @@ def analyze_kline(kdf, interval="日线"):
         "channel": channel,
         "box": box,
         "fib": fib,
+        "triangle": triangle,
+        "flag": flag,
+        "gaps": gaps,
         "abc": abc,
         "formations": formations,
         "chan": chan,

@@ -1712,6 +1712,75 @@ def test_patterns_chanlun_containment_bi_zhongshu_and_signals():
     sig_kinds = {s["kind"] for s in ch_12b["signals"]}
     assert "1B" in sig_kinds and "2B" in sig_kinds
 
+    # 3. 递归线段（标准特征序列）+ 高阶走势中枢（level=2）+ 线段级买卖点验证
+    t6 = np.arange(600, dtype=np.float64)
+    c6 = 20.0 + 4.0 * np.sin(t6 * 2 * np.pi / 150.0) + 1.8 * np.sin(t6 * 2 * np.pi / 22.0)
+    kdf6 = _make_series_df(c6, c6 + 0.25, c6 - 0.25)
+    ch6 = patterns.analyze_kline(kdf6, "日线")["chan"]
+    conf_segs = [s for s in ch6["segments"] if not s["forming"]]
+    assert len(conf_segs) >= 4
+    for idx_s, s in enumerate(conf_segs):
+        assert s["bi_count"] >= 3
+        if idx_s > 0:
+            assert s["dir"] == -conf_segs[idx_s - 1]["dir"]
+            assert s["start_idx"] == conf_segs[idx_s - 1]["end_idx"]
+    strict_tzs = [z for z in ch6["trend_zhongshus"] if z["level"] == 2 and not z["expanded"]]
+    assert len(strict_tzs) >= 1 and strict_tzs[0]["zg"] > strict_tzs[0]["zd"]
+    assert any(s.get("level") == 2 for s in ch6["signals"])
+
+
+def test_patterns_triangle_flag_gap_triple_and_cup_accuracy():
+    import patterns
+
+    def _interp(knots):
+        out = []
+        for (i0, p0), (i1, p1) in zip(knots, knots[1:]):
+            seg = np.linspace(p0, p1, i1 - i0 + 1)
+            out.extend(seg[:-1].tolist())
+        out.append(knots[-1][1])
+        return out
+
+    # 1. 上升三角形：上沿水平压制 15.0，下沿 12.0 -> 13.0 -> 14.0 抬高收敛，末尾向上突破 -> 目标 ~18.0
+    tri_c = _interp([(0, 13.0), (5, 15.0), (11, 12.0), (17, 15.0), (23, 13.1), (29, 15.0), (35, 14.1), (39, 15.6)])
+    res_tri = patterns.analyze_kline(_make_series_df(tri_c, [x + 0.08 for x in tri_c], [x - 0.08 for x in tri_c]), "日线")
+    assert res_tri["triangle"] is not None
+    assert res_tri["triangle"]["kind"] == "asc_triangle"
+    assert res_tri["triangle"]["status"] == "向上突破"
+    assert 17.4 <= res_tri["triangle"]["target"] <= 18.8
+
+    # 2. 牛旗整理：急涨旗杆 10.0 -> 14.0（+40%），随后 12 根温和向下平行回撤至 13.0，末尾向上突破
+    fl_c = _interp([(0, 10.0), (3, 10.1), (11, 14.0), (14, 13.4), (16, 13.8), (19, 13.1), (21, 13.5), (23, 12.9), (24, 13.9)])
+    res_fl = patterns.analyze_kline(_make_series_df(fl_c, [x + 0.12 for x in fl_c], [x - 0.12 for x in fl_c]), "日线")
+    assert res_fl["flag"] is not None and res_fl["flag"]["kind"] == "bull_flag"
+    assert 16.2 <= res_fl["flag"]["target"] <= 17.6
+
+    # 3. 跳空缺口：完全回补的不输出；部分回补的精准扣减剩余区间；未回补的完整保留
+    g_c = [10.0] * 10 + [11.0, 11.1, 10.5, 10.9, 11.2, 12.2, 12.5, 12.6, 12.7, 12.8]
+    g_h = [10.1] * 10 + [11.2, 11.2, 10.9, 11.1, 11.3, 12.4, 12.6, 12.7, 12.8, 12.9]
+    g_l = [9.9] * 10 + [10.8, 10.9, 10.4, 10.7, 11.0, 11.9, 12.3, 12.4, 12.5, 12.6]
+    # bar 10 上跳空 [10.1, 10.8]，bar 12 最低 10.4 部分回补 -> 剩余 [10.1, 10.4]
+    # bar 15 上跳空 [11.3, 11.9]，后续从未跌破 11.9 -> 完整保留 [11.3, 11.9]
+    res_g = patterns.analyze_kline(_make_series_df(g_c, g_h, g_l), "日线")
+    assert len(res_g["gaps"]) == 2
+    g0, g1 = res_g["gaps"][0], res_g["gaps"][1]
+    assert g0["kind"] == "up" and g0["partial"] is False and abs(g0["bot"] - 11.3) < 0.02 and abs(g0["top"] - 11.9) < 0.02
+    assert g1["kind"] == "up" and g1["partial"] is True and abs(g1["bot"] - 10.1) < 0.02 and abs(g1["top"] - 10.4) < 0.02
+
+    # 4. 三重底：三个相近低点 ~10.0 + 颈线 ~12.5 -> 突破目标 ~15.0
+    tb_c = _interp([(0, 14.0), (8, 10.0), (15, 12.5), (22, 10.1), (29, 12.5), (36, 10.05), (42, 12.9)])
+    res_tb = patterns.analyze_kline(_make_series_df(tb_c, [x * 1.004 for x in tb_c], [x * 0.996 for x in tb_c]), "日线")
+    assert res_tb["formations"] and res_tb["formations"][0]["kind"] == "triple_bottom"
+    assert 14.5 <= res_tb["formations"][0]["target"] <= 15.5
+
+    # 5. 杯柄形态：左沿 20.0 -> 圆弧杯底 14.0（深度 30%）-> 右沿 19.9 -> 柄部回撤 18.6 -> 突破 20.4，目标 ~26.0
+    cup_x = np.linspace(-1.0, 1.0, 41)
+    cup_y = 14.0 + 6.0 * (cup_x ** 2)
+    ch_c = [18.5, 19.2] + cup_y.tolist() + [19.4, 18.9, 18.6, 19.1, 19.7, 20.4]
+    res_ch = patterns.analyze_kline(_make_series_df(ch_c, [x * 1.005 for x in ch_c], [x * 0.995 for x in ch_c]), "日线")
+    assert res_ch["formations"] and res_ch["formations"][0]["kind"] == "cup_handle"
+    assert res_ch["formations"][0]["status"] == "已突破杯口"
+    assert 25.0 <= res_ch["formations"][0]["target"] <= 27.0
+
 
 def test_kline_api_returns_analysis_across_intervals(isolated_db, monkeypatch):
     import json
@@ -1729,7 +1798,7 @@ def test_kline_api_returns_analysis_across_intervals(isolated_db, monkeypatch):
     st_b, _, raw_b = _asgi_call(web_server.web_app, "GET", "/api/bootstrap")
     assert st_b == 200
     boot = json.loads(raw_b)
-    assert [x["key"] for x in boot["draw_layers"]] == ["sr", "trend", "box", "fib", "pattern", "chan"]
+    assert [x["key"] for x in boot["draw_layers"]] == ["sr", "trend", "box", "fib", "triangle", "pattern", "gap", "chan"]
 
     for iv in ("日线", "周线", "月线"):
         st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/kline/sh.600519", urlencode({"interval": iv}))
@@ -1737,5 +1806,6 @@ def test_kline_api_returns_analysis_across_intervals(isolated_db, monkeypatch):
         body = json.loads(raw)
         ana = body.get("analysis")
         assert isinstance(ana, dict)
-        for k in ("sr", "trendlines", "channel", "box", "fib", "abc", "formations", "chan", "summary"):
+        for k in ("sr", "trendlines", "channel", "box", "fib", "triangle", "flag", "gaps", "abc", "formations", "chan", "summary"):
             assert k in ana
+        assert "segments" in ana["chan"] and "trend_zhongshus" in ana["chan"]

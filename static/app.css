@@ -1648,7 +1648,9 @@ body {
 }
 
 .draw-popover {
-  width: 380px;
+  left: auto;
+  right: 0;
+  width: 404px;
   max-width: calc(100vw - 24px);
 }
 
