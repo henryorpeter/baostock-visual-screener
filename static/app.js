@@ -6210,21 +6210,25 @@
   // ==================== MARKET FLOW MONITOR (盘面实时动向 · 板块/个股热力图 + 分时资金曲线) ====================
   function stopMarketFlowPolling() {
     if (state.mfTimer) {
-      clearInterval(state.mfTimer);
+      clearTimeout(state.mfTimer);
       state.mfTimer = null;
     }
   }
 
-  function startMarketFlowPolling() {
+  function startMarketFlowPolling(delayMs = null) {
     stopMarketFlowPolling();
-    state.mfTimer = setInterval(() => {
-      if (state.view === "market" && !document.hidden) {
-        loadMarketFlow(false, true);
+    const ms = delayMs ?? (state.mfData?.poll_ms || (state.mfData?.is_live ? 5000 : 30000));
+    state.mfTimer = setTimeout(async () => {
+      state.mfTimer = null;
+      if (state.view !== "market") return;
+      if (!document.hidden) {
+        await loadMarketFlow(false, true);
         if (state.mfChartMode === "stock" && state.mfSelectedStock?.code) {
           loadStockIntradayFlow(state.mfSelectedStock.code, state.mfSelectedStock.name, false, true);
         }
       }
-    }, 15000);
+      if (state.view === "market") startMarketFlowPolling();
+    }, ms);
   }
 
   async function loadMarketFlow(force = false, isPoll = false) {
@@ -6696,8 +6700,11 @@
     let minV = 0, maxV = 0;
     for (const p of pts) {
       for (const k of ["main", "super", "big", "retail"]) {
-        if (p[k] < minV) minV = p[k];
-        if (p[k] > maxV) maxV = p[k];
+        const v = p[k];
+        if (v !== null && v !== undefined && Number.isFinite(v)) {
+          if (v < minV) minV = v;
+          if (v > maxV) maxV = v;
+        }
       }
     }
     const span = Math.max(unit === "万" ? 200 : 10, maxV - minV);
@@ -6774,14 +6781,18 @@
     g.restore();
 
     const drawCurve = (key, color, width) => {
+      if (!pts.some((p) => p[key] !== null && p[key] !== undefined && Number.isFinite(p[key]))) return;
       g.save();
       g.strokeStyle = color;
       g.lineWidth = width;
       g.lineJoin = "round";
       g.beginPath();
+      let started = false;
       pts.forEach((p, i) => {
-        const x = xOf(i), y = yOf(p[key]);
-        if (i === 0) g.moveTo(x, y);
+        const v = p[key];
+        if (v === null || v === undefined || !Number.isFinite(v)) return;
+        const x = xOf(i), y = yOf(v);
+        if (!started) { g.moveTo(x, y); started = true; }
         else g.lineTo(x, y);
       });
       g.stroke();
@@ -6832,9 +6843,11 @@
       g.lineTo(hx, H - padB);
       g.stroke();
       for (const [k, col, rad] of [["retail", colRetail, 2.4], ["big", colBig, 2.5], ["super", colSuper, 2.7], ["main", mainColor, 3.8]]) {
+        const v = hp[k];
+        if (v === null || v === undefined || !Number.isFinite(v)) continue;
         g.fillStyle = col;
         g.beginPath();
-        g.arc(hx, yOf(hp[k]), rad, 0, Math.PI * 2);
+        g.arc(hx, yOf(v), rad, 0, Math.PI * 2);
         g.fill();
       }
       g.restore();
@@ -6842,7 +6855,11 @@
     const rd = $("mfChartReadout");
     if (rd && hp) {
       const pTag = period === "daily" ? "近20日 " : "";
-      rd.textContent = `${label} ${pTag}${hp.t} · 主力 ${fmtFlowVal(hp.main, unit)} | 超大单 ${fmtFlowVal(hp.super, unit)} | 大单 ${fmtFlowVal(hp.big, unit)} | 小单 ${fmtFlowVal(hp.retail, unit)}`;
+      const parts = [`主力 ${fmtFlowVal(hp.main, unit)}`];
+      if (hp.super !== null && hp.super !== undefined) parts.push(`超大单 ${fmtFlowVal(hp.super, unit)}`);
+      if (hp.big !== null && hp.big !== undefined) parts.push(`大单 ${fmtFlowVal(hp.big, unit)}`);
+      if (hp.retail !== null && hp.retail !== undefined) parts.push(`中小单 ${fmtFlowVal(hp.retail, unit)}`);
+      rd.textContent = `${label} ${pTag}${hp.t} · ${parts.join(" | ")}`;
     }
   }
 
@@ -6930,7 +6947,12 @@
     if (!data) return;
     const isStock = data.board === "stock";
     const tsEl = $("mfUpdatedAt");
-    if (tsEl) tsEl.textContent = `实时监听 · ${data.updated_at || "--"} (15s)`;
+    if (tsEl) {
+      const liveTxt = data.is_live ? "盘中实时" : "收盘保留";
+      const sec = Math.round((data.poll_ms || (data.is_live ? 5000 : 30000)) / 1000);
+      const srcTxt = data.source === "eastmoney" ? "东财" : data.source === "sina" ? "新浪" : "";
+      tsEl.textContent = `${liveTxt} · ${data.updated_at || "--"} (${sec}s${srcTxt ? ` · ${srcTxt}` : ""})`;
+    }
     if ($("mfTreemapTitle")) $("mfTreemapTitle").textContent = isStock ? "全市场个股资金云图" : "板块资金云图";
     if ($("mfTreemapSub")) {
       $("mfTreemapSub").textContent = isStock
@@ -6939,6 +6961,10 @@
     }
 
     const latest = data.market_flow?.latest;
+    const mfLabel = data.market_flow?.label;
+    if ($("mfMainLabel")) {
+      $("mfMainLabel").textContent = mfLabel ? `${mfLabel} 主力净流（容灾）` : "两市主力净流";
+    }
     const mainEl = $("mfMainNet");
     const tiersEl = $("mfOrderTiers");
     if (mainEl && latest) {
@@ -6946,10 +6972,17 @@
       mainEl.className = `mf-tape-big mono ${latest.main >= 0 ? "up" : "down"}`;
     }
     if (tiersEl && latest) {
-      tiersEl.innerHTML = `
-        <span class="${latest.super >= 0 ? "up" : "down"}">超大单 ${fmtYi(latest.super)}</span>
-        <span class="${latest.big >= 0 ? "up" : "down"}">大单 ${fmtYi(latest.big)}</span>
-        <span class="${latest.retail >= 0 ? "up" : "down"}">小单 ${fmtYi(latest.retail)}</span>`;
+      const chips = [];
+      if (latest.super !== null && latest.super !== undefined) {
+        chips.push(`<span class="${latest.super >= 0 ? "up" : "down"}">超大单 ${fmtYi(latest.super)}</span>`);
+      }
+      if (latest.big !== null && latest.big !== undefined) {
+        chips.push(`<span class="${latest.big >= 0 ? "up" : "down"}">大单 ${fmtYi(latest.big)}</span>`);
+      }
+      if (latest.retail !== null && latest.retail !== undefined) {
+        chips.push(`<span class="${latest.retail >= 0 ? "up" : "down"}">中小单 ${fmtYi(latest.retail)}</span>`);
+      }
+      tiersEl.innerHTML = chips.join("") || `<span>仅主力净额（新浪口径）</span>`;
     }
 
     const br = data.breadth;

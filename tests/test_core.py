@@ -1996,3 +1996,13 @@ def test_audit_bug_regressions(isolated_db):
     assert db._STATUS_CACHE["data"] is not None
     db._setting_set("mflow_test_key", "1")
     assert db._STATUS_CACHE["data"] is not None and db._STATUS_CACHE["data"]["rows"] == st0["rows"]
+
+    # 6. 持久化保护：当日东财真实分时资金曲线不得被降级日线容灾覆盖
+    today_d = datetime.now().strftime("%Y-%m-%d")
+    intraday_mf = {"period": "intraday", "latest": {"t": "14:55", "main": -120.5}, "points": [{"t": "14:55", "main": -120.5}]}
+    sync._mflow_save_persisted(("industry", "net"), {"trade_date": today_d, "market_flow": intraday_mf, "breadth": {"up": 2000, "down": 3000, "flat": 100}})
+    _, sh1 = sync._mflow_load_persisted(("industry", "net"))
+    daily_fb = {"period": "daily", "label": "沪深300ETF", "latest": {"t": "12-07", "main": -5.5}, "points": [{"t": "12-07", "main": -5.5}]}
+    sync._mflow_save_persisted(("industry", "net"), {"trade_date": today_d, "market_flow": daily_fb}, prev_shared=sh1)
+    _, sh2 = sync._mflow_load_persisted(("industry", "net"))
+    assert sh2["market_flow"]["period"] == "intraday" and sh2["market_flow"]["latest"]["main"] == -120.5

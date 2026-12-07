@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=75" />
+  <link rel="stylesheet" href="/static/app.css?v=76" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=75" defer></script>
+  <script src="/static/app.js?v=76" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -685,7 +685,7 @@
       <!-- Continuous Exchange Telemetry Strip -->
       <section class="mf-tape" id="mfTape">
         <div class="mf-tape-main">
-          <span class="mf-tape-k">两市主力净流</span>
+          <span class="mf-tape-k" id="mfMainLabel">两市主力净流</span>
           <strong class="mf-tape-big mono" id="mfMainNet">--</strong>
           <div class="mf-tape-tiers mono" id="mfOrderTiers">
             <span>超大单 --</span>
