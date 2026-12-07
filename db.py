@@ -163,6 +163,7 @@ def _cache_read(code, start, end):
 def _cache_write(frame):
     if frame.empty:
         return
+    _init_cache()
     cols = ["date", "code", "open", "high", "low", "close", "volume", "amount", "turn", "pctChg", "isST"]
     data = frame[cols].copy()
     data["date"] = pd.to_datetime(data["date"]).dt.strftime("%Y-%m-%d")
@@ -491,6 +492,12 @@ def auction_log_save(day, items):
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             rows,
         )
+
+
+def auction_log_day_codes(day):
+    _init_cache()
+    with connect(timeout=30) as conn:
+        return [r[0] for r in conn.execute("SELECT code FROM auction_log WHERE day=?", (day,)).fetchall()]
 
 
 def auction_log_update_close(day, updates):

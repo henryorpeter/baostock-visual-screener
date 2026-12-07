@@ -193,10 +193,15 @@ async def api_index(_request):
 
 
 async def api_bootstrap(_request):
-    local_status = db.cache_status()
-    local_status["db_name"] = db.CACHE_DB.name
-    mgr = sync.get_sync_manager_singleton()
-    auto_state = mgr.snapshot(local_status=local_status)
+    def _gather():
+        local_status = db.cache_status()
+        local_status["db_name"] = db.CACHE_DB.name
+        mgr = sync.get_sync_manager_singleton()
+        auto_state = mgr.snapshot(local_status=local_status)
+        wl = _watchlist_with_quotes()
+        return local_status, auto_state, wl
+
+    local_status, auto_state, wl = await asyncio.to_thread(_gather)
     return JSONResponse({
         "status": local_status,
         "auto_sync": auto_state,
@@ -206,7 +211,7 @@ async def api_bootstrap(_request):
         "strategy_to_group": engine.STRATEGY_TO_GROUP,
         "main_overlays": list(charts.MAIN_OVERLAYS),
         "sub_indicators": list(charts.SUB_INDICATORS),
-        "watchlist": _watchlist_with_quotes(),
+        "watchlist": wl,
         "today": date.today().strftime("%Y-%m-%d"),
         "default_start": (date.today() - timedelta(days=180)).strftime("%Y-%m-%d"),
     })
@@ -376,7 +381,13 @@ def _run_screen_core(body, emit=None):
                     })
 
     avg_chg = _clean_num(result_df["涨跌幅%"].mean(), 2) if not result_df.empty else None
-    limit_up = int((result_df["涨跌幅%"] >= 9.5).sum()) if not result_df.empty else 0
+    if not result_df.empty:
+        limit_up = int(sum(
+            1 for c, pct in zip(result_df["代码"], result_df["涨跌幅%"])
+            if pd.notna(pct) and float(pct) >= engine._limit_pct_threshold(str(c))
+        ))
+    else:
+        limit_up = 0
 
     return {
         "signals": signals,
@@ -506,6 +517,38 @@ def _merge_live_bar_into_kline(frame, quote, interval, already_resampled):
     return pd.concat([d, new_row], ignore_index=True)
 
 
+_KLINE_EXPORT_COLS = [
+    "time", "open", "high", "low", "close", "volume",
+    "ma5", "ma10", "ma20", "ma30",
+    "ema12", "ema26", "ema60",
+    "boll_up", "boll_mid", "boll_dn",
+    "bbi", "sar", "kc_up", "kc_mid", "kc_dn",
+    "vol_ma5", "vol_ma10",
+    "dif", "dea", "macd_hist",
+    "kdj_k", "kdj_d", "kdj_j",
+    "rsi6", "rsi12", "rsi24",
+    "wr10", "wr6", "cci", "obv", "obv_ma30", "atr14",
+]
+_KLINE_VOL_COLS = frozenset(("volume", "vol_ma5", "vol_ma10", "obv", "obv_ma30"))
+_KLINE_4D_COLS = frozenset(("dif", "dea", "macd_hist", "atr14"))
+_KLINE_2D_COLS = frozenset(("kdj_k", "kdj_d", "kdj_j", "rsi6", "rsi12", "rsi24", "wr10", "wr6", "cci"))
+
+
+def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info):
+    if use_live_ticker and live_info is not None:
+        base_kline = _merge_live_bar_into_kline(base_kline, live_info["quote"], interval, already_resampled=use_ext)
+    kdf = charts._resample_kline(base_kline, interval, already_resampled=use_ext)
+    bars = []
+    for row in kdf.itertuples(index=False):
+        rec = {"time": row.time}
+        for col in _KLINE_EXPORT_COLS[1:]:
+            val = getattr(row, col, None)
+            nd = 0 if col in _KLINE_VOL_COLS else (4 if col in _KLINE_4D_COLS else (2 if col in _KLINE_2D_COLS else 3))
+            rec[col] = _clean_num(val, nd)
+        bars.append(rec)
+    return bars
+
+
 async def api_kline(request):
     code = request.path_params["code"].strip()
     if not _valid_code(code):
@@ -519,18 +562,18 @@ async def api_kline(request):
     if not _valid_date_str(end_str):
         return JSONResponse({"error": "截止日期格式无效，请使用 YYYY-MM-DD"}, status_code=400)
 
-    # 1. 本地日线（用于换手率/成交额卡片及离线兜底）
-    local_frame = db._cache_read(code, "1990-01-01", end_str)
-
-    # 2. 并发拉取多年期前复权 K 线与当日盘中实时行情（消除串行等待，弱网/离线响应快一倍）
+    # 1. 本地日线与多年期前复权 K 线 / 当日盘中实时行情全走工作线程并发执行，不阻塞 asyncio 事件循环
+    local_task = asyncio.to_thread(db._cache_read, code, "1990-01-01", end_str)
     ext_task = asyncio.to_thread(sync.fetch_kline_history, code, interval, end_str)
     if end_str >= today_str:
-        ext_frame, live_info = await asyncio.gather(
+        local_frame, ext_frame, live_info = await asyncio.gather(
+            local_task,
             ext_task,
             asyncio.to_thread(sync.fetch_intraday_minute, code, False),
         )
     else:
-        ext_frame, live_info = await ext_task, None
+        local_frame, ext_frame = await asyncio.gather(local_task, ext_task)
+        live_info = None
 
     use_ext = False
     if ext_frame is not None and not ext_frame.empty:
@@ -583,7 +626,7 @@ async def api_kline(request):
         latest_vol = latest.volume
         t_limit_up, t_limit_down = None, None
         if code != "sh.000001" and prior and float(prior) > 0:
-            ratio = 0.20 if code.startswith(("sh.688", "sh.689", "sz.300", "sz.301")) else (0.05 if "ST" in name.upper() else 0.10)
+            ratio = sync._board_limit_ratio(code, name)
             t_limit_up = round(float(prior) * (1.0 + ratio), 2)
             t_limit_down = round(float(prior) * (1.0 - ratio), 2)
         if latest_amt is None or (isinstance(latest_amt, float) and math.isnan(latest_amt)):
@@ -601,36 +644,10 @@ async def api_kline(request):
     # 全套 14 项指标（不按 180 天截断，保留完整多年历史供左拖/缩放与长周期均线/布林带计算）
     base_kline = ext_frame if use_ext else local_frame
     history_source = "extended" if use_ext else "local"
-    if use_live_ticker and live_info is not None:
-        base_kline = _merge_live_bar_into_kline(base_kline, live_info["quote"], interval, already_resampled=use_ext)
-    kdf = charts._resample_kline(base_kline, interval, already_resampled=use_ext)
-
-    cols_to_export = [
-        "time", "open", "high", "low", "close", "volume",
-        "ma5", "ma10", "ma20", "ma30",
-        "ema12", "ema26", "ema60",
-        "boll_up", "boll_mid", "boll_dn",
-        "bbi", "sar", "kc_up", "kc_mid", "kc_dn",
-        "vol_ma5", "vol_ma10",
-        "dif", "dea", "macd_hist",
-        "kdj_k", "kdj_d", "kdj_j",
-        "rsi6", "rsi12", "rsi24",
-        "wr10", "wr6", "cci", "obv", "obv_ma30", "atr14",
-    ]
-    bars = []
-    for row in kdf.itertuples(index=False):
-        rec = {"time": row.time}
-        for col in cols_to_export[1:]:
-            val = getattr(row, col, None)
-            if col in ("volume", "vol_ma5", "vol_ma10", "obv", "obv_ma30"):
-                rec[col] = _clean_num(val, 0)
-            elif col in ("dif", "dea", "macd_hist", "atr14"):
-                rec[col] = _clean_num(val, 4)
-            elif col in ("kdj_k", "kdj_d", "kdj_j", "rsi6", "rsi12", "rsi24", "wr10", "wr6", "cci"):
-                rec[col] = _clean_num(val, 2)
-            else:
-                rec[col] = _clean_num(val, 3)
-        bars.append(rec)
+    bars, wl_rows = await asyncio.gather(
+        asyncio.to_thread(_build_kline_bars, base_kline, interval, use_ext, use_live_ticker, live_info),
+        asyncio.to_thread(db.watchlist_load),
+    )
 
     last_bar = bars[-1] if bars else {}
     dif_v = last_bar.get("dif")
@@ -639,7 +656,7 @@ async def api_kline(request):
     if dif_v is not None and dea_v is not None:
         macd_trend = "金叉区" if dif_v >= dea_v else "空头区"
 
-    wl_codes = {r[0] for r in db.watchlist_load()}
+    wl_codes = {r[0] for r in wl_rows}
     return JSONResponse({
         "code": code,
         "name": name,
@@ -676,14 +693,17 @@ async def api_intraday(request):
     if not _valid_code(code):
         return JSONResponse({"error": "股票代码格式无效（需如 sh.600519 / sz.000001）"}, status_code=400)
 
-    live = await asyncio.to_thread(sync.fetch_intraday_minute, code)
+    live, wl_rows = await asyncio.gather(
+        asyncio.to_thread(sync.fetch_intraday_minute, code),
+        asyncio.to_thread(db.watchlist_load),
+    )
     if live is None:
         return JSONResponse({"error": f"暂无法获取 {code} 的实时分时数据（可能离线或暂不支持该板块）"}, status_code=404)
 
     name_map = dict(_get_universe_cached())
     name = live.get("name") or name_map.get(code, code)
     q = live["quote"]
-    wl_codes = {r[0] for r in db.watchlist_load()}
+    wl_codes = {r[0] for r in wl_rows}
     return JSONResponse({
         "code": code,
         "name": name,
@@ -811,7 +831,7 @@ async def api_market_index(_request):
 
 
 async def api_watchlist_list(_request):
-    return JSONResponse({"items": _watchlist_with_quotes()})
+    return JSONResponse({"items": await asyncio.to_thread(_watchlist_with_quotes)})
 
 
 async def api_watchlist_add(request):
@@ -823,19 +843,30 @@ async def api_watchlist_add(request):
         return JSONResponse({"error": "股票代码格式无效（需如 sh.600519）"}, status_code=400)
     raw_name = _CTRL_RE.sub("", str(body.get("name") or "")).strip()[:40]
     name = raw_name or dict(_get_universe_cached()).get(code, code)
-    existing = db.watchlist_load()
-    if len(existing) >= _MAX_WATCHLIST_SIZE and code not in {r[0] for r in existing}:
+
+    def _add():
+        existing = db.watchlist_load()
+        if len(existing) >= _MAX_WATCHLIST_SIZE and code not in {r[0] for r in existing}:
+            return None
+        db.watchlist_add(code, name)
+        return _watchlist_with_quotes()
+
+    items = await asyncio.to_thread(_add)
+    if items is None:
         return JSONResponse({"error": f"自选池已达上限（{_MAX_WATCHLIST_SIZE} 只）"}, status_code=400)
-    db.watchlist_add(code, name)
-    return JSONResponse({"ok": True, "items": _watchlist_with_quotes()})
+    return JSONResponse({"ok": True, "items": items})
 
 
 async def api_watchlist_delete(request):
     code = request.path_params["code"].strip()
     if not _valid_code(code):
         return JSONResponse({"error": "股票代码格式无效"}, status_code=400)
-    db.watchlist_remove(code)
-    return JSONResponse({"ok": True, "items": _watchlist_with_quotes()})
+
+    def _del():
+        db.watchlist_remove(code)
+        return _watchlist_with_quotes()
+
+    return JSONResponse({"ok": True, "items": await asyncio.to_thread(_del)})
 
 
 async def api_sync_start(_request):
@@ -845,13 +876,17 @@ async def api_sync_start(_request):
 
 
 async def api_sync_status(_request):
-    local_status = db.cache_status()
-    local_status["db_name"] = db.CACHE_DB.name
-    mgr = sync.get_sync_manager_singleton()
-    state = mgr.snapshot(local_status=local_status)
-    if not state.get("running") and local_status.get("stocks", 0) > 0:
-        _get_universe_cached(force=not _UNIVERSE_CACHE["data"])
-    return JSONResponse({"status": local_status, "auto_sync": state})
+    def _gather():
+        local_status = db.cache_status()
+        local_status["db_name"] = db.CACHE_DB.name
+        mgr = sync.get_sync_manager_singleton()
+        st = mgr.snapshot(local_status=local_status)
+        if not st.get("running") and local_status.get("stocks", 0) > 0:
+            _get_universe_cached(force=not _UNIVERSE_CACHE["data"])
+        return local_status, st
+
+    local_status, st = await asyncio.to_thread(_gather)
+    return JSONResponse({"status": local_status, "auto_sync": st})
 
 
 async def api_sync_config(request):
@@ -1084,7 +1119,7 @@ def _ensure_utf8_stdio():
                 pass
 
 
-def run_server(host="0.0.0.0", port=8506, open_browser=False):
+def run_server(host="127.0.0.1", port=8506, open_browser=False):
     _ensure_utf8_stdio()
     db._init_cache()
     sync.get_sync_manager_singleton()
@@ -1097,7 +1132,7 @@ def run_server(host="0.0.0.0", port=8506, open_browser=False):
 if __name__ == "__main__":
     _ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="KLineRadar Native Web Server")
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--host", default="127.0.0.1", help="监听地址（如需局域网手机访问可传 0.0.0.0）")
     parser.add_argument("--port", type=int, default=8506)
     parser.add_argument("--open", action="store_true", help="自动打开浏览器")
     args = parser.parse_args()

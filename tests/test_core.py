@@ -1379,3 +1379,165 @@ def test_intraday_orderbook_and_ticks_accuracy(monkeypatch):
     assert st_m == 200
     m_body = json.loads(raw_m)
     assert "sz.002361" in m_body["items"] and m_body["items"]["sz.002361"]["prev_close"] == 8.31
+
+
+def test_mini_intraday_overnight_expiry(monkeypatch):
+    import time
+    sync._MINI_INTRA_CACHE.clear()
+    # 模拟昨日收盘后写入的 finalized=True 缩略分时缓存，今日请求不得命中昨日旧线
+    sync._MINI_INTRA_CACHE[("sz.002361", "2000-01-01")] = (
+        time.monotonic(), True, {"prev_close": 1.0, "prices": [1.0, 1.1], "total_slots": 241, "pts_count": 2}
+    )
+    monkeypatch.setattr(sync, "fetch_intraday_minute", lambda code, include_auction=False: {
+        "prev_close": 8.88,
+        "points": [{"hhmm": "09:30", "price": 8.95}, {"hhmm": "09:31", "price": 9.10}],
+    })
+    res = sync.fetch_intraday_mini_batch(["sz.002361"])
+    assert res["sz.002361"]["prev_close"] == 8.88 and res["sz.002361"]["prices"][-1] == 9.10
+
+
+def test_radar_focus_mode_and_cross_day_seen_reset(isolated_db):
+    radar = sync.IntradayRadar()
+    radar.configure(scope="focus", focus_codes=[])
+    db.watchlist_add("sz.002361", "神剑股份")
+    targets = radar._resolve_targets()
+    assert targets == ["sz.002361"]
+    focus_set = set(targets)
+
+    # focus 模式仅放行自选/盯盘股；即便只看 1 只且过滤其它全市场异动，也不能全市场漏放
+    rows = [
+        {"tm": 100500, "c": "600999", "m": 1, "n": "非盯盘股", "t": 4, "i": "12.00,50000,12.00,0.10"},
+        {"tm": 100501, "c": "002361", "m": 0, "n": "神剑股份", "t": 8201, "i": "0.03,8.50,0.025"},
+    ]
+    d1 = datetime(2026, 12, 4, 10, 5, 2)
+    n1 = radar._ingest_live_changes(rows, 100.0, d1, focus_set)
+    assert n1 == 1 and len(radar._alerts) == 1 and radar._alerts[0]["code"] == "sz.002361"
+    # 秒级异动流命中必须同步注册到 _tracking，确保 5/15/30m 复盘与封板率可追踪
+    assert "sz.002361" in radar._track_by_code
+
+    # 跨日唤醒后同 HHMMSS 时间戳不得被昨日 _seen_changes 误拦截，且昨日预警自动清空
+    d2 = datetime(2026, 12, 7, 10, 5, 2)
+    n2 = radar._ingest_live_changes([rows[1]], 200.0, d2, focus_set)
+    assert n2 == 1 and len(radar._alerts) == 1
+
+
+def test_call_auction_flat_zero_pct_and_post_open_backfill(isolated_db, monkeypatch):
+    # 构造昨日收盘 10.0、成交 2 亿；今日高开 10.40（+4%）竞价抢筹 2000万（10%）
+    df_prev = pd.DataFrame([
+        {"date": "2026-12-03", "code": "sz.002361", "open": 9.8, "high": 10.1, "low": 9.7, "close": 10.0, "volume": 2e7, "amount": 2.0e8, "turn": 5.0, "pctChg": -1.0, "isST": "0"},
+        {"date": "2026-12-03", "code": "sz.002362", "open": 20.0, "high": 20.5, "low": 19.8, "close": 20.0, "volume": 1e7, "amount": 2.0e8, "turn": 3.0, "pctChg": 0.5, "isST": "0"},
+    ])
+    db._cache_write(df_prev)
+    db.cache_universe_save(pd.DataFrame([
+        {"code": "sz.002361", "code_name": "高开平收股"},
+        {"code": "sz.002362", "code_name": "早盘掉队股"},
+    ]))
+    db.stock_profile_save("sz.002361", {"industries": ["化工", "塑料"], "region": "安徽", "concepts": [], "themes": []})
+    # 预先写入一条 09:25 已入库、但盘后未进前 65 的股票，验证盘后仍能回填其收盘表现
+    db.auction_log_save("2026-12-04", [{
+        "code": "sz.002362", "name": "早盘掉队股", "open": 20.8, "prev_close": 20.0, "open_pct": 4.0,
+        "auc_amt_wan": 2000.0, "prev_amt_yi": 2.0, "auc_ratio": 10.0,
+        "pattern": "高开强攻", "sector": "", "auc_score": 66, "close": 20.8, "pctChg": 4.0, "is_limit_up": False,
+    }])
+
+    sync._AUCTION_CACHE.clear()
+    monkeypatch.setattr(sync, "fetch_hot_ranks", lambda force=False: {"dual": [], "ths": [], "em": []})
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, progress=None: {
+        "sz.002361": {"date": "2026-12-04", "name": "高开平收股", "open": 10.40, "close": 10.00, "prev_close": 10.00, "pctChg": 0.0, "amount": 3.0e8, "limit_up": 11.00, "quote_ts": "20261204150000", "is_delisted": False},
+        # 掉队股在全市场快照里跌到了 -2%，但开盘涨幅不足不会出现在候选 top_items 中
+        "sz.002362": {"date": "2026-12-04", "name": "早盘掉队股", "open": 19.60, "close": 19.60, "prev_close": 20.00, "pctChg": -2.0, "amount": 5.0e7, "limit_up": 22.00, "quote_ts": "20261204150000", "is_delisted": False},
+    })
+    monkeypatch.setattr(sync, "fetch_intraday_minute", lambda code, include_auction=False: {
+        "date": "2026-12-04", "points": [{"hhmm": "09:30", "price": 10.40, "vol": 2000000.0}],
+    })
+    res = sync.scan_call_auction(min_amt_wan=1500, min_ratio_pct=5.0, force=True)
+    assert len(res["items"]) == 1
+    assert res["items"][0]["pctChg"] == 0.0  # 不可把 0.0% 错算成早盘 +4.0%
+    with db.connect(timeout=30) as conn:
+        row_lost = conn.execute("SELECT close_px, day_pct FROM auction_log WHERE day='2026-12-04' AND code='sz.002362'").fetchone()
+    assert row_lost == (19.6, -2.0)
+
+
+def test_update_cache_ex_div_full_range_and_sina_amount(isolated_db, monkeypatch):
+    # 1. 构造 2026-01-01 起历史本地日线（除权前 20 元），同步窗口仅看最近几日（start='2026-11-20'）
+    df = _make_ohlcv(n=6, start="2026-01-05", code="sh.600111")
+    df["date"] = pd.to_datetime(["2026-01-05", "2026-01-06", "2026-01-07", "2026-11-20", "2026-11-23", "2026-11-24"])
+    df["close"] = 20.0
+    db._cache_write(df)
+
+    seen_starts = []
+    monkeypatch.setattr(sync, "_recent_trade_days", lambda end_str, now=None: ("2026-11-25", "2026-11-24"))
+    monkeypatch.setattr(sync, "_probe_snapshot_date", lambda: "2026-11-25")
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, progress=None, progress_range=None: {
+        "sh.600111": {"date": "2026-11-25", "code": "sh.600111", "name": "除权测试", "open": 10.1, "high": 10.3, "low": 10.0, "close": 10.2, "prev_close": 10.0, "volume": 1e6, "amount": 1.02e7, "turn": 1.0, "pctChg": 2.0, "isST": "0"}
+    })
+    def _fake_em(code, f_start, f_end, name=""):
+        seen_starts.append(f_start)
+        return _make_ohlcv(n=3, start="2026-01-05", code=code)
+
+    monkeypatch.setattr(sync, "_history_eastmoney", _fake_em)
+    monkeypatch.setattr(sync, "BAOSTOCK_AVAILABLE", False)
+    sync.update_cache([("sh.600111", "除权测试")], "2026-11-20", "2026-11-25", None)
+    assert seen_starts == ["2026-01-05"]  # 检测到除权后必须回补到本地最早日，不留断崖
+
+    # 2. 新浪历史接口成交额必须按未复权原始价格×成交量计算
+    class _FakeResp:
+        def __init__(self, status_code, text):
+            self.status_code = status_code
+            self.text = text
+        def raise_for_status(self): pass
+
+    class _FakeSess:
+        def get(self, url, **kwargs):
+            if "qfq.js" in url:
+                return _FakeResp(200, 'var x=({"data":[{"d":"2026-11-20","f":"2.0"}]});')
+            return _FakeResp(200, 'var h=([{"day":"2026-11-18","open":"20.0","high":"20.0","low":"20.0","close":"20.0","volume":"100000"}]);')
+
+    monkeypatch.setattr(sync, "_http_session", lambda: _FakeSess())
+    sina_df = sync._history_sina("sh.600111", "2026-11-01", "2026-11-25", "除权测试")
+    assert len(sina_df) == 1
+    assert float(sina_df.iloc[0]["close"]) == 10.0
+    assert float(sina_df.iloc[0]["amount"]) == 20.0 * 100000.0
+
+
+def test_multi_day_leaders_and_orderbook_live_resilience(monkeypatch):
+    # 1. 多日主线（days=5）聚合验证
+    sync._LEADERS_CACHE.clear()
+    sync._ZT_DAY_CACHE.clear()
+    sample = {
+        "data": {
+            "qdate": "20261204",
+            "pool": [
+                {"c": "000158", "m": 0, "n": "常山北明", "p": 24190, "zdp": 10.0, "amount": 40e8, "ltsz": 350e8, "hs": 15.0, "lbc": 4, "fbt": 93500, "lbt": 94000, "fund": 8e8, "zbc": 0, "hybk": "IT服务Ⅱ"},
+                {"c": "600410", "m": 1, "n": "华胜天成", "p": 27500, "zdp": 10.0, "amount": 32e8, "ltsz": 280e8, "hs": 18.0, "lbc": 3, "fbt": 94500, "lbt": 95000, "fund": 4e8, "zbc": 0, "hybk": "IT服务Ⅱ"},
+                {"c": "002261", "m": 0, "n": "拓维信息", "p": 32360, "zdp": 9.99, "amount": 25e8, "ltsz": 300e8, "hs": 12.0, "lbc": 2, "fbt": 100100, "lbt": 100100, "fund": 3e8, "zbc": 0, "hybk": "IT服务Ⅱ"},
+            ],
+        }
+    }
+    monkeypatch.setattr(sync, "_urllib_json", lambda url, params, referer, timeout=5.0: sample)
+    monkeypatch.setattr(sync, "fetch_hot_ranks", lambda force=False: {"dual": [], "ths": [], "em": []})
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, progress=None: {
+        "sz.000158": {"close": 24.5, "pctChg": 8.2},
+    })
+    res = sync.fetch_market_leaders(force=True, days=5)
+    assert res["days"] == 5 and res["max_lbc"] == 4
+    assert res["leader_map"]["sz.000158"]["role"] == "周期总龙"
+    assert res["items"][0]["live_price"] == 24.5
+
+    # 2. 当逐笔成交接口超时/报错时，fetch_live_orderbook 仍须秒返回有效五档盘口
+    sync._OB_CACHE.clear()
+    qt_parts = [""] * 50
+    qt_parts[1], qt_parts[3], qt_parts[4], qt_parts[30], qt_parts[32] = "神剑股份", "8.40", "8.30", "20261204101530", "1.20"
+    qt_parts[9], qt_parts[10], qt_parts[19], qt_parts[20] = "8.39", "100", "8.40", "200"
+
+    class _MockQtResp:
+        content = f'v_sz002361="{"~".join(qt_parts)}";'.encode("gbk")
+        def raise_for_status(self): pass
+
+    class _MockQtSess:
+        def get(self, *a, **k): return _MockQtResp()
+
+    monkeypatch.setattr(sync, "_http_session", lambda: _MockQtSess())
+    monkeypatch.setattr(sync, "fetch_intraday_ticks", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("em timeout")))
+    ob_res = sync.fetch_live_orderbook("sz.002361")
+    assert ob_res is not None and ob_res["price"] == 8.4 and ob_res["orderbook"]["bids"][0]["price"] == 8.39 and ob_res["ticks"] == []

@@ -18,8 +18,6 @@
     excludeGem: false,
     startDate: "",
     endDate: "",
-    maxTurn: 100,
-    maxStocks: 6000,
 
     // Scan results & right dock
     signals: [],
@@ -49,6 +47,14 @@
     intradayData: null,
     intradayCtx: null,
     intradayTimer: null,
+    intradayInFlight: false,
+    bookTimer: null,
+    bookInFlight: false,
+    bookReqSeq: 0,
+    lastLiveOb: null,
+    chartLoadingTimer: null,
+    fitTimer: null,
+    lastLegendTime: null,
     showAuction: localStorage.getItem("kr_show_auction") !== "0",
     showBook: localStorage.getItem("kr_show_book") !== "0",
     bookUnit: localStorage.getItem("kr_book_unit") === "lots" ? "lots" : "amt",
@@ -66,10 +72,13 @@
     isFullZoom: false,
 
     // Sync, index & radar polling
+    screenInFlight: false,
     syncTimer: null,
+    syncInFlight: false,
     shIndexTimer: null,
     shIndexLastPrice: null,
     radarTimer: null,
+    radarInFlight: false,
     radarSound: false,
     radarLastAlertId: 0,
     radarInit: false,
@@ -83,22 +92,27 @@
     hotBoard: "dual",
     hotQuery: "",
     hotLoading: false,
+    hotReqSeq: 0,
+    hotLoadedAt: 0,
     hotScrollTop: 0,
     miniIntraCache: new Map(),
     miniIntraObs: null,
     miniIntraVisible: new Set(),
     miniIntraInflight: new Set(),
     miniIntraTimer: null,
-    openedFromView: null, // "hot" | "auction" | null
+    openedFromView: null, // "hot" | "auction" | "leaders" | null
     aucData: null,
     aucStats: null,
     aucShowStats: false,
     aucSector: "",
     aucExcludeGem: false,
     aucLoading: false,
+    aucReqSeq: 0,
     aucScrollTop: 0,
     leadersData: null,
     leadersLoading: false,
+    leadersReqSeq: 0,
+    leadersLoadedAt: 0,
     leadersDays: 5,
     leadersSector: "",
     leadersOnly: false,
@@ -260,25 +274,13 @@
     document.documentElement.setAttribute("data-theme", state.theme);
     localStorage.setItem("kr_theme", state.theme);
     if (state.chart) {
-      const p = chartPalette();
-      state.chart.applyOptions({
-        layout: {
-          background: { color: p.bg },
-          textColor: p.text,
-          panes: { enableResize: true, separatorColor: p.sep, separatorHoverColor: p.sepHover },
-        },
-        grid: { vertLines: { color: p.grid }, horzLines: { color: p.grid } },
-        rightPriceScale: { borderColor: p.border },
-        timeScale: { borderColor: p.border },
-        crosshair: {
-          vertLine: { color: p.crosshair, labelBackgroundColor: p.labelBg },
-          horzLine: { color: p.crosshair, labelBackgroundColor: p.labelBg },
-        },
-      });
       // Re-render candlesticks/histograms cleanly with theme-adjusted up/down colors
       state.intradayCtx = null;
       if (state.interval === "分时" && state.intradayData) renderIntradayChart(state.intradayData);
       else if (state.klineData) renderChart(state.klineData);
+    }
+    if (state.view === "hot" && state.hotData) {
+      renderHotTable();
     }
   }
 
@@ -382,7 +384,19 @@
   }
 
   // ==================== NAVIGATION & POPOVERS ====================
+  function stopHotMiniObserver() {
+    clearTimeout(state.miniIntraTimer);
+    state.miniIntraVisible.clear();
+    if (state.miniIntraObs) {
+      state.miniIntraObs.disconnect();
+      state.miniIntraObs = null;
+    }
+  }
+
   function switchView(view) {
+    if (state.view === "hot" && view !== "hot") {
+      stopHotMiniObserver();
+    }
     state.view = view;
     document.querySelectorAll(".nav-tab").forEach((b) => {
       b.classList.toggle("active", b.dataset.view === view);
@@ -391,9 +405,22 @@
       el.classList.toggle("active", el.id === `view-${view}`);
     });
     if (view === "cache") refreshSyncStatus();
-    if (view === "hot") loadHotRanks(false);
-    if (view === "leaders") loadLeaders(false);
+    if (view === "hot") {
+      if (!state.hotData || (Date.now() - state.hotLoadedAt) > 30000) {
+        loadHotRanks(false);
+      } else {
+        renderHotTable();
+      }
+    }
+    if (view === "leaders") {
+      if (!state.leadersData || (Date.now() - state.leadersLoadedAt) > 30000) {
+        loadLeaders(false);
+      }
+    }
     if (view === "auction" && !state.aucData) loadCallAuction(false);
+    if (view === "terminal" && state.dockTab === "radar" && state.radar.enabled) {
+      renderRadarPanel();
+    }
     if (view === "terminal" && state.chart) {
       requestAnimationFrame(() => {
         if (state.interval === "分时" && state.intradayCtx) {
@@ -490,6 +517,7 @@
 
     // Strategy popover select/clear all
     $("stratSelectAllBtn").addEventListener("click", () => {
+      if (!state.bootstrap?.strategies) return;
       state.selectedStrategies = new Set(Object.keys(state.bootstrap.strategies));
       syncStrategyUI();
     });
@@ -529,8 +557,6 @@
 
     $("inputStartDate").addEventListener("change", (e) => { state.startDate = e.target.value; });
     $("inputEndDate").addEventListener("change", (e) => { state.endDate = e.target.value; });
-    $("inputMaxTurn").addEventListener("change", (e) => { state.maxTurn = Number(e.target.value) || 100; });
-    $("inputMaxStocks").addEventListener("change", (e) => { state.maxStocks = Number(e.target.value) || 6000; });
 
     // Run Screen buttons
     $("btnRunScreen").addEventListener("click", runScreen);
@@ -656,11 +682,17 @@
     // Watchlist star & back-to-source button in ticker strip
     $("btnToggleWatchlist").addEventListener("click", toggleCurrentWatchlist);
     $("btnBackHot").addEventListener("click", () => {
-      const target = state.openedFromView === "auction" ? "auction" : "hot";
+      const target = state.openedFromView === "auction"
+        ? "auction"
+        : state.openedFromView === "leaders"
+          ? "leaders"
+          : "hot";
       switchView(target);
       requestAnimationFrame(() => {
         const wrap = $(`view-${target}`)?.querySelector(".page-wrap");
-        if (wrap) wrap.scrollTop = target === "auction" ? (state.aucScrollTop || 0) : (state.hotScrollTop || 0);
+        if (wrap && target !== "leaders") {
+          wrap.scrollTop = target === "auction" ? (state.aucScrollTop || 0) : (state.hotScrollTop || 0);
+        }
       });
     });
 
@@ -1150,11 +1182,13 @@
   }
 
   async function runScreen() {
+    if (state.screenInFlight) return;
     const strategies = Array.from(state.selectedStrategies);
     if (!strategies.length) {
       showToast("请至少勾选 1 套选股策略", true);
       return;
     }
+    state.screenInFlight = true;
 
     const btn = $("btnRunScreen");
     const emptyBtn = $("btnEmptyRunScreen");
@@ -1251,6 +1285,8 @@
       state.scanRange = data.range || null;
       state.dockTab = "signals";
       state.dockStrategy = "";
+      state.dockQuery = "";
+      if ($("dockSearchInput")) $("dockSearchInput").value = "";
       updateDockTabsUI();
       populateStrategyFilter();
       renderDockSummary();
@@ -1264,12 +1300,15 @@
         const first = state.visibleRows[0];
         await openStock(first.code, first.name, { useScanRange: true });
         showToast(`扫描完成：命中 ${state.aggregated.length} 只股票 (${state.scanStats.elapsed}s)`);
+      } else if (state.aggregated.length > 0) {
+        showToast(`扫描命中 ${state.aggregated.length} 只，但当前共振筛选下无匹配条目`);
       } else {
         showToast(`本次扫描未命中信号，可适当放宽过滤条件或切换策略`);
       }
     } catch (err) {
       showToast(err.message, true);
     } finally {
+      state.screenInFlight = false;
       clearInterval(elapsedTimer);
       btn.disabled = false;
       emptyBtn.disabled = false;
@@ -1566,7 +1605,7 @@
       if (nextIdx >= list.length) nextIdx = 0;
       const target = list[nextIdx];
       openStock(target.code, target.name, { useScanRange: false });
-      const cardEl = $("radarAlertList")?.querySelector(`.radar-item[data-code="${target.code}"]`);
+      const cardEl = $("radarAlertList")?.querySelector(`.radar-item[data-code="${CSS.escape(target.code)}"]`);
       if (cardEl) cardEl.scrollIntoView({ block: "nearest" });
       return;
     }
@@ -1579,7 +1618,7 @@
       if (nextIdx >= list.length) nextIdx = 0;
       const target = list[nextIdx];
       openStock(target.code, target.name, { useScanRange: false, fromView: state.openedFromView });
-      const cardEl = $("hotDockList")?.querySelector(`.hot-dock-item[data-code="${target.code}"]`);
+      const cardEl = $("hotDockList")?.querySelector(`.hot-dock-item[data-code="${CSS.escape(target.code)}"]`);
       if (cardEl) cardEl.scrollIntoView({ block: "nearest" });
       return;
     }
@@ -1606,6 +1645,7 @@
     renderEmptyWatchlistRow();
     if (state.view === "hot" && state.hotData) renderHotTable();
     if (state.view === "auction" && state.aucData) renderCallAuction();
+    if (state.view === "leaders" && state.leadersData) renderLeaders();
   }
 
   function renderEmptyWatchlistRow() {
@@ -1635,24 +1675,28 @@
     btn.textContent = starred ? "★" : "☆";
   }
 
-  async function toggleCurrentWatchlist() {
-    if (!state.currentCode) return;
-    if (state.watchlistCodes.has(state.currentCode)) {
-      await removeWatchlist(state.currentCode);
-    } else {
-      try {
-        const res = await apiJson("/api/watchlist", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code: state.currentCode, name: state.currentName }),
-        });
-        setWatchlist(res.items);
-        if (state.dockTab === "watchlist") renderDockList();
-        showToast(`已将 ${state.currentName} 加入自选池`);
-      } catch (err) {
-        showToast(err.message, true);
-      }
+  async function toggleWatchlist(code, name) {
+    if (!code) return;
+    if (state.watchlistCodes.has(code)) {
+      await removeWatchlist(code);
+      return;
     }
+    try {
+      const res = await apiJson("/api/watchlist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code, name: name || code }),
+      });
+      setWatchlist(res.items);
+      if (state.dockTab === "watchlist") renderDockList();
+      showToast(`已将 ${name || code} 加入自选池`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function toggleCurrentWatchlist() {
+    await toggleWatchlist(state.currentCode, state.currentName);
   }
 
   async function removeWatchlist(code) {
@@ -1723,24 +1767,36 @@
 
   async function pollLiveOrderbook() {
     const ctx = state.intradayCtx;
+    const code = state.currentCode;
     if (
       !ctx ||
       !ctx.hasBook ||
       state.interval !== "分时" ||
       state.view !== "terminal" ||
-      !state.currentCode ||
-      state.currentCode === "sh.000001" ||
+      !code ||
+      code === "sh.000001" ||
+      ctx.code !== code ||
+      state.intradayData?.code !== code ||
       document.hidden ||
       !state.intradayData?.is_live ||
       state.bookInFlight
     ) {
       return;
     }
-    const code = state.currentCode;
+    const reqSeq = ++state.bookReqSeq;
     state.bookInFlight = true;
     try {
       const res = await apiJson(`/api/orderbook/${encodeURIComponent(code)}`);
-      if (!res || !res.available || code !== state.currentCode || !state.intradayCtx) return;
+      if (
+        !res ||
+        !res.available ||
+        reqSeq !== state.bookReqSeq ||
+        code !== state.currentCode ||
+        state.intradayCtx?.code !== code ||
+        state.intradayData?.code !== code
+      ) {
+        return;
+      }
       if (state.intradayData) {
         state.intradayData.orderbook = res.orderbook;
         state.intradayData.ticks = res.ticks;
@@ -1784,11 +1840,15 @@
         const slotTs = INTRADAY_SLOTS.byHHMM.get(hhmm);
         const lastPts = state.intradayData?.points;
         const lastKnownTs = lastPts?.length ? INTRADAY_SLOTS.byHHMM.get(lastPts[lastPts.length - 1].hhmm) : undefined;
-        const targetTs = slotTs !== undefined && (lastKnownTs === undefined || slotTs >= lastKnownTs) ? slotTs : lastKnownTs;
+        let targetTs = slotTs !== undefined && (lastKnownTs === undefined || slotTs >= lastKnownTs) ? slotTs : lastKnownTs;
         if (targetTs !== undefined) {
+          if (curCtx.lastSeriesTs !== undefined && targetTs < curCtx.lastSeriesTs) {
+            targetTs = curCtx.lastSeriesTs;
+          }
           if (res.price > curCtx.yMax) curCtx.yMax = res.price * 1.003;
           if (res.price < curCtx.yMin) curCtx.yMin = res.price * 0.997;
           curCtx.priceSeries.update({ time: targetTs, value: res.price });
+          curCtx.lastSeriesTs = targetTs;
           const existing = curCtx.ptByTs.get(targetTs) || curCtx.latestPt || { avg: res.price, vol: 0 };
           const updatedPt = {
             ...existing,
@@ -1831,16 +1891,19 @@
   }
 
   async function openStock(code, name, opts = {}) {
+    stopIntradayPolling();
+    state.bookReqSeq++;
+    state.bookInFlight = false;
     state.currentCode = code;
     state.currentName = name || code;
     state.lastLiveOb = null;
-    state.bookInFlight = false;
     state.klineUseScanRange = Boolean(opts.useScanRange);
     state.openedFromView = opts.fromView || (opts.fromHot ? "hot" : null);
     const backBtn = $("btnBackHot");
     if (backBtn) {
       backBtn.classList.toggle("hidden", !state.openedFromView);
       if (state.openedFromView === "auction") backBtn.textContent = "← 竞价";
+      else if (state.openedFromView === "leaders") backBtn.textContent = "← 龙头";
       else if (state.openedFromView === "hot") backBtn.textContent = "← 热榜";
     }
     $("emptyStage").classList.add("hidden");
@@ -1980,6 +2043,25 @@
       if (seq !== state.klineReqSeq || state.interval !== "分时") return;
       state.intradayData = data;
       state.currentName = data.name || name || code;
+      // 若 1 秒盘口已有更新时间戳的实时报价，同步兜底顶栏数据防止每 4 秒闪退回旧价
+      const lob = state.lastLiveOb;
+      if (
+        silent &&
+        lob &&
+        lob.code === data.code &&
+        lob.price > 0 &&
+        lob.quote_time &&
+        data.quote_time &&
+        lob.quote_time > data.quote_time &&
+        data.ticker
+      ) {
+        data.ticker = {
+          ...data.ticker,
+          close: lob.price,
+          pctChg: lob.pctChg ?? data.ticker.pctChg,
+          quote_time: lob.quote_time,
+        };
+      }
       renderTickerStrip(data);
       // 同一只股票且画布已就绪时原地增量更新（0 闪烁、不打断鼠标十字光标悬停）
       if (silent && state.intradayCtx && state.intradayCtx.code === data.code && state.intradayCtx.date === data.date) {
@@ -2403,13 +2485,6 @@
     }
   }
 
-  function updateAuctionHeadStat(ctx) {
-    if (!ctx?.aucStatEl || !ctx.aucPts?.length) return;
-    const last = ctx.aucPts[ctx.aucPts.length - 1];
-    ctx.aucStatEl.textContent = `${fmtNum(last.price, 2)} ${fmtPct(last.pct)}`;
-    ctx.aucStatEl.className = `auction-pane-stat mono ${last.price >= ctx.prevClose ? "up" : "down"}`;
-  }
-
   function fmtBookVal(amtWan, lots, unit) {
     if (unit === "lots") {
       const n = Number(lots || 0);
@@ -2498,10 +2573,11 @@
       );
       const prevMap = ctx.prevBookMap || null;
       const nextMap = new Map();
+      const pendingFlash = [];
 
       const patchRows = (rows, sideCls) => {
         (rows || []).forEach((r) => {
-          const rowEl = pane.querySelector(`.ob-row[data-lbl="${r.label}"]`);
+          const rowEl = pane.querySelector(`.ob-row[data-lbl="${CSS.escape(String(r.label || ""))}"]`);
           if (!rowEl) return;
           const metric = unit === "lots" ? Number(r.lots || 0) : Number(r.amt_wan || 0);
           const pctW = Math.min(100, Math.round((metric / maxMetric) * 100));
@@ -2520,15 +2596,19 @@
 
           nextMap.set(r.label, `${r.price}:${r.lots}`);
           if (prevMap && prevMap.get(r.label) !== `${r.price}:${r.lots}`) {
-            const flashCls = sideCls === "bid" ? "ob-flash-up" : "ob-flash-dn";
             rowEl.classList.remove("ob-flash-up", "ob-flash-dn");
-            void rowEl.offsetWidth;
-            rowEl.classList.add(flashCls);
+            pendingFlash.push([rowEl, sideCls === "bid" ? "ob-flash-up" : "ob-flash-dn"]);
           }
         });
       };
       patchRows(ob.asks, "ask");
       patchRows(ob.bids, "bid");
+      if (pendingFlash.length) {
+        void pane.offsetWidth;
+        for (const [rowEl, flashCls] of pendingFlash) {
+          rowEl.classList.add(flashCls);
+        }
+      }
       ctx.prevBookMap = nextMap;
 
       const bidW = Number(ob.bid_total_wan || 0);
@@ -2611,7 +2691,6 @@
     ctx.latestPt = built.latestPt;
 
     if (built.prevClose > 0) {
-      ctx.glowSeries?.applyOptions({ baseValue: { type: "price", price: built.prevClose } });
       ctx.priceSeries.applyOptions({ baseValue: { type: "price", price: built.prevClose } });
     }
     // 防止 ifzq 4秒分时包比 1秒 qt 盘口略旧导致分时线末端回跳：若盘口时间戳更新，保留最新实时价
@@ -2623,13 +2702,12 @@
         ctx.latestPt = { ...ctx.latestPt, price: lob.price, pct: lob.pctChg ?? ctx.latestPt.pct };
       }
     }
-    ctx.glowSeries?.setData(built.priceData);
     ctx.priceSeries.setData(built.priceData);
     ctx.avgSeries.setData(built.avgData);
     ctx.volSeries.setData(built.volData);
+    ctx.lastSeriesTs = built.priceData.length ? built.priceData[built.priceData.length - 1].time : undefined;
 
     if (ctx.hasAuc) {
-      updateAuctionHeadStat(ctx);
       requestAnimationFrame(() => drawAuctionCanvas(ctx));
     }
     if (ctx.hasBook) {
@@ -2650,7 +2728,9 @@
   function renderIntradayChart(data) {
     const mount = $("chartMount");
     const scrollWrap = $("chartScrollWrap");
+    clearTimeout(state.fitTimer);
     state.intradayCtx = null;
+    mount.onpointerup = null;
     if (state.chartResizeObs) {
       state.chartResizeObs.disconnect();
       state.chartResizeObs = null;
@@ -2684,7 +2764,6 @@
     let chartHost = mount;
     let aucPaneEl = null;
     let aucCanvas = null;
-    let aucStatEl = null;
     let bookPaneEl = null;
     if (built.hasAuc || hasBook) {
       mount.classList.add("intraday-split");
@@ -2784,7 +2863,6 @@
       aucPts: built.aucPts,
       aucPaneEl,
       aucCanvas,
-      aucStatEl,
       aucHoverIdx: null,
       hasBook,
       bookPaneEl,
@@ -2792,8 +2870,8 @@
       yMin: built.yMin,
       yMax: built.yMax,
       latestPt: built.latestPt,
+      lastSeriesTs: built.priceData.length ? built.priceData[built.priceData.length - 1].time : undefined,
       hoverTs: null,
-      glowSeries: null,
       priceSeries: null,
       avgSeries: null,
       volSeries: null,
@@ -2900,7 +2978,7 @@
 
     // 严格锁定 09:30（最左）~ 15:00（最右），并与左侧集合竞价子图像素级同步
     const fitStandardDay = () => {
-      if (!state.chart || state.interval !== "分时") return;
+      if (ctx !== state.intradayCtx || !state.chart || state.interval !== "分时") return;
       const ps = state.chart.panes();
       const h = Math.max(280, scrollWrap.clientHeight);
       if (ps.length > 1) ps[0].setHeight(Math.floor(h * 0.72));
@@ -2910,6 +2988,7 @@
         $("subpaneLegends").style.left = aw + "px";
       }
       requestAnimationFrame(() => {
+        if (ctx !== state.intradayCtx) return;
         positionSubpaneLegends(state.paneSubMap);
         if (ctx.hasAuc) drawAuctionCanvas(ctx);
       });
@@ -2917,7 +2996,6 @@
     ctx.fit = fitStandardDay;
 
     if (ctx.hasAuc && aucCanvas) {
-      updateAuctionHeadStat(ctx);
       aucCanvas.addEventListener("mousemove", (ev) => {
         if (!ctx.aucPts.length) return;
         const rect = aucCanvas.getBoundingClientRect();
@@ -2974,9 +3052,13 @@
         fitStandardDay();
       });
     });
+    mount.onpointerup = () => requestAnimationFrame(() => {
+      positionSubpaneLegends(state.paneSubMap);
+      if (ctx === state.intradayCtx && ctx.hasAuc) drawAuctionCanvas(ctx);
+    });
     state.chartResizeObs.observe(scrollWrap);
     requestAnimationFrame(fitStandardDay);
-    setTimeout(fitStandardDay, 80);
+    state.fitTimer = setTimeout(fitStandardDay, 80);
   }
 
   async function loadKline(code, name) {
@@ -3106,7 +3188,10 @@
   function renderChart(data) {
     const mount = $("chartMount");
     const scrollWrap = $("chartScrollWrap");
+    clearTimeout(state.fitTimer);
     state.intradayCtx = null;
+    state.lastLegendTime = null;
+    mount.onpointerup = null;
     if (state.chartResizeObs) {
       state.chartResizeObs.disconnect();
       state.chartResizeObs = null;
@@ -3440,6 +3525,18 @@
 
   function updateLegends(bar, paneSubMap) {
     if (!bar) return;
+    const host = $("subpaneLegends");
+    const needRebuild =
+      host.children.length !== paneSubMap.length ||
+      paneSubMap.some(({ paneIdx, key }, idx) => {
+        const el = host.children[idx];
+        return !el || el.dataset.pane !== String(paneIdx) || el.dataset.key !== key;
+      });
+    if (!needRebuild && bar.time === state.lastLegendTime) {
+      return;
+    }
+    state.lastLegendTime = bar.time;
+
     const prev = state.prevCloseByTime.get(bar.time) || bar.open;
     const chg = prev ? ((bar.close / prev - 1) * 100) : 0;
     const cls = chg >= 0 ? "up" : "down";
@@ -3487,13 +3584,6 @@
     $("crosshairLegend").innerHTML = parts.join("");
 
     // Sub-pane floating legends: 复用稳定 DOM 节点与关闭按钮，十字光标移动时只更新数值，防止点击 × 丢焦点
-    const host = $("subpaneLegends");
-    const needRebuild =
-      host.children.length !== paneSubMap.length ||
-      paneSubMap.some(({ paneIdx, key }, idx) => {
-        const el = host.children[idx];
-        return !el || el.dataset.pane !== String(paneIdx) || el.dataset.key !== key;
-      });
     if (needRebuild) {
       host.innerHTML = paneSubMap
         .map(
@@ -3506,7 +3596,9 @@
       const valSpan = host.children[i]?.querySelector(".pane-legend-vals");
       if (valSpan) valSpan.innerHTML = formatSubLegend(paneSubMap[i].key, bar);
     }
-    positionSubpaneLegends(paneSubMap);
+    if (needRebuild) {
+      positionSubpaneLegends(paneSubMap);
+    }
   }
 
   function formatSubLegend(key, b) {
@@ -3564,7 +3656,14 @@
 
   // ==================== EXPORT ====================
   async function handleExport(fmt) {
-    const sourceRows = state.dockTab === "watchlist" ? state.watchlist : state.visibleRows;
+    let sourceRows;
+    if (state.dockTab === "hot") {
+      sourceRows = visibleHotDockRows();
+    } else if (state.dockTab === "radar") {
+      sourceRows = visibleRadarAlerts();
+    } else {
+      sourceRows = state.visibleRows;
+    }
     if (!sourceRows.length) {
       showToast("当前列表为空，没有可导出的股票", true);
       return;
@@ -3583,9 +3682,7 @@
 
     const codeSet = new Set(codes);
     let exportRows;
-    if (state.dockTab === "watchlist") {
-      exportRows = sourceRows;
-    } else if (state.signals.length) {
+    if (state.dockTab === "signals" && state.signals.length) {
       exportRows = state.signals.filter(
         (r) => codeSet.has(r.code) && (!state.dockStrategy || r.strategy === state.dockStrategy)
       );
@@ -3767,12 +3864,16 @@
   }
 
   async function refreshRadarStatus(silent = false) {
+    if (state.radarInFlight) return;
+    state.radarInFlight = true;
     try {
       const url = state.radarInit ? `/api/radar/status?since=${state.radarLastAlertId}` : "/api/radar/status";
       const snap = await apiJson(url);
       applyRadarState(snap, silent);
     } catch (_) {
       // ignore transient poll error
+    } finally {
+      state.radarInFlight = false;
     }
   }
 
@@ -3804,7 +3905,9 @@
     if (snap.enabled) startRadarPolling();
     else stopRadarPolling();
 
-    renderRadarPanel();
+    if (state.view === "terminal" && state.dockTab === "radar") {
+      renderRadarPanel();
+    }
   }
 
   async function loadRadarStats() {
@@ -3941,7 +4044,10 @@
       if (cEl) cEl.textContent = String(counts[t] || 0);
     });
 
-    const visible = visibleRadarAlerts();
+    let visible = state.radarTagFilter === "ALL" ? grouped : grouped.filter((a) => a.tag === state.radarTagFilter);
+    if (state.radarSort === "score") {
+      visible = [...visible].sort((a, b) => (b.rush_score || 0) - (a.rush_score || 0) || b.id - a.id);
+    }
     const listSig = `alerts|${state.radarTagFilter}|${state.radarSort}|${r.enabled ? 1 : 0}|${grouped.length}|${visible
       .map((a) => `${a.id}:${a.count}:${a.rush_score || 0}`)
       .join(",")}`;
@@ -4016,7 +4122,7 @@
 
   // ==================== 09:25 CALL AUCTION SCREENER VIEW ====================
   async function loadCallAuction(force = false) {
-    if (state.aucLoading) return;
+    const seq = ++state.aucReqSeq;
     state.aucLoading = true;
     const btn = $("btnAucScan");
     if (btn) {
@@ -4035,18 +4141,22 @@
         force: force ? "1" : "0",
       });
       const data = await apiJson(`/api/auction?${qs.toString()}`);
+      if (seq !== state.aucReqSeq) return;
       state.aucData = data;
       state.aucSector = "";
-      $("aucNotice").textContent = data.notice || "";
+      if ($("aucNotice")) $("aucNotice").textContent = data.notice || "";
       renderCallAuction();
     } catch (err) {
+      if (seq !== state.aucReqSeq) return;
       showToast("竞价扫描失败：" + err.message, true);
       $("aucTableBody").innerHTML = `<tr><td colspan="8" class="hot-empty">竞价扫描失败：${escHtml(err.message)}</td></tr>`;
     } finally {
-      state.aucLoading = false;
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = "立即扫描";
+      if (seq === state.aucReqSeq) {
+        state.aucLoading = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "立即扫描";
+        }
       }
     }
   }
@@ -4152,10 +4262,10 @@
       const avgVs = vsList.length ? vsList.reduce((s, x) => s + Number(x.vs_open_pct), 0) / vsList.length : null;
       kpiStrip.classList.remove("hidden");
       kpiStrip.innerHTML = `
-        <div class="kpi-cell"><div class="kpi-k">命中强票</div><div class="kpi-v mono">${items.length} 只</div></div>
-        <div class="kpi-cell"><div class="kpi-k">平均高开</div><div class="kpi-v mono ${pctClass(avgOpen)}">${fmtPct(avgOpen)}</div></div>
-        <div class="kpi-cell"><div class="kpi-k">合计竞价额</div><div class="kpi-v mono">${totAmtTxt}</div></div>
-        <div class="kpi-cell"><div class="kpi-k">${data.mode === "live_auction" ? "双榜人气共振" : "较开盘均溢价 / 涨停"}</div><div class="kpi-v mono ${avgVs !== null ? pctClass(avgVs) : ""}">${
+        <div class="kpi-cell"><div class="kpi-label">命中强票</div><div class="kpi-val mono">${items.length} 只</div></div>
+        <div class="kpi-cell"><div class="kpi-label">平均高开</div><div class="kpi-val mono ${pctClass(avgOpen)}">${fmtPct(avgOpen)}</div></div>
+        <div class="kpi-cell"><div class="kpi-label">合计竞价额</div><div class="kpi-val mono">${totAmtTxt}</div></div>
+        <div class="kpi-cell"><div class="kpi-label">${data.mode === "live_auction" ? "双榜人气共振" : "较开盘均溢价 / 涨停"}</div><div class="kpi-val mono ${avgVs !== null ? pctClass(avgVs) : ""}">${
           data.mode === "live_auction"
             ? `${items.filter((x) => x.hot_dual).length} 只`
             : `${avgVs !== null ? fmtPct(avgVs) : "--"} · ${limCnt}板`
@@ -4231,23 +4341,7 @@
       const starBtn = e.target.closest(".hot-star-btn");
       if (starBtn) {
         e.stopPropagation();
-        const code = starBtn.dataset.starCode;
-        const name = starBtn.dataset.starName;
-        if (state.watchlistCodes.has(code)) {
-          await removeWatchlist(code);
-        } else {
-          try {
-            const res = await apiJson("/api/watchlist", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ code, name }),
-            });
-            setWatchlist(res.items);
-            showToast(`已将 ${name} 加入自选池`);
-          } catch (err) {
-            showToast(err.message, true);
-          }
-        }
+        await toggleWatchlist(starBtn.dataset.starCode, starBtn.dataset.starName);
         return;
       }
       const tr = e.target.closest(".hot-row");
@@ -4348,7 +4442,7 @@
   }
 
   async function loadHotRanks(force = false) {
-    if (state.hotLoading) return;
+    const seq = ++state.hotReqSeq;
     state.hotLoading = true;
     const btn = $("btnHotRefresh");
     if (btn) {
@@ -4362,7 +4456,9 @@
     if (force) state.miniIntraCache.clear();
     try {
       const data = await apiJson(`/api/hot${force ? "?force=1" : ""}`);
+      if (seq !== state.hotReqSeq) return;
       state.hotData = data;
+      state.hotLoadedAt = Date.now();
       $("hotCntDual").textContent = String((data.dual || []).length);
       $("hotCntThs").textContent = String((data.ths || []).length);
       $("hotCntEm").textContent = String((data.em || []).length);
@@ -4380,16 +4476,19 @@
       renderHotDock();
       if (state.dockTab === "signals" && state.dockMode === "hot_fuse") renderDockList();
     } catch (err) {
+      if (seq !== state.hotReqSeq) return;
       showToast("热榜加载失败：" + err.message, true);
       if (!state.hotData) {
         $("hotTableBody").innerHTML = `<tr><td colspan="8" class="hot-empty">热榜加载失败，请稍后点右上角刷新重试</td></tr>`;
         renderHotDock();
       }
     } finally {
-      state.hotLoading = false;
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = "刷新";
+      if (seq === state.hotReqSeq) {
+        state.hotLoading = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "刷新";
+        }
       }
     }
   }
@@ -4473,12 +4572,7 @@
   }
 
   function observeHotMiniIntraday(tbody) {
-    clearTimeout(state.miniIntraTimer);
-    state.miniIntraVisible.clear();
-    if (state.miniIntraObs) {
-      state.miniIntraObs.disconnect();
-      state.miniIntraObs = null;
-    }
+    stopHotMiniObserver();
     const hosts = Array.from(tbody.querySelectorAll(".hot-mini-wrap[data-mini-code]"));
     if (!hosts.length) return;
     const schedule = () => {
@@ -4536,6 +4630,7 @@
       );
     }
     if (!rows.length) {
+      stopHotMiniObserver();
       tbody.innerHTML = `<tr><td colspan="8" class="hot-empty">${
         state.hotQuery ? "未匹配到符合条件的热榜股票" : "暂无热榜数据，请稍后刷新"
       }</td></tr>`;
@@ -4618,23 +4713,7 @@
       const starBtn = e.target.closest(".hot-star-btn");
       if (starBtn) {
         e.stopPropagation();
-        const code = starBtn.dataset.starCode;
-        const name = starBtn.dataset.starName;
-        if (state.watchlistCodes.has(code)) {
-          await removeWatchlist(code);
-        } else {
-          try {
-            const res = await apiJson("/api/watchlist", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ code, name }),
-            });
-            setWatchlist(res.items);
-            showToast(`已将 ${name} 加入自选池`);
-          } catch (err) {
-            showToast(err.message, true);
-          }
-        }
+        await toggleWatchlist(starBtn.dataset.starCode, starBtn.dataset.starName);
         return;
       }
       const tr = e.target.closest(".hot-row");
@@ -4655,7 +4734,7 @@
       }
       openStock(tr.dataset.code, tr.dataset.name, { useScanRange: false, fromHot: true });
       requestAnimationFrame(() => {
-        const cardEl = $("hotDockList")?.querySelector(`.hot-dock-item[data-code="${tr.dataset.code}"]`);
+        const cardEl = $("hotDockList")?.querySelector(`.hot-dock-item[data-code="${CSS.escape(tr.dataset.code || "")}"]`);
         if (cardEl) cardEl.scrollIntoView({ block: "nearest" });
       });
     };
@@ -4745,11 +4824,17 @@
   function startSyncPolling() {
     if (state.syncTimer) return;
     state.syncTimer = setInterval(async () => {
-      const data = await refreshSyncStatus();
-      if (data && data.auto_sync && !data.auto_sync.running) {
-        clearInterval(state.syncTimer);
-        state.syncTimer = null;
-        showToast(formatLastSyncSummary(data.auto_sync), Boolean(data.auto_sync.error));
+      if (document.hidden || state.syncInFlight) return;
+      state.syncInFlight = true;
+      try {
+        const data = await refreshSyncStatus();
+        if (data && data.auto_sync && !data.auto_sync.running) {
+          clearInterval(state.syncTimer);
+          state.syncTimer = null;
+          showToast(formatLastSyncSummary(data.auto_sync), Boolean(data.auto_sync.error));
+        }
+      } finally {
+        state.syncInFlight = false;
       }
     }, 1500);
   }
@@ -4773,7 +4858,7 @@
 
   // ==================== MAINLINE SECTORS & LEADERS VIEW ====================
   async function loadLeaders(force = false, silent = false) {
-    if (state.leadersLoading) return;
+    const seq = ++state.leadersReqSeq;
     state.leadersLoading = true;
     const btn = $("btnLeadersRefresh");
     if (btn && !silent) {
@@ -4783,25 +4868,30 @@
     try {
       const days = state.leadersDays || 5;
       const data = await apiJson(`/api/leaders?days=${days}&force=${force ? "1" : "0"}`);
+      if (seq !== state.leadersReqSeq) return;
       state.leadersData = data;
+      state.leadersLoadedAt = Date.now();
       state.leaderMap = data.leader_map || {};
       if (state.view === "leaders" || !silent) {
         renderLeaders();
       }
       if (state.view === "hot" && state.hotData) {
-        renderHotRanks();
+        renderHotTable();
       }
     } catch (err) {
+      if (seq !== state.leadersReqSeq) return;
       if (!silent) {
         showToast("加载主线龙头失败：" + err.message, true);
         const tb = $("leadersTableBody");
         if (tb) tb.innerHTML = `<tr><td colspan="7" class="hot-empty">加载失败：${escHtml(err.message)}</td></tr>`;
       }
     } finally {
-      state.leadersLoading = false;
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = "刷新";
+      if (seq === state.leadersReqSeq) {
+        state.leadersLoading = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "刷新";
+        }
       }
     }
   }
@@ -4816,7 +4906,7 @@
       });
       syncToolbarModeUI();
     }
-    openStock(code, name || code, { useScanRange: false });
+    openStock(code, name || code, { useScanRange: false, fromView: "leaders" });
   }
 
   function renderLeaders() {
@@ -4847,17 +4937,17 @@
       kpi.classList.remove("hidden");
       if (isMulti) {
         kpi.innerHTML = `
-          <div class="kpi-cell"><div class="kpi-k">当下最强主线</div><div class="kpi-v mono up">${topSec ? `${escHtml(topSec.sector)} (${topSec.count}板·${topSec.active_days}天)` : "--"}</div></div>
-          <div class="kpi-cell"><div class="kpi-k">周期总龙头</div><div class="kpi-v mono up">${spaceLdr ? `${escHtml(spaceLdr.name)} · 最高${data.max_lbc}板` : `${data.max_lbc} 连板`}</div></div>
-          <div class="kpi-cell"><div class="kpi-k">今日实时涨停</div><div class="kpi-v mono">${data.today_zt ?? 0} 家</div></div>
-          <div class="kpi-cell"><div class="kpi-k">近${data.days}日连板股 (≥2板)</div><div class="kpi-v mono">${data.multi_board_cnt} 只</div></div>
+          <div class="kpi-cell"><div class="kpi-label">当下最强主线</div><div class="kpi-val mono up">${topSec ? `${escHtml(topSec.sector)} (${topSec.count}板·${topSec.active_days}天)` : "--"}</div></div>
+          <div class="kpi-cell"><div class="kpi-label">周期总龙头</div><div class="kpi-val mono up">${spaceLdr ? `${escHtml(spaceLdr.name)} · 最高${data.max_lbc}板` : `${data.max_lbc} 连板`}</div></div>
+          <div class="kpi-cell"><div class="kpi-label">今日实时涨停</div><div class="kpi-val mono">${data.today_zt ?? 0} 家</div></div>
+          <div class="kpi-cell"><div class="kpi-label">近${data.days}日连板股 (≥2板)</div><div class="kpi-val mono">${data.multi_board_cnt} 只</div></div>
         `;
       } else {
         kpi.innerHTML = `
-          <div class="kpi-cell"><div class="kpi-k">今日涨停（非ST）</div><div class="kpi-v mono up">${data.total_zt} 家</div></div>
-          <div class="kpi-cell"><div class="kpi-k">最高连板</div><div class="kpi-v mono up">${data.max_lbc} 连板${spaceLdr ? ` · ${escHtml(spaceLdr.name)}` : ""}</div></div>
-          <div class="kpi-cell"><div class="kpi-k">今日最强板块</div><div class="kpi-v mono">${topSec ? `${escHtml(topSec.sector)} (${topSec.count}家)` : "--"}</div></div>
-          <div class="kpi-cell"><div class="kpi-k">连板晋级 (≥2板)</div><div class="kpi-v mono">${data.multi_board_cnt} 家</div></div>
+          <div class="kpi-cell"><div class="kpi-label">今日涨停（非ST）</div><div class="kpi-val mono up">${data.total_zt} 家</div></div>
+          <div class="kpi-cell"><div class="kpi-label">最高连板</div><div class="kpi-val mono up">${data.max_lbc} 连板${spaceLdr ? ` · ${escHtml(spaceLdr.name)}` : ""}</div></div>
+          <div class="kpi-cell"><div class="kpi-label">今日最强板块</div><div class="kpi-val mono">${topSec ? `${escHtml(topSec.sector)} (${topSec.count}家)` : "--"}</div></div>
+          <div class="kpi-cell"><div class="kpi-label">连板晋级 (≥2板)</div><div class="kpi-val mono">${data.multi_board_cnt} 家</div></div>
         `;
       }
     } else if (kpi) {
@@ -5056,7 +5146,6 @@
       if (starBtn) {
         e.stopPropagation();
         await toggleWatchlist(starBtn.dataset.starCode, starBtn.dataset.starName);
-        renderLeaders();
         return;
       }
       const tr = e.target.closest(".hot-row");

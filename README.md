@@ -37,6 +37,9 @@
 
 ## 核心特性
 
+- **多维实时看盘、集合竞价与全市场龙头体系**：
+  - **盘中分时 + 竞价曲线 + 1 秒极速盘口**：支持 09:15–09:25 集合竞价逐笔曲线与 09:30–15:00 连续分时联动，右侧内置五档盘口与逐笔成交明细（支持 1 秒极速刷新）。
+  - **主线龙头 / 竞价选股 / 人气热榜 / 异动雷达**：内置多周期主线板块与真龙天梯、09:25 竞价抢筹扫描与复盘、同花顺/东财双榜人气热榜（含每行视口按需迷你分时图）以及盘中大资金异动雷达与 30 日胜率追踪。
 - **原生 Web 交易所级终端（零前端构建 + 暗/亮双主题）**：
   - 彻底脱离重型框架刷新闪烁，基于 `Starlette + Uvicorn` 与离线打包的 `TradingView Lightweight Charts v5.0.7` 打造；打开页面默认展示清爽选股占位页，**秒开不卡顿**，点击「开始选股」或按 `/` 搜索个股后即时进入看盘终端。
   - 右上角一键切换 **暗黑模式（OKX / TradingView 风格）** 与 **浅色日间模式**，K 线画布、网格与坐标轴实时同步换肤，并自适应桌面宽屏与手机移动端。
@@ -64,7 +67,7 @@
 baostock-visual-screener/
 ├── web_server.py            # 原生 Web 终端后端（Starlette + Uvicorn REST & 流式进度 API）
 ├── static/
-│   ├── index.html           # 终端主页面（行情终端 / 策略矩阵 / 数据缓存）
+│   ├── index.html           # 终端主页面（行情终端 / 主线龙头 / 竞价选股 / 人气热榜 / 策略矩阵 / 数据缓存）
 │   ├── app.css              # 暗色 / 亮色双主题样式与移动端响应式布局
 │   ├── app.js               # TradingView v5 多副图联动、十字光标与流式选股交互
 │   └── lightweight-charts.standalone.production.js  # 离线 TradingView v5 图表库
@@ -77,7 +80,7 @@ baostock-visual-screener/
 ├── assets/                  # README 演示动图与赞赏码素材
 ├── start.bat                # Windows 一键双击启动脚本（固定 8506 端口并自动清理残留进程）
 ├── requirements.txt         # Python 依赖清单
-├── LICENSE                  # MIT 开源许可证
+├── LICENSE                  # 非商业署名许可协议（严禁商用）
 └── stock_cache.sqlite3      # 本地行情与自选池缓存库（首次同步后生成，已加入 .gitignore）
 ```
 

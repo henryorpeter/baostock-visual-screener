@@ -536,12 +536,15 @@ def screen(
                     active_strats = (bull_strats if pct_ok else []) + (pullback_strats if pullback_pct_ok else [])
                     if active_strats and turn_ok and amt_ok:
                         f_key = (code, id(c), n_bars, last_close)
-                        feat = _FEAT_CACHE.get(f_key)
-                        if feat is None and f_key not in _FEAT_CACHE:
+                        with _ARRAY_CACHE_LOCK:
+                            has_cached_feat = f_key in _FEAT_CACHE
+                            feat = _FEAT_CACHE.get(f_key)
+                        if not has_cached_feat:
                             feat = _fast_indicators_np(o, h, l, c, v, amt, pct)
-                            if len(_FEAT_CACHE) > 12000:
-                                _FEAT_CACHE.clear()
-                            _FEAT_CACHE[f_key] = feat
+                            with _ARRAY_CACHE_LOCK:
+                                if len(_FEAT_CACHE) > 12000:
+                                    _FEAT_CACHE.clear()
+                                _FEAT_CACHE[f_key] = feat
                         if feat is not None:
                             lim = _limit_pct_threshold(code)
                             for strategy, reason in _eval_strategies_np(feat, active_strats, limit_pct=lim):

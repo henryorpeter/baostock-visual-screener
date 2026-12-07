@@ -1285,8 +1285,6 @@ body {
   color: #34d399;
   border: 1px solid rgba(34, 184, 126, 0.34);
 }
-  color: #ffffff;
-}
 
 .btn-back-hot {
   height: 24px;
@@ -1428,12 +1426,6 @@ body {
   font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
-}
-
-[data-theme="light"] .profile-ind {
-  background: var(--bg-elevated);
-  border-color: var(--border-strong);
-  color: var(--text-primary);
 }
 
 .profile-region {
@@ -1749,61 +1741,12 @@ body {
   overflow: hidden;
 }
 
-.auction-pane-head {
-  position: absolute;
-  top: 6px;
-  left: 8px;
-  right: 8px;
-  z-index: 4;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-  pointer-events: none;
-}
-
-.auction-pane-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 1px 6px;
-  border-radius: 3px;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: #e9d5ff;
-  background: rgba(124, 58, 237, 0.28);
-  border: 1px solid rgba(167, 139, 250, 0.36);
-  white-space: nowrap;
-}
-
-html[data-theme="light"] .auction-pane-tag {
-  color: #6d28d9;
-  background: rgba(124, 58, 237, 0.11);
-  border-color: rgba(124, 58, 237, 0.28);
-}
-
-.auction-pane-stat {
-  font-size: 11px;
-  font-weight: 700;
-  white-space: nowrap;
-  padding: 1px 5px;
-  border-radius: 3px;
-  background: rgba(19, 23, 34, 0.72);
-}
-
 #btnToggleAuction.active,
 #btnToggleBook.active {
   color: var(--text-primary);
   border-color: var(--border-strong);
   background: var(--bg-active);
   font-weight: 600;
-}
-
-html[data-theme="light"] #btnToggleAuction.active,
-html[data-theme="light"] #btnToggleBook.active {
-  color: var(--text-primary);
-  border-color: var(--border-strong);
-  background: var(--bg-active);
 }
 
 /* Right-side 5-Level Orderbook & Live Ticks (Intraday only) */
@@ -2081,10 +2024,6 @@ html[data-theme="light"] #btnToggleBook.active {
     flex: 0 0 168px;
     width: 168px;
   }
-}
-
-html[data-theme="light"] .auction-pane-stat {
-  background: rgba(255, 255, 255, 0.85);
 }
 
 .auction-canvas {
@@ -3243,7 +3182,8 @@ html[data-theme="light"] .auction-pane-stat {
   background: var(--bg-panel);
   border: 1px solid var(--border);
   border-radius: 10px;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
   box-shadow: 0 2px 12px rgba(0, 0, 0, 0.14);
 }
 
@@ -3985,7 +3925,23 @@ html[data-theme="light"] .auction-pane-stat {
     border-bottom: 1px solid var(--border);
   }
 
+  .strat-popover {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    top: 96px;
+    width: auto;
+    max-width: calc(100vw - 24px);
+    max-height: 75vh;
+    overflow-y: auto;
+  }
+
   .strat-popover-body {
     grid-template-columns: 1fr;
+  }
+
+  .auction-pane,
+  .orderbook-pane {
+    display: none !important;
   }
 }
