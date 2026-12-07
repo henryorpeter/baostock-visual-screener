@@ -3,6 +3,7 @@ from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 import json
+import math
 import re
 import socket
 import threading
@@ -322,7 +323,9 @@ def _history_http(code, start, end, name=""):
         timeout=10,
         retries=1,
     )
-    payload = (payload.get("data") or {}).get(f"{market}{symbol}", {})
+    d_root = payload.get("data") if isinstance(payload, dict) else None
+    node = d_root.get(f"{market}{symbol}") if isinstance(d_root, dict) else None
+    payload = node if isinstance(node, dict) else {}
     raw_rows = payload.get("qfqday") or payload.get("day") or []
     rows = [row[:6] for row in raw_rows if len(row) >= 6]
     frame = pd.DataFrame(rows, columns=["date", "open", "close", "high", "low", "volume"])
@@ -548,7 +551,7 @@ _TICKS_TTL = 0.8
 _OB_LOCK = threading.Lock()
 _OB_CACHE = OrderedDict()  # code -> (mono, payload)
 _OB_TTL = 0.6
-_LIVE_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="live-io")
+_LIVE_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="live-io")
 
 
 def fetch_intraday_ticks(code, limit=18):
@@ -770,7 +773,10 @@ def fetch_intraday_mini_batch(codes):
         return result
 
     def _one(code):
-        intra = fetch_intraday_minute(code, include_auction=False)
+        try:
+            intra = fetch_intraday_minute(code, include_auction=False)
+        except Exception:
+            return code, None
         if not intra or not intra.get("points"):
             return code, None
         pts = intra["points"]
@@ -838,15 +844,21 @@ def fetch_intraday_minute(code, include_auction=True):
     with _INTRADAY_LOCK:
         _INTRADAY_FAIL_STREAK = 0
 
-    node = (payload.get("data") or {}).get(sym) or {}
-    mnode = node.get("data") or {}
+    d_root = payload.get("data") if isinstance(payload, dict) else None
+    node = d_root.get(sym) if isinstance(d_root, dict) else None
+    if not isinstance(node, dict):
+        return None
+    mnode = node.get("data") if isinstance(node.get("data"), dict) else {}
     raw_date = str(mnode.get("date") or "").strip()
     if len(raw_date) == 8 and raw_date.isdigit():
         trade_date = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}"
     else:
         trade_date = date.today().strftime("%Y-%m-%d")
 
-    qt = (node.get("qt") or {}).get(sym) or []
+    qt_node = node.get("qt")
+    qt = qt_node.get(sym) if isinstance(qt_node, dict) else []
+    if not isinstance(qt, list):
+        qt = []
 
     def _qt_float(idx):
         if len(qt) <= idx:
@@ -1797,9 +1809,9 @@ class AutoSyncManager:
             for k, v in kwargs.items():
                 setattr(self, f"_{k}", v)
 
-    def should_run_today(self, now=None, local_status=None):
+    def should_run_today(self, now=None, local_status=None, cfg=None):
         now = now or datetime.now()
-        cfg = db.get_auto_sync_config()
+        cfg = cfg if cfg is not None else db.get_auto_sync_config()
         if not cfg["enabled"]:
             return False, "已关闭"
         if now.weekday() >= 5:
@@ -1912,7 +1924,7 @@ class AutoSyncManager:
 
     def snapshot(self, local_status=None):
         cfg = db.get_auto_sync_config()
-        _, today_status = self.should_run_today(local_status=local_status)
+        _, today_status = self.should_run_today(local_status=local_status, cfg=cfg)
         with self._state_lock:
             return {
                 "enabled": cfg["enabled"],
@@ -2083,6 +2095,7 @@ class IntradayRadar:
         self._alerts = deque(maxlen=120)
         self._tracking = {}      # uid -> {"code", "t0", "done", "pclose_px", "pclose_at", "pclose_dirty"}
         self._track_by_code = {}  # code -> [uid]
+        self._all_universe_cache = (0.0, [])
         self._thread = None
 
     def _flush_pending_pclose(self):
@@ -2147,6 +2160,8 @@ class IntradayRadar:
                 self._rounds = 0
             should_run = self._enabled or self._auto_all
             running_now = self._enabled
+            if should_run:
+                self._ensure_thread()
         if persist_auto is not None or persist_delta is not None:
             try:
                 db.save_radar_auto_config(auto_all=persist_auto, min_delta_wan=persist_delta)
@@ -2154,8 +2169,6 @@ class IntradayRadar:
                 pass
         if not running_now:
             self._flush_pending_pclose()
-        if should_run:
-            self._ensure_thread()
         self._wake.set()
         return self.snapshot()
 
@@ -2179,6 +2192,7 @@ class IntradayRadar:
         self._seen_changes.clear()
         self._rounds = 0
         self._active_day = today_str
+        self._all_universe_cache = (0.0, [])
 
     def clear_alerts(self):
         with self._lock:
@@ -2197,8 +2211,16 @@ class IntradayRadar:
             merged = wl_codes + focus_codes + tracked
             valid = [c for c in dict.fromkeys(merged) if re.fullmatch(r"(?:sh|sz)\.\d{6}", c) and c != "sh.000001"]
             return valid[:400]
+        now_m = time.monotonic()
+        with self._lock:
+            u_ts, u_codes = self._all_universe_cache
+        if u_codes and (now_m - u_ts) < 60.0:
+            return u_codes
         universe = db.cache_universe_load()
-        return [c for c, _ in universe if re.fullmatch(r"(?:sh|sz)\.\d{6}", c)]
+        all_codes = [c for c, _ in universe if re.fullmatch(r"(?:sh|sz)\.\d{6}", c)]
+        with self._lock:
+            self._all_universe_cache = (now_m, all_codes)
+        return all_codes
 
     def _process_snapshots(self, snaps, now_mono=None, now_dt=None):
         """纯内存滑动窗口增量检测（供后台轮询及单元测试直接调用），返回本轮新异动列表。"""
@@ -2550,7 +2572,7 @@ class IntradayRadar:
                 except (ValueError, IndexError):
                     continue
 
-                if price <= 0:
+                if not (math.isfinite(price) and math.isfinite(pct) and math.isfinite(d_pct) and price > 0):
                     continue
 
                 prio = _RADAR_TAG_PRIORITY.get(tag, 1)
@@ -3171,8 +3193,8 @@ def _parse_sector_rows(raw_diff, board):
             "net_yi": round(net_raw / 1e8, 2) if net_raw is not None else 0.0,
             "net_pct": _num_or_none(r.get("f184"), 2) or 0.0,
             "super_yi": round(sup_raw / 1e8, 2) if sup_raw is not None else 0.0,
-            "up_cnt": int(r.get("f104") or 0),
-            "down_cnt": int(r.get("f105") or 0),
+            "up_cnt": int(_num_or_none(r.get("f104"), 0) or 0),
+            "down_cnt": int(_num_or_none(r.get("f105"), 0) or 0),
             "leader_name": str(r.get("f128") or "").replace(" ", ""),
             "leader_code": l_code,
             "leader_pct": _num_or_none(r.get("f136"), 2),
@@ -3396,7 +3418,7 @@ def _mflow_load_persisted(ckey):
     return snap, shared
 
 
-def _mflow_save_persisted(ckey, res):
+def _mflow_save_persisted(ckey, res, prev_shared=None):
     board, sort_by = ckey
     try:
         if res.get("inflow") or res.get("outflow") or res.get("heatmap"):
@@ -3404,8 +3426,7 @@ def _mflow_save_persisted(ckey, res):
         mflow = res.get("market_flow") or {}
         br = res.get("breadth")
         if mflow.get("points") or br:
-            _, old_sh = _mflow_load_persisted(ckey)
-            merged = dict(old_sh or {})
+            merged = dict(prev_shared or {})
             if mflow.get("points"):
                 merged["market_flow"] = mflow
             if br:
@@ -3512,9 +3533,9 @@ def fetch_market_flow(board="industry", sort_by="net", force=False):
                 retries=1,
             )
             diff = ((p or {}).get("data") or {}).get("diff") or []
-            up = sum(int(x.get("f104") or 0) for x in diff)
-            dn = sum(int(x.get("f105") or 0) for x in diff)
-            fl = sum(int(x.get("f106") or 0) for x in diff)
+            up = sum(int(_num_or_none(x.get("f104"), 0) or 0) for x in diff if isinstance(x, dict))
+            dn = sum(int(_num_or_none(x.get("f105"), 0) or 0) for x in diff if isinstance(x, dict))
+            fl = sum(int(_num_or_none(x.get("f106"), 0) or 0) for x in diff if isinstance(x, dict))
             if up + dn > 0:
                 return {"up": up, "down": dn, "flat": fl}
         except Exception:
@@ -3526,10 +3547,18 @@ def fetch_market_flow(board="industry", sort_by="net", force=False):
     f_flow = _LIVE_POOL.submit(_get_intraday_flow)
     f_br = _LIVE_POOL.submit(_get_breadth)
 
-    inflow_all = f_in.result(timeout=6.0)
-    outflow_all = f_out.result(timeout=6.0)
-    mflow = f_flow.result(timeout=5.0)
-    breadth = f_br.result(timeout=4.0)
+    deadline = time.monotonic() + 8.5
+
+    def _wait(fut, default):
+        try:
+            return fut.result(timeout=max(0.2, deadline - time.monotonic()))
+        except Exception:
+            return default
+
+    inflow_all = _wait(f_in, [])
+    outflow_all = _wait(f_out, [])
+    mflow = _wait(f_flow, {"latest": None, "points": [], "period": "intraday"})
+    breadth = _wait(f_br, None)
 
     # 收盘/限流兜底：自动复用内存或本地 SQLite 持久化的当日有效大盘分时曲线与涨跌家数
     if not mflow.get("points"):
@@ -3606,7 +3635,7 @@ def fetch_market_flow(board="industry", sort_by="net", force=False):
     if available:
         with _MFLOW_LOCK:
             _MFLOW_CACHE[ckey] = (time.monotonic(), res)
-        _mflow_save_persisted(ckey, res)
+        _mflow_save_persisted(ckey, res, prev_shared=persisted_shared)
     return res
 
 
@@ -4283,9 +4312,10 @@ def _fetch_zt_pool_day(day_s, today_s):
     dnode = (payload or {}).get("data") or {}
     rows = dnode.get("pool") or []
     qdate = str(dnode.get("qdate") or day_s)
-    if rows:
+    if payload is not None:
         with _LEADERS_LOCK:
-            _ZT_QDATE_CACHE[day_s] = qdate
+            if rows:
+                _ZT_QDATE_CACHE[day_s] = qdate
             if day_s < today_s:
                 _ZT_DAY_CACHE[day_s] = rows
                 while len(_ZT_DAY_CACHE) > 25:
@@ -4368,7 +4398,10 @@ def _fetch_multi_day_leaders(days, hot_dual_codes, hot_rank_map):
         try:
             rows = fut.result()
             if rows:
-                day_pools[ds] = rows
+                with _LEADERS_LOCK:
+                    actual_qdate = _ZT_QDATE_CACHE.get(ds, ds)
+                if actual_qdate not in day_pools:
+                    day_pools[actual_qdate] = rows
         except Exception:
             pass
 

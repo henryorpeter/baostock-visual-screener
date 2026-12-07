@@ -159,12 +159,14 @@ def _load_market_arrays_raw(start, end):
     return market
 
 
-def _limit_pct_threshold(code):
-    """按板块返回涨跌停幅度阈值：双创 20cm(19.5%)、北交所 30cm(29.5%)、主板 10cm(9.5%)。"""
+def _limit_pct_threshold(code, name=""):
+    """按板块返回涨跌停幅度阈值：双创 20cm(19.5%)、北交所 30cm(29.5%)、主板 ST 5%(4.5%)、主板 10cm(9.5%)。"""
     if code.startswith(("sh.688", "sh.689", "sz.300", "sz.301")):
         return 19.5
     if code.startswith("bj."):
         return 29.5
+    if name and "ST" in str(name).upper():
+        return 4.5
     return 9.5
 
 
@@ -262,6 +264,7 @@ def _fast_indicators_np(o, h, l, c, v, amt, pct):
     k_arr = np.full(n, np.nan, dtype=np.float64)
     valid_hl = (~np.isnan(diff_hl)) & (diff_hl != 0.0) & (~np.isnan(c))
     k_arr[valid_hl] = 100.0 * (c[valid_hl] - low9[valid_hl]) / diff_hl[valid_hl]
+    k_arr[(~np.isnan(diff_hl)) & (diff_hl == 0.0) & (~np.isnan(c))] = 50.0
 
     d_arr = np.full(n, np.nan, dtype=np.float64)
     if n >= 11:
@@ -271,6 +274,8 @@ def _fast_indicators_np(o, h, l, c, v, amt, pct):
     vol_ma20 = _rolling_mean_1d(v, 20)
 
     valid = ~(np.isnan(ma25) | np.isnan(rsi) | np.isnan(macd) | np.isnan(sig) | np.isnan(k_arr) | np.isnan(d_arr))
+    if not valid[-1]:
+        return None
     if valid[24:].all():
         if n - 24 < 3:
             return None
@@ -449,7 +454,7 @@ def screen(
     def _record_spark(code, close_arr):
         if code not in sparks:
             tail = close_arr[-20:]
-            sparks[code] = [round(float(v), 2) for v in tail if not np.isnan(v)]
+            sparks[code] = [round(float(v), 2) for v in tail if np.isfinite(v)]
 
     def _append_row(strategy, code, name, last_close, last_pct, last_turn, last_amt, reason):
         rows.append({
@@ -508,7 +513,7 @@ def screen(
                         if active_strats and turn_ok and amt_ok:
                             feat = _fast_indicators_np(o, h, l, c, v, amt, pct)
                             if feat is not None:
-                                lim = _limit_pct_threshold(code)
+                                lim = _limit_pct_threshold(code, name)
                                 for strategy, reason in _eval_strategies_np(feat, active_strats, limit_pct=lim):
                                     _record_spark(code, c)
                                     _append_row(strategy, code, name, last_close, last_pct, last_turn, last_amt, reason)
@@ -537,16 +542,17 @@ def screen(
                     if active_strats and turn_ok and amt_ok:
                         f_key = (code, id(c), n_bars, last_close)
                         with _ARRAY_CACHE_LOCK:
-                            has_cached_feat = f_key in _FEAT_CACHE
-                            feat = _FEAT_CACHE.get(f_key)
+                            cached_entry = _FEAT_CACHE.get(f_key)
+                            has_cached_feat = cached_entry is not None and cached_entry[0] is c
+                            feat = cached_entry[1] if has_cached_feat else None
                         if not has_cached_feat:
                             feat = _fast_indicators_np(o, h, l, c, v, amt, pct)
                             with _ARRAY_CACHE_LOCK:
                                 if len(_FEAT_CACHE) > 12000:
                                     _FEAT_CACHE.clear()
-                                _FEAT_CACHE[f_key] = feat
+                                _FEAT_CACHE[f_key] = (c, feat)
                         if feat is not None:
-                            lim = _limit_pct_threshold(code)
+                            lim = _limit_pct_threshold(code, name)
                             for strategy, reason in _eval_strategies_np(feat, active_strats, limit_pct=lim):
                                 _record_spark(code, c)
                                 _append_row(strategy, code, name, last_close, last_pct, last_turn, last_amt, reason)
@@ -628,7 +634,7 @@ def compute_forward_returns(result_df, signal_end_str):
     ret5_map, ret10_map = {}, {}
     for code, closes in future_closes.items():
         base = base_close.get(code)
-        if not base or base <= 0:
+        if base is None or not np.isfinite(base) or base <= 0:
             continue
         if len(closes) >= 5:
             ret5_map[code] = (closes[4] / base - 1.0) * 100.0

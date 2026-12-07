@@ -854,7 +854,7 @@ def _zigzag(high, low, min_pct):
         else:
             if lo <= ext_lo:
                 ext_lo, ext_idx = lo, i
-            elif ext_lo > 0 and (hi - ext_lo) / ext_lo >= min_pct:
+            elif (ext_lo > 0 and (hi - ext_lo) / ext_lo >= min_pct) or (ext_lo <= 0 and hi > 0 and (hi - ext_lo) >= max(abs(ext_lo), hi) * min_pct):
                 pivots.append({"idx": ext_idx, "px": ext_lo, "type": "L"})
                 trend = 1
                 ext_hi, ext_idx = hi, i
@@ -947,6 +947,8 @@ def _detect_patterns_and_abc(high, low, close, atr_arr, offset):
         for start in range(len(pivs) - 5, max(-1, len(pivs) - 9), -1):
             ls, n1, hd, n2, rs = pivs[start : start + 5]
             if rs["idx"] < n - 45:
+                continue
+            if min(ls["px"], n1["px"], hd["px"], n2["px"], rs["px"]) <= 0:
                 continue
             # 头肩顶
             if ls["type"] == "H" and n1["type"] == "L" and hd["type"] == "H" and n2["type"] == "L" and rs["type"] == "H":
@@ -1199,6 +1201,8 @@ def _detect_patterns_and_abc(high, low, close, atr_arr, offset):
         for start in range(len(pivs) - 3, max(-1, len(pivs) - 7), -1):
             p1, nk, p2 = pivs[start : start + 3]
             if p2["idx"] < n - 40 or (p2["idx"] - p1["idx"]) < 5:
+                continue
+            if min(p1["px"], nk["px"], p2["px"]) <= 0:
                 continue
             if p1["type"] == "H" and nk["type"] == "L" and p2["type"] == "H":
                 top_max = max(p1["px"], p2["px"])
@@ -1908,7 +1912,8 @@ def _analyze_volume(close, high, low, vol, vol_ma5, vol_ma10, obv, obv_ma30):
             if obv is not None and len(obv) == n:
                 ob_w = obv[n - w_div :]
                 if np.isfinite(ob_w).all():
-                    obv_weak = float(np.max(ob_w[mid:])) <= float(np.max(ob_w[:mid])) * 1.01
+                    ob_early = float(np.max(ob_w[:mid]))
+                    obv_weak = float(np.max(ob_w[mid:])) <= ob_early + 0.01 * abs(ob_early)
             if v_early > 0 and v_late < v_early * 0.78 and obv_weak:
                 divergence = "bearish"
         # 底背离/地量企稳：后半段创更低价后收稳，且 OBV 抬高或量能显著萎缩至地量(<0.65)
@@ -2390,7 +2395,7 @@ def analyze_kline(kdf, interval="日线"):
     high = sub["high"].to_numpy(dtype=np.float64)
     low = sub["low"].to_numpy(dtype=np.float64)
     close = sub["close"].to_numpy(dtype=np.float64)
-    if np.isnan(close).any() or float(close[-1]) <= 0:
+    if not (np.isfinite(high).all() and np.isfinite(low).all() and np.isfinite(close).all()) or float(close[-1]) <= 0:
         return empty
 
     if "atr14" in sub.columns:
@@ -2412,6 +2417,9 @@ def analyze_kline(kdf, interval="日线"):
     sub_c = kdf.iloc[chan_start:]
     c_high = sub_c["high"].to_numpy(dtype=np.float64)
     c_low = sub_c["low"].to_numpy(dtype=np.float64)
+    if not (np.isfinite(c_high).all() and np.isfinite(c_low).all()):
+        c_high, c_low, chan_start = high, low, win_start
+        sub_c = sub
     c_hist = sub_c["macd_hist"].to_numpy(dtype=np.float64) if "macd_hist" in sub_c.columns else np.zeros(len(sub_c))
     c_dif = sub_c["dif"].to_numpy(dtype=np.float64) if "dif" in sub_c.columns else np.zeros(len(sub_c))
 

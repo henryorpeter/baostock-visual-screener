@@ -17,7 +17,7 @@ AUTO_SYNC_TIMES = ["15:15", "15:30", "15:35", "16:00", "17:00", "18:00", "20:00"
 _INIT_LOCK = threading.Lock()
 _CACHE_INIT_PATH = None
 _STATUS_LOCK = threading.Lock()
-_STATUS_CACHE = {"ts": 0.0, "data": None, "ver": None, "ver_ts": 0.0}
+_STATUS_CACHE = {"ts": 0.0, "data": None, "ver": None, "ver_ts": 0.0, "gen": 0}
 
 
 @contextmanager
@@ -37,6 +37,7 @@ def connect(timeout=30):
 
 def _invalidate_status_cache():
     with _STATUS_LOCK:
+        _STATUS_CACHE["gen"] += 1
         _STATUS_CACHE["ts"] = 0.0
         _STATUS_CACHE["data"] = None
         _STATUS_CACHE["ver"] = None
@@ -104,16 +105,23 @@ def _setting_set(key, value):
     _init_cache()
     with connect(timeout=30) as conn:
         conn.execute("INSERT OR REPLACE INTO app_settings(key, value) VALUES (?, ?)", (key, str(value)))
-    _invalidate_status_cache()
+    if key == "cache_rev":
+        _invalidate_status_cache()
 
 
 def get_auto_sync_config():
-    enabled = _setting_get("auto_sync_enabled", "1") == "1"
-    sync_time = _setting_get("auto_sync_time", "15:35")
+    _init_cache()
+    keys = ("auto_sync_enabled", "auto_sync_time", "auto_sync_last_date", "auto_sync_last_info")
+    with connect(timeout=30) as conn:
+        vals = dict(conn.execute(
+            "SELECT key, value FROM app_settings WHERE key IN (?, ?, ?, ?)", keys
+        ).fetchall())
+    enabled = vals.get("auto_sync_enabled", "1") == "1"
+    sync_time = vals.get("auto_sync_time", "15:35")
     if sync_time not in AUTO_SYNC_TIMES:
         sync_time = "15:35"
-    last_date = _setting_get("auto_sync_last_date", "")
-    raw_info = _setting_get("auto_sync_last_info", "")
+    last_date = vals.get("auto_sync_last_date", "")
+    raw_info = vals.get("auto_sync_last_info", "")
     try:
         last_info = json.loads(raw_info) if raw_info else {}
     except Exception:
@@ -188,11 +196,13 @@ def cache_status(force=False):
     with _STATUS_LOCK:
         if not force and _STATUS_CACHE["data"] is not None and (now - _STATUS_CACHE["ts"]) < 10.0:
             return dict(_STATUS_CACHE["data"])
+        snap_gen = _STATUS_CACHE["gen"]
     _init_cache()
     with connect(timeout=30) as conn:
-        stocks, rows, earliest, newest = conn.execute(
-            "SELECT COUNT(DISTINCT code), COUNT(*), MIN(date), MAX(date) FROM daily"
-        ).fetchone()
+        rows = conn.execute("SELECT COUNT(*) FROM daily").fetchone()[0]
+        earliest = conn.execute("SELECT MIN(date) FROM daily").fetchone()[0]
+        newest = conn.execute("SELECT MAX(date) FROM daily").fetchone()[0]
+        stocks = conn.execute("SELECT COUNT(DISTINCT code) FROM daily").fetchone()[0]
         named = conn.execute("SELECT COUNT(*) FROM stock_names").fetchone()[0]
     size_mb = CACHE_DB.stat().st_size / (1024 * 1024) if CACHE_DB.exists() else 0.0
     data = {
@@ -204,8 +214,9 @@ def cache_status(force=False):
         "size_mb": size_mb,
     }
     with _STATUS_LOCK:
-        _STATUS_CACHE["ts"] = now
-        _STATUS_CACHE["data"] = data
+        if _STATUS_CACHE["gen"] == snap_gen:
+            _STATUS_CACHE["ts"] = now
+            _STATUS_CACHE["data"] = data
     return dict(data)
 
 
@@ -253,14 +264,17 @@ def _cache_version():
     with _STATUS_LOCK:
         if _STATUS_CACHE["ver"] is not None and (now - _STATUS_CACHE["ver_ts"]) < 10.0:
             return _STATUS_CACHE["ver"]
+        snap_gen = _STATUS_CACHE["gen"]
     _init_cache()
     with connect(timeout=30) as conn:
-        rows, newest = conn.execute("SELECT COUNT(*), COALESCE(MAX(date), '') FROM daily").fetchone()
+        rows = conn.execute("SELECT COUNT(*) FROM daily").fetchone()[0]
+        newest = conn.execute("SELECT MAX(date) FROM daily").fetchone()[0]
         rev_row = conn.execute("SELECT value FROM app_settings WHERE key='cache_rev'").fetchone()
     ver = (int(rows or 0), str(newest or ""), (rev_row[0] if rev_row else "0"))
     with _STATUS_LOCK:
-        _STATUS_CACHE["ver"] = ver
-        _STATUS_CACHE["ver_ts"] = now
+        if _STATUS_CACHE["gen"] == snap_gen:
+            _STATUS_CACHE["ver"] = ver
+            _STATUS_CACHE["ver_ts"] = now
     return ver
 
 

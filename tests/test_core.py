@@ -1504,17 +1504,16 @@ def test_multi_day_leaders_and_orderbook_live_resilience(monkeypatch):
     # 1. 多日主线（days=5）聚合验证
     sync._LEADERS_CACHE.clear()
     sync._ZT_DAY_CACHE.clear()
-    sample = {
-        "data": {
-            "qdate": "20261204",
-            "pool": [
-                {"c": "000158", "m": 0, "n": "常山北明", "p": 24190, "zdp": 10.0, "amount": 40e8, "ltsz": 350e8, "hs": 15.0, "lbc": 4, "fbt": 93500, "lbt": 94000, "fund": 8e8, "zbc": 0, "hybk": "IT服务Ⅱ"},
-                {"c": "600410", "m": 1, "n": "华胜天成", "p": 27500, "zdp": 10.0, "amount": 32e8, "ltsz": 280e8, "hs": 18.0, "lbc": 3, "fbt": 94500, "lbt": 95000, "fund": 4e8, "zbc": 0, "hybk": "IT服务Ⅱ"},
-                {"c": "002261", "m": 0, "n": "拓维信息", "p": 32360, "zdp": 9.99, "amount": 25e8, "ltsz": 300e8, "hs": 12.0, "lbc": 2, "fbt": 100100, "lbt": 100100, "fund": 3e8, "zbc": 0, "hybk": "IT服务Ⅱ"},
-            ],
-        }
-    }
-    monkeypatch.setattr(sync, "_urllib_json", lambda url, params, referer, timeout=5.0: sample)
+    sync._ZT_QDATE_CACHE.clear()
+    pool_rows = [
+        {"c": "000158", "m": 0, "n": "常山北明", "p": 24190, "zdp": 10.0, "amount": 40e8, "ltsz": 350e8, "hs": 15.0, "lbc": 4, "fbt": 93500, "lbt": 94000, "fund": 8e8, "zbc": 0, "hybk": "IT服务Ⅱ"},
+        {"c": "600410", "m": 1, "n": "华胜天成", "p": 27500, "zdp": 10.0, "amount": 32e8, "ltsz": 280e8, "hs": 18.0, "lbc": 3, "fbt": 94500, "lbt": 95000, "fund": 4e8, "zbc": 0, "hybk": "IT服务Ⅱ"},
+        {"c": "002261", "m": 0, "n": "拓维信息", "p": 32360, "zdp": 9.99, "amount": 25e8, "ltsz": 300e8, "hs": 12.0, "lbc": 2, "fbt": 100100, "lbt": 100100, "fund": 3e8, "zbc": 0, "hybk": "IT服务Ⅱ"},
+    ]
+    monkeypatch.setattr(
+        sync, "_urllib_json",
+        lambda url, params, referer, timeout=5.0: {"data": {"qdate": params["date"], "pool": pool_rows}},
+    )
     monkeypatch.setattr(sync, "fetch_hot_ranks", lambda force=False: {"dual": [], "ths": [], "em": []})
     monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, progress=None: {
         "sz.000158": {"close": 24.5, "pctChg": 8.2},
@@ -1523,6 +1522,17 @@ def test_multi_day_leaders_and_orderbook_live_resilience(monkeypatch):
     assert res["days"] == 5 and res["max_lbc"] == 4
     assert res["leader_map"]["sz.000158"]["role"] == "周期总龙"
     assert res["items"][0]["live_price"] == 24.5
+
+    # 节假日/盘前返回相同 qdate 时必须自动去重，不得重复累加涨停天数
+    sync._LEADERS_CACHE.clear()
+    sync._ZT_DAY_CACHE.clear()
+    sync._ZT_QDATE_CACHE.clear()
+    monkeypatch.setattr(
+        sync, "_urllib_json",
+        lambda url, params, referer, timeout=5.0: {"data": {"qdate": "20261204", "pool": pool_rows}},
+    )
+    res_dup = sync.fetch_market_leaders(force=True, days=5)
+    assert res_dup["days"] == 1 and res_dup["items"][0]["zt_days"] == 1
 
     # 2. 当逐笔成交接口超时/报错时，fetch_live_orderbook 仍须秒返回有效五档盘口
     sync._OB_CACHE.clear()
@@ -1943,3 +1953,46 @@ def test_market_flow_parser_and_api(monkeypatch):
     assert sf_body["available"] is True and sf_body["unit"] == "万" and sf_body["latest"]["main"] == 1500.0
     st_bad, _, _ = _asgi_call(web_server.web_app, "GET", "/api/market/stock-flow/invalid")
     assert st_bad == 400
+
+
+def test_audit_bug_regressions(isolated_db):
+    import charts
+    import patterns
+
+    # 1. 连续一字板后次日放量突破：_fast_indicators_np 不得丢弃最新交易日
+    n = 80
+    o = np.full(n, 10.0)
+    h = np.full(n, 10.5)
+    l = np.full(n, 9.8)
+    c = np.linspace(10.0, 15.0, n)
+    h[70:79] = l[70:79] = o[70:79] = c[70:79] = 15.0
+    o[79], h[79], l[79], c[79] = 15.1, 16.5, 15.0, 16.5
+    v = np.full(n, 1e6)
+    amt = c * v
+    pct = np.zeros(n)
+    pct[79] = 10.0
+    feat = engine._fast_indicators_np(o, h, l, c, v, amt, pct)
+    assert feat is not None and feat[3][-1] == 16.5
+
+    # 2. 主板 ST 股涨跌停阈值应为 4.5%
+    assert engine._limit_pct_threshold("sh.600001", "*ST测试") == 4.5
+    assert engine._limit_pct_threshold("sz.300001", "*ST创业") == 19.5
+
+    # 3. 东财 "-" 占位符不得引发 int() ValueError
+    dash_rows = sync._parse_sector_rows([
+        {"f12": "BK0428", "f14": "电力行业", "f3": 1.2, "f62": 5e8, "f184": 2.1, "f104": "-", "f105": "-", "f128": "长江电力", "f140": "600900", "f136": 1.5}
+    ], "industry")
+    assert len(dash_rows) == 1 and dash_rows[0]["up_cnt"] == 0 and dash_rows[0]["down_cnt"] == 0
+
+    # 4. 前复权历史负价格与负 OBV 不得引发 ZeroDivisionError 或背离反转
+    df_qfq = _make_ohlcv(n=120, seed=11, trend=0.005, code="sh.600519")
+    df_qfq.loc[:20, ["open", "high", "low", "close"]] -= 15.0
+    kdf = charts._resample_kline(df_qfq, "日线", already_resampled=False)
+    ana = patterns.analyze_kline(kdf, interval="日线")
+    assert isinstance(ana, dict) and "summary" in ana
+
+    # 5. 非 cache_rev 配置写入不得清空 _STATUS_CACHE
+    st0 = db.cache_status(force=True)
+    assert db._STATUS_CACHE["data"] is not None
+    db._setting_set("mflow_test_key", "1")
+    assert db._STATUS_CACHE["data"] is not None and db._STATUS_CACHE["data"]["rows"] == st0["rows"]
