@@ -1541,3 +1541,201 @@ def test_multi_day_leaders_and_orderbook_live_resilience(monkeypatch):
     monkeypatch.setattr(sync, "fetch_intraday_ticks", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("em timeout")))
     ob_res = sync.fetch_live_orderbook("sz.002361")
     assert ob_res is not None and ob_res["price"] == 8.4 and ob_res["orderbook"]["bids"][0]["price"] == 8.39 and ob_res["ticks"] == []
+
+
+# ==================== 7. Auto-drawing, Patterns & Chanlun tests ====================
+
+def _make_series_df(closes, highs=None, lows=None, macd_hist=None, dif=None):
+    n = len(closes)
+    c = np.asarray(closes, dtype=np.float64)
+    h = np.asarray(highs, dtype=np.float64) if highs is not None else c * 1.01
+    l = np.asarray(lows, dtype=np.float64) if lows is not None else c * 0.99
+    o = np.roll(c, 1)
+    o[0] = c[0]
+    df = pd.DataFrame({
+        "date": pd.bdate_range("2025-01-02", periods=n),
+        "open": o, "high": h, "low": l, "close": c,
+        "volume": np.full(n, 1e6),
+    })
+    kdf = charts._resample_kline(df, "日线")
+    if macd_hist is not None:
+        kdf["macd_hist"] = np.asarray(macd_hist, dtype=np.float64)
+    if dif is not None:
+        kdf["dif"] = np.asarray(dif, dtype=np.float64)
+    return kdf
+
+
+def test_patterns_sr_trend_box_fib_accuracy():
+    import patterns
+
+    # 1. 箱体震荡 [10.0, 11.2] 持续 34 根后向上放量突破至 11.7 -> 识别箱体突破与等幅目标 ~12.4
+    box_c = []
+    for i in range(36):
+        phase = i % 8
+        vals = [10.1, 10.4, 10.8, 11.15, 11.0, 10.6, 10.2, 10.05]
+        box_c.append(vals[phase])
+    box_h = [v + 0.05 for v in box_c]
+    box_l = [v - 0.05 for v in box_c]
+    # 末尾 1 根突破箱体上沿
+    box_c.append(11.70)
+    box_h.append(11.80)
+    box_l.append(11.25)
+    res_box = patterns.analyze_kline(_make_series_df(box_c, box_h, box_l), "日线")
+    assert res_box["box"] is not None
+    assert res_box["box"]["status"] == "向上突破"
+    assert abs(res_box["box"]["top"] - 11.2) < 0.15 and abs(res_box["box"]["bot"] - 10.0) < 0.15
+    assert abs(res_box["box"]["target"] - (res_box["box"]["top"] + (res_box["box"]["top"] - res_box["box"]["bot"]))) < 0.05
+    assert res_box["box"]["reached"] is False
+
+    # 1b. 箱体突破已持续 7 根且达到目标位 -> 依然可画出原箱体平台并标记「突破达标」
+    box_c2 = box_c[:-1] + [11.7, 11.9, 12.1, 12.3, 12.6, 12.8, 13.0]
+    box_h2 = [v + 0.05 for v in box_c2]
+    box_l2 = [v - 0.05 for v in box_c2]
+    res_box2 = patterns.analyze_kline(_make_series_df(box_c2, box_h2, box_l2), "日线")
+    assert res_box2["box"] is not None
+    assert res_box2["box"]["status"] == "突破达标" and res_box2["box"]["reached"] is True
+    assert abs(res_box2["box"]["top"] - 11.2) < 0.2 and abs(res_box2["box"]["bot"] - 10.0) < 0.2
+
+    # 2. 清晰上升通道 + 斐波那契回撤 + 水平支撑阻力（单边上升趋势不应误判为横盘箱体）
+    n = 70
+    t = np.arange(n, dtype=np.float64)
+    wave = np.sin(t * 2 * np.pi / 12.0) * 0.9
+    tr_c = 10.0 + 0.14 * t + wave
+    tr_h = tr_c + 0.25
+    tr_l = tr_c - 0.25
+    res_tr = patterns.analyze_kline(_make_series_df(tr_c, tr_h, tr_l), "日线")
+    assert res_tr["box"] is None
+    assert any(ln["kind"] == "up" for ln in res_tr["trendlines"])
+    assert res_tr["channel"] is not None and res_tr["channel"]["kind"] == "up"
+    assert res_tr["channel"]["high_proj"] > res_tr["channel"]["high_end"] > res_tr["channel"]["low_end"]
+    assert res_tr["fib"] is not None and res_tr["fib"]["direction"] == "up"
+    fib_map = {lv["label"]: lv["price"] for lv in res_tr["fib"]["levels"]}
+    span = res_tr["fib"]["high_px"] - res_tr["fib"]["low_px"]
+    assert abs(fib_map["61.8%"] - (res_tr["fib"]["high_px"] - 0.618 * span)) < 0.03
+    assert abs(fib_map["161.8%"] - (res_tr["fib"]["low_px"] + 1.618 * span)) < 0.03
+    assert any(lv["kind"] == "support" for lv in res_tr["sr"])
+
+    # 3. 下跌波段斐波那契扩展位对称性（127.2% / 161.8% 向下扩展）
+    dn_c = np.linspace(30.0, 20.0, 35)
+    res_dn = patterns.analyze_kline(_make_series_df(dn_c, dn_c + 0.2, dn_c - 0.2), "日线")
+    assert res_dn["fib"] is not None and res_dn["fib"]["direction"] == "down"
+    dn_fib = {lv["label"]: lv["price"] for lv in res_dn["fib"]["levels"]}
+    dn_span = res_dn["fib"]["high_px"] - res_dn["fib"]["low_px"]
+    assert abs(dn_fib["127.2%"] - (res_dn["fib"]["high_px"] - 1.272 * dn_span)) < 0.03
+    assert abs(dn_fib["161.8%"] - (res_dn["fib"]["high_px"] - 1.618 * dn_span)) < 0.03
+
+
+def test_patterns_abc_double_and_head_shoulders_accuracy():
+    import patterns
+
+    def _interp(knots):
+        out = []
+        for (i0, p0), (i1, p1) in zip(knots, knots[1:]):
+            seg = np.linspace(p0, p1, i1 - i0 + 1)
+            out.extend(seg[:-1].tolist())
+        out.append(knots[-1][1])
+        return out
+
+    # 1. 经典双底(W底)：15 -> 10.0 -> 12.6 -> 10.1 -> 13.1（突破颈线 12.6，目标 ~15.15）
+    w_c = _interp([(0, 15.0), (10, 10.0), (20, 12.6), (30, 10.1), (36, 13.1)])
+    res_w = patterns.analyze_kline(_make_series_df(w_c, [x * 1.005 for x in w_c], [x * 0.995 for x in w_c]), "日线")
+    assert res_w["formations"] and res_w["formations"][0]["kind"] == "double_bottom"
+    assert res_w["formations"][0]["status"] == "已突破颈线"
+    assert 14.5 <= res_w["formations"][0]["target"] <= 15.8
+
+    # 2. 经典头肩顶：10 -> 14.0(左肩) -> 12.0 -> 16.2(头) -> 12.0 -> 13.9(右肩) -> 11.4（跌破颈线 12.0，目标 ~7.8）
+    hs_c = _interp([(0, 10.0), (8, 14.0), (16, 12.0), (24, 16.2), (32, 12.0), (40, 13.9), (46, 11.4)])
+    res_hs = patterns.analyze_kline(_make_series_df(hs_c, [x * 1.004 for x in hs_c], [x * 0.996 for x in hs_c]), "日线")
+    assert res_hs["formations"] and res_hs["formations"][0]["kind"] == "head_shoulders_top"
+    assert res_hs["formations"][0]["status"] == "已跌破颈线"
+    assert 7.0 <= res_hs["formations"][0]["target"] <= 8.6
+
+    # 3. 看涨 ABC 回调波段：10.0(O) -> 15.0(A) -> 12.5(B, 回撤 0.5) -> 13.6（等幅 1:1 目标 ~17.5）
+    abc_c = _interp([(0, 10.0), (12, 15.0), (22, 12.5), (27, 13.6)])
+    res_abc = patterns.analyze_kline(_make_series_df(abc_c, [x * 1.004 for x in abc_c], [x * 0.996 for x in abc_c]), "日线")
+    assert res_abc["abc"] is not None and res_abc["abc"]["direction"] == "up"
+    assert abs(res_abc["abc"]["retracement"] - 0.5) < 0.08
+    assert 17.0 <= res_abc["abc"]["target_100"] <= 18.0
+    assert res_abc["abc"]["reached"] is False
+
+
+def test_patterns_chanlun_containment_bi_zhongshu_and_signals():
+    import patterns
+
+    # 1. K 线包含关系处理精度：向上趋势中合并取 (max H, max L)，向下趋势取 (min H, min L)
+    m_up = patterns._chan_merge_bars(
+        np.array([10.0, 11.0, 10.8, 12.0]),
+        np.array([9.0, 9.8, 10.0, 10.5]),
+    )
+    assert len(m_up) == 3 and m_up[1]["h"] == 11.0 and m_up[1]["l"] == 10.0
+    m_dn = patterns._chan_merge_bars(
+        np.array([12.0, 11.0, 10.8, 9.5]),
+        np.array([11.0, 9.8, 10.0, 8.5]),
+    )
+    assert len(m_dn) == 3 and m_dn[1]["h"] == 10.8 and m_dn[1]["l"] == 9.8
+
+    # 2. 构造标准严格笔 + 笔中枢 [11.0, 12.0] + 突破回踩 3 买 + 向下背驰 1 买 & 2 买
+    def _interp(knots):
+        out = []
+        for (i0, p0), (i1, p1) in zip(knots, knots[1:]):
+            seg = np.linspace(p0, p1, i1 - i0 + 1)
+            out.extend(seg[:-1].tolist())
+        out.append(knots[-1][1])
+        return out
+
+    # 场景 A：中枢 [11.0, 12.0] -> 向上突破至 14.0 -> 回踩 12.5 (> ZG 12.0) -> 再涨至 15.0 => 严格 3 买
+    c_3b = _interp([
+        (0, 12.0), (5, 10.0), (11, 12.0), (17, 11.0), (23, 12.2), (29, 10.8),
+        (35, 14.0), (41, 12.6), (47, 15.2),
+    ])
+    kdf_3b = _make_series_df(c_3b, [x + 0.08 for x in c_3b], [x - 0.08 for x in c_3b])
+    ch_3b = patterns.analyze_kline(kdf_3b, "日线")["chan"]
+    assert len(ch_3b["bis"]) >= 6
+    assert len(ch_3b["zhongshus"]) >= 1
+    assert any(s["kind"] == "3B" for s in ch_3b["signals"])
+
+    # 场景 B：顶分型(idx 2)强下跌进入中枢 -> 中枢震荡 -> 弱力度创新低背驰 (1买) -> 反弹后不创新低回踩 (2买)
+    c_12b = _interp([
+        (0, 19.0), (2, 20.0), (8, 15.0), (14, 17.0), (20, 15.2), (26, 16.8),
+        (32, 13.8), (38, 15.8), (44, 14.4), (50, 16.5),
+    ])
+    n12 = len(c_12b)
+    # 人工设定精确 MACD 柱与 DIF：进入下跌笔 [2..8] 绿柱面积大、离开笔 [26..32] 绿柱明显缩小 -> 标准底背驰
+    hist_arr = np.zeros(n12)
+    dif_arr = np.zeros(n12)
+    hist_arr[3:9] = -2.0
+    dif_arr[3:9] = -1.5
+    hist_arr[27:33] = -0.4
+    dif_arr[27:33] = -0.3
+    kdf_12b = _make_series_df(c_12b, [x + 0.08 for x in c_12b], [x - 0.08 for x in c_12b], macd_hist=hist_arr, dif=dif_arr)
+    ch_12b = patterns.analyze_kline(kdf_12b, "日线")["chan"]
+    sig_kinds = {s["kind"] for s in ch_12b["signals"]}
+    assert "1B" in sig_kinds and "2B" in sig_kinds
+
+
+def test_kline_api_returns_analysis_across_intervals(isolated_db, monkeypatch):
+    import json
+    import web_server
+    from urllib.parse import urlencode
+
+    monkeypatch.setattr(sync, "fetch_kline_history", lambda *a, **k: None)
+    monkeypatch.setattr(sync, "fetch_intraday_minute", lambda *a, **k: None)
+
+    df = _make_ohlcv(n=260, seed=42, trend=0.002, code="sh.600519")
+    db._cache_write(df)
+    db.cache_universe_save(pd.DataFrame([{"code": "sh.600519", "code_name": "贵州茅台"}]))
+    web_server._get_universe_cached(force=True)
+
+    st_b, _, raw_b = _asgi_call(web_server.web_app, "GET", "/api/bootstrap")
+    assert st_b == 200
+    boot = json.loads(raw_b)
+    assert [x["key"] for x in boot["draw_layers"]] == ["sr", "trend", "box", "fib", "pattern", "chan"]
+
+    for iv in ("日线", "周线", "月线"):
+        st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/kline/sh.600519", urlencode({"interval": iv}))
+        assert st == 200
+        body = json.loads(raw)
+        ana = body.get("analysis")
+        assert isinstance(ana, dict)
+        for k in ("sr", "trendlines", "channel", "box", "fib", "abc", "formations", "chan", "summary"):
+            assert k in ana

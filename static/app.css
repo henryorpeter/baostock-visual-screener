@@ -1615,6 +1615,121 @@ body {
   font-weight: 600;
 }
 
+/* Auto-drawing & Chanlun Popover */
+.draw-picker-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--text-secondary);
+  border-color: var(--border);
+  padding: 0 7px;
+}
+
+.draw-picker-btn.has-active {
+  color: var(--up);
+  background: var(--up-soft);
+  border-color: var(--up-border);
+  font-weight: 600;
+}
+
+.draw-cnt {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--up);
+  color: #fff;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.draw-popover {
+  width: 380px;
+  max-width: calc(100vw - 24px);
+}
+
+.draw-layer-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 10px 12px;
+}
+
+.draw-layer-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.12s;
+}
+
+.draw-layer-item:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.draw-layer-item.active {
+  border-color: var(--up-border);
+  background: var(--up-soft);
+}
+
+.draw-layer-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.draw-layer-item.active .draw-layer-top {
+  color: var(--up);
+}
+
+.draw-layer-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.draw-layer-status {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.draw-layer-status.is-empty {
+  color: var(--text-muted);
+  opacity: 0.72;
+}
+
+.draw-layer-desc {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.draw-summary-bar {
+  padding: 7px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  border-radius: 0 0 6px 6px;
+}
+
 .tb-kline-inds,
 .tb-intraday-meta {
   display: inline-flex;
@@ -3936,8 +4051,17 @@ body {
     overflow-y: auto;
   }
 
-  .strat-popover-body {
+  .strat-popover-body,
+  .draw-layer-grid {
     grid-template-columns: 1fr;
+  }
+
+  .draw-popover {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    top: 108px;
+    width: auto;
   }
 
   .auction-pane,

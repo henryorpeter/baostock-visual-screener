@@ -42,6 +42,8 @@
     interval: "日线",
     overlays: new Set(["MA"]),
     subs: new Set(["VOL", "MACD"]),
+    draws: new Set(),
+    drawPrimitive: null,
     compactSubs: false,
     klineData: null,
     intradayData: null,
@@ -164,6 +166,7 @@
         JSON.stringify({
           overlays: Array.from(state.overlays),
           subs: Array.from(state.subs),
+          draws: Array.from(state.draws),
           interval: state.interval,
           excludeSt: state.excludeSt,
           excludeGem: state.excludeGem,
@@ -330,11 +333,15 @@
       if (prefs) {
         const validOv = new Set(data.main_overlays || []);
         const validSub = new Set(data.sub_indicators || []);
+        const validDraw = new Set((data.draw_layers || []).map((x) => x.key));
         if (Array.isArray(prefs.overlays)) {
           state.overlays = new Set(prefs.overlays.filter((k) => validOv.has(k)));
         }
         if (Array.isArray(prefs.subs)) {
           state.subs = new Set(prefs.subs.filter((k) => validSub.has(k)));
+        }
+        if (Array.isArray(prefs.draws)) {
+          state.draws = new Set(prefs.draws.filter((k) => validDraw.has(k)));
         }
         if (["分时", "日线", "周线", "月线"].includes(prefs.interval)) {
           state.interval = prefs.interval;
@@ -367,6 +374,7 @@
       renderGroupChips();
       renderStrategyPicker();
       renderIndicatorChips();
+      renderDrawPicker();
       renderStrategyMatrix();
       renderEmptyQuickButtons();
       renderCacheStatus(data.status, data.auto_sync, data.auto_sync_times);
@@ -441,6 +449,7 @@
     $("moreFilterPopover").classList.add("hidden");
     $("exportDropdown").classList.add("hidden");
     $("globalSearchResults").classList.add("hidden");
+    $("drawPickerPopover")?.classList.add("hidden");
   }
 
   function bindStaticEvents() {
@@ -487,6 +496,23 @@
     });
 
     // Popover triggers
+    $("drawPickerBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const pop = $("drawPickerPopover");
+      if (!pop) return;
+      const open = pop.classList.contains("hidden");
+      closeAllPopovers();
+      if (open) {
+        updateDrawSummary();
+        pop.classList.remove("hidden");
+      }
+    });
+    $("drawClearAllBtn")?.addEventListener("click", () => {
+      state.draws.clear();
+      savePrefs();
+      syncDrawUI();
+      refreshChartDrawings();
+    });
     $("stratPickerBtn").addEventListener("click", (e) => {
       e.stopPropagation();
       const pop = $("stratPickerPopover");
@@ -630,15 +656,18 @@
       const btn = $("btnResetZoom");
       if (!state.isFullZoom) {
         state.chart.timeScale().fitContent();
+        if (hasProjectionDraw()) state.chart.timeScale().scrollToPosition(14, false);
         state.isFullZoom = true;
         btn.textContent = "近景";
         btn.classList.add("active");
         btn.title = "切回近 110 根默认视图";
       } else {
+        const rightPad = hasProjectionDraw() ? 14 : 4;
         if (bars.length > defaultSpan + 5) {
-          state.chart.timeScale().setVisibleLogicalRange({ from: bars.length - defaultSpan, to: bars.length + 4 });
+          state.chart.timeScale().setVisibleLogicalRange({ from: bars.length - defaultSpan, to: bars.length + rightPad });
         } else {
           state.chart.timeScale().fitContent();
+          if (hasProjectionDraw()) state.chart.timeScale().scrollToPosition(14, false);
         }
         state.isFullZoom = false;
         btn.textContent = "全景";
@@ -1711,6 +1740,480 @@
   }
 
   // ==================== INDICATORS TOOLBAR ====================
+  function getDrawLayerStatus(key) {
+    const a = state.klineData?.analysis;
+    if (!a) return { has: true, text: "" };
+    if (key === "sr") {
+      const n = a.sr?.length || 0;
+      return n ? { has: true, text: `${n}条` } : { has: false, text: "当前无" };
+    }
+    if (key === "trend") {
+      if (a.channel) return { has: true, text: a.channel.kind === "up" ? "上升通道" : "下降通道" };
+      const n = a.trendlines?.length || 0;
+      return n ? { has: true, text: `${n}条` } : { has: false, text: "当前无" };
+    }
+    if (key === "box") {
+      return a.box ? { has: true, text: a.box.status || "已识别" } : { has: false, text: "当前无" };
+    }
+    if (key === "fib") {
+      return a.fib?.levels?.length ? { has: true, text: `${a.fib.levels.length}档` } : { has: false, text: "当前无" };
+    }
+    if (key === "pattern") {
+      if (a.formations?.length) return { has: true, text: a.formations[0].name };
+      if (a.abc) return { has: true, text: "ABC波段" };
+      return { has: false, text: "当前无" };
+    }
+    if (key === "chan") {
+      const nBi = a.chan?.bis?.length || 0;
+      const nZs = a.chan?.zhongshus?.length || 0;
+      return nBi ? { has: true, text: `${nBi}笔/${nZs}枢` } : { has: false, text: "当前无" };
+    }
+    return { has: true, text: "" };
+  }
+
+  function renderDrawPicker() {
+    const layers = state.bootstrap?.draw_layers || [];
+    const host = $("drawLayerGrid");
+    if (!host) return;
+    host.innerHTML = layers
+      .map(
+        (lv) => `
+        <button class="draw-layer-item${state.draws.has(lv.key) ? " active" : ""}" data-draw-key="${escHtml(lv.key)}" type="button">
+          <span class="draw-layer-top">
+            <span>${escHtml(lv.label)}</span>
+            <span class="draw-layer-meta"><span class="draw-layer-status"></span><span class="draw-layer-check">${state.draws.has(lv.key) ? "✓" : ""}</span></span>
+          </span>
+          <span class="draw-layer-desc">${escHtml(lv.desc)}</span>
+        </button>`
+      )
+      .join("");
+    host.onclick = (e) => {
+      const btn = e.target.closest(".draw-layer-item");
+      if (!btn) return;
+      const k = btn.dataset.drawKey;
+      if (!k) return;
+      if (state.draws.has(k)) state.draws.delete(k);
+      else state.draws.add(k);
+      savePrefs();
+      syncDrawUI();
+      refreshChartDrawings();
+    };
+    syncDrawUI();
+  }
+
+  function syncDrawUI() {
+    const n = state.draws.size;
+    const btn = $("drawPickerBtn");
+    const badge = $("drawCountBadge");
+    if (btn) btn.classList.toggle("has-active", n > 0);
+    if (badge) {
+      badge.textContent = String(n);
+      badge.classList.toggle("hidden", n === 0);
+    }
+    $("drawLayerGrid")?.querySelectorAll(".draw-layer-item").forEach((el) => {
+      const k = el.dataset.drawKey;
+      const on = state.draws.has(k);
+      const st = getDrawLayerStatus(k);
+      el.classList.toggle("active", on);
+      const stEl = el.querySelector(".draw-layer-status");
+      if (stEl) {
+        stEl.textContent = st.text;
+        stEl.classList.toggle("is-empty", !st.has);
+      }
+      const mark = el.querySelector(".draw-layer-check");
+      if (mark) mark.textContent = on ? "✓" : "";
+    });
+    updateDrawSummary();
+  }
+
+  function updateDrawSummary() {
+    const bar = $("drawSummaryBar");
+    if (!bar) return;
+    const summary = state.klineData?.analysis?.summary;
+    if (summary && summary.length) {
+      bar.textContent = `${state.interval}已识别：${summary.join(" · ")}`;
+    } else if (state.klineData) {
+      bar.textContent = `当前${state.interval}样本较少或走势平稳，开启任意层可叠加显示`;
+    } else {
+      bar.textContent = "开启任意画线层即可即时叠加显示（支持日/周/月自动切换）";
+    }
+  }
+
+  function hasProjectionDraw() {
+    return state.draws.has("trend") || state.draws.has("box") || state.draws.has("pattern") || state.draws.has("fib");
+  }
+
+  function refreshChartDrawings() {
+    if (!state.chart || state.interval === "分时") return;
+    const proj = hasProjectionDraw();
+    const ts = state.chart.timeScale();
+    const bars = state.klineData?.bars || [];
+    const lr = ts.getVisibleLogicalRange();
+    const nearRight = !lr || !bars.length || lr.to >= bars.length - 6;
+    ts.applyOptions({ fixRightEdge: !proj });
+    if (nearRight) {
+      ts.scrollToPosition(proj ? 14 : 0, false);
+    }
+    state.drawPrimitive?.requestUpdate?.();
+  }
+
+  function createAnalysisPrimitive(chart, series) {
+    let requestUpdateCb = null;
+
+    const drawTag = (g, text, x, y, bg, fg, align = "left") => {
+      if (!text) return;
+      g.save();
+      g.font = "600 10.5px -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif";
+      const tw = g.measureText(text).width;
+      const padX = 5;
+      const h = 16;
+      const w = tw + padX * 2;
+      const rx = align === "right" ? x - w : align === "center" ? x - w / 2 : x;
+      const ry = y - h / 2;
+      g.fillStyle = bg;
+      g.beginPath();
+      if (g.roundRect) g.roundRect(rx, ry, w, h, 3);
+      else g.rect(rx, ry, w, h);
+      g.fill();
+      g.fillStyle = fg;
+      g.textAlign = "left";
+      g.textBaseline = "middle";
+      g.fillText(text, rx + padX, y + 0.5);
+      g.restore();
+    };
+
+    const drawLineSeg = (g, x1, y1, x2, y2, color, width = 1.2, dash = []) => {
+      if (x1 === null || x2 === null || y1 === null || y2 === null) return;
+      g.save();
+      g.strokeStyle = color;
+      g.lineWidth = width;
+      g.setLineDash(dash);
+      g.beginPath();
+      g.moveTo(x1, y1);
+      g.lineTo(x2, y2);
+      g.stroke();
+      g.restore();
+    };
+
+    const renderer = {
+      draw(target) {
+        const analysis = state.klineData?.analysis;
+        if (!analysis || !state.draws.size) return;
+        target.useMediaCoordinateSpace(({ context: g, mediaSize }) => {
+          const W = mediaSize.width;
+          const H = mediaSize.height;
+          if (W < 40 || H < 40) return;
+
+          const ts = chart.timeScale();
+          const xOf = (idx) => {
+            if (idx === null || idx === undefined) return null;
+            const x = ts.logicalToCoordinate(idx);
+            return x !== null && Number.isFinite(x) ? x : null;
+          };
+          const yOf = (px) => {
+            if (px === null || px === undefined) return null;
+            const y = series.priceToCoordinate(px);
+            return y !== null && Number.isFinite(y) ? y : null;
+          };
+
+          const dark = state.theme !== "light";
+          const cUp = dark ? "#e85d70" : "#cf3a52";
+          const cDn = dark ? "#26c281" : "#159967";
+          const cGold = dark ? "#f0b443" : "#b87409";
+          const cSky = dark ? "#38bdf8" : "#0284c7";
+          const cPurple = dark ? "#a78bfa" : "#7c3aed";
+          const cMuted = dark ? "rgba(148,163,184,0.65)" : "rgba(71,85,105,0.65)";
+
+          g.save();
+          g.beginPath();
+          g.rect(0, 0, W, H);
+          g.clip();
+
+          // 右侧标签防重叠调度器（多图层叠加时自动垂直微调，保持清晰可读）
+          const usedRightY = [];
+          const placeRightY = (rawY) => {
+            let y = Math.max(12, Math.min(H - 12, rawY));
+            const collides = (cy) => usedRightY.some((u) => Math.abs(u - cy) < 17);
+            if (collides(y)) {
+              for (let step = 1; step <= 8; step++) {
+                const up = y - step * 17;
+                if (up >= 12 && !collides(up)) { y = up; break; }
+                const dn = y + step * 17;
+                if (dn <= H - 12 && !collides(dn)) { y = dn; break; }
+              }
+            }
+            usedRightY.push(y);
+            return y;
+          };
+          const drawRightTag = (text, x, y, bg, fg) => {
+            drawTag(g, text, Math.min(W - 4, x), placeRightY(y), bg, fg, "right");
+          };
+
+          // 1. 箱体震荡区间 (box)
+          if (state.draws.has("box") && analysis.box) {
+            const bx = analysis.box;
+            const x1 = xOf(bx.start_idx);
+            const x2 = xOf(bx.end_idx);
+            const yt = yOf(bx.top);
+            const yb = yOf(bx.bot);
+            if (x1 !== null && x2 !== null && yt !== null && yb !== null) {
+              const rx = Math.min(x1, x2);
+              const rw = Math.max(4, Math.abs(x2 - x1));
+              const ry = Math.min(yt, yb);
+              const rh = Math.max(2, Math.abs(yb - yt));
+              if (rx + rw >= 0 && rx <= W) {
+                g.fillStyle = dark ? "rgba(56, 189, 248, 0.11)" : "rgba(2, 132, 199, 0.09)";
+                g.fillRect(rx, ry, rw, rh);
+                const sideCol = dark ? "rgba(56, 189, 248, 0.38)" : "rgba(2, 132, 199, 0.35)";
+                drawLineSeg(g, rx, ry, rx, ry + rh, sideCol, 1.0, [2, 2]);
+                drawLineSeg(g, rx + rw, ry, rx + rw, ry + rh, sideCol, 1.0, [2, 2]);
+                drawLineSeg(g, rx, yt, rx + rw, yt, cSky, 1.35, [4, 3]);
+                drawLineSeg(g, rx, yb, rx + rw, yb, cSky, 1.35, [4, 3]);
+                const tagX = Math.min(W - 120, Math.max(6, rx + 4));
+                const tagY = Math.max(12, ry + 10);
+                drawTag(g, `${bx.status} [${bx.bot.toFixed(2)}-${bx.top.toFixed(2)}]`, tagX, tagY, dark ? "rgba(14,116,144,0.88)" : "rgba(2,132,199,0.92)", "#fff", "left");
+                if (bx.target && !bx.reached) {
+                  const yTgt = yOf(bx.target);
+                  const xProj = xOf(bx.proj_idx) ?? Math.min(W - 6, x2 + 60);
+                  if (yTgt !== null) {
+                    const isUp = bx.status === "向上突破";
+                    const tc = isUp ? cUp : cDn;
+                    drawLineSeg(g, x2, isUp ? yt : yb, xProj, yTgt, tc, 1.25, [4, 3]);
+                    drawLineSeg(g, x2, yTgt, xProj, yTgt, tc, 1.0, [2, 2]);
+                    drawRightTag(`箱体目标 ${bx.target.toFixed(2)}`, xProj, yTgt, tc, "#fff");
+                  }
+                }
+              }
+            }
+          }
+
+          // 2. 斐波那契回撤 & 扩展 (fib)
+          if (state.draws.has("fib") && analysis.fib && analysis.fib.levels?.length) {
+            const fb = analysis.fib;
+            const xStart = Math.max(0, xOf(fb.start_idx) ?? 0);
+            for (const lv of fb.levels) {
+              const y = yOf(lv.price);
+              if (y === null || y < 4 || y > H - 4) continue;
+              const isKey = lv.ratio === 0.382 || lv.ratio === 0.5 || lv.ratio === 0.618;
+              const col = lv.ext
+                ? (dark ? "rgba(167, 139, 250, 0.72)" : "rgba(124, 58, 237, 0.68)")
+                : isKey
+                  ? (dark ? "rgba(240, 180, 67, 0.78)" : "rgba(184, 116, 9, 0.75)")
+                  : cMuted;
+              drawLineSeg(g, xStart, Math.round(y) + 0.5, W - 4, Math.round(y) + 0.5, col, isKey ? 1.15 : 0.9, lv.ext ? [3, 3] : [5, 4]);
+              drawRightTag(
+                `${lv.label} ${lv.price.toFixed(2)}`,
+                W - 4,
+                y,
+                dark ? "rgba(18, 21, 27, 0.84)" : "rgba(255, 255, 255, 0.88)",
+                lv.ext ? cPurple : isKey ? cGold : cMuted
+              );
+            }
+          }
+
+          // 3. 水平支撑 / 阻力 (sr)
+          if (state.draws.has("sr") && analysis.sr?.length) {
+            for (const lv of analysis.sr) {
+              const y = yOf(lv.price);
+              if (y === null || y < 6 || y > H - 6) continue;
+              const x1 = Math.max(0, xOf(lv.start_idx) ?? 0);
+              const isRes = lv.kind === "resistance";
+              const col = isRes ? cUp : cDn;
+              drawLineSeg(g, x1, Math.round(y) + 0.5, W - 4, Math.round(y) + 0.5, col, 1.15, [5, 4]);
+              const sign = lv.pct_dist >= 0 ? "+" : "";
+              const lbl = `${isRes ? "阻" : "支"} ${lv.price.toFixed(2)} (${sign}${lv.pct_dist.toFixed(1)}%)`;
+              drawRightTag(
+                lbl,
+                W - 4,
+                y - 9,
+                isRes ? (dark ? "rgba(224,82,99,0.22)" : "rgba(207,58,82,0.14)") : (dark ? "rgba(34,184,126,0.22)" : "rgba(21,153,103,0.14)"),
+                col
+              );
+            }
+          }
+
+          // 4. 趋势线与平行通道 (trend)
+          if (state.draws.has("trend")) {
+            const ch = analysis.channel;
+            if (ch) {
+              const x1 = xOf(ch.i1);
+              const x2 = xOf(ch.end_idx);
+              const xp = xOf(ch.proj_idx);
+              const yl1 = yOf(ch.low_p1), yl2 = yOf(ch.low_end), ylp = yOf(ch.low_proj);
+              const yh1 = yOf(ch.high_p1), yh2 = yOf(ch.high_end), yhp = yOf(ch.high_proj);
+              const chCol = ch.kind === "up" ? cUp : cDn;
+              if (x1 !== null && x2 !== null && yl1 !== null && yl2 !== null && yh1 !== null && yh2 !== null) {
+                g.save();
+                g.fillStyle = ch.kind === "up"
+                  ? (dark ? "rgba(232, 93, 112, 0.065)" : "rgba(207, 58, 82, 0.055)")
+                  : (dark ? "rgba(38, 194, 129, 0.065)" : "rgba(21, 153, 103, 0.055)");
+                g.beginPath();
+                g.moveTo(x1, yl1);
+                g.lineTo(x2, yl2);
+                g.lineTo(x2, yh2);
+                g.lineTo(x1, yh1);
+                g.closePath();
+                g.fill();
+                g.restore();
+                drawLineSeg(g, x1, yh1, x2, yh2, chCol, 1.25);
+                drawLineSeg(g, x1, yl1, x2, yl2, chCol, 1.25);
+                if (xp !== null && yhp !== null && ylp !== null) {
+                  drawLineSeg(g, x2, yh2, xp, yhp, chCol, 1.1, [4, 3]);
+                  drawLineSeg(g, x2, yl2, xp, ylp, chCol, 1.1, [4, 3]);
+                  drawRightTag(`上轨 ${ch.high_proj.toFixed(2)}`, xp, yhp, chCol, "#fff");
+                  drawRightTag(`下轨 ${ch.low_proj.toFixed(2)}`, xp, ylp, chCol, "#fff");
+                }
+              }
+            }
+            for (const ln of analysis.trendlines || []) {
+              const x1 = xOf(ln.i1);
+              const x2 = xOf(ln.end_idx);
+              const xp = xOf(ln.proj_idx);
+              const y1 = yOf(ln.p1);
+              const y2 = yOf(ln.end_px);
+              const yp = yOf(ln.proj_px);
+              const col = ln.kind === "up" ? cUp : cDn;
+              drawLineSeg(g, x1, y1, x2, y2, col, 1.5);
+              if (xp !== null && yp !== null) {
+                drawLineSeg(g, x2, y2, xp, yp, col, 1.15, [4, 3]);
+                if (!ch || ch.kind !== ln.kind) {
+                  drawRightTag(`${ln.kind === "up" ? "升势" : "降势"} ${ln.proj_px.toFixed(2)}`, xp, yp, col, "#fff");
+                }
+              }
+            }
+          }
+
+          // 5. 形态识别（双顶/双底/头肩顶底）与 ABC 波段 (pattern)
+          if (state.draws.has("pattern")) {
+            const abc = analysis.abc;
+            if (abc && abc.points?.length >= 3) {
+              const pts = abc.points;
+              const col = abc.direction === "up" ? cGold : cPurple;
+              for (let i = 0; i < pts.length - 1; i++) {
+                drawLineSeg(g, xOf(pts[i].idx), yOf(pts[i].px), xOf(pts[i + 1].idx), yOf(pts[i + 1].px), col, 1.5, [2, 2]);
+              }
+              for (const pt of pts) {
+                const pxX = xOf(pt.idx), pxY = yOf(pt.px);
+                if (pxX !== null && pxY !== null && pt.label) {
+                  drawTag(g, pt.label, pxX, pxY - 11, col, "#fff", "center");
+                }
+              }
+              const bPt = pts[2];
+              const bx = xOf(bPt.idx), by = yOf(bPt.px);
+              const xp = xOf(abc.proj_idx);
+              const y618 = yOf(abc.target_618);
+              const y100 = yOf(abc.target_100);
+              if (!abc.reached && bx !== null && by !== null && xp !== null) {
+                if (y618 !== null) {
+                  drawLineSeg(g, bx, y618, xp, y618, col, 0.9, [2, 3]);
+                  drawRightTag(`ABC 0.618 ${abc.target_618.toFixed(2)}`, xp, y618, dark ? "rgba(18,21,27,0.85)" : "rgba(255,255,255,0.9)", col);
+                }
+                if (y100 !== null) {
+                  drawLineSeg(g, bx, by, xp, y100, col, 1.2, [5, 4]);
+                  drawRightTag(`ABC 1:1 ${abc.target_100.toFixed(2)}`, xp, y100, col, "#fff");
+                }
+              }
+            }
+            for (const fm of analysis.formations || []) {
+              const col = fm.direction === "up" ? cUp : cDn;
+              const pts = fm.points || [];
+              for (let i = 0; i < pts.length - 1; i++) {
+                drawLineSeg(g, xOf(pts[i].idx), yOf(pts[i].px), xOf(pts[i + 1].idx), yOf(pts[i + 1].px), col, 1.8);
+              }
+              for (const pt of pts) {
+                const pxX = xOf(pt.idx), pxY = yOf(pt.px);
+                if (pxX !== null && pxY !== null && pt.label) {
+                  const dy = fm.direction === "up" ? 13 : -13;
+                  drawTag(g, pt.label, pxX, pxY + dy, dark ? "rgba(18,21,27,0.88)" : "rgba(255,255,255,0.92)", col, "center");
+                }
+              }
+              if (fm.neckline) {
+                const nk = fm.neckline;
+                const nx1 = xOf(nk.i1), ny1 = yOf(nk.p1);
+                const nx2 = xOf(nk.i2), ny2 = yOf(nk.p2);
+                drawLineSeg(g, nx1, ny1, nx2, ny2, cGold, 1.3, [5, 3]);
+                const xp = xOf(fm.proj_idx);
+                const yTgt = yOf(fm.target);
+                if (!fm.reached && nx2 !== null && ny2 !== null && xp !== null && yTgt !== null) {
+                  drawLineSeg(g, nx2, ny2, xp, yTgt, col, 1.3, [4, 3]);
+                  drawRightTag(`${fm.name}目标 ${fm.target.toFixed(2)}`, xp, yTgt, col, "#fff");
+                }
+              }
+            }
+          }
+
+          // 6. 标准缠论（笔 + 笔中枢 + 1/2/3 买卖点）(chan)
+          if (state.draws.has("chan") && analysis.chan) {
+            const ch = analysis.chan;
+            // 笔中枢半透明矩形框
+            for (const zs of ch.zhongshus || []) {
+              const x1 = xOf(zs.start_idx);
+              const x2 = xOf(zs.end_idx);
+              const yzg = yOf(zs.zg);
+              const yzd = yOf(zs.zd);
+              if (x1 !== null && x2 !== null && yzg !== null && yzd !== null) {
+                const rx = Math.min(x1, x2);
+                const rw = Math.max(4, Math.abs(x2 - x1));
+                const ry = Math.min(yzg, yzd);
+                const rh = Math.max(2, Math.abs(yzd - yzg));
+                if (rx + rw >= 0 && rx <= W) {
+                  g.fillStyle = dark ? "rgba(240, 180, 67, 0.11)" : "rgba(199, 133, 18, 0.10)";
+                  g.fillRect(rx, ry, rw, rh);
+                  g.strokeStyle = dark ? "rgba(240, 180, 67, 0.52)" : "rgba(184, 116, 9, 0.55)";
+                  g.lineWidth = 1;
+                  g.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1);
+                  if (rw >= 28) {
+                    drawTag(g, `中枢 ${zs.zd.toFixed(2)}-${zs.zg.toFixed(2)}`, Math.max(6, rx + 3), Math.max(12, ry + 10), dark ? "rgba(18,21,27,0.78)" : "rgba(255,255,255,0.85)", cGold, "left");
+                  }
+                }
+              }
+            }
+            // 严格笔连线（已确认实线，末尾延伸未确认虚线）
+            for (const b of ch.bis || []) {
+              const x1 = xOf(b.start_idx), y1 = yOf(b.start_px);
+              const x2 = xOf(b.end_idx), y2 = yOf(b.end_px);
+              drawLineSeg(g, x1, y1, x2, y2, b.dir > 0 ? cGold : cSky, b.forming ? 1.25 : 1.55, b.forming ? [4, 3] : []);
+            }
+            // 1/2/3 类买卖点标记
+            for (const sig of ch.signals || []) {
+              const sx = xOf(sig.idx);
+              const sy = yOf(sig.px);
+              if (sx === null || sy === null) continue;
+              const isBuy = sig.side === "buy";
+              const bg = isBuy ? cUp : cDn;
+              const ty = isBuy ? Math.min(H - 10, sy + 16) : Math.max(10, sy - 16);
+              drawLineSeg(g, sx, sy, sx, isBuy ? ty - 7 : ty + 7, bg, 1.1);
+              drawTag(g, sig.label, sx, ty, bg, "#fff", "center");
+            }
+          }
+
+          g.restore();
+        });
+      },
+    };
+
+    const view = {
+      zOrder: () => "top",
+      renderer: () => renderer,
+    };
+
+    return {
+      attached({ requestUpdate }) {
+        requestUpdateCb = requestUpdate;
+      },
+      detached() {
+        requestUpdateCb = null;
+      },
+      updateAllViews() {},
+      paneViews() {
+        return [view];
+      },
+      requestUpdate() {
+        requestUpdateCb?.();
+      },
+    };
+  }
+
   function renderIndicatorChips() {
     const overlays = state.bootstrap.main_overlays || ["MA", "EMA", "BOLL", "BBI", "SAR", "KC"];
     const subs = state.bootstrap.sub_indicators || ["VOL", "MACD", "KDJ", "RSI", "WR", "CCI", "OBV", "ATR"];
@@ -2730,6 +3233,7 @@
     const scrollWrap = $("chartScrollWrap");
     clearTimeout(state.fitTimer);
     state.intradayCtx = null;
+    state.drawPrimitive = null;
     mount.onpointerup = null;
     if (state.chartResizeObs) {
       state.chartResizeObs.disconnect();
@@ -3190,6 +3694,7 @@
     const scrollWrap = $("chartScrollWrap");
     clearTimeout(state.fitTimer);
     state.intradayCtx = null;
+    state.drawPrimitive = null;
     state.lastLegendTime = null;
     mount.onpointerup = null;
     if (state.chartResizeObs) {
@@ -3265,8 +3770,8 @@
         borderColor: p.border,
         timeVisible: false,
         fixLeftEdge: true,
-        fixRightEdge: true,
-        rightOffset: 2,
+        fixRightEdge: !hasProjectionDraw(),
+        rightOffset: hasProjectionDraw() ? 14 : 4,
         barSpacing: bars.length > 150 ? 6 : 9,
       },
       localization: {
@@ -3327,6 +3832,13 @@
     candle.setData(
       bars.map((b) => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close }))
     );
+
+    // 挂载 TradingView v5 原生 Canvas 自动画线与缠论图元（0ms 响应开关、60fps 跟随缩放拖动）
+    state.drawPrimitive = createAnalysisPrimitive(chart, candle);
+    if (typeof candle.attachPrimitive === "function") {
+      candle.attachPrimitive(state.drawPrimitive);
+    }
+    syncDrawUI();
 
     if (state.overlays.has("MA")) {
       addLine(0, lineData(bars, "ma5"), p.gold);
@@ -3429,9 +3941,10 @@
 
     // Default visible window: 日线/周线默认展示近 110 根（左拖或滚轮可看全部多年历史），月线直接展示近 140 月/全景
     const defaultSpan = state.interval === "月线" ? 140 : 110;
+    const rightPad = hasProjectionDraw() ? 14 : 4;
     const zoomBtn = $("btnResetZoom");
     if (bars.length > defaultSpan + 5) {
-      chart.timeScale().setVisibleLogicalRange({ from: bars.length - defaultSpan, to: bars.length + 4 });
+      chart.timeScale().setVisibleLogicalRange({ from: bars.length - defaultSpan, to: bars.length + rightPad });
       state.isFullZoom = false;
       if (zoomBtn) {
         zoomBtn.textContent = "全景";
@@ -3440,6 +3953,7 @@
       }
     } else {
       chart.timeScale().fitContent();
+      if (hasProjectionDraw()) chart.timeScale().scrollToPosition(14, false);
       state.isFullZoom = false;
       if (zoomBtn) {
         zoomBtn.textContent = "全景";

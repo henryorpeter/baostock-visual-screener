@@ -29,6 +29,7 @@ import uvicorn
 import charts
 import db
 import engine
+import patterns
 import sync
 
 
@@ -211,6 +212,7 @@ async def api_bootstrap(_request):
         "strategy_to_group": engine.STRATEGY_TO_GROUP,
         "main_overlays": list(charts.MAIN_OVERLAYS),
         "sub_indicators": list(charts.SUB_INDICATORS),
+        "draw_layers": patterns.DRAW_LAYERS,
         "watchlist": wl,
         "today": date.today().strftime("%Y-%m-%d"),
         "default_start": (date.today() - timedelta(days=180)).strftime("%Y-%m-%d"),
@@ -538,6 +540,7 @@ def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info)
     if use_live_ticker and live_info is not None:
         base_kline = _merge_live_bar_into_kline(base_kline, live_info["quote"], interval, already_resampled=use_ext)
     kdf = charts._resample_kline(base_kline, interval, already_resampled=use_ext)
+    analysis = patterns.analyze_kline(kdf, interval=interval)
     bars = []
     for row in kdf.itertuples(index=False):
         rec = {"time": row.time}
@@ -546,7 +549,7 @@ def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info)
             nd = 0 if col in _KLINE_VOL_COLS else (4 if col in _KLINE_4D_COLS else (2 if col in _KLINE_2D_COLS else 3))
             rec[col] = _clean_num(val, nd)
         bars.append(rec)
-    return bars
+    return bars, analysis
 
 
 async def api_kline(request):
@@ -644,7 +647,7 @@ async def api_kline(request):
     # 全套 14 项指标（不按 180 天截断，保留完整多年历史供左拖/缩放与长周期均线/布林带计算）
     base_kline = ext_frame if use_ext else local_frame
     history_source = "extended" if use_ext else "local"
-    bars, wl_rows = await asyncio.gather(
+    (bars, analysis), wl_rows = await asyncio.gather(
         asyncio.to_thread(_build_kline_bars, base_kline, interval, use_ext, use_live_ticker, live_info),
         asyncio.to_thread(db.watchlist_load),
     )
@@ -684,6 +687,7 @@ async def api_kline(request):
             "quote_time": quote_time,
         },
         "bars": bars,
+        "analysis": analysis,
     })
 
 

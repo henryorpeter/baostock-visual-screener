@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=60" />
+  <link rel="stylesheet" href="/static/app.css?v=63" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=60" defer></script>
+  <script src="/static/app.js?v=63" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -287,6 +287,24 @@
               <div class="tb-group">
                 <span class="tb-label">副图</span>
                 <div class="tb-chips" id="subChips"></div>
+              </div>
+
+              <span class="v-sep"></span>
+
+              <div class="popover-anchor">
+                <button class="ind-chip draw-picker-btn" id="drawPickerBtn" type="button" title="自动画线、形态识别、支撑阻力与缠论">
+                  画线 <span class="draw-cnt hidden" id="drawCountBadge">0</span><span class="caret">▾</span>
+                </button>
+                <div class="popover draw-popover hidden" id="drawPickerPopover">
+                  <div class="popover-head">
+                    <span class="popover-title">自动画线与形态识别（日/周/月）</span>
+                    <div class="popover-actions">
+                      <button class="link-btn" id="drawClearAllBtn" type="button">清空全部</button>
+                    </div>
+                  </div>
+                  <div class="draw-layer-grid" id="drawLayerGrid"></div>
+                  <div class="draw-summary-bar" id="drawSummaryBar">开启任意画线层即可即时叠加显示</div>
+                </div>
               </div>
             </div>
 
