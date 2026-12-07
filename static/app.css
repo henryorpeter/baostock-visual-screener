@@ -1732,6 +1732,369 @@ body {
   border-radius: 0 0 6px 6px;
 }
 
+/* Three-Dimension Diagnosis Popover & Header Pill */
+.diag-picker-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-secondary);
+  border-color: var(--border);
+  padding: 0 7px;
+}
+
+.diag-picker-btn.tone-bull {
+  color: var(--up);
+  background: var(--up-soft);
+  border-color: var(--up-border);
+  font-weight: 600;
+}
+
+.diag-picker-btn.tone-warn {
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.35);
+  font-weight: 600;
+}
+
+.diag-picker-btn.tone-bear {
+  color: var(--down);
+  background: rgba(34, 184, 126, 0.12);
+  border-color: rgba(34, 184, 126, 0.35);
+  font-weight: 600;
+}
+
+.diag-score-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.diag-header-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  transition: filter 0.12s;
+}
+
+.diag-header-pill:hover {
+  filter: brightness(1.08);
+}
+
+.diag-header-pill.tone-bull {
+  color: var(--up);
+  background: var(--up-soft);
+  border-color: var(--up-border);
+}
+
+.diag-header-pill.tone-warn {
+  color: #d97706;
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.34);
+}
+
+[data-theme="dark"] .diag-header-pill.tone-warn {
+  color: #fbbf24;
+}
+
+.diag-header-pill.tone-bear {
+  color: var(--down);
+  background: rgba(34, 184, 126, 0.12);
+  border-color: rgba(34, 184, 126, 0.34);
+}
+
+.diag-popover {
+  left: auto;
+  right: 0;
+  width: 478px;
+  max-width: calc(100vw - 24px);
+  max-height: min(78vh, 660px);
+  display: flex;
+  flex-direction: column;
+}
+
+.diag-body {
+  padding: 9px 12px 10px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.diag-loading {
+  padding: 20px 8px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.diag-hero {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 9px 11px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.diag-hero.tone-bull {
+  border-color: var(--up-border);
+  background: var(--up-soft);
+}
+
+.diag-hero.tone-warn {
+  border-color: rgba(245, 158, 11, 0.36);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.diag-hero.tone-bear {
+  border-color: rgba(34, 184, 126, 0.36);
+  background: rgba(34, 184, 126, 0.08);
+}
+
+.diag-overall-num {
+  font-family: var(--font-mono);
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1;
+  min-width: 42px;
+  text-align: center;
+  color: var(--text-primary);
+}
+
+.diag-hero.tone-bull .diag-overall-num { color: var(--up); }
+.diag-hero.tone-warn .diag-overall-num { color: #f59e0b; }
+.diag-hero.tone-bear .diag-overall-num { color: var(--down); }
+
+.diag-hero-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.diag-verdict {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.diag-summary {
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.diag-bars {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.diag-bar-card {
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.diag-bar-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  margin-bottom: 5px;
+  color: var(--text-secondary);
+}
+
+.diag-bar-val {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.diag-bar-track {
+  height: 5px;
+  border-radius: 3px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.diag-bar-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: var(--accent, #38bdf8);
+}
+
+.diag-bar-fill.s-hi { background: var(--up); }
+.diag-bar-fill.s-mid { background: #f59e0b; }
+.diag-bar-fill.s-lo { background: var(--down); }
+
+.diag-levels {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.diag-lv-box {
+  padding: 5px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.diag-lv-k {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.diag-lv-v {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.diag-lv-s {
+  font-size: 10px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.diag-fund-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
+}
+
+.diag-fund-cell {
+  padding: 4px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.diag-fund-k {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.diag-fund-v {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.diag-fund-v.is-neg {
+  color: var(--down);
+}
+
+.diag-fund-v.is-pos {
+  color: var(--up);
+}
+
+.diag-risk-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.diag-risk-item {
+  padding: 5px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.diag-risk-item.high {
+  background: rgba(239, 68, 68, 0.13);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: var(--up);
+}
+
+.diag-risk-item.warn {
+  background: rgba(245, 158, 11, 0.11);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  color: #d97706;
+}
+
+[data-theme="dark"] .diag-risk-item.warn {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(251, 191, 36, 0.44);
+}
+
+.diag-risk-ok {
+  padding: 5px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--down);
+  background: rgba(34, 184, 126, 0.10);
+  border: 1px solid rgba(34, 184, 126, 0.28);
+}
+
+.diag-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.diag-sec-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.diag-sec-sub {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.diag-ul {
+  margin: 0;
+  padding-left: 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.diag-foot {
+  font-size: 10px;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+  line-height: 1.4;
+}
+
 .tb-kline-inds,
 .tb-intraday-meta {
   display: inline-flex;
@@ -4058,12 +4421,17 @@ body {
     grid-template-columns: 1fr;
   }
 
-  .draw-popover {
+  .draw-popover,
+  .diag-popover {
     position: fixed;
-    left: 12px;
-    right: 12px;
+    left: 12px !important;
+    right: 12px !important;
     top: 108px;
     width: auto;
+  }
+
+  .diag-fund-grid {
+    grid-template-columns: repeat(2, 1fr);
   }
 
   .auction-pane,

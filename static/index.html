@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=65" />
+  <link rel="stylesheet" href="/static/app.css?v=67" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=65" defer></script>
+  <script src="/static/app.js?v=67" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -304,6 +304,23 @@
                   </div>
                   <div class="draw-layer-grid" id="drawLayerGrid"></div>
                   <div class="draw-summary-bar" id="drawSummaryBar">开启任意画线层即可即时叠加显示</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="popover-anchor" id="diagPickerWrap">
+              <button class="ind-chip diag-picker-btn" id="diagPickerBtn" type="button" title="技术结构 + 量能配合 + 基本面体检 三维综合诊断">
+                诊断 <span class="diag-score-pill hidden" id="diagScoreBadge">--</span><span class="caret">▾</span>
+              </button>
+              <div class="popover diag-popover hidden" id="diagPickerPopover">
+                <div class="popover-head">
+                  <span class="popover-title" id="diagPopoverTitle">三维综合诊断（技术 · 量能 · 基本面）</span>
+                  <div class="popover-actions">
+                    <button class="link-btn" id="diagRefreshBtn" type="button">刷新</button>
+                  </div>
+                </div>
+                <div class="diag-body" id="diagBody">
+                  <div class="diag-loading">正在结合技术形态、量能与最新财报评估…</div>
                 </div>
               </div>
             </div>

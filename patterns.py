@@ -1843,8 +1843,529 @@ def _detect_chanlun(high, low, macd_hist, dif, offset):
     }
 
 
+def _analyze_volume(close, high, low, vol, vol_ma5, vol_ma10, obv, obv_ma30):
+    """基于量比、涨跌量比、OBV 趋势与量价背离，输出当前周期的客观量能体检。"""
+    n = len(close)
+    empty = {
+        "vol_ratio_5": None,
+        "vol_ratio_20": None,
+        "up_down_vol_ratio": None,
+        "obv_trend": "flat",
+        "divergence": None,
+        "state_label": "量能数据不足",
+    }
+    if n < 10 or vol is None or len(vol) != n:
+        return empty
+    v = np.where(np.isfinite(vol) & (vol > 0), vol, 0.0)
+    if float(np.max(v[-10:])) <= 0:
+        return empty
+
+    # 1. 最新一根相对近 5 根（不含当日更客观，若不足则含当日）量比
+    base5 = float(np.mean(v[max(0, n - 6) : n - 1])) if n >= 6 else float(np.mean(v[-5:]))
+    if base5 <= 0 and vol_ma5 is not None and np.isfinite(vol_ma5[-1]) and vol_ma5[-1] > 0:
+        base5 = float(vol_ma5[-1])
+    vr5 = round(float(v[-1]) / base5, 2) if base5 > 0 else None
+
+    w20 = min(n, 20)
+    base20 = float(np.mean(v[n - w20 :]))
+    recent3 = float(np.mean(v[max(0, n - 3) :]))
+    vr20 = round(recent3 / base20, 2) if base20 > 0 else None
+
+    # 2. 近 20 根涨日均量 / 跌日均量（衡量上涨放量、下跌缩量的筹码健康度）
+    dc = np.diff(close[n - w20 :])
+    dv = v[n - w20 + 1 :]
+    up_v = dv[dc > 0]
+    dn_v = dv[dc < 0]
+    ud_ratio = None
+    if up_v.size >= 2 and dn_v.size >= 2 and float(np.mean(dn_v)) > 0:
+        ud_ratio = round(float(np.mean(up_v) / np.mean(dn_v)), 2)
+
+    # 3. OBV 能量潮趋势
+    obv_trend = "flat"
+    if obv is not None and obv_ma30 is not None and len(obv) == n and len(obv_ma30) == n:
+        o_now, om_now = float(obv[-1]), float(obv_ma30[-1])
+        o_prev = float(obv[max(0, n - 6)])
+        if np.isfinite(o_now) and np.isfinite(om_now):
+            if o_now > om_now and o_now > o_prev:
+                obv_trend = "up"
+            elif o_now < om_now and o_now < o_prev:
+                obv_trend = "down"
+
+    # 4. 量价背离检测（近 20~35 根新高/新低与量能/OBV 对比）
+    divergence = None
+    w_div = min(n, 35)
+    if w_div >= 18:
+        c_win = close[n - w_div :]
+        h_win = high[n - w_div :]
+        l_win = low[n - w_div :]
+        v_win = v[n - w_div :]
+        mid = w_div // 2
+        # 顶背离：后半段创更高价，但后半段均量明显低于前半段峰值均量(<0.78) 且 OBV 未同步创新高
+        if float(np.max(h_win[mid:])) > float(np.max(h_win[:mid])) * 1.015 and float(c_win[-1]) >= float(np.percentile(c_win, 75)):
+            v_early = float(np.mean(v_win[:mid]))
+            v_late = float(np.mean(v_win[mid:]))
+            obv_weak = True
+            if obv is not None and len(obv) == n:
+                ob_w = obv[n - w_div :]
+                if np.isfinite(ob_w).all():
+                    obv_weak = float(np.max(ob_w[mid:])) <= float(np.max(ob_w[:mid])) * 1.01
+            if v_early > 0 and v_late < v_early * 0.78 and obv_weak:
+                divergence = "bearish"
+        # 底背离/地量企稳：后半段创更低价后收稳，且 OBV 抬高或量能显著萎缩至地量(<0.65)
+        elif float(np.min(l_win[mid:])) < float(np.min(l_win[:mid])) * 0.985 and float(c_win[-1]) <= float(np.percentile(c_win, 35)):
+            v_early = float(np.mean(v_win[:mid]))
+            v_late = float(np.mean(v_win[mid:]))
+            obv_up = False
+            if obv is not None and len(obv) == n:
+                ob_w = obv[n - w_div :]
+                if np.isfinite(ob_w).all():
+                    obv_up = float(ob_w[-1]) > float(np.min(ob_w[:mid]))
+            if (v_early > 0 and v_late < v_early * 0.65) or obv_up:
+                divergence = "bullish"
+
+    # 5. 量能综合状态标签
+    last_up = close[-1] >= close[-2] if n >= 2 else True
+    if divergence == "bearish":
+        state_label = "量价顶背离"
+    elif vr5 is not None and vr5 >= 1.5 and last_up:
+        state_label = "放量上攻"
+    elif vr5 is not None and vr5 >= 1.5 and not last_up:
+        state_label = "放量派发"
+    elif ud_ratio is not None and ud_ratio >= 1.25:
+        state_label = "涨放跌缩"
+    elif vr20 is not None and vr20 <= 0.75 and (divergence == "bullish" or obv_trend != "down"):
+        state_label = "缩量蓄势"
+    elif ud_ratio is not None and ud_ratio <= 0.78:
+        state_label = "跌放涨缩"
+    elif vr20 is not None and vr20 <= 0.75:
+        state_label = "缩量偏弱"
+    else:
+        state_label = "量能平稳"
+
+    return {
+        "vol_ratio_5": vr5,
+        "vol_ratio_20": vr20,
+        "up_down_vol_ratio": ud_ratio,
+        "obv_trend": obv_trend,
+        "divergence": divergence,
+        "state_label": state_label,
+    }
+
+
+def _attach_breakout_volume(item, vol, vol_ma5, vol_ma10, offset, break_local_idx=None):
+    """为已突破/破位的箱体、三角、旗形与经典形态附加「放量/平量/缩量」量能确认标签。"""
+    if not item or vol is None or len(vol) < 8:
+        return
+    status = str(item.get("status") or "")
+    if not any(k in status for k in ("突破", "破位", "达标")):
+        return
+    n = len(vol)
+    if break_local_idx is None:
+        end_i = item.get("end_idx")
+        if end_i is not None:
+            loc = max(0, min(n - 1, int(end_i) - offset))
+            s_i = min(n - 1, loc)
+            e_i = min(n, max(s_i + 1, min(n, loc + 4)))
+        else:
+            s_i, e_i = max(0, n - 4), n
+    else:
+        s_i = max(0, min(n - 1, int(break_local_idx)))
+        e_i = min(n, s_i + 3)
+
+    seg = vol[s_i:e_i]
+    seg = seg[np.isfinite(seg) & (seg > 0)]
+    if not seg.size:
+        return
+    brk_v = float(np.max(seg))
+    # 基准均量取突破前 10 根均量，避免突破日天量拉高自身分母
+    pre_s = max(0, s_i - 10)
+    pre_e = max(pre_s + 1, s_i)
+    pre_seg = vol[pre_s:pre_e]
+    pre_seg = pre_seg[np.isfinite(pre_seg) & (pre_seg > 0)]
+    base = float(np.mean(pre_seg)) if pre_seg.size >= 3 else 0.0
+    if base <= 0:
+        m5 = float(vol_ma5[s_i]) if vol_ma5 is not None and np.isfinite(vol_ma5[s_i]) else 0.0
+        m10 = float(vol_ma10[s_i]) if vol_ma10 is not None and np.isfinite(vol_ma10[s_i]) else 0.0
+        base = max(m5, m10)
+    if base <= 0:
+        return
+    ratio = round(brk_v / base, 2)
+    item["vol_ratio"] = ratio
+    item["vol_confirm"] = "放量" if ratio >= 1.35 else ("缩量" if ratio <= 0.85 else "平量")
+
+
+def diagnose_stock(analysis, fundamentals=None, profile=None, ticker=None, name="", interval="日线"):
+    """技术结构 + 量能配合 + 基本面体检 三维度客观量化综合诊断（每条结论均附真实数字依据）。"""
+    ana = analysis or {}
+    tkr = ticker or {}
+    close_px = tkr.get("close")
+    if close_px is None and ana.get("sr"):
+        # 反推参考价（兜底）
+        close_px = None
+
+    tech_score = 50.0
+    vol_score = 50.0
+    tech_pts = []
+    vol_pts = []
+    fund_pts = []
+    risks = []
+
+    # ---------- 1. 技术结构维度 ----------
+    ch = ana.get("channel")
+    tr_lines = ana.get("trendlines") or []
+    if ch:
+        if ch["kind"] == "up":
+            tech_score += 12
+            tech_pts.append(f"运行于上升通道（下轨延伸 {ch['low_proj']:.2f} / 上轨 {ch['high_proj']:.2f}）")
+        else:
+            tech_score -= 12
+            tech_pts.append(f"受压于下降通道（上轨压制 {ch['high_proj']:.2f}）")
+    elif tr_lines:
+        ln0 = tr_lines[0]
+        if ln0["kind"] == "up":
+            tech_score += 8 if not ln0.get("broken") else -4
+            tech_pts.append(f"{'有效' if not ln0.get('broken') else '已破位'}上升趋势线（延伸位 {ln0['proj_px']:.2f}）")
+        else:
+            tech_score -= 8 if not ln0.get("broken") else -2
+            tech_pts.append(f"{'压制中' if not ln0.get('broken') else '已突破'}下降趋势线（延伸位 {ln0['proj_px']:.2f}）")
+
+    active_targets = []
+
+    def _eval_struct(item, label_name):
+        nonlocal tech_score, vol_score
+        if not item:
+            return
+        st = str(item.get("status") or "")
+        vc = item.get("vol_confirm")
+        vr = item.get("vol_ratio")
+        v_txt = f"（{vc}{vr:.2f}×）" if vc and vr is not None else ""
+        if "向上突破" in st or "突破杯口" in st or "已突破颈线" in st:
+            tech_score += 12 if not item.get("reached") else 6
+            tgt_txt = f"，目标 {item['target']:.2f}" if item.get("target") and not item.get("reached") else ""
+            tech_pts.append(f"{label_name}·{st}{v_txt}{tgt_txt}")
+            if item.get("target") and not item.get("reached"):
+                active_targets.append((float(item["target"]), f"{label_name}目标"))
+            if vc == "放量":
+                vol_score += 14
+                vol_pts.append(f"{label_name}放量突破确认（突破量比 {vr:.2f}×）")
+            elif vc == "缩量":
+                vol_score -= 10
+                vol_pts.append(f"{label_name}缩量突破（量比仅 {vr:.2f}×），需防假突破回踩")
+                risks.append({"level": "warn", "text": f"{label_name}缩量突破（{vr:.2f}×），缺量能配合防回落"})
+        elif "突破达标" in st or ("已达目标" in st and item.get("direction") == "up"):
+            tech_score += 5
+            tech_pts.append(f"{label_name}已完成量度目标（{item.get('target')}），短线注意获利回吐")
+        elif "向下破位" in st or "已跌破颈线" in st:
+            tech_score -= 12
+            tgt_txt = f"，量度下看 {item['target']:.2f}" if item.get("target") and not item.get("reached") else ""
+            tech_pts.append(f"{label_name}·{st}{v_txt}{tgt_txt}")
+            if vc == "放量":
+                vol_score -= 14
+                vol_pts.append(f"{label_name}放量破位（量比 {vr:.2f}×），抛压较重")
+                risks.append({"level": "high", "text": f"{label_name}放量破位（{vr:.2f}×），短线注意防守"})
+        elif "整理" in st or "蓄势" in st or "震荡" in st:
+            tech_pts.append(f"{label_name}·{st}，关注方向选择")
+
+    bx = ana.get("box")
+    if bx:
+        _eval_struct(bx, f"箱体[{bx['bot']:.2f}-{bx['top']:.2f}]")
+    fl = ana.get("flag")
+    tr_pat = ana.get("triangle")
+    if fl:
+        _eval_struct(fl, fl["name"])
+    elif tr_pat:
+        _eval_struct(tr_pat, tr_pat["name"])
+    fms = ana.get("formations") or []
+    if fms:
+        _eval_struct(fms[0], fms[0]["name"])
+    elif ana.get("abc"):
+        abc = ana["abc"]
+        d_txt = "看涨" if abc["direction"] == "up" else "看跌"
+        tech_score += 5 if abc["direction"] == "up" else -5
+        tech_pts.append(f"{d_txt} ABC 波段（1:1 推演 {abc['target_100']:.2f}）")
+        if abc["direction"] == "up" and not abc.get("reached"):
+            active_targets.append((float(abc["target_100"]), "ABC 1:1目标"))
+
+    # 缠论信号
+    chan = ana.get("chan") or {}
+    sigs = chan.get("signals") or []
+    if sigs:
+        ls = sigs[-1]
+        is_l2 = ls.get("level") == 2
+        delta = 13 if is_l2 else 9
+        if ls["side"] == "buy":
+            tech_score += delta
+            tech_pts.append(f"缠论最近出现「{ls['label']}」@{ls['px']:.2f}" + ("（线段高阶）" if is_l2 else ""))
+        else:
+            tech_score -= delta
+            tech_pts.append(f"缠论最近出现「{ls['label']}」@{ls['px']:.2f}" + ("（线段高阶）" if is_l2 else ""))
+            risks.append({"level": "warn", "text": f"缠论最近触发「{ls['label']}」@{ls['px']:.2f}，留意节奏"})
+    elif chan.get("trend_zhongshus"):
+        tz = chan["trend_zhongshus"][-1]
+        tech_pts.append(f"缠论高阶中枢区间 [{tz['zd']:.2f}-{tz['zg']:.2f}]")
+
+    # 缺口与短线超买超卖
+    gaps = ana.get("gaps") or []
+    up_g = [g for g in gaps if g["kind"] == "up"]
+    dn_g = [g for g in gaps if g["kind"] == "down"]
+    if up_g:
+        tech_score += 3
+        tech_pts.append(f"下方存在 {len(up_g)} 处未补向上缺口（最近 {up_g[0]['bot']:.2f}-{up_g[0]['top']:.2f} 支撑）")
+    if dn_g:
+        tech_score -= 3
+        tech_pts.append(f"上方存在 {len(dn_g)} 处未补向下缺口（最近 {dn_g[0]['bot']:.2f}-{dn_g[0]['top']:.2f} 压制）")
+
+    rsi6 = tkr.get("rsi6")
+    if rsi6 is not None and rsi6 >= 82:
+        tech_score -= 4
+        risks.append({"level": "warn", "text": f"短线 RSI(6)={rsi6:.1f} 处于超买区，谨防追高震荡"})
+    elif rsi6 is not None and rsi6 <= 20:
+        tech_score += 3
+        tech_pts.append(f"短线 RSI(6)={rsi6:.1f} 进入超卖区间，存在反弹修复动能")
+
+    # ---------- 2. 量能配合维度 ----------
+    vinfo = ana.get("volume") or {}
+    vr5 = vinfo.get("vol_ratio_5")
+    vr20 = vinfo.get("vol_ratio_20")
+    ud = vinfo.get("up_down_vol_ratio")
+    obv_t = vinfo.get("obv_trend")
+    div = vinfo.get("divergence")
+
+    if ud is not None:
+        if ud >= 1.25:
+            vol_score += 12
+            vol_pts.append(f"近 20 期涨日均量 / 跌日均量 = {ud:.2f}×，呈现「涨放跌缩」健康筹码结构")
+        elif ud <= 0.78:
+            vol_score -= 12
+            vol_pts.append(f"近 20 期涨日均量 / 跌日均量 = {ud:.2f}×，呈现「跌放涨缩」偏弱量价")
+        else:
+            vol_pts.append(f"近 20 期涨跌量比 {ud:.2f}×，多空量能相对均衡")
+    if vr5 is not None:
+        if vr5 >= 1.5 and (tkr.get("pctChg") or 0) >= 0:
+            vol_score += 8
+            vol_pts.append(f"最新成交量较 5 日均量放大 {vr5:.2f}×，交投活跃")
+        elif vr5 >= 1.8 and (tkr.get("pctChg") or 0) < -2.0:
+            vol_score -= 12
+            vol_pts.append(f"放量下跌（量比 {vr5:.2f}×），短线资金流出明显")
+            risks.append({"level": "warn", "text": f"最新放量收跌（量比 {vr5:.2f}×），注意承接力度"})
+        elif vr5 <= 0.65:
+            vol_pts.append(f"最新成交量缩至 5 日均量 {vr5:.2f}×，惜售或观望情绪浓")
+    if obv_t == "up":
+        vol_score += 8
+        vol_pts.append("OBV 能量潮位于 30 日均线上方且上行，资金净流入延续")
+    elif obv_t == "down":
+        vol_score -= 8
+        vol_pts.append("OBV 能量潮弱于 30 日均线且下行，资金承接偏弱")
+    if div == "bearish":
+        vol_score -= 16
+        vol_pts.append("检测到量价顶背离（股价走高但均量/OBV 未同步放大）")
+        risks.append({"level": "high", "text": "量价顶背离信号：价格走高但量能衰减，防冲高回落"})
+    elif div == "bullish":
+        vol_score += 10
+        vol_pts.append("检测到地量企稳 / OBV 底背离迹象，抛压逐步枯竭")
+
+    turn_now = tkr.get("turn")
+    if turn_now is None and fundamentals and fundamentals.get("valuation"):
+        turn_now = fundamentals["valuation"].get("turn")
+    if turn_now is not None and turn_now >= 22.0:
+        vol_score -= 6
+        risks.append({"level": "warn", "text": f"当日换手率高达 {turn_now:.1f}%，高位博弈剧烈注意分歧"})
+
+    # ---------- 3. 基本面体检维度 ----------
+    fund_score = None
+    has_fund = bool(fundamentals and fundamentals.get("available"))
+    val = (fundamentals or {}).get("valuation") or {}
+    fin = (fundamentals or {}).get("financial") or {}
+    inds = (profile or {}).get("industries") or []
+    is_fin_sector = bool(
+        fin.get("is_financial")
+        or any(w in "".join(inds) for w in ("银行", "保险", "证券", "多元金融", "信托"))
+    )
+
+    if has_fund and (fin or val):
+        f_sc = 55.0
+        if name and "ST" in str(name).upper():
+            f_sc -= 20
+            risks.append({"level": "high", "text": "ST 风险警示标的，存在退市或合规风险"})
+
+        if fin:
+            rname = fin.get("report_name") or "最新财报"
+            rev_yoy = fin.get("rev_yoy")
+            prof_yi = fin.get("profit_yi")
+            prof_yoy = fin.get("profit_yoy")
+            ded_yoy = fin.get("deduct_yoy")
+            roe = fin.get("roe")
+            gm = fin.get("gross_margin")
+            debt = fin.get("debt_ratio")
+            ocf_ps = fin.get("ocf_per_share")
+            ocf_ratio = fin.get("ocf_to_eps")
+            loss_streak = int(fin.get("loss_streak") or 0)
+
+            if prof_yi is not None and prof_yi < 0:
+                f_sc -= 18
+                fund_pts.append(f"{rname}归母净利润亏损 {prof_yi:.2f} 亿" + (f"（已连续 {loss_streak} 期亏损）" if loss_streak >= 2 else ""))
+                risks.append({"level": "high", "text": f"{rname}归母净利润为负（{prof_yi:.2f}亿），基本面承压"})
+                if loss_streak >= 2:
+                    f_sc -= 8
+            elif prof_yi is not None:
+                p_yoy_txt = f"（同比 {prof_yoy:+.1f}%）" if prof_yoy is not None else ""
+                r_yoy_txt = f"，营收同比 {rev_yoy:+.1f}%" if rev_yoy is not None else ""
+                fund_pts.append(f"{rname}归母净利 {prof_yi:.2f} 亿{p_yoy_txt}{r_yoy_txt}")
+                if prof_yoy is not None:
+                    if prof_yoy >= 25:
+                        f_sc += 14
+                    elif prof_yoy >= 8:
+                        f_sc += 8
+                    elif prof_yoy <= -25:
+                        f_sc -= 12
+                        risks.append({"level": "warn", "text": f"{rname}净利润同比大幅下滑 {prof_yoy:.1f}%"})
+                    elif prof_yoy < 0:
+                        f_sc -= 4
+                if rev_yoy is not None and rev_yoy >= 15 and (prof_yoy or 0) >= 15:
+                    f_sc += 6
+                if ded_yoy is not None and ded_yoy < -30 and (prof_yoy or 0) > 0:
+                    risks.append({"level": "warn", "text": f"扣非净利同比 {ded_yoy:.1f}% 弱于表观净利，留意非经常损益"})
+
+            if roe is not None:
+                if roe >= 15:
+                    f_sc += 12
+                    fund_pts.append(f"加权 ROE {roe:.2f}%，资本回报率优秀")
+                elif roe >= 8:
+                    f_sc += 6
+                    fund_pts.append(f"加权 ROE {roe:.2f}%，盈利能力稳健")
+                elif roe < 0:
+                    f_sc -= 8
+                    fund_pts.append(f"加权 ROE {roe:.2f}%（负回报）")
+                else:
+                    fund_pts.append(f"加权 ROE {roe:.2f}%，盈利弹性一般")
+
+            if gm is not None and not is_fin_sector:
+                if gm >= 40:
+                    f_sc += 6
+                    fund_pts.append(f"销售毛利率 {gm:.1f}%，具备较强护城河/议价权")
+                elif gm < 12:
+                    f_sc -= 5
+                    fund_pts.append(f"销售毛利率仅 {gm:.1f}%，行业竞争偏激烈")
+
+            if ocf_ps is not None and not is_fin_sector:
+                if ocf_ps < 0:
+                    f_sc -= 10
+                    fund_pts.append(f"每股经营现金流 {ocf_ps:.2f} 元（现金流为负）")
+                    risks.append({"level": "warn", "text": f"经营现金流为负（{ocf_ps:.2f}元/股），关注回款质量"})
+                elif ocf_ratio is not None and ocf_ratio >= 0.85:
+                    f_sc += 7
+                    fund_pts.append(f"经营现金流 / 净利比 {ocf_ratio:.2f}×，利润现金含金量高")
+
+            if debt is not None and not is_fin_sector:
+                if debt >= 75:
+                    f_sc -= 12
+                    fund_pts.append(f"资产负债率 {debt:.1f}%（偏高）")
+                    risks.append({"level": "high", "text": f"资产负债率高达 {debt:.1f}%，财务杠杆风险偏高"})
+                elif debt <= 45:
+                    f_sc += 5
+                    fund_pts.append(f"资产负债率 {debt:.1f}%，财务结构稳健")
+
+        pe = val.get("pe_ttm") if val.get("pe_ttm") is not None else val.get("pe_dyn")
+        pb = val.get("pb")
+        tmv = val.get("total_mv")
+        if pe is not None:
+            if 0 < pe <= 25:
+                f_sc += 8
+                fund_pts.append(f"PE(TTM) {pe:.1f}×，估值处于相对合理偏低区间")
+            elif 25 < pe <= 50:
+                f_sc += 2
+                fund_pts.append(f"PE(TTM) {pe:.1f}×，估值中性" + (f"（总市值 {tmv:.0f} 亿）" if tmv else ""))
+            elif pe > 85:
+                f_sc -= 10
+                fund_pts.append(f"PE(TTM) {pe:.1f}×，估值偏高，依赖高成长兑现")
+                risks.append({"level": "warn", "text": f"当前市盈率 {pe:.1f}× 偏高，对业绩波动较敏感"})
+            elif pe < 0:
+                f_sc -= 8
+                fund_pts.append(f"PE(TTM) 为负（{pe:.1f}×，近四季整体亏损）")
+        if pb is not None and pb < 1.0 and (fin.get("roe") or 0) > 4:
+            f_sc += 4
+
+        fund_score = int(round(max(5, min(98, f_sc))))
+
+    tech_i = int(round(max(5, min(98, tech_score))))
+    vol_i = int(round(max(5, min(98, vol_score))))
+    if fund_score is not None:
+        overall = int(round(tech_i * 0.40 + vol_i * 0.30 + fund_score * 0.30))
+    else:
+        overall = int(round(tech_i * 0.57 + vol_i * 0.43))
+
+    # ---------- 4. 总评标签与关键参考价位 ----------
+    if overall >= 72 and tech_i >= 62 and vol_i >= 58 and (fund_score is None or fund_score >= 60):
+        verdict = {"label": "三维度共振偏多", "tone": "bull", "summary": "技术结构、量能配合与基本面整体形成正向共振，可重点跟踪顺势节奏。"}
+    elif tech_i >= 62 and vol_i >= 58 and fund_score is not None and fund_score < 48:
+        verdict = {"label": "技术强势·基本面偏弱", "tone": "warn", "summary": "短期量价与形态偏强，但财务基本面或估值存在明显短板，偏交易博弈需严格止损。"}
+    elif tech_i >= 60 and vol_i < 48:
+        verdict = {"label": "形态偏多·缺量确认", "tone": "warn", "summary": "技术面出现突破或企稳结构，但量能偏弱或背离，宜等放量确认或回踩观察。"}
+    elif fund_score is not None and fund_score >= 68 and tech_i < 55:
+        verdict = {"label": "质地稳健·等待技术拐点", "tone": "neutral", "summary": "基本面质地较好，但当前走势尚未形成明确多头突破，宜耐心等待放量企稳。"}
+    elif overall <= 38 or (tech_i <= 40 and vol_i <= 42):
+        verdict = {"label": "量价偏弱·防守为主", "tone": "bear", "summary": "技术结构与量能同步走弱，优先控制风险、关注下方关键支撑能否企稳。"}
+    elif any(r["level"] == "high" for r in risks) and overall < 60:
+        verdict = {"label": "存显性风险·谨慎观察", "tone": "warn", "summary": "检测到高危量价背离、破位或财务预警信号，建议先核查下方风险点再做决策。"}
+    else:
+        verdict = {"label": "中性震荡·观察方向", "tone": "neutral", "summary": "多空信号交织或处于区间整理期，建议紧盯上下沿关键价位的放量选择。"}
+
+    # 关键支撑/阻力/目标位提取
+    sr_list = ana.get("sr") or []
+    sups = [x for x in sr_list if x["kind"] == "support"]
+    ress = [x for x in sr_list if x["kind"] == "resistance"]
+    ref_close = float(close_px) if close_px else None
+
+    def _lv(px, src):
+        if px is None or px <= 0:
+            return None
+        pct = round((px / ref_close - 1.0) * 100.0, 2) if (ref_close and ref_close > 0) else None
+        return {"price": round(float(px), 2), "pct": pct, "source": src}
+
+    key_sup = _lv(sups[0]["price"], "最近水平支撑") if sups else None
+    if key_sup is None and bx:
+        key_sup = _lv(bx["bot"], "箱体下沿")
+    key_res = _lv(ress[0]["price"], "最近水平阻力") if ress else None
+    key_tgt = None
+    if active_targets:
+        active_targets.sort(key=lambda x: x[0])
+        key_tgt = _lv(active_targets[0][0], active_targets[0][1])
+
+    # 高危预警(high)排在提示预警(warn)之前，确保最重要风险置顶
+    risks.sort(key=lambda r: 0 if r.get("level") == "high" else 1)
+
+    return {
+        "interval": interval,
+        "scores": {
+            "overall": overall,
+            "tech": tech_i,
+            "volume": vol_i,
+            "fundamental": fund_score,
+        },
+        "verdict": verdict,
+        "levels": {
+            "close": round(ref_close, 2) if ref_close else None,
+            "support": key_sup,
+            "resistance": key_res,
+            "target": key_tgt,
+        },
+        "points": {
+            "tech": tech_pts[:5] or ["当前周期走势相对平稳，暂未形成显著反转或突破结构"],
+            "volume": vol_pts[:4] or ["当前成交量整体平稳，无明显异常放缩"],
+            "fundamental": fund_pts[:5] if fund_score is not None else ["指数或暂未获取到财报估值数据，当前仅按技术+量能评估"],
+        },
+        "risks": risks[:5],
+        "volume_state": vinfo.get("state_label") or "",
+        "fundamentals": {
+            "available": has_fund,
+            "valuation": val if val else None,
+            "financial": fin if fin else None,
+        },
+    }
+
+
 def analyze_kline(kdf, interval="日线"):
-    """对 charts._resample_kline 输出的日/周/月 K 线执行全套自动画线与形态/缠论分析。"""
+    """对 charts._resample_kline 输出的日/周/月 K 线执行全套自动画线与形态/缠论/量能分析。"""
     empty = {
         "sr": [],
         "trendlines": [],
@@ -1857,6 +2378,7 @@ def analyze_kline(kdf, interval="日线"):
         "abc": None,
         "formations": [],
         "chan": {"bis": [], "segments": [], "zhongshus": [], "trend_zhongshus": [], "signals": [], "merged_count": 0},
+        "volume": {"vol_ratio_5": None, "vol_ratio_20": None, "up_down_vol_ratio": None, "obv_trend": "flat", "divergence": None, "state_label": ""},
         "summary": [],
     }
     if kdf is None or len(kdf) < 12:
@@ -1879,6 +2401,12 @@ def analyze_kline(kdf, interval="日线"):
     atr_arr = np.where(np.isfinite(atr_arr) & (atr_arr > 0), atr_arr, fallback_atr)
     atr_now = float(atr_arr[-1])
 
+    vol_arr = sub["volume"].to_numpy(dtype=np.float64) if "volume" in sub.columns else None
+    vma5_arr = sub["vol_ma5"].to_numpy(dtype=np.float64) if "vol_ma5" in sub.columns else None
+    vma10_arr = sub["vol_ma10"].to_numpy(dtype=np.float64) if "vol_ma10" in sub.columns else None
+    obv_arr = sub["obv"].to_numpy(dtype=np.float64) if "obv" in sub.columns else None
+    obv_ma30_arr = sub["obv_ma30"].to_numpy(dtype=np.float64) if "obv_ma30" in sub.columns else None
+
     # 缠论递归支持更长回看窗口（最多 600 根），便于形成完整的线段与高阶走势中枢
     chan_start = max(0, n_all - 600)
     sub_c = kdf.iloc[chan_start:]
@@ -1895,6 +2423,14 @@ def analyze_kline(kdf, interval="日线"):
     gaps = _detect_gaps(high, low, close, atr_arr, win_start)
     abc, formations = _detect_patterns_and_abc(high, low, close, atr_arr, win_start)
     chan = _detect_chanlun(c_high, c_low, c_hist, c_dif, chan_start)
+    volume_diag = _analyze_volume(close, high, low, vol_arr, vma5_arr, vma10_arr, obv_arr, obv_ma30_arr)
+
+    # 给已突破/破位的箱体、三角、旗形与经典形态直接打上「放量/缩量」量能确认标签
+    _attach_breakout_volume(box, vol_arr, vma5_arr, vma10_arr, win_start)
+    _attach_breakout_volume(triangle, vol_arr, vma5_arr, vma10_arr, win_start)
+    _attach_breakout_volume(flag, vol_arr, vma5_arr, vma10_arr, win_start)
+    for fm in formations:
+        _attach_breakout_volume(fm, vol_arr, vma5_arr, vma10_arr, win_start, break_local_idx=max(0, len(close) - 3))
 
     summary = []
     n_sup = sum(1 for x in sr if x["kind"] == "support")
@@ -1906,7 +2442,8 @@ def analyze_kline(kdf, interval="日线"):
     elif trendlines:
         summary.append("上升趋势线" if trendlines[0]["kind"] == "up" else "下降趋势线")
     if box:
-        summary.append(f"{box['status']}" + (f"(目标{box['target']:.2f})" if box.get("target") else ""))
+        vc_b = box.get("vol_confirm") if box.get("vol_confirm") in ("放量", "缩量") else ""
+        summary.append(f"{vc_b}{box['status']}" + (f"(目标{box['target']:.2f})" if box.get("target") else ""))
     if flag:
         summary.append(f"{flag['name']}·{flag['status']}")
     elif triangle:
@@ -1940,5 +2477,6 @@ def analyze_kline(kdf, interval="日线"):
         "abc": abc,
         "formations": formations,
         "chan": chan,
+        "volume": volume_diag,
         "summary": summary,
     }

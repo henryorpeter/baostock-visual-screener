@@ -2894,6 +2894,214 @@ def fetch_stock_profile(code, force=False):
     return profile
 
 
+# ==================== 个股基本面与财务排雷（东财 F10 财报 + 腾讯实时估值） ====================
+
+_FUND_CACHE = {}
+_FUND_LOCK = threading.Lock()
+_FUND_OFFLINE_UNTIL = 0.0
+_VAL_CACHE = OrderedDict()
+_VAL_LOCK = threading.Lock()
+_VAL_TTL = 60.0
+
+
+def _num_or_none(val, nd=2):
+    if val is None or val == "" or val == "--":
+        return None
+    try:
+        v = float(val)
+        if not np.isfinite(v):
+            return None
+        return round(v, nd)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_stock_financials(code, payload):
+    """解析东方财富 F10 ZYZBAjaxNew 返回的最新财报指标与近 4 期趋势。"""
+    if not isinstance(payload, dict):
+        return None
+    rows = payload.get("data") or []
+    if not rows or not isinstance(rows[0], dict):
+        return None
+    r0 = rows[0]
+    report_name = str(r0.get("REPORT_DATE_NAME") or "").strip()
+    if not report_name:
+        return None
+
+    rev = _num_or_none(r0.get("TOTALOPERATEREVE"), 2)
+    profit = _num_or_none(r0.get("PARENTNETPROFIT"), 2)
+    deduct = _num_or_none(r0.get("KCFJCXSYJLR"), 2)
+    eps = _num_or_none(r0.get("EPSJB"), 3)
+    bps = _num_or_none(r0.get("BPS"), 2)
+    ocf_ps = _num_or_none(r0.get("MGJYXJJE"), 3)
+    gross_m = _num_or_none(r0.get("XSMLL"), 2)
+    net_m = _num_or_none(r0.get("XSJLL"), 2)
+    debt_r = _num_or_none(r0.get("ZCFZL"), 2)
+    roe = _num_or_none(r0.get("ROEJQ"), 2)
+
+    ocf_to_eps = None
+    if eps is not None and eps > 0.005 and ocf_ps is not None:
+        ocf_to_eps = round(ocf_ps / eps, 2)
+
+    # 统计最近连续亏损期数（归母净利润 < 0）
+    loss_streak = 0
+    for r in rows[:6]:
+        p_val = _num_or_none(r.get("PARENTNETPROFIT"), 2)
+        if p_val is not None and p_val < 0:
+            loss_streak += 1
+        else:
+            break
+
+    is_financial = bool(gross_m is None and debt_r is not None and debt_r > 80.0)
+
+    quarters = []
+    for r in rows[:4]:
+        qn = str(r.get("REPORT_DATE_NAME") or "").strip()
+        if not qn:
+            continue
+        p_raw = _num_or_none(r.get("PARENTNETPROFIT"), 2)
+        quarters.append({
+            "report": qn,
+            "rev_yoy": _num_or_none(r.get("TOTALOPERATEREVETZ"), 2),
+            "profit_yoy": _num_or_none(r.get("PARENTNETPROFITTZ"), 2),
+            "profit_yi": round(p_raw / 1e8, 2) if p_raw is not None else None,
+            "roe": _num_or_none(r.get("ROEJQ"), 2),
+        })
+
+    return {
+        "code": code,
+        "report_name": report_name,
+        "report_date": str(r0.get("REPORT_DATE") or "")[:10],
+        "rev_yi": round(rev / 1e8, 2) if rev is not None else None,
+        "rev_yoy": _num_or_none(r0.get("TOTALOPERATEREVETZ"), 2),
+        "profit_yi": round(profit / 1e8, 2) if profit is not None else None,
+        "profit_yoy": _num_or_none(r0.get("PARENTNETPROFITTZ"), 2),
+        "deduct_yi": round(deduct / 1e8, 2) if deduct is not None else None,
+        "deduct_yoy": _num_or_none(r0.get("KCFJCXSYJLRTZ"), 2),
+        "roe": roe,
+        "gross_margin": gross_m,
+        "net_margin": net_m,
+        "debt_ratio": debt_r,
+        "eps": eps,
+        "bps": bps,
+        "ocf_per_share": ocf_ps,
+        "ocf_to_eps": ocf_to_eps,
+        "loss_streak": loss_streak,
+        "is_financial": is_financial,
+        "quarters": quarters,
+    }
+
+
+def _fetch_qt_valuation(code, force=False):
+    """通过腾讯 qt.gtimg.cn 获取个股实时估值（PE-TTM/动态PE/PB/总市值/流通市值/量比，60秒缓存）。"""
+    now = time.monotonic()
+    if not force:
+        with _VAL_LOCK:
+            cached = _VAL_CACHE.get(code)
+            if cached is not None and (now - cached[0]) < _VAL_TTL:
+                _VAL_CACHE.move_to_end(code)
+                return cached[1]
+    market, symbol = code.split(".", 1)
+    url = f"https://qt.gtimg.cn/q={market}{symbol}"
+    try:
+        r = _http_session().get(url, timeout=2.5)
+        r.raise_for_status()
+        raw = r.content.decode("gbk", errors="ignore")
+        m = re.search(r'"([^"]*)"', raw)
+        parts = m.group(1).split("~") if m else []
+    except Exception:
+        return None
+    if len(parts) < 50:
+        return None
+    val = {
+        "name": str(parts[1]).strip(),
+        "price": _num_or_none(parts[3], 2),
+        "turn": _num_or_none(parts[38], 2),
+        "pe_dyn": _num_or_none(parts[39], 2),
+        "float_mv": _num_or_none(parts[44], 2),
+        "total_mv": _num_or_none(parts[45], 2),
+        "pb": _num_or_none(parts[46], 2),
+        "vol_ratio": _num_or_none(parts[49], 2),
+        "pe_ttm": _num_or_none(parts[52], 2) if len(parts) > 52 else None,
+        "pe_static": _num_or_none(parts[53], 2) if len(parts) > 53 else None,
+    }
+    with _VAL_LOCK:
+        _VAL_CACHE[code] = (now, val)
+        _VAL_CACHE.move_to_end(code)
+        while len(_VAL_CACHE) > 128:
+            _VAL_CACHE.popitem(last=False)
+    return val
+
+
+def fetch_stock_fundamentals(code, force=False):
+    """获取个股基本面（东财 F10 财报 7 天缓存 + 腾讯实时估值 60 秒缓存，断网 30 秒冷却保护）。"""
+    global _FUND_OFFLINE_UNTIL
+    empty = {"available": False, "code": code, "valuation": None, "financial": None}
+    if not code or code == "sh.000001" or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
+        return empty
+    now = time.monotonic()
+
+    # 1. 优先命中内存/SQLite 财报缓存
+    financial = None
+    if not force:
+        with _FUND_LOCK:
+            financial = _FUND_CACHE.get(code)
+        if financial is None:
+            stored = db.stock_fundamentals_get(code, max_age_days=7)
+            if stored is not None:
+                financial = stored
+                with _FUND_LOCK:
+                    if len(_FUND_CACHE) > 512:
+                        _FUND_CACHE.clear()
+                    _FUND_CACHE[code] = financial
+
+    # 2. 需要网络拉取时并发请求 F10 财报与腾讯实时估值
+    need_fin = financial is None and (force or now >= _FUND_OFFLINE_UNTIL)
+    val_fut = _LIVE_POOL.submit(_fetch_qt_valuation, code, force) if (force or now >= _FUND_OFFLINE_UNTIL) else None
+
+    if need_fin:
+        market, num = code.split(".", 1)
+        sec_code = f"{market.upper()}{num}"
+        try:
+            payload = _https_json(
+                "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/ZYZBAjaxNew",
+                {"type": 0, "code": sec_code},
+                "https://emweb.securities.eastmoney.com/",
+                timeout=4,
+                retries=1,
+            )
+            financial = _parse_stock_financials(code, payload)
+        except Exception:
+            with _FUND_LOCK:
+                _FUND_OFFLINE_UNTIL = time.monotonic() + 30.0
+            financial = None
+        if financial:
+            try:
+                db.stock_fundamentals_save(code, financial)
+            except Exception:
+                pass
+            with _FUND_LOCK:
+                if len(_FUND_CACHE) > 512:
+                    _FUND_CACHE.clear()
+                _FUND_CACHE[code] = financial
+
+    valuation = None
+    if val_fut is not None:
+        try:
+            valuation = val_fut.result(timeout=3.0)
+        except Exception:
+            valuation = None
+
+    if not financial and not valuation:
+        return empty
+    return {
+        "available": True,
+        "code": code,
+        "valuation": valuation,
+        "financial": financial,
+    }
+
+
 # ==================== 全市场人气热榜（同花顺 + 东方财富双榜聚合 · 30秒缓存） ====================
 
 _HOT_LOCK = threading.Lock()

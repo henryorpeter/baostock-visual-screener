@@ -70,6 +70,8 @@
     profileCache: new Map(),
     profileData: null,
     profileExpanded: false,
+    diagReqSeq: 0,
+    diagData: null,
     klineUseScanRange: false,
     isFullZoom: false,
 
@@ -450,6 +452,7 @@
     $("exportDropdown").classList.add("hidden");
     $("globalSearchResults").classList.add("hidden");
     $("drawPickerPopover")?.classList.add("hidden");
+    $("diagPickerPopover")?.classList.add("hidden");
   }
 
   function bindStaticEvents() {
@@ -513,6 +516,17 @@
       syncDrawUI();
       refreshChartDrawings();
     });
+    $("diagPickerBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleDiagPopover();
+    });
+    $("diagRefreshBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (state.currentCode) {
+        loadDiagnosis(state.currentCode, state.interval === "分时" ? "日线" : state.interval, true);
+      }
+    });
+    window.addEventListener("resize", () => positionDiagPopover());
     $("stratPickerBtn").addEventListener("click", (e) => {
       e.stopPropagation();
       const pop = $("stratPickerPopover");
@@ -2021,7 +2035,8 @@
                 drawLineSeg(g, rx, yb, rx + rw, yb, cSky, 1.35, [4, 3]);
                 const tagX = Math.min(W - 120, Math.max(6, rx + 4));
                 const tagY = Math.max(12, ry + 10);
-                drawTag(g, `${bx.status} [${bx.bot.toFixed(2)}-${bx.top.toFixed(2)}]`, tagX, tagY, dark ? "rgba(14,116,144,0.88)" : "rgba(2,132,199,0.92)", "#fff", "left");
+                const bxVol = bx.vol_confirm && bx.vol_confirm !== "平量" ? bx.vol_confirm : "";
+                drawTag(g, `${bxVol}${bx.status} [${bx.bot.toFixed(2)}-${bx.top.toFixed(2)}]`, tagX, tagY, dark ? "rgba(14,116,144,0.88)" : "rgba(2,132,199,0.92)", "#fff", "left");
                 if (bx.target && !bx.reached) {
                   const yTgt = yOf(bx.target);
                   const xProj = xOf(bx.proj_idx) ?? Math.min(W - 6, x2 + 60);
@@ -2167,7 +2182,8 @@
                 }
                 const tx = Math.min(W - 110, Math.max(6, x1 + 4));
                 const ty = Math.max(12, Math.min(yh1, yh2) - 10);
-                drawTag(g, `${tr.name}·${tr.status}`, tx, ty, dark ? "rgba(18,21,27,0.88)" : "rgba(255,255,255,0.92)", col, "left");
+                const trVol = tr.vol_confirm && tr.vol_confirm !== "平量" ? tr.vol_confirm : "";
+                drawTag(g, `${tr.name}·${trVol}${tr.status}`, tx, ty, dark ? "rgba(18,21,27,0.88)" : "rgba(255,255,255,0.92)", col, "left");
                 if (tr.target && !tr.reached) {
                   const xp = xOf(tr.proj_idx) ?? Math.min(W - 6, x2 + 60);
                   const yt = yOf(tr.target);
@@ -2201,7 +2217,8 @@
                 g.restore();
                 drawLineSeg(g, fx1, yh1, fx2, yh2, col, 1.35, [4, 2]);
                 drawLineSeg(g, fx1, yl1, fx2, yl2, col, 1.35, [4, 2]);
-                drawTag(g, `${fl.name}·${fl.status}`, Math.min(W - 110, Math.max(6, fx1 + 4)), Math.max(12, Math.min(yh1, yh2) - 10), col, "#fff", "left");
+                const flVol = fl.vol_confirm && fl.vol_confirm !== "平量" ? fl.vol_confirm : "";
+                drawTag(g, `${fl.name}·${flVol}${fl.status}`, Math.min(W - 110, Math.max(6, fx1 + 4)), Math.max(12, Math.min(yh1, yh2) - 10), col, "#fff", "left");
                 if (fl.target && !fl.reached) {
                   const xp = xOf(fl.proj_idx) ?? Math.min(W - 6, fx2 + 60);
                   const yt = yOf(fl.target);
@@ -2288,7 +2305,8 @@
                 const yTgt = yOf(fm.target);
                 if (!fm.reached && nx2 !== null && ny2 !== null && xp !== null && yTgt !== null) {
                   drawLineSeg(g, nx2, ny2, xp, yTgt, col, 1.3, [4, 3]);
-                  drawRightTag(`${fm.name}目标 ${fm.target.toFixed(2)}`, xp, yTgt, col, "#fff");
+                  const fmVol = fm.vol_confirm && fm.vol_confirm !== "平量" ? `(${fm.vol_confirm})` : "";
+                  drawRightTag(`${fm.name}${fmVol}目标 ${fm.target.toFixed(2)}`, xp, yTgt, col, "#fff");
                 }
               }
             }
@@ -2637,9 +2655,204 @@
     loadStockProfile(code);
     if (state.interval === "分时") {
       await loadIntraday(code, name, false);
+      loadDiagnosis(code, "日线", false);
     } else {
       stopIntradayPolling();
       await loadKline(code, name);
+    }
+  }
+
+  function positionDiagPopover() {
+    const pop = $("diagPickerPopover");
+    const btn = $("diagPickerBtn");
+    if (!pop || !btn || pop.classList.contains("hidden")) return;
+    const rect = btn.getBoundingClientRect();
+    if (rect.left < 490) {
+      pop.style.left = "0";
+      pop.style.right = "auto";
+    } else {
+      pop.style.left = "auto";
+      pop.style.right = "0";
+    }
+  }
+
+  function toggleDiagPopover(forceOpen = null) {
+    const pop = $("diagPickerPopover");
+    const btn = $("diagPickerBtn");
+    if (!pop || !btn) return;
+    const shouldOpen = forceOpen !== null ? forceOpen : pop.classList.contains("hidden");
+    closeAllPopovers();
+    if (!shouldOpen) return;
+    pop.classList.remove("hidden");
+    positionDiagPopover();
+    if (!state.diagData || state.diagData.code !== state.currentCode) {
+      loadDiagnosis(state.currentCode, state.interval === "分时" ? "日线" : state.interval, false);
+    }
+  }
+
+  function syncDiagSummaryBadges(diag) {
+    const btn = $("diagPickerBtn");
+    const badge = $("diagScoreBadge");
+    if (btn) {
+      btn.classList.remove("tone-bull", "tone-warn", "tone-bear");
+      if (diag && diag.verdict?.tone && diag.verdict.tone !== "neutral") {
+        btn.classList.add(`tone-${diag.verdict.tone}`);
+      }
+    }
+    if (badge) {
+      if (diag && diag.scores?.overall !== undefined) {
+        badge.textContent = String(diag.scores.overall);
+        badge.classList.remove("hidden");
+      } else {
+        badge.textContent = "--";
+        badge.classList.add("hidden");
+      }
+    }
+    const tagsHost = $("tickerTags");
+    if (!tagsHost) return;
+    tagsHost.querySelector(".diag-header-pill")?.remove();
+    if (diag && diag.code === state.currentCode && diag.verdict) {
+      const pill = document.createElement("button");
+      pill.type = "button";
+      pill.className = `diag-header-pill${diag.verdict.tone !== "neutral" ? ` tone-${diag.verdict.tone}` : ""}`;
+      pill.title = `${diag.verdict.summary || ""}（点击查看三维综合诊断）`;
+      pill.textContent = `综合 ${diag.scores.overall}·${diag.verdict.label}`;
+      pill.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleDiagPopover(true);
+      });
+      tagsHost.appendChild(pill);
+    }
+  }
+
+  function renderDiagnosisPopover(diag) {
+    const body = $("diagBody");
+    const title = $("diagPopoverTitle");
+    if (!body) return;
+    if (!diag) {
+      body.innerHTML = `<div class="diag-loading">暂未获取到诊断数据</div>`;
+      return;
+    }
+    if (title) {
+      title.textContent = `${diag.name || diag.code} · ${diag.interval || "日线"}三维综合诊断`;
+    }
+    const sc = diag.scores || {};
+    const v = diag.verdict || { label: "中性观察", tone: "neutral", summary: "" };
+    const lv = diag.levels || {};
+    const fin = diag.fundamentals?.financial || null;
+    const val = diag.fundamentals?.valuation || null;
+
+    const barCls = (n) => (n === null || n === undefined ? "" : n >= 68 ? "s-hi" : n >= 48 ? "s-mid" : "s-lo");
+    const fmtBar = (label, n) => `
+      <div class="diag-bar-card">
+        <div class="diag-bar-top"><span>${label}</span><span class="diag-bar-val">${n === null || n === undefined ? "--" : n}</span></div>
+        <div class="diag-bar-track"><div class="diag-bar-fill ${barCls(n)}" style="width:${n === null || n === undefined ? 0 : n}%"></div></div>
+      </div>`;
+
+    const fmtLv = (label, item, cls = "") => {
+      if (!item) return `<div class="diag-lv-box"><span class="diag-lv-k">${label}</span><span class="diag-lv-v">--</span><span class="diag-lv-s">暂无显著参考</span></div>`;
+      const pTxt = item.pct !== null && item.pct !== undefined ? ` (${item.pct >= 0 ? "+" : ""}${item.pct.toFixed(1)}%)` : "";
+      return `<div class="diag-lv-box"><span class="diag-lv-k">${label}</span><span class="diag-lv-v ${cls}">${item.price.toFixed(2)}${pTxt}</span><span class="diag-lv-s" title="${escHtml(item.source)}">${escHtml(item.source)}</span></div>`;
+    };
+
+    let fundGridHtml = "";
+    if (val || fin) {
+      const pe = val?.pe_ttm ?? val?.pe_dyn;
+      const signCls = (v) => (v === null || v === undefined ? "" : v > 0 ? " is-pos" : v < 0 ? " is-neg" : "");
+      const cells = [
+        ["PE(TTM)", pe !== null && pe !== undefined ? `${pe.toFixed(1)}×` : "--", pe !== null && pe < 0 ? " is-neg" : ""],
+        ["市净率 PB", val?.pb !== null && val?.pb !== undefined ? `${val.pb.toFixed(2)}×` : "--", ""],
+        ["总市值", val?.total_mv ? `${val.total_mv.toFixed(0)}亿` : "--", ""],
+        ["流通市值", val?.float_mv ? `${val.float_mv.toFixed(0)}亿` : "--", ""],
+        ["营收同比", fin?.rev_yoy !== null && fin?.rev_yoy !== undefined ? `${fin.rev_yoy >= 0 ? "+" : ""}${fin.rev_yoy.toFixed(1)}%` : "--", signCls(fin?.rev_yoy)],
+        ["净利同比", fin?.profit_yoy !== null && fin?.profit_yoy !== undefined ? `${fin.profit_yoy >= 0 ? "+" : ""}${fin.profit_yoy.toFixed(1)}%` : "--", signCls(fin?.profit_yoy)],
+        ["加权ROE", fin?.roe !== null && fin?.roe !== undefined ? `${fin.roe.toFixed(1)}%` : "--", fin?.roe !== null && fin?.roe < 0 ? " is-neg" : ""],
+        [
+          fin?.gross_margin !== null && fin?.gross_margin !== undefined ? "毛利率" : "负债率",
+          fin?.gross_margin !== null && fin?.gross_margin !== undefined
+            ? `${fin.gross_margin.toFixed(1)}%`
+            : fin?.debt_ratio !== null && fin?.debt_ratio !== undefined
+              ? `${fin.debt_ratio.toFixed(1)}%`
+              : "--",
+          "",
+        ],
+      ];
+      fundGridHtml = `<div class="diag-fund-grid">${cells
+        .map(([k, cv, cls]) => `<div class="diag-fund-cell"><span class="diag-fund-k">${k}</span><span class="diag-fund-v${cls}">${escHtml(cv)}</span></div>`)
+        .join("")}</div>`;
+    }
+
+    const risks = diag.risks || [];
+    const riskHtml = risks.length
+      ? `<div class="diag-risk-list">${risks
+          .map((r) => `<div class="diag-risk-item ${r.level === "high" ? "high" : "warn"}"><span>${r.level === "high" ? "●" : "▲"}</span><span>${escHtml(r.text)}</span></div>`)
+          .join("")}</div>`
+      : `<div class="diag-risk-ok">✓ 暂未触发显性财务亏损、高负债或量价顶背离预警</div>`;
+
+    const fmtSec = (secTitle, sub, arr) => `
+      <div class="diag-sec">
+        <div class="diag-sec-title"><span>${secTitle}</span>${sub ? `<span class="diag-sec-sub">${escHtml(sub)}</span>` : ""}</div>
+        <ul class="diag-ul">${(arr || []).map((t) => `<li>${escHtml(t)}</li>`).join("")}</ul>
+      </div>`;
+
+    body.innerHTML = `
+      <div class="diag-hero${v.tone !== "neutral" ? ` tone-${v.tone}` : ""}">
+        <div class="diag-overall-num">${sc.overall ?? "--"}</div>
+        <div class="diag-hero-text">
+          <div class="diag-verdict">${escHtml(v.label)}</div>
+          <div class="diag-summary">${escHtml(v.summary)}</div>
+        </div>
+      </div>
+      <div class="diag-bars">
+        ${fmtBar("技术结构", sc.tech)}
+        ${fmtBar("量能配合", sc.volume)}
+        ${fmtBar("基本面", sc.fundamental)}
+      </div>
+      ${fundGridHtml}
+      <div class="diag-levels">
+        ${fmtLv("下方防守位", lv.support, "down")}
+        ${fmtLv("上方阻力位", lv.resistance, "up")}
+        ${fmtLv("量度目标位", lv.target, "up")}
+      </div>
+      ${riskHtml}
+      ${fmtSec("一、技术结构依据", diag.interval || "日线", diag.points?.tech)}
+      ${fmtSec("二、量能配合依据", diag.volume_state || "", diag.points?.volume)}
+      ${fmtSec("三、基本面与排雷", fin?.report_name || "", diag.points?.fundamental)}
+      <div class="diag-foot">客观量化体检仅供参考（财报为已披露季度数据，不含盘中突发公告），不构成投资建议。</div>
+    `;
+  }
+
+  async function loadDiagnosis(code, interval, force = false) {
+    const seq = ++state.diagReqSeq;
+    if (!code) return;
+    if (!force && state.diagData && state.diagData.code === code && state.diagData.interval === interval) {
+      syncDiagSummaryBadges(state.diagData);
+      renderDiagnosisPopover(state.diagData);
+      return;
+    }
+    if (force) {
+      const body = $("diagBody");
+      if (body) body.innerHTML = `<div class="diag-loading">正在刷新最新财报与量价诊断…</div>`;
+    } else if (state.diagData && state.diagData.code !== code) {
+      state.diagData = null;
+      syncDiagSummaryBadges(null);
+      const body = $("diagBody");
+      if (body) body.innerHTML = `<div class="diag-loading">正在结合技术形态、量能与最新财报评估…</div>`;
+    }
+    try {
+      const endDate = state.klineUseScanRange ? (state.scanRange?.end || state.endDate) : fmtLocalDate(new Date());
+      const qs = new URLSearchParams({ interval });
+      if (endDate) qs.set("end", endDate);
+      if (force) qs.set("force", "1");
+      const diag = await apiJson(`/api/diagnosis/${encodeURIComponent(code)}?${qs.toString()}`);
+      if (seq !== state.diagReqSeq || code !== state.currentCode) return;
+      state.diagData = diag;
+      syncDiagSummaryBadges(diag);
+      renderDiagnosisPopover(diag);
+    } catch {
+      if (seq !== state.diagReqSeq || code !== state.currentCode) return;
+      const body = $("diagBody");
+      if (body) body.innerHTML = `<div class="diag-loading">诊断加载失败，可点击右上角「刷新」重试</div>`;
     }
   }
 
@@ -3789,6 +4002,7 @@
       state.currentName = data.name || name || code;
       renderTickerStrip(data);
       renderChart(data);
+      loadDiagnosis(code, state.interval, false);
     } catch (err) {
       if (seq === state.klineReqSeq) showToast(err.message, true);
     } finally {
@@ -3887,6 +4101,9 @@
       tagParts.push(`<span class="hit-tag index-ctx-tag">大盘指数</span>`);
     }
     tagsHost.innerHTML = tagParts.join("");
+    if (state.diagData && state.diagData.code === data.code) {
+      syncDiagSummaryBadges(state.diagData);
+    }
   }
 
   function lineData(bars, key) {

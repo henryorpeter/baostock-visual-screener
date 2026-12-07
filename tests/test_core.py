@@ -1806,6 +1806,86 @@ def test_kline_api_returns_analysis_across_intervals(isolated_db, monkeypatch):
         body = json.loads(raw)
         ana = body.get("analysis")
         assert isinstance(ana, dict)
-        for k in ("sr", "trendlines", "channel", "box", "fib", "triangle", "flag", "gaps", "abc", "formations", "chan", "summary"):
+        for k in ("sr", "trendlines", "channel", "box", "fib", "triangle", "flag", "gaps", "abc", "formations", "chan", "volume", "summary"):
             assert k in ana
         assert "segments" in ana["chan"] and "trend_zhongshus" in ana["chan"]
+
+
+def test_volume_confirmation_fundamentals_and_diagnosis_api(isolated_db, monkeypatch):
+    import json
+    import patterns
+    import web_server
+    from urllib.parse import urlencode
+
+    # 1. 箱体放量突破 vs 缩量突破精确判定
+    box_c = []
+    for i in range(36):
+        vals = [10.1, 10.4, 10.8, 11.15, 11.0, 10.6, 10.2, 10.05]
+        box_c.append(vals[i % 8])
+    box_c.append(11.75)
+    box_h = [v + 0.05 for v in box_c]
+    box_l = [v - 0.05 for v in box_c]
+    kdf_hi_vol = _make_series_df(box_c, box_h, box_l)
+    kdf_hi_vol.loc[kdf_hi_vol.index[-1], "volume"] = 2.4e6  # 2.4x 放量突破
+    ana_hi = patterns.analyze_kline(kdf_hi_vol, "日线")
+    assert ana_hi["box"]["vol_confirm"] == "放量" and ana_hi["box"]["vol_ratio"] >= 2.0
+
+    kdf_lo_vol = _make_series_df(box_c, box_h, box_l)
+    kdf_lo_vol.loc[kdf_lo_vol.index[-1], "volume"] = 0.55e6  # 0.55x 缩量突破
+    ana_lo = patterns.analyze_kline(kdf_lo_vol, "日线")
+    assert ana_lo["box"]["vol_confirm"] == "缩量" and ana_lo["box"]["vol_ratio"] <= 0.7
+
+    # 2. 东财 F10 财报解析与 SQLite 持久化 + 金融股高负债豁免
+    fin_good = sync._parse_stock_financials("sh.600519", {
+        "data": [{
+            "REPORT_DATE_NAME": "2026三季报", "REPORT_DATE": "2026-09-30",
+            "TOTALOPERATEREVE": 1.3e11, "TOTALOPERATEREVETZ": 18.5,
+            "PARENTNETPROFIT": 6.4e10, "PARENTNETPROFITTZ": 26.2,
+            "KCFJCXSYJLR": 6.3e10, "KCFJCXSYJLRTZ": 25.0,
+            "ROEJQ": 24.5, "XSMLL": 89.2, "XSJLL": 50.1, "ZCFZL": 12.0,
+            "MGJYXJJE": 65.0, "EPSJB": 50.0, "BPS": 215.0,
+        }]
+    })
+    assert fin_good["report_name"] == "2026三季报" and fin_good["ocf_to_eps"] == 1.3 and fin_good["loss_streak"] == 0
+    db.stock_fundamentals_save("sh.600519", fin_good)
+    assert db.stock_fundamentals_get("sh.600519")["roe"] == 24.5
+
+    fin_bad = sync._parse_stock_financials("sz.000158", {
+        "data": [
+            {"REPORT_DATE_NAME": "2026三季报", "PARENTNETPROFIT": -1.5e8, "ROEJQ": -3.1, "XSMLL": 11.2, "ZCFZL": 78.5, "MGJYXJJE": -1.1, "EPSJB": -0.1},
+            {"REPORT_DATE_NAME": "2026中报", "PARENTNETPROFIT": -1.2e8},
+        ]
+    })
+    assert fin_bad["loss_streak"] == 2
+
+    fin_bank = sync._parse_stock_financials("sh.600000", {
+        "data": [{"REPORT_DATE_NAME": "2026三季报", "PARENTNETPROFIT": 4.0e10, "PARENTNETPROFITTZ": 5.0, "ROEJQ": 6.0, "XSMLL": None, "ZCFZL": 91.5, "MGJYXJJE": 8.0, "EPSJB": 1.1}]
+    })
+    assert fin_bank["is_financial"] is True
+
+    # 3. 三维度综合诊断：蓝筹放量共振 vs 亏损股技术强基本面弱 vs 银行不误报高负债
+    d_good = patterns.diagnose_stock(ana_hi, {"available": True, "valuation": {"pe_ttm": 21.5, "pb": 6.8, "total_mv": 19000.0}, "financial": fin_good}, {"industries": ["白酒"]}, {"close": 11.75, "pctChg": 5.2}, name="贵州茅台")
+    assert d_good["scores"]["overall"] >= 72 and d_good["verdict"]["tone"] == "bull"
+
+    d_bad = patterns.diagnose_stock(ana_hi, {"available": True, "valuation": {"pe_ttm": -120.0, "pb": 7.2, "total_mv": 380.0}, "financial": fin_bad}, {"industries": ["IT服务"]}, {"close": 11.75, "pctChg": 5.2}, name="常山北明")
+    assert d_bad["scores"]["fundamental"] < 40 and d_bad["verdict"]["label"] == "技术强势·基本面偏弱"
+    assert any(r["level"] == "high" for r in d_bad["risks"])
+
+    d_bank = patterns.diagnose_stock(ana_hi, {"available": True, "valuation": {"pe_ttm": 6.2, "pb": 0.55}, "financial": fin_bank}, {"industries": ["银行"]}, {"close": 11.75, "pctChg": 1.0}, name="浦发银行")
+    assert not any("资产负债率" in r["text"] for r in d_bank["risks"])
+
+    # 4. /api/diagnosis 接口联调与离线安全降级
+    monkeypatch.setattr(sync, "fetch_stock_fundamentals", lambda code, force=False: {"available": True, "valuation": {"pe_ttm": 22.0, "pb": 7.0, "total_mv": 19000.0, "float_mv": 19000.0}, "financial": fin_good})
+    monkeypatch.setattr(sync, "fetch_stock_profile", lambda code, force=False: {"available": True, "industries": ["白酒"], "region": "贵州", "concepts": [], "themes": []})
+    df = _make_ohlcv(n=200, seed=7, trend=0.002, code="sh.600519")
+    db._cache_write(df)
+    db.cache_universe_save(pd.DataFrame([{"code": "sh.600519", "code_name": "贵州茅台"}]))
+    web_server._get_universe_cached(force=True)
+
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/diagnosis/sh.600519", urlencode({"interval": "日线"}))
+    assert st == 200
+    payload = json.loads(raw)
+    assert payload["code"] == "sh.600519" and payload["scores"]["fundamental"] >= 70
+    assert payload["fundamentals"]["financial"]["report_name"] == "2026三季报"
+    st_bad, _, _ = _asgi_call(web_server.web_app, "GET", "/api/diagnosis/bad_code")
+    assert st_bad == 400

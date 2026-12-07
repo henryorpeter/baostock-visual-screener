@@ -534,6 +534,28 @@ _KLINE_EXPORT_COLS = [
 _KLINE_VOL_COLS = frozenset(("volume", "vol_ma5", "vol_ma10", "obv", "obv_ma30"))
 _KLINE_4D_COLS = frozenset(("dif", "dea", "macd_hist", "atr14"))
 _KLINE_2D_COLS = frozenset(("kdj_k", "kdj_d", "kdj_j", "rsi6", "rsi12", "rsi24", "wr10", "wr6", "cci"))
+_ANALYSIS_CACHE = {}
+_ANALYSIS_CACHE_LOCK = threading.Lock()
+_ANALYSIS_CACHE_TTL = 120.0
+
+
+def _cache_analysis_put(code, interval, end_str, name, ticker, analysis):
+    key = (code, interval, end_str)
+    with _ANALYSIS_CACHE_LOCK:
+        if len(_ANALYSIS_CACHE) >= 48:
+            oldest_k = min(_ANALYSIS_CACHE.items(), key=lambda kv: kv[1][0])[0]
+            _ANALYSIS_CACHE.pop(oldest_k, None)
+        _ANALYSIS_CACHE[key] = (time.monotonic(), name, ticker, analysis)
+
+
+def _cache_analysis_get(code, interval, end_str):
+    key = (code, interval, end_str)
+    now = time.monotonic()
+    with _ANALYSIS_CACHE_LOCK:
+        item = _ANALYSIS_CACHE.get(key)
+        if item and (now - item[0]) < _ANALYSIS_CACHE_TTL:
+            return item[1], item[2], item[3]
+    return None
 
 
 def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info):
@@ -660,6 +682,26 @@ async def api_kline(request):
         macd_trend = "金叉区" if dif_v >= dea_v else "空头区"
 
     wl_codes = {r[0] for r in wl_rows}
+    ticker_payload = {
+        "date": ticker_date,
+        "open": _clean_num(t_open, 2),
+        "high": _clean_num(t_high, 2),
+        "low": _clean_num(t_low, 2),
+        "close": _clean_num(t_close, 2),
+        "pctChg": _clean_num(change, 2),
+        "amp": _clean_num(amp, 2),
+        "turn": _clean_num(latest_turn, 2),
+        "amount": _clean_num(latest_amt, 0),
+        "amount_str": charts._fmt_amount(latest_amt),
+        "volume_str": charts._fmt_volume(latest_vol),
+        "rsi6": last_bar.get("rsi6"),
+        "macd_trend": macd_trend,
+        "limit_up": _clean_num(t_limit_up, 2),
+        "limit_down": _clean_num(t_limit_down, 2),
+        "is_live": is_live,
+        "quote_time": quote_time,
+    }
+    _cache_analysis_put(code, interval, end_str, name, ticker_payload, analysis)
     return JSONResponse({
         "code": code,
         "name": name,
@@ -667,28 +709,70 @@ async def api_kline(request):
         "history_source": history_source,
         "bar_count": len(bars),
         "in_watchlist": code in wl_codes,
-        "ticker": {
-            "date": ticker_date,
-            "open": _clean_num(t_open, 2),
-            "high": _clean_num(t_high, 2),
-            "low": _clean_num(t_low, 2),
-            "close": _clean_num(t_close, 2),
-            "pctChg": _clean_num(change, 2),
-            "amp": _clean_num(amp, 2),
-            "turn": _clean_num(latest_turn, 2),
-            "amount": _clean_num(latest_amt, 0),
-            "amount_str": charts._fmt_amount(latest_amt),
-            "volume_str": charts._fmt_volume(latest_vol),
-            "rsi6": last_bar.get("rsi6"),
-            "macd_trend": macd_trend,
-            "limit_up": _clean_num(t_limit_up, 2),
-            "limit_down": _clean_num(t_limit_down, 2),
-            "is_live": is_live,
-            "quote_time": quote_time,
-        },
+        "ticker": ticker_payload,
         "bars": bars,
         "analysis": analysis,
     })
+
+
+async def api_diagnosis(request):
+    """技术结构 + 量能配合 + 基本面体检 三维综合诊断接口（复用近期 K 线分析缓存，零重复计算）。"""
+    code = request.path_params["code"].strip()
+    if not _valid_code(code):
+        return JSONResponse({"error": "股票代码格式无效（需如 sh.600519 / sz.000001）"}, status_code=400)
+    interval = request.query_params.get("interval", "日线")
+    if interval not in ("日线", "周线", "月线"):
+        interval = "日线"
+    today_str = date.today().strftime("%Y-%m-%d")
+    end_str = (request.query_params.get("end") or today_str).strip()[:10]
+    if not _valid_date_str(end_str):
+        return JSONResponse({"error": "截止日期格式无效，请使用 YYYY-MM-DD"}, status_code=400)
+    force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
+
+    cached = _cache_analysis_get(code, interval, end_str)
+    fund_task = asyncio.to_thread(sync.fetch_stock_fundamentals, code, force)
+    prof_task = asyncio.to_thread(sync.fetch_stock_profile, code)
+
+    if cached is not None:
+        name, ticker_payload, analysis = cached
+        fundamentals, profile = await asyncio.gather(fund_task, prof_task)
+    else:
+        def _fallback_analyze():
+            uni_map = dict(_get_universe_cached())
+            nm = "上证指数" if code == "sh.000001" else uni_map.get(code, code)
+            local_df = db._cache_read(code, "1990-01-01", end_str)
+            if local_df is None or local_df.empty:
+                return nm, {}, None
+            kdf = charts._resample_kline(local_df, interval, already_resampled=False)
+            ana = patterns.analyze_kline(kdf, interval=interval)
+            last = kdf.iloc[-1]
+            prev_c = float(kdf.iloc[-2]["close"]) if len(kdf) > 1 else float(last["close"])
+            pct = (float(last["close"]) / prev_c - 1.0) * 100.0 if prev_c > 0 else 0.0
+            tkr = {
+                "close": _clean_num(last["close"], 2),
+                "pctChg": _clean_num(pct, 2),
+                "turn": _clean_num(getattr(local_df.iloc[-1], "turn", None), 2),
+                "rsi6": _clean_num(last["rsi6"], 2) if "rsi6" in kdf.columns else None,
+            }
+            return nm, tkr, ana
+
+        (name, ticker_payload, analysis), fundamentals, profile = await asyncio.gather(
+            asyncio.to_thread(_fallback_analyze), fund_task, prof_task
+        )
+        if analysis is None:
+            return JSONResponse({"error": f"本地暂无 {code} 的 K 线缓存"}, status_code=404)
+
+    diag = patterns.diagnose_stock(
+        analysis,
+        fundamentals=fundamentals,
+        profile=profile,
+        ticker=ticker_payload,
+        name=name,
+        interval=interval,
+    )
+    diag["code"] = code
+    diag["name"] = name
+    return JSONResponse(diag)
 
 
 async def api_intraday(request):
@@ -1041,6 +1125,7 @@ routes = [
     Route("/api/intraday/{code:path}", api_intraday),
     Route("/api/orderbook/{code:path}", api_orderbook),
     Route("/api/profile/{code:path}", api_profile),
+    Route("/api/diagnosis/{code:path}", api_diagnosis),
     Route("/api/hot", api_hot),
     Route("/api/auction", api_auction),
     Route("/api/auction/stats", api_auction_stats),

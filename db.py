@@ -77,6 +77,8 @@ def _init_cache():
             conn.execute("""CREATE TABLE IF NOT EXISTS stock_profile (
                 code TEXT PRIMARY KEY, industries_json TEXT, region TEXT,
                 concepts_json TEXT, themes_json TEXT, updated_at TEXT)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS stock_fundamentals (
+                code TEXT PRIMARY KEY, payload_json TEXT, updated_at TEXT)""")
             conn.execute("""CREATE TABLE IF NOT EXISTS auction_log (
                 day TEXT NOT NULL, code TEXT NOT NULL, name TEXT,
                 open_px REAL, prev_close REAL, open_pct REAL,
@@ -384,6 +386,38 @@ def stock_profile_save(code, profile):
                 json.dumps(profile.get("themes") or [], ensure_ascii=False),
                 today_str,
             ),
+        )
+
+
+def stock_fundamentals_get(code, max_age_days=7):
+    """读取本地缓存的个股最新财报指标；超过 max_age_days 返回 None 触发刷新。"""
+    _init_cache()
+    cutoff = (date.today() - timedelta(days=int(max_age_days))).strftime("%Y-%m-%d")
+    with connect(timeout=30) as conn:
+        row = conn.execute(
+            "SELECT payload_json, updated_at FROM stock_fundamentals WHERE code=? AND updated_at >= ?",
+            (code, cutoff),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        data = json.loads(row[0] or "{}")
+        if isinstance(data, dict) and data.get("report_name"):
+            data["updated_at"] = row[1]
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def stock_fundamentals_save(code, financial):
+    """持久化个股财报核心指标，供三维综合诊断秒级读取。"""
+    _init_cache()
+    today_str = date.today().strftime("%Y-%m-%d")
+    with connect(timeout=30) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO stock_fundamentals (code, payload_json, updated_at) VALUES (?,?,?)",
+            (code, json.dumps(financial or {}, ensure_ascii=False), today_str),
         )
 
 
