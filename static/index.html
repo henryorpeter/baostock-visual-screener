@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=67" />
+  <link rel="stylesheet" href="/static/app.css?v=69" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=67" defer></script>
+  <script src="/static/app.js?v=69" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -317,6 +317,7 @@
                   <span class="popover-title" id="diagPopoverTitle">三维综合诊断（技术 · 量能 · 基本面）</span>
                   <div class="popover-actions">
                     <button class="link-btn" id="diagRefreshBtn" type="button">刷新</button>
+                    <button class="link-btn diag-close-btn" id="diagCloseBtn" type="button" title="关闭 (Esc)">✕</button>
                   </div>
                 </div>
                 <div class="diag-body" id="diagBody">

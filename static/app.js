@@ -508,6 +508,7 @@
       if (open) {
         updateDrawSummary();
         pop.classList.remove("hidden");
+        positionPopoverInViewport(pop, $("drawPickerBtn"), 404);
       }
     });
     $("drawClearAllBtn")?.addEventListener("click", () => {
@@ -526,7 +527,13 @@
         loadDiagnosis(state.currentCode, state.interval === "分时" ? "日线" : state.interval, true);
       }
     });
-    window.addEventListener("resize", () => positionDiagPopover());
+    $("diagCloseBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      $("diagPickerPopover")?.classList.add("hidden");
+    });
+    window.addEventListener("resize", () => {
+      positionPopoverInViewport($("drawPickerPopover"), $("drawPickerBtn"), 404);
+    });
     $("stratPickerBtn").addEventListener("click", (e) => {
       e.stopPropagation();
       const pop = $("stratPickerPopover");
@@ -2662,18 +2669,29 @@
     }
   }
 
-  function positionDiagPopover() {
-    const pop = $("diagPickerPopover");
-    const btn = $("diagPickerBtn");
+  function positionPopoverInViewport(pop, btn, preferredW) {
     if (!pop || !btn || pop.classList.contains("hidden")) return;
     const rect = btn.getBoundingClientRect();
-    if (rect.left < 490) {
-      pop.style.left = "0";
-      pop.style.right = "auto";
-    } else {
-      pop.style.left = "auto";
-      pop.style.right = "0";
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const pad = 10;
+    const w = Math.max(260, Math.min(preferredW, vw - pad * 2));
+    let left = rect.right - w;
+    if (left < pad) left = Math.min(rect.left, vw - w - pad);
+    left = Math.max(pad, Math.min(vw - w - pad, left));
+    let top = Math.round(rect.bottom + 6);
+    let maxH = vh - top - pad;
+    // 窗口较矮或按钮偏下导致剩余高度不足 280px 时，向上抬升保证浮窗完整可滚、永不截出屏幕底部
+    if (maxH < 280) {
+      top = Math.max(pad, Math.round(vh - Math.min(vh - pad * 2, 480) - pad));
+      maxH = Math.max(200, vh - top - pad);
     }
+    pop.style.position = "fixed";
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.right = "auto";
+    pop.style.top = `${Math.max(pad, top)}px`;
+    pop.style.width = `${Math.round(w)}px`;
+    pop.style.maxHeight = `${Math.round(maxH)}px`;
   }
 
   function toggleDiagPopover(forceOpen = null) {
@@ -2684,7 +2702,6 @@
     closeAllPopovers();
     if (!shouldOpen) return;
     pop.classList.remove("hidden");
-    positionDiagPopover();
     if (!state.diagData || state.diagData.code !== state.currentCode) {
       loadDiagnosis(state.currentCode, state.interval === "分时" ? "日线" : state.interval, false);
     }
@@ -2796,29 +2813,35 @@
       </div>`;
 
     body.innerHTML = `
-      <div class="diag-hero${v.tone !== "neutral" ? ` tone-${v.tone}` : ""}">
-        <div class="diag-overall-num">${sc.overall ?? "--"}</div>
-        <div class="diag-hero-text">
-          <div class="diag-verdict">${escHtml(v.label)}</div>
-          <div class="diag-summary">${escHtml(v.summary)}</div>
+      <div class="diag-grid">
+        <div class="diag-col">
+          <div class="diag-hero${v.tone !== "neutral" ? ` tone-${v.tone}` : ""}">
+            <div class="diag-overall-num">${sc.overall ?? "--"}</div>
+            <div class="diag-hero-text">
+              <div class="diag-verdict">${escHtml(v.label)}</div>
+              <div class="diag-summary">${escHtml(v.summary)}</div>
+            </div>
+          </div>
+          <div class="diag-bars">
+            ${fmtBar("技术结构", sc.tech)}
+            ${fmtBar("量能配合", sc.volume)}
+            ${fmtBar("基本面", sc.fundamental)}
+          </div>
+          ${fundGridHtml}
+          <div class="diag-levels">
+            ${fmtLv("下方防守位", lv.support, "down")}
+            ${fmtLv("上方阻力位", lv.resistance, "up")}
+            ${fmtLv("量度目标位", lv.target, "up")}
+          </div>
+          ${riskHtml}
+        </div>
+        <div class="diag-col">
+          ${fmtSec("一、技术结构依据", diag.interval || "日线", diag.points?.tech)}
+          ${fmtSec("二、量能配合依据", diag.volume_state || "", diag.points?.volume)}
+          ${fmtSec("三、基本面与排雷", fin?.report_name || "", diag.points?.fundamental)}
+          <div class="diag-foot">客观量化体检仅供参考（财报为已披露季度数据，不含盘中突发公告），不构成投资建议。</div>
         </div>
       </div>
-      <div class="diag-bars">
-        ${fmtBar("技术结构", sc.tech)}
-        ${fmtBar("量能配合", sc.volume)}
-        ${fmtBar("基本面", sc.fundamental)}
-      </div>
-      ${fundGridHtml}
-      <div class="diag-levels">
-        ${fmtLv("下方防守位", lv.support, "down")}
-        ${fmtLv("上方阻力位", lv.resistance, "up")}
-        ${fmtLv("量度目标位", lv.target, "up")}
-      </div>
-      ${riskHtml}
-      ${fmtSec("一、技术结构依据", diag.interval || "日线", diag.points?.tech)}
-      ${fmtSec("二、量能配合依据", diag.volume_state || "", diag.points?.volume)}
-      ${fmtSec("三、基本面与排雷", fin?.report_name || "", diag.points?.fundamental)}
-      <div class="diag-foot">客观量化体检仅供参考（财报为已披露季度数据，不含盘中突发公告），不构成投资建议。</div>
     `;
   }
 
