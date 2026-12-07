@@ -3235,14 +3235,14 @@ def _fetch_sina_market_rows(board, sort_by, asc):
         if board == "stock":
             url = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_bkzj_ssggzj"
             params = {
-                "page": 1, "num": 40,
+                "page": 1, "num": 50,
                 "sort": "changeratio" if sort_by == "pct" else "r0_net",
                 "asc": 1 if asc else 0, "bankuai": "", "shichang": "",
             }
         else:
             url = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_bkzj_bk"
             params = {
-                "page": 1, "num": 40,
+                "page": 1, "num": 50,
                 "sort": "avg_changeratio" if sort_by == "pct" else "netamount",
                 "asc": 1 if asc else 0,
                 "fenlei": 1 if board == "concept" else 0,
@@ -3483,7 +3483,7 @@ def fetch_market_flow(board="industry", sort_by="net", force=False):
     if board == "stock":
         fs = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
         sec_fields = "f12,f14,f2,f3,f8,f62,f184,f66,f100"
-        pz = 32
+        pz = 45
     else:
         fs = "m:90+t:3+f:!50" if board == "concept" else "m:90+t:2+f:!50"
         sec_fields = "f12,f14,f3,f62,f184,f66,f104,f105,f128,f140,f136"
@@ -3607,15 +3607,15 @@ def fetch_market_flow(board="industry", sort_by="net", force=False):
     if not outflow_all and prev_good and prev_good.get("outflow"):
         outflow_all = prev_good["outflow"]
 
-    # 精选 16 个最具代表性的方块（净流入前 8 + 净流出前 8），保证每个方块清晰可读、不挤成细条
+    # 保留多空各最多 30 条供前端热力云图按「16 / 30 / 全览」自由展开与全屏浏览
     hm_map = {}
-    for row in inflow_all[:8] + outflow_all[:8]:
+    for row in inflow_all[:18] + outflow_all[:18]:
         hm_map[row["code"] if board == "stock" else row["name"]] = row
     heatmap = sorted(
         hm_map.values(),
         key=lambda x: abs(x["pct_chg"]) if sort_by == "pct" else abs(x["net_yi"]),
         reverse=True,
-    )[:16]
+    )[:36]
 
     available = bool(inflow_all or outflow_all or mflow.get("points"))
     if not available and prev_good:
@@ -3628,8 +3628,8 @@ def fetch_market_flow(board="industry", sort_by="net", force=False):
         "updated_at": datetime.now().strftime("%H:%M:%S"),
         "breadth": breadth,
         "market_flow": mflow,
-        "inflow": inflow_all[:15],
-        "outflow": outflow_all[:15],
+        "inflow": inflow_all[:30],
+        "outflow": outflow_all[:30],
         "heatmap": heatmap,
     }
     if available:

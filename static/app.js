@@ -76,6 +76,9 @@
     mfBoard: "industry",
     mfSort: "net",
     mfRankSide: "inflow",
+    mfLimit: 30, // 16 | 30 | 60
+    mfFullscreen: false,
+    mfTileMap: new Map(),
     mfChartMode: "market", // "market" | "stock"
     mfSelectedStock: null, // { code, name }
     mfStockFlow: null,
@@ -304,6 +307,7 @@
       renderHotTable();
     }
     if (state.view === "market" && (state.mfData || state.mfStockFlow)) {
+      if (state.mfData) renderMarketTreemap(state.mfData);
       drawMarketFlowChart();
     }
   }
@@ -1021,6 +1025,10 @@
         $("globalSearchInput").focus();
         $("globalSearchInput").select();
       } else if (e.key === "Escape") {
+        if (state.mfFullscreen) {
+          toggleMfFullscreen(false);
+          return;
+        }
         closeAllPopovers();
       } else if (!inInput && state.view === "terminal" && !document.querySelector(".popover:not(.hidden)")) {
         const hasStepList =
@@ -6371,78 +6379,261 @@
     }
   }
 
+  function toggleMfFullscreen(forceState = null) {
+    const panel = $("mfHeatmapPanel");
+    const btn = $("btnMfExpand");
+    if (!panel) return;
+    const next = forceState !== null ? Boolean(forceState) : !state.mfFullscreen;
+    state.mfFullscreen = next;
+    panel.classList.toggle("is-fullscreen", next);
+    if (btn) {
+      btn.textContent = next ? "退出" : "全屏";
+      btn.classList.toggle("active", next);
+    }
+    requestAnimationFrame(() => {
+      if (state.mfData) renderMarketTreemap(state.mfData);
+    });
+  }
+
+  // 5 段感知热力色阶（仿 TradingView / 东财大盘云图：小额温和低饱和，龙头高饱和点亮视觉焦点）
+  function heatTilePalette(isUp, t, dark) {
+    const stops = dark
+      ? (isUp
+          ? [[74, 34, 42], [116, 40, 54], [160, 44, 63], [201, 52, 74], [229, 67, 86]]
+          : [[24, 62, 52], [27, 92, 73], [28, 126, 95], [30, 158, 117], [30, 184, 134]])
+      : (isUp
+          ? [[246, 179, 188], [234, 120, 136], [216, 70, 92], [192, 42, 66], [160, 26, 49]]
+          : [[170, 224, 203], [102, 194, 160], [46, 162, 120], [23, 132, 94], [15, 106, 74]]);
+    const clamped = Math.max(0, Math.min(1, t));
+    const scaled = clamped * (stops.length - 1);
+    const i0 = Math.min(stops.length - 2, Math.floor(scaled));
+    const f = scaled - i0;
+    const c0 = stops[i0], c1 = stops[i0 + 1];
+    const r = Math.round(c0[0] + (c1[0] - c0[0]) * f);
+    const g = Math.round(c0[1] + (c1[1] - c0[1]) * f);
+    const b = Math.round(c0[2] + (c1[2] - c0[2]) * f);
+    const lightInk = !dark && clamped < 0.24;
+    return {
+      bg: `rgb(${r},${g},${b})`,
+      ink: lightInk ? (isUp ? "#4f0f1d" : "#0b3d2b") : "#ffffff",
+      lightInk,
+    };
+  }
+
+  function showMfTooltip(row, ev, isStock) {
+    const tt = $("mfTooltip");
+    const shell = $("mfTreemapShell");
+    if (!tt || !shell || !row) return;
+    const pctNum = Number(row.pct_chg);
+    const netNum = Number(row.net_yi);
+    const netPctNum = Number(row.net_pct);
+    const pCls = (pctNum || 0) >= 0 ? "up" : "down";
+    const nCls = (netNum || 0) >= 0 ? "up" : "down";
+    const codeLabel = isStock ? shortCode(row.code) : (row.up_cnt || row.down_cnt ? `涨${row.up_cnt} / 跌${row.down_cnt}` : "主力板块");
+    const extraLabel = isStock
+      ? `<div class="mf-tt-row"><span class="mf-tt-k">现价</span><span class="mf-tt-v">${fmtNum(row.price, 2)}</span></div>
+         <div class="mf-tt-row"><span class="mf-tt-k">行业</span><span class="mf-tt-v">${escHtml(row.sector || "--")}</span></div>`
+      : `<div class="mf-tt-row"><span class="mf-tt-k">领涨股</span><span class="mf-tt-v">${escHtml(row.leader_name || "--")}</span></div>
+         <div class="mf-tt-row"><span class="mf-tt-k">领涨%</span><span class="mf-tt-v ${(Number(row.leader_pct) || 0) >= 0 ? "up" : "down"}">${fmtPct(row.leader_pct)}</span></div>`;
+
+    tt.innerHTML = `
+      <div class="mf-tt-head">
+        <span class="mf-tt-name">${escHtml(row.name)}</span>
+        <span class="mf-tt-code">${escHtml(codeLabel)}</span>
+      </div>
+      <div class="mf-tt-grid">
+        <div class="mf-tt-row"><span class="mf-tt-k">涨跌幅</span><span class="mf-tt-v ${pCls}">${fmtPct(pctNum)}</span></div>
+        <div class="mf-tt-row"><span class="mf-tt-k">主力净额</span><span class="mf-tt-v ${nCls}">${fmtYi(netNum)}</span></div>
+        <div class="mf-tt-row"><span class="mf-tt-k">净占比</span><span class="mf-tt-v ${nCls}">${Number.isFinite(netPctNum) ? `${netPctNum >= 0 ? "+" : ""}${netPctNum.toFixed(1)}%` : "--"}</span></div>
+        ${extraLabel}
+      </div>
+      <div class="mf-tt-foot">
+        <span>单击：看资金曲线</span>
+        <span>双击：打开 K 线</span>
+      </div>`;
+    tt.classList.remove("hidden");
+
+    const sr = shell.getBoundingClientRect();
+    const tw = tt.offsetWidth || 220;
+    const th = tt.offsetHeight || 112;
+    let lx = ev.clientX - sr.left + 14;
+    let ly = ev.clientY - sr.top + 14;
+    if (lx + tw > sr.width - 8) lx = Math.max(8, ev.clientX - sr.left - tw - 14);
+    if (ly + th > sr.height - 8) ly = Math.max(8, ev.clientY - sr.top - th - 14);
+    tt.style.left = `${Math.round(lx)}px`;
+    tt.style.top = `${Math.round(ly)}px`;
+  }
+
+  function hideMfTooltip() {
+    $("mfTooltip")?.classList.add("hidden");
+  }
+
   function renderMarketTreemap(data) {
     const host = $("mfTreemap");
     if (!host) return;
+    hideMfTooltip();
     const isStock = data?.board === "stock";
-    const rows = data?.heatmap || [];
-    if (!rows.length) {
-      host.innerHTML = `<div class="mf-empty">暂无${isStock ? "个股" : "板块"}资金热力数据</div>`;
+    const byPct = data?.sort_by === "pct";
+    const halfCap = Math.max(6, Math.floor((state.mfLimit || 30) / 2));
+
+    // 从 inflow / outflow 构建「左红吸筹阵营 / 右绿派发阵营」，彻底消除红绿杂乱花屏
+    const keyOf = (r) => (isStock ? r.code : r.name);
+    const seen = new Set();
+    const upRows = [];
+    const dnRows = [];
+    const metricVal = (r) => (byPct ? (Number(r.pct_chg) || 0) : (Number(r.net_yi) || 0));
+
+    for (const r of (data?.inflow || [])) {
+      const k = keyOf(r);
+      if (!k || seen.has(k)) continue;
+      if (metricVal(r) >= 0) {
+        seen.add(k);
+        upRows.push(r);
+        if (upRows.length >= halfCap) break;
+      }
+    }
+    for (const r of (data?.outflow || [])) {
+      const k = keyOf(r);
+      if (!k || seen.has(k)) continue;
+      if (metricVal(r) < 0) {
+        seen.add(k);
+        dnRows.push(r);
+        if (dnRows.length >= halfCap) break;
+      }
+    }
+    // 兼容单测或单边极端行情：若 inflow/outflow 缺失则回退 heatmap
+    if (!upRows.length && !dnRows.length) {
+      for (const r of (data?.heatmap || [])) {
+        const k = keyOf(r);
+        if (!k || seen.has(k)) continue;
+        seen.add(k);
+        if (metricVal(r) >= 0) upRows.push(r);
+        else dnRows.push(r);
+      }
+    }
+    if (!upRows.length && !dnRows.length) {
+      host.innerHTML = `<div class="mf-empty">暂无${isStock ? "个股" : "板块"}资金云图数据</div>`;
       return;
     }
-    const pad = 4;
-    const W = Math.max(260, (host.clientWidth || 760) - pad * 2);
-    const H = Math.max(180, (host.clientHeight || 320) - pad * 2);
-    const byPct = data.sort_by === "pct";
-    const weighted = rows.map((r) => {
-      const mag = byPct ? Math.abs(Number(r.pct_chg) || 0) : Math.abs(Number(r.net_yi) || 0);
-      return { ...r, _w: Math.pow(Math.max(mag, 0.25), 0.5) };
-    });
-    weighted.sort((a, b) => b._w - a._w);
 
-    const rects = [];
-    layoutTreemapRects(weighted, pad, pad, W, H, rects);
-    const maxAbs = Math.max(0.5, ...weighted.map((r) => (byPct ? Math.abs(Number(r.pct_chg) || 0) : Math.abs(Number(r.net_yi) || 0))));
+    const pad = 2;
+    const W = Math.max(280, (host.clientWidth || 820) - pad * 2);
+    const H = Math.max(200, (host.clientHeight || 326) - pad * 2);
+    const hdrH = 22;
+    const bodyY = pad + hdrH;
+    const bodyH = Math.max(120, H - hdrH);
+    const zoneGap = 4;
+
+    const prep = (list) => {
+      const arr = list.map((r) => {
+        const mag = Math.abs(metricVal(r));
+        return { ...r, _mag: mag, _w: Math.pow(Math.max(mag, 0.18), 0.48) };
+      });
+      arr.sort((a, b) => b._w - a._w);
+      return arr;
+    };
+    const upW = prep(upRows);
+    const dnW = prep(dnRows);
+    const sumUp = upW.reduce((s, x) => s + x._w, 0);
+    const sumDn = dnW.reduce((s, x) => s + x._w, 0);
+
+    const zones = [];
+    if (upW.length && dnW.length) {
+      const upRatio = Math.max(0.32, Math.min(0.68, sumUp / Math.max(0.01, sumUp + sumDn)));
+      const wUp = Math.round((W - zoneGap) * upRatio);
+      const wDn = W - zoneGap - wUp;
+      const netSumUp = upRows.reduce((s, x) => s + (Number(x.net_yi) || 0), 0);
+      const netSumDn = dnRows.reduce((s, x) => s + (Number(x.net_yi) || 0), 0);
+      zones.push({ isUp: true, items: upW, x: pad, w: wUp, title: byPct ? `领涨阵营 · ${upW.length}` : `主力净流入 · ${upW.length}`, sumTxt: byPct ? "" : fmtYi(netSumUp) });
+      zones.push({ isUp: false, items: dnW, x: pad + wUp + zoneGap, w: wDn, title: byPct ? `领跌阵营 · ${dnW.length}` : `主力净流出 · ${dnW.length}`, sumTxt: byPct ? "" : fmtYi(netSumDn) });
+    } else if (upW.length) {
+      zones.push({ isUp: true, items: upW, x: pad, w: W, title: byPct ? `领涨阵营 · ${upW.length}` : `主力净流入 · ${upW.length}`, sumTxt: "" });
+    } else {
+      zones.push({ isUp: false, items: dnW, x: pad, w: W, title: byPct ? `领跌阵营 · ${dnW.length}` : `主力净流出 · ${dnW.length}`, sumTxt: "" });
+    }
+
+    const dark = state.theme !== "light";
     const selCode = state.mfChartMode === "stock" ? state.mfSelectedStock?.code : "";
+    state.mfTileMap.clear();
+    let tileUid = 0;
+    const chunks = [];
 
-    host.innerHTML = rects
-      .map(({ item: r, x, y, w, h }) => {
-        const gap = 2;
+    for (const z of zones) {
+      chunks.push(
+        `<div class="mf-zone-hdr ${z.isUp ? "up" : "down"}" style="left:${z.x}px;top:${pad}px;width:${z.w}px;height:${hdrH - 1}px">
+          <span>${z.title}</span>
+          ${z.sumTxt ? `<span class="mf-zone-sum">${z.sumTxt}</span>` : ""}
+        </div>`
+      );
+      const rects = [];
+      layoutTreemapRects(z.items, z.x, bodyY, z.w, bodyH, rects);
+      // 用本阵营第 2 强（或最强）作色阶参考基准，避免单只超级龙头把其余所有板块压成同一淡色
+      const refMag = Math.max(0.5, z.items.length > 2 ? z.items[1]._mag : z.items[0]._mag);
+
+      for (const { item: r, x, y, w, h } of rects) {
+        const gap = 0.75;
         const bx = x + gap;
         const by = y + gap;
-        const bw = Math.max(4, w - gap * 2);
-        const bh = Math.max(4, h - gap * 2);
-        const pctNum = Number(r.pct_chg);
-        const netNum = Number(r.net_yi);
-        const isUp = byPct ? (Number.isFinite(pctNum) ? pctNum >= 0 : true) : (Number.isFinite(netNum) ? netNum >= 0 : true);
-        const mag = byPct ? Math.abs(pctNum || 0) : Math.abs(netNum || 0);
-        const t = Math.min(1, Math.pow(mag / maxAbs, 0.55));
-        const bg = isUp
-          ? `linear-gradient(145deg, rgba(${Math.round(170 + 54 * t)}, ${Math.round(44 + 16 * (1 - t))}, ${Math.round(62 + 20 * (1 - t))}, ${0.84 + 0.14 * t}), rgba(${Math.round(130 + 46 * t)}, ${Math.round(30 + 14 * (1 - t))}, ${Math.round(46 + 18 * (1 - t))}, ${0.9 + 0.08 * t}))`
-          : `linear-gradient(145deg, rgba(${Math.round(18 + 14 * (1 - t))}, ${Math.round(126 + 44 * t)}, ${Math.round(90 + 28 * t)}, ${0.84 + 0.14 * t}), rgba(${Math.round(14 + 12 * (1 - t))}, ${Math.round(94 + 36 * t)}, ${Math.round(68 + 22 * t)}, ${0.9 + 0.08 * t}))`;
-        const big = bw >= 122 && bh >= 68;
-        const med = bw >= 82 && bh >= 48;
-        const compactCls = bw < 76 ? " is-compact" : "";
-        const nameSize = big ? 13.5 : med ? 12 : 11;
-        const netSize = big ? 12.5 : med ? 11 : 10;
-        const pctTxt = fmtPct(pctNum);
-        const subText = bw >= 76
+        const bw = Math.max(2, w - gap * 2);
+        const bh = Math.max(2, h - gap * 2);
+        const t = Math.min(1, Math.pow(r._mag / refMag, 0.65));
+        const pal = heatTilePalette(z.isUp, t, dark);
+
+        const pctTxt = fmtPct(r.pct_chg);
+        const primaryVal = byPct ? pctTxt : fmtYi(r.net_yi);
+        const minDim = Math.min(bw, bh * 1.45);
+        const nameSize = minDim >= 130 ? 16 : minDim >= 98 ? 14 : minDim >= 72 ? 12.5 : minDim >= 52 ? 11 : 10;
+        const valSize = minDim >= 130 ? 14 : minDim >= 98 ? 12.5 : minDim >= 72 ? 11 : 10;
+        const showVal = bh >= 34 && bw >= 50;
+        const showSub = bh >= 58 && bw >= 86;
+        const subText = showSub
           ? (isStock
-              ? (big && r.sector ? `${pctTxt} · ${r.sector}` : med ? pctTxt : "")
-              : (big && r.leader_name ? `${pctTxt} · ${r.leader_name}` : med ? pctTxt : ""))
+              ? (bw >= 120 && r.sector ? `${pctTxt} · ${r.sector}` : pctTxt)
+              : (bw >= 122 && r.leader_name ? `${pctTxt} · ${r.leader_name}` : pctTxt))
           : "";
+
         const targetCode = isStock ? (r.code || "") : (r.leader_code || "");
         const targetName = isStock ? (r.name || "") : (r.leader_name || r.name || "");
         const selectedCls = selCode && targetCode === selCode ? " is-selected" : "";
-        const tip = isStock
-          ? `${r.name} (${shortCode(r.code)}) | 涨跌 ${pctTxt} | 主力 ${fmtYi(netNum)} (${fmtNum(r.net_pct, 1)}%) | 板块 ${r.sector || "--"} | 点击查看该股资金曲线`
-          : `${r.name} | 涨跌 ${pctTxt} | 主力 ${fmtYi(netNum)} (${fmtNum(r.net_pct, 1)}%)${r.leader_name ? ` | 领涨 ${r.leader_name}（点击看该股资金曲线）` : ""}`;
-        return `
-          <button class="mf-tile${compactCls}${selectedCls}" type="button"
-            style="left:${bx.toFixed(1)}px;top:${by.toFixed(1)}px;width:${bw.toFixed(1)}px;height:${bh.toFixed(1)}px;background:${bg}"
-            data-code="${escHtml(targetCode)}" data-name="${escHtml(targetName)}" title="${escHtml(tip)}">
-            <div class="mf-tile-name" style="font-size:${nameSize}px">${escHtml(r.name)}</div>
-            ${bh >= 34 ? `<div class="mf-tile-net" style="font-size:${netSize}px">${byPct ? pctTxt : fmtYi(netNum)}</div>` : ""}
+        const inkCls = pal.lightInk ? " is-light-ink" : "";
+        const id = String(++tileUid);
+        state.mfTileMap.set(id, r);
+
+        chunks.push(`
+          <button class="mf-tile${inkCls}${selectedCls}" type="button"
+            style="left:${bx.toFixed(1)}px;top:${by.toFixed(1)}px;width:${bw.toFixed(1)}px;height:${bh.toFixed(1)}px;background:${pal.bg};color:${pal.ink}"
+            data-tid="${id}" data-code="${escHtml(targetCode)}" data-name="${escHtml(targetName)}">
+            ${bh >= 18 && bw >= 28 ? `<div class="mf-tile-name" style="font-size:${nameSize}px">${escHtml(r.name)}</div>` : ""}
+            ${showVal ? `<div class="mf-tile-net" style="font-size:${valSize}px">${primaryVal}</div>` : ""}
             ${subText ? `<div class="mf-tile-sub">${escHtml(subText)}</div>` : ""}
-          </button>`;
-      })
-      .join("");
+          </button>`);
+      }
+    }
+
+    host.innerHTML = chunks.join("");
 
     host.onclick = (e) => {
       const tile = e.target.closest(".mf-tile");
       if (!tile || !tile.dataset.code) return;
       loadStockIntradayFlow(tile.dataset.code, tile.dataset.name, false);
     };
+    host.ondblclick = (e) => {
+      const tile = e.target.closest(".mf-tile");
+      if (!tile || !tile.dataset.code) return;
+      if (state.mfFullscreen) toggleMfFullscreen(false);
+      switchView("terminal");
+      openStock(tile.dataset.code, tile.dataset.name, { useScanRange: false, fromView: "market" });
+    };
+    host.onmousemove = (e) => {
+      const tile = e.target.closest(".mf-tile");
+      if (!tile) {
+        hideMfTooltip();
+        return;
+      }
+      const row = state.mfTileMap.get(tile.dataset.tid);
+      if (row) showMfTooltip(row, e, isStock);
+    };
+    host.onmouseleave = hideMfTooltip;
   }
 
   function getActiveFlowSeries() {
@@ -6740,11 +6931,11 @@
     const isStock = data.board === "stock";
     const tsEl = $("mfUpdatedAt");
     if (tsEl) tsEl.textContent = `实时监听 · ${data.updated_at || "--"} (15s)`;
-    if ($("mfTreemapTitle")) $("mfTreemapTitle").textContent = isStock ? "全市场个股资金热力地图" : "板块资金热力地图";
+    if ($("mfTreemapTitle")) $("mfTreemapTitle").textContent = isStock ? "全市场个股资金云图" : "板块资金云图";
     if ($("mfTreemapSub")) {
       $("mfTreemapSub").textContent = isStock
-        ? "Top16 主力最活跃个股（流入前8 + 流出前8）· 点击任意个股即刻查看其主力资金曲线"
-        : "面积按资金规模均衡加权 · 红吸筹 / 绿派发 · 点击任意板块查看其领涨股资金曲线";
+        ? "左红吸筹 · 右绿派发 · 颜色深浅代表资金强度 · 单击看个股曲线 / 双击开K线"
+        : "左红吸筹 · 右绿派发 · 颜色深浅代表资金强度 · 单击看领涨股曲线 / 双击开K线";
     }
 
     const latest = data.market_flow?.latest;
@@ -6809,6 +7000,16 @@
       $("mfRankSideSeg").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.side === state.mfRankSide));
       if (state.mfData) renderMarketRankTable(state.mfData);
     });
+    $("mfDensitySeg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn || !btn.dataset.limit) return;
+      const lim = Number(btn.dataset.limit);
+      if (lim === state.mfLimit) return;
+      state.mfLimit = lim;
+      $("mfDensitySeg").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.limit) === lim));
+      if (state.mfData) renderMarketTreemap(state.mfData);
+    });
+    $("btnMfExpand")?.addEventListener("click", () => toggleMfFullscreen());
     $("mfChartModeSeg")?.addEventListener("click", (e) => {
       const btn = e.target.closest(".seg-btn");
       if (!btn || btn.disabled || !btn.dataset.mode || btn.dataset.mode === state.mfChartMode) return;
