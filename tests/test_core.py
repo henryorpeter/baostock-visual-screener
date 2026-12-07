@@ -1889,3 +1889,57 @@ def test_volume_confirmation_fundamentals_and_diagnosis_api(isolated_db, monkeyp
     assert payload["fundamentals"]["financial"]["report_name"] == "2026三季报"
     st_bad, _, _ = _asgi_call(web_server.web_app, "GET", "/api/diagnosis/bad_code")
     assert st_bad == 400
+
+
+def test_market_flow_parser_and_api(monkeypatch):
+    import json
+    import web_server
+    from urllib.parse import urlencode
+
+    rows = sync._parse_sector_rows([
+        {"f12": "BK0438", "f14": "食品饮料", "f3": 2.21, "f62": 20.09e8, "f184": 4.04, "f66": 10.5e8, "f104": 92, "f105": 35, "f128": "会 稽 山", "f140": "601579", "f136": 9.99},
+        {"f12": "BK0999", "f14": "白酒Ⅱ", "f3": 4.22, "f62": 16.18e8, "f184": 6.88, "f66": 8.0e8, "f104": 20, "f105": 0, "f128": "金徽酒", "f140": "603919", "f136": 10.0},
+        {"f12": "BK1000", "f14": "白酒Ⅲ", "f3": 4.22, "f62": 16.18e8, "f184": 6.88, "f66": 8.0e8, "f104": 20, "f105": 0, "f128": "金徽酒", "f140": "603919", "f136": 10.0},
+    ], "industry")
+    assert len(rows) == 1
+    assert rows[0]["name"] == "食品饮料" and rows[0]["net_yi"] == 20.09
+    assert rows[0]["leader_name"] == "会稽山" and rows[0]["leader_code"] == "sh.601579"
+
+    # 概念板块过滤元概念噪声（融资融券/昨日涨停等）
+    c_rows = sync._parse_sector_rows([
+        {"f12": "BK0596", "f14": "融资融券", "f3": 0.5, "f62": 50e8},
+        {"f12": "BK0888", "f14": "固态电池", "f3": 3.2, "f62": 18.5e8, "f184": 5.1, "f104": 40, "f105": 8, "f128": "宁德时代", "f140": "300750", "f136": 4.2},
+    ], "concept")
+    assert len(c_rows) == 1 and c_rows[0]["name"] == "固态电池"
+
+    # 个股资金模式解析
+    s_rows = sync._parse_sector_rows([
+        {"f12": "600519", "f14": "贵州茅台", "f2": 1520.5, "f3": 2.35, "f8": 0.42, "f62": 12.6e8, "f184": 9.8, "f66": 8.4e8, "f100": "酿酒行业"},
+    ], "stock")
+    assert len(s_rows) == 1 and s_rows[0]["code"] == "sh.600519" and s_rows[0]["sector"] == "酿酒行业" and s_rows[0]["net_yi"] == 12.6
+
+    # 个股分时资金曲线（万元单位）解析
+    parsed_sf = sync._parse_fflow_klines(["2026-12-07 09:31,15000000,-12000000,-3000000,5000000,10000000"], unit_div=1e4)
+    assert parsed_sf["latest"]["t"] == "09:31" and parsed_sf["latest"]["main"] == 1500.0 and parsed_sf["latest"]["super"] == 1000.0
+
+    monkeypatch.setattr(sync, "fetch_market_flow", lambda board="industry", sort_by="net", force=False: {
+        "available": True, "board": board, "sort_by": sort_by, "updated_at": "15:00:00",
+        "breadth": {"up": 1560, "down": 3593, "flat": 145},
+        "market_flow": {"latest": {"t": "15:00", "main": -381.74, "super": -166.8, "big": -214.94, "retail": 350.84}, "points": []},
+        "inflow": s_rows if board == "stock" else rows, "outflow": [], "heatmap": s_rows if board == "stock" else rows,
+    })
+    monkeypatch.setattr(sync, "fetch_stock_intraday_flow", lambda code, force=False: {
+        "available": True, "code": code, "name": "贵州茅台", "unit": "万",
+        "latest": parsed_sf["latest"], "points": parsed_sf["points"],
+    })
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/market/flow", urlencode({"board": "stock", "sort": "net"}))
+    assert st == 200
+    body = json.loads(raw)
+    assert body["available"] is True and body["board"] == "stock" and body["inflow"][0]["code"] == "sh.600519"
+
+    st_sf, _, raw_sf = _asgi_call(web_server.web_app, "GET", "/api/market/stock-flow/sh.600519")
+    assert st_sf == 200
+    sf_body = json.loads(raw_sf)
+    assert sf_body["available"] is True and sf_body["unit"] == "万" and sf_body["latest"]["main"] == 1500.0
+    st_bad, _, _ = _asgi_call(web_server.web_app, "GET", "/api/market/stock-flow/invalid")
+    assert st_bad == 400

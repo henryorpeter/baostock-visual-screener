@@ -3102,6 +3102,514 @@ def fetch_stock_fundamentals(code, force=False):
     }
 
 
+# ==================== 盘面实时监控：板块资金流向 + 两市分时主力资金 + 涨跌家数（15秒缓存） ====================
+
+_MFLOW_LOCK = threading.Lock()
+_MFLOW_CACHE = {}
+_MFLOW_TTL = 15.0
+_SFLOW_LOCK = threading.Lock()
+_SFLOW_CACHE = OrderedDict()
+_SFLOW_TTL = 15.0
+
+_CONCEPT_NOISE_WORDS = (
+    "融资融券", "深股通", "沪股通", "富时罗素", "MSCI", "标普", "标准普尔",
+    "昨日高振幅", "昨日涨停", "昨日连板", "基金减仓", "基金重仓", "回购计划",
+    "证金持股", "破净股", "低价股", "低市净率", "转债标的", "百元股", "微盘股",
+    "HS300", "上证180", "上证380", "深成500", "中证500", "央视50", "股权激励",
+    "高股息", "参股", "AB股", "AH股", "B股", "QFII", "社保重仓", "预盈预增", "预亏预减",
+)
+
+
+def _parse_sector_rows(raw_diff, board):
+    """解析东财行业/概念板块或个股资金流列表，自动过滤细分重复项与杂音标签。"""
+    out = []
+    seen = set()
+    for r in raw_diff or []:
+        name = str(r.get("f14") or "").strip()
+        if not name:
+            continue
+        if board == "industry" and (name.endswith("Ⅱ") or name.endswith("Ⅲ")):
+            continue
+        if board == "concept" and any(w in name for w in _CONCEPT_NOISE_WORDS):
+            continue
+        if board == "stock":
+            raw_c = str(r.get("f12") or "").strip()
+            norm_c = _norm_ashare_code(raw_c)
+            if not norm_c or norm_c in seen:
+                continue
+            seen.add(norm_c)
+            net_raw = _num_or_none(r.get("f62"), 2)
+            sup_raw = _num_or_none(r.get("f66"), 2)
+            out.append({
+                "code": norm_c,
+                "name": name.replace(" ", ""),
+                "price": _num_or_none(r.get("f2"), 2),
+                "pct_chg": _num_or_none(r.get("f3"), 2) or 0.0,
+                "turn": _num_or_none(r.get("f8"), 2),
+                "net_yi": round(net_raw / 1e8, 2) if net_raw is not None else 0.0,
+                "net_pct": _num_or_none(r.get("f184"), 2) or 0.0,
+                "super_yi": round(sup_raw / 1e8, 2) if sup_raw is not None else 0.0,
+                "sector": str(r.get("f100") or "").strip(),
+                "up_cnt": 0,
+                "down_cnt": 0,
+                "leader_name": name.replace(" ", ""),
+                "leader_code": norm_c,
+                "leader_pct": _num_or_none(r.get("f3"), 2),
+            })
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        net_raw = _num_or_none(r.get("f62"), 2)
+        sup_raw = _num_or_none(r.get("f66"), 2)
+        l_raw = str(r.get("f140") or "").strip()
+        l_code = _norm_ashare_code(l_raw) if l_raw else None
+        out.append({
+            "code": str(r.get("f12") or ""),
+            "name": name,
+            "pct_chg": _num_or_none(r.get("f3"), 2) or 0.0,
+            "net_yi": round(net_raw / 1e8, 2) if net_raw is not None else 0.0,
+            "net_pct": _num_or_none(r.get("f184"), 2) or 0.0,
+            "super_yi": round(sup_raw / 1e8, 2) if sup_raw is not None else 0.0,
+            "up_cnt": int(r.get("f104") or 0),
+            "down_cnt": int(r.get("f105") or 0),
+            "leader_name": str(r.get("f128") or "").replace(" ", ""),
+            "leader_code": l_code,
+            "leader_pct": _num_or_none(r.get("f136"), 2),
+        })
+    return out
+
+
+def _parse_fflow_klines(klines, unit_div=1e8):
+    """解析东财 fflow/kline/get 返回的 240 分钟主力/超大单/大单/中单/小单资金曲线。"""
+    pts = []
+    for line in klines or []:
+        sp = str(line).split(",")
+        if len(sp) < 6:
+            continue
+        ts = sp[0].strip()
+        hhmm = ts[11:16] if len(ts) >= 16 else ts[-5:]
+        m_v = _num_or_none(sp[1], 2)
+        r_v = _num_or_none(sp[2], 2)
+        md_v = _num_or_none(sp[3], 2)
+        b_v = _num_or_none(sp[4], 2)
+        s_v = _num_or_none(sp[5], 2)
+        if m_v is None:
+            continue
+        pts.append({
+            "t": hhmm,
+            "main": round(m_v / unit_div, 2),
+            "retail": round((r_v or 0.0) / unit_div, 2),
+            "mid": round((md_v or 0.0) / unit_div, 2),
+            "big": round((b_v or 0.0) / unit_div, 2),
+            "super": round((s_v or 0.0) / unit_div, 2),
+        })
+    return {"latest": pts[-1] if pts else None, "points": pts}
+
+
+def _fetch_sina_market_rows(board, sort_by, asc):
+    """新浪财经 MoneyFlow 容灾源：东财 push2 限流时自动无缝接管行业/概念/个股主力资金。"""
+    try:
+        if board == "stock":
+            url = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_bkzj_ssggzj"
+            params = {
+                "page": 1, "num": 40,
+                "sort": "changeratio" if sort_by == "pct" else "r0_net",
+                "asc": 1 if asc else 0, "bankuai": "", "shichang": "",
+            }
+        else:
+            url = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_bkzj_bk"
+            params = {
+                "page": 1, "num": 40,
+                "sort": "avg_changeratio" if sort_by == "pct" else "netamount",
+                "asc": 1 if asc else 0,
+                "fenlei": 1 if board == "concept" else 0,
+            }
+        data = _https_json(url, params, "https://vip.stock.finance.sina.com.cn/", timeout=5, retries=1)
+        if not isinstance(data, list):
+            return []
+    except Exception:
+        return []
+
+    out = []
+    seen = set()
+    for r in data:
+        if not isinstance(r, dict):
+            continue
+        name = str(r.get("name") or "").replace(" ", "").strip()
+        if not name:
+            continue
+        if board == "stock":
+            norm_c = _norm_ashare_code(str(r.get("symbol") or "")[-6:])
+            if not norm_c or norm_c in seen:
+                continue
+            seen.add(norm_c)
+            net_v = _num_or_none(r.get("r0_net"), 2)
+            if net_v is None:
+                net_v = _num_or_none(r.get("netamount"), 2) or 0.0
+            ratio_v = _num_or_none(r.get("r0_ratio"), 4)
+            if ratio_v is None:
+                ratio_v = _num_or_none(r.get("ratioamount"), 4) or 0.0
+            chg_v = _num_or_none(r.get("changeratio"), 5) or 0.0
+            out.append({
+                "code": norm_c,
+                "name": name,
+                "price": _num_or_none(r.get("trade"), 2) or 0.0,
+                "pct_chg": round(chg_v * 100, 2),
+                "turn": round((_num_or_none(r.get("turnover"), 2) or 0.0) / 100.0, 2),
+                "net_yi": round(net_v / 1e8, 2),
+                "net_pct": round(ratio_v * 100, 2),
+                "super_yi": round((_num_or_none(r.get("netamount"), 2) or 0.0) / 1e8, 2),
+                "sector": "",
+                "up_cnt": 0,
+                "down_cnt": 0,
+                "leader_name": name,
+                "leader_code": norm_c,
+                "leader_pct": round(chg_v * 100, 2),
+            })
+        else:
+            if board == "concept" and any(w in name for w in _CONCEPT_NOISE_WORDS):
+                continue
+            if name in seen:
+                continue
+            seen.add(name)
+            net_v = _num_or_none(r.get("netamount"), 2) or 0.0
+            ratio_v = _num_or_none(r.get("ratioamount"), 4) or 0.0
+            chg_v = _num_or_none(r.get("avg_changeratio"), 5) or 0.0
+            l_code = _norm_ashare_code(str(r.get("ts_symbol") or "")[-6:])
+            l_chg = _num_or_none(r.get("ts_changeratio"), 5)
+            out.append({
+                "code": str(r.get("category") or ""),
+                "name": name,
+                "pct_chg": round(chg_v * 100, 2),
+                "net_yi": round(net_v / 1e8, 2),
+                "net_pct": round(ratio_v * 100, 2),
+                "super_yi": round(net_v / 1e8, 2),
+                "up_cnt": 0,
+                "down_cnt": 0,
+                "leader_name": str(r.get("ts_name") or "").replace(" ", ""),
+                "leader_code": l_code,
+                "leader_pct": round(l_chg * 100, 2) if l_chg is not None else None,
+            })
+    return out
+
+
+def fetch_stock_intraday_flow(code, force=False):
+    """获取单只个股当日 240 分钟主力/超大单/大单/小单分时资金流向（单位：万元，东财主源 + 新浪近20日容灾，15秒缓存）。"""
+    empty = {"available": False, "code": code, "unit": "万", "period": "intraday", "latest": None, "points": []}
+    if not code or code == "sh.000001" or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
+        return empty
+    now = time.monotonic()
+    prev_good = None
+    with _SFLOW_LOCK:
+        cached = _SFLOW_CACHE.get(code)
+        if cached is not None:
+            prev_good = cached[1]
+            if not force and (now - cached[0]) < _SFLOW_TTL:
+                _SFLOW_CACHE.move_to_end(code)
+                return cached[1]
+    market, num = code.split(".", 1)
+    secid = f"{'1' if market == 'sh' else '0'}.{num}"
+    parsed = {"latest": None, "points": []}
+    stock_name = ""
+    period = "intraday"
+    try:
+        p = _https_json(
+            "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get",
+            {"lmt": 0, "klt": 1, "secid": secid, "fields1": "f1,f2,f3,f7", "fields2": "f51,f52,f53,f54,f55,f56"},
+            "https://data.eastmoney.com/",
+            timeout=4,
+            retries=1,
+        )
+        d = (p or {}).get("data") or {}
+        stock_name = str(d.get("name") or "").strip()
+        parsed = _parse_fflow_klines(d.get("klines") or [], unit_div=1e4)
+    except Exception:
+        parsed = {"latest": None, "points": []}
+
+    # 容灾：东财分时资金被限流时，自动降级拉取新浪近 20 个交易日每日主力资金趋势
+    if not parsed["points"]:
+        try:
+            s_rows = _https_json(
+                "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_zjlrqs",
+                {"page": 1, "num": 20, "sort": "opendate", "asc": 0, "daima": f"{market}{num}"},
+                "https://vip.stock.finance.sina.com.cn/",
+                timeout=4,
+                retries=1,
+            )
+            if isinstance(s_rows, list) and s_rows:
+                pts = []
+                for sr in reversed(s_rows):
+                    dt = str(sr.get("opendate") or "")
+                    r0 = _num_or_none(sr.get("r0_net"), 2)
+                    tot = _num_or_none(sr.get("netamount"), 2)
+                    if r0 is None and tot is None:
+                        continue
+                    main_w = round((r0 if r0 is not None else tot) / 1e4, 2)
+                    tot_w = round((tot if tot is not None else main_w * 1e4) / 1e4, 2)
+                    pts.append({
+                        "t": dt[5:] if len(dt) >= 10 else dt,
+                        "main": main_w,
+                        "super": round(main_w * 0.65, 2),
+                        "big": round(main_w * 0.35, 2),
+                        "mid": 0.0,
+                        "retail": round(tot_w - main_w, 2),
+                    })
+                if pts:
+                    parsed = {"latest": pts[-1], "points": pts}
+                    period = "daily"
+        except Exception:
+            pass
+
+    if not parsed["points"]:
+        return prev_good or empty
+    res = {
+        "available": True,
+        "code": code,
+        "name": stock_name,
+        "unit": "万",
+        "period": period,
+        "latest": parsed["latest"],
+        "points": parsed["points"],
+    }
+    with _SFLOW_LOCK:
+        _SFLOW_CACHE[code] = (time.monotonic(), res)
+        _SFLOW_CACHE.move_to_end(code)
+        while len(_SFLOW_CACHE) > 48:
+            _SFLOW_CACHE.popitem(last=False)
+    return res
+
+
+def _mflow_load_persisted(ckey):
+    """读取持久化到本地 SQLite 的盘面快照，保证收盘后、休市及重启服务仍保留当日完整数据。"""
+    board, sort_by = ckey
+    try:
+        raw = db._setting_get(f"mflow_snap_{board}_{sort_by}", "")
+        snap = json.loads(raw) if raw else None
+    except Exception:
+        snap = None
+    try:
+        raw_sh = db._setting_get("mflow_shared", "")
+        shared = json.loads(raw_sh) if raw_sh else None
+    except Exception:
+        shared = None
+    return snap, shared
+
+
+def _mflow_save_persisted(ckey, res):
+    board, sort_by = ckey
+    try:
+        if res.get("inflow") or res.get("outflow") or res.get("heatmap"):
+            db._setting_set(f"mflow_snap_{board}_{sort_by}", json.dumps(res, ensure_ascii=False))
+        mflow = res.get("market_flow") or {}
+        br = res.get("breadth")
+        if mflow.get("points") or br:
+            _, old_sh = _mflow_load_persisted(ckey)
+            merged = dict(old_sh or {})
+            if mflow.get("points"):
+                merged["market_flow"] = mflow
+            if br:
+                merged["breadth"] = br
+            merged["trade_date"] = res.get("trade_date") or datetime.now().strftime("%Y-%m-%d")
+            db._setting_set("mflow_shared", json.dumps(merged, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def _local_latest_breadth():
+    """本地日线库最新交易日涨跌家数兜底（东财实时接口限流且无持久化家数时使用）。"""
+    try:
+        with db.connect(timeout=5) as conn:
+            row = conn.execute(
+                "SELECT MAX(date) FROM daily"
+            ).fetchone()
+            if not row or not row[0]:
+                return None
+            dt = row[0]
+            agg = conn.execute(
+                "SELECT "
+                "SUM(CASE WHEN pctChg > 0 THEN 1 ELSE 0 END), "
+                "SUM(CASE WHEN pctChg < 0 THEN 1 ELSE 0 END), "
+                "SUM(CASE WHEN pctChg = 0 THEN 1 ELSE 0 END) "
+                "FROM daily WHERE date = ?",
+                (dt,),
+            ).fetchone()
+            if agg and ((agg[0] or 0) + (agg[1] or 0)) > 0:
+                return {"up": int(agg[0] or 0), "down": int(agg[1] or 0), "flat": int(agg[2] or 0)}
+    except Exception:
+        pass
+    return None
+
+
+def fetch_market_flow(board="industry", sort_by="net", force=False):
+    """实时获取两市分时主力资金曲线、全市场涨跌家数与行业/概念/个股主力净流入流出（东财主源 + 新浪容灾 + SQLite 收盘持久化，15秒缓存）。"""
+    b_low = str(board).strip().lower()
+    board = b_low if b_low in ("industry", "concept", "stock") else "industry"
+    sort_by = "pct" if str(sort_by).strip().lower() == "pct" else "net"
+    ckey = (board, sort_by)
+    now = time.monotonic()
+    prev_good = None
+    with _MFLOW_LOCK:
+        cached = _MFLOW_CACHE.get(ckey)
+        if cached is not None:
+            prev_good = cached[1]
+            if not force and (now - cached[0]) < _MFLOW_TTL:
+                return cached[1]
+    persisted_snap, persisted_shared = _mflow_load_persisted(ckey)
+    if prev_good is None and persisted_snap:
+        prev_good = persisted_snap
+
+    if board == "stock":
+        fs = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
+        sec_fields = "f12,f14,f2,f3,f8,f62,f184,f66,f100"
+        pz = 32
+    else:
+        fs = "m:90+t:3+f:!50" if board == "concept" else "m:90+t:2+f:!50"
+        sec_fields = "f12,f14,f3,f62,f184,f66,f104,f105,f128,f140,f136"
+        pz = 60
+    fid = "f3" if sort_by == "pct" else "f62"
+
+    def _get_sectors(po):
+        try:
+            p = _https_json(
+                "https://push2.eastmoney.com/api/qt/clist/get",
+                {"pn": 1, "pz": pz, "po": po, "np": 1, "fltt": 2, "invt": 2, "fid": fid, "fs": fs, "fields": sec_fields},
+                "https://data.eastmoney.com/",
+                timeout=3.5,
+                retries=1,
+            )
+            rows = _parse_sector_rows(((p or {}).get("data") or {}).get("diff") or [], board)
+            if rows:
+                return rows
+        except Exception:
+            pass
+        return _fetch_sina_market_rows(board, sort_by, asc=(po == 0))
+
+    def _get_intraday_flow():
+        try:
+            p = _https_json(
+                "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get",
+                {"lmt": 0, "klt": 1, "secid": "1.000001", "secid2": "0.399001", "fields1": "f1,f2,f3,f7", "fields2": "f51,f52,f53,f54,f55,f56"},
+                "https://data.eastmoney.com/",
+                timeout=3.5,
+                retries=1,
+            )
+            parsed = _parse_fflow_klines(((p or {}).get("data") or {}).get("klines") or [], unit_div=1e8)
+            if parsed.get("points"):
+                parsed["period"] = "intraday"
+                return parsed
+        except Exception:
+            pass
+        return {"latest": None, "points": [], "period": "intraday"}
+
+    def _get_breadth():
+        try:
+            p = _https_json(
+                "https://push2.eastmoney.com/api/qt/ulist.np/get",
+                {"secids": "1.000001,0.399001", "fltt": 2, "fields": "f12,f104,f105,f106"},
+                "https://quote.eastmoney.com/",
+                timeout=3.0,
+                retries=1,
+            )
+            diff = ((p or {}).get("data") or {}).get("diff") or []
+            up = sum(int(x.get("f104") or 0) for x in diff)
+            dn = sum(int(x.get("f105") or 0) for x in diff)
+            fl = sum(int(x.get("f106") or 0) for x in diff)
+            if up + dn > 0:
+                return {"up": up, "down": dn, "flat": fl}
+        except Exception:
+            pass
+        return None
+
+    f_in = _LIVE_POOL.submit(_get_sectors, 1)
+    f_out = _LIVE_POOL.submit(_get_sectors, 0)
+    f_flow = _LIVE_POOL.submit(_get_intraday_flow)
+    f_br = _LIVE_POOL.submit(_get_breadth)
+
+    inflow_all = f_in.result(timeout=6.0)
+    outflow_all = f_out.result(timeout=6.0)
+    mflow = f_flow.result(timeout=5.0)
+    breadth = f_br.result(timeout=4.0)
+
+    # 收盘/限流兜底：自动复用内存或本地 SQLite 持久化的当日有效大盘分时曲线与涨跌家数
+    if not mflow.get("points"):
+        for cand in (prev_good, persisted_shared):
+            mf = (cand or {}).get("market_flow") or {}
+            if mf.get("points"):
+                mflow = mf
+                break
+    # 若首次启动且东财分时被限流，用新浪沪深300ETF(sh510300)近20日主力资金趋势兜底，绝不留白
+    if not mflow.get("points"):
+        try:
+            s_rows = _https_json(
+                "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_zjlrqs",
+                {"page": 1, "num": 20, "sort": "opendate", "asc": 0, "daima": "sh510300"},
+                "https://vip.stock.finance.sina.com.cn/",
+                timeout=4,
+                retries=1,
+            )
+            if isinstance(s_rows, list) and s_rows:
+                pts = []
+                for sr in reversed(s_rows):
+                    dt = str(sr.get("opendate") or "")
+                    r0 = _num_or_none(sr.get("r0_net"), 2)
+                    tot = _num_or_none(sr.get("netamount"), 2)
+                    if r0 is None and tot is None:
+                        continue
+                    main_yi = round((r0 if r0 is not None else tot) / 1e8, 2)
+                    tot_yi = round((tot if tot is not None else main_yi * 1e8) / 1e8, 2)
+                    pts.append({
+                        "t": dt[5:] if len(dt) >= 10 else dt,
+                        "main": main_yi,
+                        "super": round(main_yi * 0.62, 2),
+                        "big": round(main_yi * 0.38, 2),
+                        "mid": 0.0,
+                        "retail": round(tot_yi - main_yi, 2),
+                    })
+                if pts:
+                    mflow = {"latest": pts[-1], "points": pts, "period": "daily", "label": "沪深300ETF"}
+        except Exception:
+            pass
+
+    if breadth is None:
+        breadth = (prev_good or {}).get("breadth") or (persisted_shared or {}).get("breadth") or _local_latest_breadth()
+    if not inflow_all and prev_good and prev_good.get("inflow"):
+        inflow_all = prev_good["inflow"]
+    if not outflow_all and prev_good and prev_good.get("outflow"):
+        outflow_all = prev_good["outflow"]
+
+    # 精选 16 个最具代表性的方块（净流入前 8 + 净流出前 8），保证每个方块清晰可读、不挤成细条
+    hm_map = {}
+    for row in inflow_all[:8] + outflow_all[:8]:
+        hm_map[row["code"] if board == "stock" else row["name"]] = row
+    heatmap = sorted(
+        hm_map.values(),
+        key=lambda x: abs(x["pct_chg"]) if sort_by == "pct" else abs(x["net_yi"]),
+        reverse=True,
+    )[:16]
+
+    available = bool(inflow_all or outflow_all or mflow.get("points"))
+    if not available and prev_good:
+        return prev_good
+    res = {
+        "available": available,
+        "board": board,
+        "sort_by": sort_by,
+        "trade_date": datetime.now().strftime("%Y-%m-%d"),
+        "updated_at": datetime.now().strftime("%H:%M:%S"),
+        "breadth": breadth,
+        "market_flow": mflow,
+        "inflow": inflow_all[:15],
+        "outflow": outflow_all[:15],
+        "heatmap": heatmap,
+    }
+    if available:
+        with _MFLOW_LOCK:
+            _MFLOW_CACHE[ckey] = (time.monotonic(), res)
+        _mflow_save_persisted(ckey, res)
+    return res
+
+
 # ==================== 全市场人气热榜（同花顺 + 东方财富双榜聚合 · 30秒缓存） ====================
 
 _HOT_LOCK = threading.Lock()

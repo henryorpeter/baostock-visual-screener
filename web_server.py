@@ -860,6 +860,29 @@ async def api_profile(request):
     return JSONResponse(data)
 
 
+async def api_market_flow(request):
+    """盘面实时监控：行业/概念/个股主力资金流向、两市分时主力曲线与全市场涨跌家数。"""
+    board = (request.query_params.get("board") or "industry").strip().lower()
+    if board not in ("industry", "concept", "stock"):
+        board = "industry"
+    sort_by = (request.query_params.get("sort") or "net").strip().lower()
+    if sort_by not in ("net", "pct"):
+        sort_by = "net"
+    force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
+    data = await asyncio.to_thread(sync.fetch_market_flow, board=board, sort_by=sort_by, force=force)
+    return JSONResponse(data)
+
+
+async def api_stock_flow(request):
+    """单只个股当日 240 分钟主力/超大单/大单/小单分时资金流向。"""
+    code = request.path_params["code"].strip()
+    if not _valid_code(code):
+        return JSONResponse({"error": "股票代码格式无效"}, status_code=400)
+    force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
+    data = await asyncio.to_thread(sync.fetch_stock_intraday_flow, code, force)
+    return JSONResponse(data)
+
+
 async def api_hot(request):
     """获取同花顺 + 东方财富实时人气热榜与双榜共振龙头（30 秒缓存）。"""
     force = str(request.query_params.get("force") or "").strip().lower() in ("1", "true", "yes")
@@ -1130,6 +1153,8 @@ routes = [
     Route("/api/auction", api_auction),
     Route("/api/auction/stats", api_auction_stats),
     Route("/api/leaders", api_leaders),
+    Route("/api/market/flow", api_market_flow),
+    Route("/api/market/stock-flow/{code:path}", api_stock_flow),
     Route("/api/index", api_market_index),
     Route("/api/watchlist", api_watchlist_list, methods=["GET"]),
     Route("/api/watchlist", api_watchlist_add, methods=["POST"]),

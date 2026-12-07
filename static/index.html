@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=69" />
+  <link rel="stylesheet" href="/static/app.css?v=73" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=69" defer></script>
+  <script src="/static/app.js?v=73" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -26,6 +26,7 @@
 
       <nav class="nav-tabs" id="navTabs">
         <button class="nav-tab active" data-view="terminal" type="button">行情终端</button>
+        <button class="nav-tab" data-view="market" type="button" title="实时监听两市主力资金流向、涨跌家数与板块资金热力地图">盘面监控</button>
         <button class="nav-tab" data-view="leaders" type="button" title="全市场实时涨停天梯、主线板块与真实龙头识别">主线龙头</button>
         <button class="nav-tab" data-view="auction" type="button" title="09:25 集合竞价爆量抢筹与弱转强选股">竞价选股</button>
         <button class="nav-tab" data-view="hot" type="button">人气热榜</button>
@@ -655,6 +656,131 @@
             <tr><td colspan="8" class="hot-empty">正在加载实时人气热榜…</td></tr>
           </tbody>
         </table>
+      </div>
+    </div>
+  </main>
+
+  <!-- ==================== VIEW 1.5: MARKET FLOW MONITOR ==================== -->
+  <main class="view" id="view-market">
+    <div class="page-wrap mf-wrap">
+      <div class="mf-head">
+        <div class="mf-head-left">
+          <h2 class="page-title">盘面实时动向</h2>
+          <span class="mf-live-pill"><span class="mf-live-dot" aria-hidden="true"></span><span id="mfUpdatedAt">等待刷新</span></span>
+        </div>
+        <div class="mf-head-controls">
+          <div class="seg-mini" id="mfBoardSeg">
+            <button class="seg-btn active" data-board="industry" type="button">行业板块</button>
+            <button class="seg-btn" data-board="concept" type="button">概念板块</button>
+            <button class="seg-btn" data-board="stock" type="button">个股资金</button>
+          </div>
+          <div class="seg-mini" id="mfSortSeg">
+            <button class="seg-btn active" data-sort="net" type="button">按主力净额</button>
+            <button class="seg-btn" data-sort="pct" type="button">按涨跌幅</button>
+          </div>
+          <button class="btn-secondary" id="btnMfRefresh" type="button">立即刷新</button>
+        </div>
+      </div>
+
+      <!-- Continuous Exchange Telemetry Strip -->
+      <section class="mf-tape" id="mfTape">
+        <div class="mf-tape-main">
+          <span class="mf-tape-k">两市主力净流</span>
+          <strong class="mf-tape-big mono" id="mfMainNet">--</strong>
+          <div class="mf-tape-tiers mono" id="mfOrderTiers">
+            <span>超大单 --</span>
+            <span>大单 --</span>
+            <span>小单 --</span>
+          </div>
+        </div>
+        <div class="mf-tape-breadth">
+          <div class="mf-breadth-nums mono">
+            <span class="up" id="mfBreadthUp">涨 --</span>
+            <span class="muted" id="mfBreadthFlat">平 --</span>
+            <span class="down" id="mfBreadthDn">跌 --</span>
+          </div>
+          <div class="mf-breadth-bar">
+            <div class="mf-breadth-up" id="mfBreadthUpBar" style="width:50%"></div>
+            <div class="mf-breadth-dn" id="mfBreadthDnBar" style="width:50%"></div>
+          </div>
+        </div>
+        <div class="mf-tape-leaders" id="mfTapeLeaders">
+          <div class="mf-tl-row"><span class="mf-tl-tag up">吸筹最强</span><span class="mf-tl-val" id="mfTopIn">--</span></div>
+          <div class="mf-tl-row"><span class="mf-tl-tag down">派发最重</span><span class="mf-tl-val" id="mfTopOut">--</span></div>
+        </div>
+      </section>
+
+      <!-- Asymmetric Trading-Desk Grid -->
+      <div class="mf-grid">
+        <div class="mf-left-col">
+          <!-- Signature Element: Squarified Sector Capital Flow Treemap -->
+          <section class="mf-panel">
+            <div class="mf-panel-head">
+              <div>
+                <h3 class="mf-panel-title" id="mfTreemapTitle">板块资金热力地图</h3>
+                <span class="mf-panel-sub" id="mfTreemapSub">面积按资金规模均衡加权 · 红吸筹 / 绿派发 · 点击任意方块查看对应个股分时资金</span>
+              </div>
+              <div class="mf-legend">
+                <span class="mf-leg-item"><i class="mf-sw up"></i>主力净流入</span>
+                <span class="mf-leg-item"><i class="mf-sw down"></i>主力净流出</span>
+              </div>
+            </div>
+            <div class="mf-treemap" id="mfTreemap">
+              <div class="mf-empty">正在加载实时资金热力图…</div>
+            </div>
+          </section>
+
+          <!-- Intraday 240-Minute Market / Stock Capital Flow Canvas -->
+          <section class="mf-panel">
+            <div class="mf-panel-head mf-chart-head">
+              <div class="mf-chart-title-wrap">
+                <div class="mf-chart-title-row">
+                  <div class="seg-mini" id="mfChartModeSeg">
+                    <button class="seg-btn active" data-mode="market" type="button">两市大盘</button>
+                    <button class="seg-btn" data-mode="stock" type="button" id="mfChartStockBtn" disabled title="点击上方热力块或右侧排行行即可查看个股分时资金">个股分时</button>
+                  </div>
+                  <button class="mf-kline-jump hidden" id="btnMfOpenStock" type="button" title="在行情终端打开该股完整 K 线与三维诊断">看K线 →</button>
+                </div>
+                <span class="mf-panel-sub mono" id="mfChartReadout">移动鼠标查看每分钟主力 / 超大单 / 大单 / 小单净额</span>
+              </div>
+              <div class="mf-curve-legend">
+                <span><i class="mf-dot" style="background:#e05263"></i>主力</span>
+                <span><i class="mf-dot" style="background:#f59e0b"></i>超大单</span>
+                <span><i class="mf-dot" style="background:#a78bfa"></i>大单</span>
+                <span><i class="mf-dot" style="background:#38bdf8"></i>小单</span>
+              </div>
+            </div>
+            <div class="mf-canvas-wrap">
+              <canvas class="mf-flow-canvas" id="mfFlowCanvas"></canvas>
+            </div>
+          </section>
+        </div>
+
+        <!-- Right Rail: Live Inflow / Outflow Ranking Table -->
+        <aside class="mf-panel mf-rank-panel">
+          <div class="mf-panel-head">
+            <h3 class="mf-panel-title" id="mfRankTitle">板块资金流向排行</h3>
+            <div class="seg-mini" id="mfRankSideSeg">
+              <button class="seg-btn active" data-side="inflow" type="button">净流入</button>
+              <button class="seg-btn" data-side="outflow" type="button">净流出</button>
+            </div>
+          </div>
+          <div class="mf-table-wrap">
+            <table class="mf-table">
+              <thead>
+                <tr>
+                  <th id="mfThName">板块 / 涨跌家</th>
+                  <th class="num" id="mfThPct">涨跌幅</th>
+                  <th class="num">主力净额</th>
+                  <th class="num" id="mfThAction">领涨股</th>
+                </tr>
+              </thead>
+              <tbody id="mfRankBody">
+                <tr><td colspan="4" class="mf-empty">正在加载资金排行…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </aside>
       </div>
     </div>
   </main>

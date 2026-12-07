@@ -72,6 +72,17 @@
     profileExpanded: false,
     diagReqSeq: 0,
     diagData: null,
+    mfData: null,
+    mfBoard: "industry",
+    mfSort: "net",
+    mfRankSide: "inflow",
+    mfChartMode: "market", // "market" | "stock"
+    mfSelectedStock: null, // { code, name }
+    mfStockFlow: null,
+    mfStockFlowSeq: 0,
+    mfTimer: null,
+    mfInFlight: false,
+    mfHoverIdx: null,
     klineUseScanRange: false,
     isFullZoom: false,
 
@@ -407,6 +418,9 @@
     if (state.view === "hot" && view !== "hot") {
       stopHotMiniObserver();
     }
+    if (state.view === "market" && view !== "market") {
+      stopMarketFlowPolling();
+    }
     state.view = view;
     document.querySelectorAll(".nav-tab").forEach((b) => {
       b.classList.toggle("active", b.dataset.view === view);
@@ -415,6 +429,10 @@
       el.classList.toggle("active", el.id === `view-${view}`);
     });
     if (view === "cache") refreshSyncStatus();
+    if (view === "market") {
+      loadMarketFlow(false);
+      startMarketFlowPolling();
+    }
     if (view === "hot") {
       if (!state.hotData || (Date.now() - state.hotLoadedAt) > 30000) {
         loadHotRanks(false);
@@ -460,6 +478,7 @@
     $("navStatusBtn").addEventListener("click", () => switchView("cache"));
     $("themeToggleBtn").addEventListener("click", () => {
       applyTheme(state.theme === "dark" ? "light" : "dark");
+      if (state.view === "market" && state.mfData) drawMarketFlowChart(state.mfData);
     });
 
     $("navTabs").addEventListener("click", (e) => {
@@ -6139,7 +6158,611 @@
       e.currentTarget.classList.toggle("active", state.leadersMulti);
       renderLeaders();
     });
+    initMarketFlowEvents();
   });
+
+  // ==================== MARKET FLOW MONITOR (盘面实时动向 · 板块/个股热力图 + 分时资金曲线) ====================
+  function stopMarketFlowPolling() {
+    if (state.mfTimer) {
+      clearInterval(state.mfTimer);
+      state.mfTimer = null;
+    }
+  }
+
+  function startMarketFlowPolling() {
+    stopMarketFlowPolling();
+    state.mfTimer = setInterval(() => {
+      if (state.view === "market" && !document.hidden) {
+        loadMarketFlow(false);
+        if (state.mfChartMode === "stock" && state.mfSelectedStock?.code) {
+          loadStockIntradayFlow(state.mfSelectedStock.code, state.mfSelectedStock.name, false, true);
+        }
+      }
+    }, 15000);
+  }
+
+  async function loadMarketFlow(force = false) {
+    if (state.mfInFlight && !force) return;
+    state.mfInFlight = true;
+    try {
+      const qs = new URLSearchParams({ board: state.mfBoard, sort: state.mfSort });
+      if (force) qs.set("force", "1");
+      const data = await apiJson(`/api/market/flow?${qs.toString()}`);
+      if (!data.available && state.mfData?.available && state.mfData.board === state.mfBoard) {
+        return;
+      }
+      state.mfData = data;
+      renderMarketFlow(data);
+    } catch (err) {
+      const hm = $("mfTreemap");
+      if (hm && !state.mfData) hm.innerHTML = `<div class="mf-empty">盘面资金数据加载失败：${escHtml(err.message)}</div>`;
+    } finally {
+      state.mfInFlight = false;
+    }
+  }
+
+  function syncMfChartHeader() {
+    const seg = $("mfChartModeSeg");
+    const stockBtn = $("mfChartStockBtn");
+    const jumpBtn = $("btnMfOpenStock");
+    const hasStock = Boolean(state.mfSelectedStock?.code);
+    if (stockBtn) {
+      stockBtn.disabled = !hasStock;
+      stockBtn.textContent = hasStock ? `${state.mfSelectedStock.name || state.mfSelectedStock.code}` : "个股分时";
+    }
+    if (seg) {
+      seg.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === state.mfChartMode));
+    }
+    if (jumpBtn) {
+      jumpBtn.classList.toggle("hidden", !(hasStock && state.mfChartMode === "stock"));
+    }
+  }
+
+  async function loadStockIntradayFlow(code, name, force = false, silent = false) {
+    if (!code) return;
+    const seq = ++state.mfStockFlowSeq;
+    state.mfSelectedStock = { code, name: name || code };
+    state.mfChartMode = "stock";
+    state.mfHoverIdx = null;
+    syncMfChartHeader();
+    if (state.mfData) {
+      renderMarketTreemap(state.mfData);
+      renderMarketRankTable(state.mfData);
+    }
+    const rd = $("mfChartReadout");
+    if (rd && !silent) rd.textContent = `正在加载 ${name || code} 当日分时主力资金…`;
+    try {
+      const qs = force ? "?force=1" : "";
+      const data = await apiJson(`/api/market/stock-flow/${encodeURIComponent(code)}${qs}`);
+      if (seq !== state.mfStockFlowSeq) return;
+      state.mfStockFlow = data;
+      if (data?.name && state.mfSelectedStock?.code === code) {
+        state.mfSelectedStock.name = data.name;
+        syncMfChartHeader();
+      }
+      drawMarketFlowChart();
+    } catch (err) {
+      if (seq !== state.mfStockFlowSeq) return;
+      state.mfStockFlow = { available: false, code, name, unit: "万", points: [] };
+      drawMarketFlowChart();
+    }
+  }
+
+  function fmtYi(val) {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return "--";
+    const n = Number(val);
+    return `${n >= 0 ? "+" : ""}${n.toFixed(2)}亿`;
+  }
+
+  function fmtFlowVal(val, unit = "亿") {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return "--";
+    const n = Number(val);
+    const sign = n >= 0 ? "+" : "";
+    if (unit === "万") {
+      if (Math.abs(n) >= 10000) return `${sign}${(n / 10000).toFixed(2)}亿`;
+      return Math.abs(n) >= 100 ? `${sign}${n.toFixed(0)}万` : `${sign}${n.toFixed(1)}万`;
+    }
+    return `${sign}${n.toFixed(2)}亿`;
+  }
+
+  function layoutTreemapRects(items, x, y, w, h, out) {
+    if (!items.length || w <= 1 || h <= 1) return;
+    if (items.length === 1) {
+      out.push({ item: items[0], x, y, w, h });
+      return;
+    }
+    const total = items.reduce((s, it) => s + it._w, 0);
+    if (total <= 0) return;
+    let acc = 0;
+    let split = 1;
+    const half = total * 0.5;
+    for (let i = 0; i < items.length - 1; i++) {
+      acc += items[i]._w;
+      split = i + 1;
+      if (acc >= half) break;
+    }
+    const leftItems = items.slice(0, split);
+    const rightItems = items.slice(split);
+    const ratio = acc / total;
+    if (w >= h) {
+      const w1 = w * ratio;
+      layoutTreemapRects(leftItems, x, y, w1, h, out);
+      layoutTreemapRects(rightItems, x + w1, y, w - w1, h, out);
+    } else {
+      const h1 = h * ratio;
+      layoutTreemapRects(leftItems, x, y, w, h1, out);
+      layoutTreemapRects(rightItems, x, y + h1, w, h - h1, out);
+    }
+  }
+
+  function renderMarketTreemap(data) {
+    const host = $("mfTreemap");
+    if (!host) return;
+    const isStock = data?.board === "stock";
+    const rows = data?.heatmap || [];
+    if (!rows.length) {
+      host.innerHTML = `<div class="mf-empty">暂无${isStock ? "个股" : "板块"}资金热力数据</div>`;
+      return;
+    }
+    const pad = 4;
+    const W = Math.max(260, (host.clientWidth || 760) - pad * 2);
+    const H = Math.max(180, (host.clientHeight || 320) - pad * 2);
+    const byPct = data.sort_by === "pct";
+    // 幂次压缩权重，避免极端流出巨块把同屏其他板块/个股压成细条
+    const weighted = rows.map((r) => {
+      const mag = byPct ? Math.abs(r.pct_chg || 0) : Math.abs(r.net_yi || 0);
+      return { ...r, _w: Math.pow(Math.max(mag, 0.25), 0.52) };
+    });
+    weighted.sort((a, b) => b._w - a._w);
+
+    const rects = [];
+    layoutTreemapRects(weighted, pad, pad, W, H, rects);
+    const maxAbs = Math.max(0.5, ...weighted.map((r) => (byPct ? Math.abs(r.pct_chg || 0) : Math.abs(r.net_yi || 0))));
+    const selCode = state.mfChartMode === "stock" ? state.mfSelectedStock?.code : "";
+
+    host.innerHTML = rects
+      .map(({ item: r, x, y, w, h }) => {
+        const gap = 1.5;
+        const bx = x + gap;
+        const by = y + gap;
+        const bw = Math.max(4, w - gap * 2);
+        const bh = Math.max(4, h - gap * 2);
+        const isUp = byPct ? (r.pct_chg || 0) >= 0 : (r.net_yi || 0) >= 0;
+        const mag = byPct ? Math.abs(r.pct_chg || 0) : Math.abs(r.net_yi || 0);
+        const t = Math.min(1, Math.pow(mag / maxAbs, 0.55));
+        const bg = isUp
+          ? `linear-gradient(145deg, rgba(${Math.round(168 + 56 * t)}, ${Math.round(42 + 18 * (1 - t))}, ${Math.round(60 + 22 * (1 - t))}, ${0.82 + 0.16 * t}), rgba(${Math.round(132 + 48 * t)}, ${Math.round(30 + 14 * (1 - t))}, ${Math.round(46 + 18 * (1 - t))}, ${0.88 + 0.1 * t}))`
+          : `linear-gradient(145deg, rgba(${Math.round(18 + 16 * (1 - t))}, ${Math.round(122 + 46 * t)}, ${Math.round(86 + 30 * t)}, ${0.82 + 0.16 * t}), rgba(${Math.round(14 + 12 * (1 - t))}, ${Math.round(92 + 38 * t)}, ${Math.round(66 + 24 * t)}, ${0.88 + 0.1 * t}))`;
+        const big = bw >= 122 && bh >= 70;
+        const med = bw >= 84 && bh >= 48;
+        const nameSize = big ? 13.5 : med ? 12 : 11;
+        const netSize = big ? 12.5 : med ? 11 : 10;
+        const pctTxt = `${r.pct_chg >= 0 ? "+" : ""}${r.pct_chg.toFixed(2)}%`;
+        const subText = isStock
+          ? (big && r.sector ? `${pctTxt} · ${r.sector}` : med ? pctTxt : "")
+          : (big && r.leader_name ? `${pctTxt} · ${r.leader_name}` : med ? pctTxt : "");
+        const targetCode = isStock ? r.code : (r.leader_code || "");
+        const targetName = isStock ? r.name : (r.leader_name || r.name);
+        const selectedCls = selCode && targetCode === selCode ? " is-selected" : "";
+        const tip = isStock
+          ? `${r.name} (${r.code}) | 涨跌 ${pctTxt} | 主力 ${fmtYi(r.net_yi)} (${r.net_pct}%) | 板块 ${r.sector || "--"} | 点击查看该股分时资金`
+          : `${r.name} | 涨跌 ${pctTxt} | 主力 ${fmtYi(r.net_yi)} (${r.net_pct}%) | 涨${r.up_cnt}/跌${r.down_cnt}${r.leader_name ? ` | 领涨 ${r.leader_name}（点击看该股分时资金）` : ""}`;
+        return `
+          <button class="mf-tile${selectedCls}" type="button"
+            style="left:${bx.toFixed(1)}px;top:${by.toFixed(1)}px;width:${bw.toFixed(1)}px;height:${bh.toFixed(1)}px;background:${bg}"
+            data-code="${escHtml(targetCode)}" data-name="${escHtml(targetName)}" title="${escHtml(tip)}">
+            <div class="mf-tile-name" style="font-size:${nameSize}px">${escHtml(r.name)}</div>
+            ${bh >= 34 ? `<div class="mf-tile-net" style="font-size:${netSize}px">${byPct ? pctTxt : fmtYi(r.net_yi)}</div>` : ""}
+            ${subText ? `<div class="mf-tile-sub">${escHtml(subText)}</div>` : ""}
+          </button>`;
+      })
+      .join("");
+
+    host.onclick = (e) => {
+      const tile = e.target.closest(".mf-tile");
+      if (!tile || !tile.dataset.code) return;
+      loadStockIntradayFlow(tile.dataset.code, tile.dataset.name, false);
+    };
+  }
+
+  function getActiveFlowSeries() {
+    if (state.mfChartMode === "stock" && state.mfSelectedStock?.code) {
+      const sf = state.mfStockFlow;
+      return {
+        isStock: true,
+        label: state.mfSelectedStock.name || state.mfSelectedStock.code,
+        unit: sf?.unit || "万",
+        period: sf?.period || "intraday",
+        points: sf?.points || [],
+      };
+    }
+    return {
+      isStock: false,
+      label: state.mfData?.market_flow?.label || "两市大盘",
+      unit: "亿",
+      period: state.mfData?.market_flow?.period || "intraday",
+      points: state.mfData?.market_flow?.points || [],
+    };
+  }
+
+  function drawMarketFlowChart() {
+    const canvas = $("mfFlowCanvas");
+    if (!canvas) return;
+    const { isStock, label, unit, period, points: pts } = getActiveFlowSeries();
+    const rect = canvas.getBoundingClientRect();
+    const W = Math.max(260, Math.floor(rect.width));
+    const H = Math.max(150, Math.floor(rect.height));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    const g = canvas.getContext("2d");
+    g.scale(dpr, dpr);
+    g.clearRect(0, 0, W, H);
+
+    const dark = state.theme !== "light";
+    const gridCol = dark ? "rgba(148,163,184,0.11)" : "rgba(15,23,42,0.08)";
+    const textCol = dark ? "#8b98ad" : "#64748b";
+    if (!pts.length) {
+      g.fillStyle = textCol;
+      g.font = "12px sans-serif";
+      g.textAlign = "center";
+      g.fillText(`暂无 ${label} 当日分时资金曲线`, W / 2, H / 2);
+      const rd = $("mfChartReadout");
+      if (rd) rd.textContent = `${label} · 暂无当日分时资金数据`;
+      return;
+    }
+
+    const padL = 62, padR = 16, padT = 12, padB = 22;
+    const cw = W - padL - padR;
+    const ch = H - padT - padB;
+    let minV = 0, maxV = 0;
+    for (const p of pts) {
+      for (const k of ["main", "super", "big", "retail"]) {
+        if (p[k] < minV) minV = p[k];
+        if (p[k] > maxV) maxV = p[k];
+      }
+    }
+    const span = Math.max(unit === "万" ? 200 : 10, maxV - minV);
+    minV -= span * 0.1;
+    maxV += span * 0.1;
+
+    const xOf = (i) => padL + (pts.length > 1 ? (i / (pts.length - 1)) * cw : 0);
+    const yOf = (v) => padT + ((maxV - v) / (maxV - minV)) * ch;
+
+    const fmtAxis = (v) => {
+      if (Math.abs(v) < 0.05) return `0${unit}`;
+      if (unit === "万") {
+        if (Math.abs(v) >= 10000) return `${v >= 0 ? "+" : ""}${(v / 10000).toFixed(1)}亿`;
+        return `${v >= 0 ? "+" : ""}${Math.round(v)}万`;
+      }
+      return `${v >= 0 ? "+" : ""}${Math.round(v)}亿`;
+    };
+
+    // Horizontal grid + Y labels
+    g.font = "10.5px ui-monospace, Consolas, monospace";
+    g.textAlign = "right";
+    g.textBaseline = "middle";
+    for (let s = 0; s <= 4; s++) {
+      const v = minV + ((maxV - minV) * s) / 4;
+      const y = Math.round(yOf(v)) + 0.5;
+      g.strokeStyle = gridCol;
+      g.lineWidth = 1;
+      g.beginPath();
+      g.moveTo(padL, y);
+      g.lineTo(W - padR, y);
+      g.stroke();
+      g.fillStyle = textCol;
+      g.fillText(fmtAxis(v), padL - 7, y);
+    }
+
+    // Distinct 0 baseline
+    const y0 = Math.round(yOf(0)) + 0.5;
+    if (y0 >= padT && y0 <= H - padB) {
+      g.save();
+      g.strokeStyle = dark ? "rgba(226,232,240,0.34)" : "rgba(15,23,42,0.3)";
+      g.setLineDash([4, 3]);
+      g.lineWidth = 1;
+      g.beginPath();
+      g.moveTo(padL, y0);
+      g.lineTo(W - padR, y0);
+      g.stroke();
+      g.restore();
+    }
+
+    // Translucent area fill under Main curve anchored to y0
+    const latestMain = pts[pts.length - 1].main;
+    const mainColor = latestMain >= 0 ? (dark ? "#e85d70" : "#cf3a52") : (dark ? "#26c281" : "#159967");
+    const clampedY0 = Math.max(padT, Math.min(H - padB, y0));
+    g.save();
+    const grad = g.createLinearGradient(0, padT, 0, H - padB);
+    if (latestMain >= 0) {
+      grad.addColorStop(0, dark ? "rgba(232, 93, 112, 0.26)" : "rgba(207, 58, 82, 0.2)");
+      grad.addColorStop(1, "rgba(232, 93, 112, 0.01)");
+    } else {
+      grad.addColorStop(0, "rgba(38, 194, 129, 0.01)");
+      grad.addColorStop(1, dark ? "rgba(38, 194, 129, 0.24)" : "rgba(21, 153, 103, 0.18)");
+    }
+    g.fillStyle = grad;
+    g.beginPath();
+    pts.forEach((p, i) => {
+      const x = xOf(i), y = yOf(p.main);
+      if (i === 0) g.moveTo(x, y);
+      else g.lineTo(x, y);
+    });
+    g.lineTo(xOf(pts.length - 1), clampedY0);
+    g.lineTo(xOf(0), clampedY0);
+    g.closePath();
+    g.fill();
+    g.restore();
+
+    const drawCurve = (key, color, width) => {
+      g.save();
+      g.strokeStyle = color;
+      g.lineWidth = width;
+      g.lineJoin = "round";
+      g.beginPath();
+      pts.forEach((p, i) => {
+        const x = xOf(i), y = yOf(p[key]);
+        if (i === 0) g.moveTo(x, y);
+        else g.lineTo(x, y);
+      });
+      g.stroke();
+      g.restore();
+    };
+
+    drawCurve("retail", "#38bdf8", 1.15);
+    drawCurve("big", "#a78bfa", 1.25);
+    drawCurve("super", "#f59e0b", 1.35);
+    drawCurve("main", mainColor, 2.15);
+
+    // Live tip glow on latest main point
+    const lastX = xOf(pts.length - 1);
+    const lastY = yOf(latestMain);
+    g.save();
+    g.fillStyle = latestMain >= 0 ? "rgba(232,93,112,0.28)" : "rgba(38,194,129,0.28)";
+    g.beginPath();
+    g.arc(lastX, lastY, 5.5, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = mainColor;
+    g.beginPath();
+    g.arc(lastX, lastY, 2.8, 0, Math.PI * 2);
+    g.fill();
+    g.restore();
+
+    // X time ticks
+    g.fillStyle = textCol;
+    g.textAlign = "center";
+    g.textBaseline = "top";
+    const tickMarks = [0, Math.floor(pts.length * 0.25), Math.floor(pts.length * 0.5), Math.floor(pts.length * 0.75), pts.length - 1];
+    const seenX = new Set();
+    for (const ti of tickMarks) {
+      if (ti < 0 || ti >= pts.length || seenX.has(ti)) continue;
+      seenX.add(ti);
+      g.fillText(pts[ti].t, xOf(ti), H - padB + 5);
+    }
+
+    // Hover crosshair + readout (or latest summary when not hovering)
+    const activeIdx = state.mfHoverIdx !== null && pts[state.mfHoverIdx] ? state.mfHoverIdx : pts.length - 1;
+    const hp = pts[activeIdx];
+    if (state.mfHoverIdx !== null && pts[state.mfHoverIdx]) {
+      const hx = Math.round(xOf(state.mfHoverIdx)) + 0.5;
+      const hy = yOf(hp.main);
+      g.save();
+      g.strokeStyle = dark ? "rgba(226,232,240,0.42)" : "rgba(15,23,42,0.35)";
+      g.setLineDash([3, 3]);
+      g.beginPath();
+      g.moveTo(hx, padT);
+      g.lineTo(hx, H - padB);
+      g.stroke();
+      g.fillStyle = mainColor;
+      g.beginPath();
+      g.arc(hx, hy, 3.6, 0, Math.PI * 2);
+      g.fill();
+      g.restore();
+    }
+    const rd = $("mfChartReadout");
+    if (rd && hp) {
+      const pTag = period === "daily" ? "近20日 " : "";
+      rd.textContent = `${label} ${pTag}${hp.t} · 主力 ${fmtFlowVal(hp.main, unit)} | 超大单 ${fmtFlowVal(hp.super, unit)} | 大单 ${fmtFlowVal(hp.big, unit)} | 小单 ${fmtFlowVal(hp.retail, unit)}`;
+    }
+  }
+
+  function renderMarketRankTable(data) {
+    const tbody = $("mfRankBody");
+    if (!tbody) return;
+    const isStock = data?.board === "stock";
+    if ($("mfRankTitle")) $("mfRankTitle").textContent = isStock ? "个股资金流向排行" : "板块资金流向排行";
+    if ($("mfThName")) $("mfThName").textContent = isStock ? "个股 / 行业" : "板块 / 涨跌家";
+    if ($("mfThPct")) $("mfThPct").textContent = isStock ? "现价 / 涨跌" : "涨跌幅";
+    if ($("mfThAction")) $("mfThAction").textContent = isStock ? "操作" : "领涨股";
+
+    const rows = state.mfRankSide === "outflow" ? (data?.outflow || []) : (data?.inflow || []);
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="4" class="mf-empty">暂无${isStock ? "个股" : "板块"}排行数据</td></tr>`;
+      return;
+    }
+    const maxNet = Math.max(0.5, ...rows.map((r) => Math.abs(r.net_yi || 0)));
+    const selCode = state.mfChartMode === "stock" ? state.mfSelectedStock?.code : "";
+
+    tbody.innerHTML = rows
+      .map((r) => {
+        const pCls = r.pct_chg >= 0 ? "up" : "down";
+        const nCls = r.net_yi >= 0 ? "up" : "down";
+        const pctTxt = `${r.pct_chg >= 0 ? "+" : ""}${r.pct_chg.toFixed(2)}%`;
+        const barW = Math.min(84, Math.max(8, Math.round((Math.abs(r.net_yi || 0) / maxNet) * 84)));
+        const targetCode = isStock ? r.code : (r.leader_code || "");
+        const targetName = isStock ? r.name : (r.leader_name || r.name);
+        const selCls = selCode && targetCode === selCode ? " is-selected" : "";
+
+        const col1Sub = isStock
+          ? `${escHtml(r.code.slice(3))}${r.sector ? ` · ${escHtml(r.sector)}` : ""}`
+          : (r.up_cnt || r.down_cnt ? `涨${r.up_cnt} / 跌${r.down_cnt}` : `净占比 ${r.net_pct >= 0 ? "+" : ""}${r.net_pct.toFixed(1)}%`);
+        const col2 = isStock
+          ? `<div><strong>${r.price ? r.price.toFixed(2) : "--"}</strong></div><div class="mf-leader-pct ${pCls}">${pctTxt}</div>`
+          : `<strong>${pctTxt}</strong>`;
+        const lpTxt = r.leader_pct !== null && r.leader_pct !== undefined ? `${r.leader_pct >= 0 ? "+" : ""}${r.leader_pct.toFixed(2)}%` : "";
+        const col4 = isStock
+          ? `<button class="mf-row-kline" type="button" data-kcode="${escHtml(targetCode)}" data-kname="${escHtml(targetName)}">看K线</button>`
+          : `<div class="mf-action-cell">
+              <div>
+                <div class="mf-leader-cell">${escHtml(r.leader_name || "--")}</div>
+                <div class="mf-leader-pct mono ${r.leader_pct >= 0 ? "up" : "down"}">${escHtml(lpTxt)}</div>
+              </div>
+              ${targetCode ? `<button class="mf-row-kline" type="button" data-kcode="${escHtml(targetCode)}" data-kname="${escHtml(targetName)}" title="在行情终端打开 ${escHtml(targetName)}">K线</button>` : ""}
+            </div>`;
+
+        return `
+          <tr class="mf-rank-row${selCls}" data-code="${escHtml(targetCode)}" data-name="${escHtml(targetName)}" title="点击在左侧查看 ${escHtml(targetName)} 当日分时主力资金">
+            <td>
+              <div class="mf-sec-name">${escHtml(r.name)}</div>
+              <div class="mf-sec-br mono">${col1Sub}</div>
+            </td>
+            <td class="num mono ${pCls}">${col2}</td>
+            <td class="num mono ${nCls} mf-net-cell">
+              <div class="mf-net-bar ${nCls}" style="width:${barW}%"></div>
+              <div class="mf-net-val"><strong>${fmtYi(r.net_yi)}</strong></div>
+              <div class="mf-sec-br mf-net-val">${r.net_pct >= 0 ? "+" : ""}${r.net_pct.toFixed(1)}%</div>
+            </td>
+            <td class="num">${col4}</td>
+          </tr>`;
+      })
+      .join("");
+
+    tbody.onclick = (e) => {
+      const kbtn = e.target.closest(".mf-row-kline");
+      if (kbtn && kbtn.dataset.kcode) {
+        e.stopPropagation();
+        switchView("terminal");
+        openStock(kbtn.dataset.kcode, kbtn.dataset.kname, { useScanRange: false });
+        return;
+      }
+      const tr = e.target.closest(".mf-rank-row");
+      if (!tr || !tr.dataset.code) return;
+      loadStockIntradayFlow(tr.dataset.code, tr.dataset.name, false);
+    };
+  }
+
+  function renderMarketFlow(data) {
+    if (!data) return;
+    const isStock = data.board === "stock";
+    const tsEl = $("mfUpdatedAt");
+    if (tsEl) tsEl.textContent = `实时监听 · ${data.updated_at || "--"} (15s)`;
+    if ($("mfTreemapTitle")) $("mfTreemapTitle").textContent = isStock ? "全市场个股资金热力地图" : "板块资金热力地图";
+    if ($("mfTreemapSub")) {
+      $("mfTreemapSub").textContent = isStock
+        ? "Top16 主力最活跃个股（流入前8 + 流出前8）· 点击任意个股即刻查看其分时主力资金曲线"
+        : "面积按资金规模均衡加权 · 红吸筹 / 绿派发 · 点击任意板块查看其领涨股分时资金";
+    }
+
+    const latest = data.market_flow?.latest;
+    const mainEl = $("mfMainNet");
+    const tiersEl = $("mfOrderTiers");
+    if (mainEl && latest) {
+      mainEl.textContent = fmtYi(latest.main);
+      mainEl.className = `mf-tape-big mono ${latest.main >= 0 ? "up" : "down"}`;
+    }
+    if (tiersEl && latest) {
+      tiersEl.innerHTML = `
+        <span class="${latest.super >= 0 ? "up" : "down"}">超大单 ${fmtYi(latest.super)}</span>
+        <span class="${latest.big >= 0 ? "up" : "down"}">大单 ${fmtYi(latest.big)}</span>
+        <span class="${latest.retail >= 0 ? "up" : "down"}">小单 ${fmtYi(latest.retail)}</span>`;
+    }
+
+    const br = data.breadth;
+    if (br && (br.up + br.down) > 0) {
+      const tot = br.up + br.down;
+      const upPct = Math.round((br.up / tot) * 100);
+      $("mfBreadthUp").textContent = `涨 ${br.up.toLocaleString()}`;
+      $("mfBreadthFlat").textContent = `平 ${br.flat}`;
+      $("mfBreadthDn").textContent = `跌 ${br.down.toLocaleString()}`;
+      $("mfBreadthUpBar").style.width = `${upPct}%`;
+      $("mfBreadthDnBar").style.width = `${100 - upPct}%`;
+    }
+
+    const in0 = (data.inflow || [])[0];
+    const out0 = (data.outflow || [])[0];
+    if ($("mfTopIn") && in0) {
+      $("mfTopIn").textContent = `${in0.name} ${fmtYi(in0.net_yi)} (${in0.pct_chg >= 0 ? "+" : ""}${in0.pct_chg.toFixed(2)}%)`;
+    }
+    if ($("mfTopOut") && out0) {
+      $("mfTopOut").textContent = `${out0.name} ${fmtYi(out0.net_yi)} (${out0.pct_chg >= 0 ? "+" : ""}${out0.pct_chg.toFixed(2)}%)`;
+    }
+
+    syncMfChartHeader();
+    renderMarketTreemap(data);
+    drawMarketFlowChart();
+    renderMarketRankTable(data);
+  }
+
+  function initMarketFlowEvents() {
+    $("mfBoardSeg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn || !btn.dataset.board || btn.dataset.board === state.mfBoard) return;
+      state.mfBoard = btn.dataset.board;
+      $("mfBoardSeg").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.board === state.mfBoard));
+      loadMarketFlow(false);
+    });
+    $("mfSortSeg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn || !btn.dataset.sort || btn.dataset.sort === state.mfSort) return;
+      state.mfSort = btn.dataset.sort;
+      $("mfSortSeg").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.sort === state.mfSort));
+      loadMarketFlow(false);
+    });
+    $("mfRankSideSeg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn || !btn.dataset.side || btn.dataset.side === state.mfRankSide) return;
+      state.mfRankSide = btn.dataset.side;
+      $("mfRankSideSeg").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.side === state.mfRankSide));
+      if (state.mfData) renderMarketRankTable(state.mfData);
+    });
+    $("mfChartModeSeg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn || btn.disabled || !btn.dataset.mode || btn.dataset.mode === state.mfChartMode) return;
+      state.mfChartMode = btn.dataset.mode;
+      state.mfHoverIdx = null;
+      syncMfChartHeader();
+      if (state.mfData) {
+        renderMarketTreemap(state.mfData);
+        renderMarketRankTable(state.mfData);
+      }
+      drawMarketFlowChart();
+    });
+    $("btnMfOpenStock")?.addEventListener("click", () => {
+      if (!state.mfSelectedStock?.code) return;
+      switchView("terminal");
+      openStock(state.mfSelectedStock.code, state.mfSelectedStock.name, { useScanRange: false });
+    });
+    $("btnMfRefresh")?.addEventListener("click", () => {
+      loadMarketFlow(true);
+      if (state.mfChartMode === "stock" && state.mfSelectedStock?.code) {
+        loadStockIntradayFlow(state.mfSelectedStock.code, state.mfSelectedStock.name, true);
+      }
+    });
+
+    const canvas = $("mfFlowCanvas");
+    if (canvas) {
+      canvas.addEventListener("mousemove", (ev) => {
+        const { points: pts } = getActiveFlowSeries();
+        if (!pts.length) return;
+        const rect = canvas.getBoundingClientRect();
+        const padL = 62, padR = 16;
+        const rel = Math.max(0, Math.min(1, (ev.clientX - rect.left - padL) / Math.max(40, rect.width - padL - padR)));
+        state.mfHoverIdx = Math.round(rel * (pts.length - 1));
+        drawMarketFlowChart();
+      });
+      canvas.addEventListener("mouseleave", () => {
+        state.mfHoverIdx = null;
+        drawMarketFlowChart();
+      });
+    }
+    window.addEventListener("resize", () => {
+      if (state.view === "market" && state.mfData) {
+        renderMarketTreemap(state.mfData);
+        drawMarketFlowChart();
+      }
+    });
+  }
 
   document.addEventListener("DOMContentLoaded", init);
 })();
