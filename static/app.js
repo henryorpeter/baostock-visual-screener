@@ -77,7 +77,7 @@
     mfBoard: "industry",
     mfSort: "net",
     mfRankSide: "inflow",
-    mfLimit: 0, // 0(全部) | 30 | 80
+    mfLimit: 60, // 16 | 24 | 60(全览)
     mfPrevLimit: 24,
     mfFullscreen: false,
     smData: null,
@@ -6772,19 +6772,39 @@
     $("mfTooltip")?.classList.add("hidden");
   }
 
+  // 丝绒柔和 5 段热力色阶（仿富途/TradingView：耐看护眼、深浅层次分明，无刺眼荧光）
+  function heatTilePalette(isUp, t, dark) {
+    const stops = dark
+      ? (isUp
+          ? [[62, 32, 40], [96, 39, 52], [134, 44, 62], [174, 51, 72], [208, 62, 82]]
+          : [[24, 54, 48], [26, 80, 67], [27, 108, 86], [28, 138, 106], [30, 164, 124]])
+      : (isUp
+          ? [[248, 198, 205], [238, 138, 152], [218, 82, 102], [192, 48, 72], [160, 28, 52]]
+          : [[188, 232, 214], [122, 202, 172], [58, 168, 128], [28, 136, 98], [16, 108, 76]]);
+    const clamped = Math.max(0, Math.min(1, t));
+    const scaled = clamped * (stops.length - 1);
+    const i0 = Math.min(stops.length - 2, Math.floor(scaled));
+    const f = scaled - i0;
+    const c0 = stops[i0], c1 = stops[i0 + 1];
+    const r = Math.round(c0[0] + (c1[0] - c0[0]) * f);
+    const g = Math.round(c0[1] + (c1[1] - c0[1]) * f);
+    const b = Math.round(c0[2] + (c1[2] - c0[2]) * f);
+    const r2 = Math.max(0, r - 16), g2 = Math.max(0, g - 14), b2 = Math.max(0, b - 12);
+    const lightInk = !dark && clamped < 0.26;
+    return {
+      bg: `linear-gradient(155deg, rgb(${r},${g},${b}), rgb(${r2},${g2},${b2}))`,
+      ink: lightInk ? (isUp ? "#4f0f1d" : "#0b3d2b") : "#ffffff",
+      lightInk,
+    };
+  }
+
   function renderMarketTreemap(data, isPoll = false) {
     const host = $("mfTreemap");
     if (!host) return;
     if (!isPoll || !host.matches(":hover")) hideMfTooltip();
     const isStock = data?.board === "stock";
     const byPct = data?.sort_by === "pct";
-    const halfCap = state.mfLimit > 0 ? Math.max(6, Math.floor(state.mfLimit / 2)) : Infinity;
-
-    // 12 秒静默刷新时记住左右两栏滚动位置，浏览中途绝不跳回顶部
-    const prevScrolls = {};
-    host.querySelectorAll(".mf-col-grid").forEach((el) => {
-      if (el.dataset.side) prevScrolls[el.dataset.side] = el.scrollTop;
-    });
+    const halfCap = Math.max(6, Math.floor((state.mfLimit || 60) / 2));
 
     const keyOf = (r) => (isStock ? r.code : r.name);
     const seen = new Set();
@@ -6820,96 +6840,123 @@
       }
     }
     if (!upRows.length && !dnRows.length) {
-      host.innerHTML = `<div class="mf-empty">暂无${isStock ? "个股" : "板块"}资金矩阵数据</div>`;
+      host.innerHTML = `<div class="mf-empty">暂无${isStock ? "个股" : "板块"}资金云图数据</div>`;
       return;
     }
 
+    const pad = 2;
+    const W = Math.max(280, (host.clientWidth || 820) - pad * 2);
+    const H = Math.max(200, (host.clientHeight || 326) - pad * 2);
+    const hdrH = 22;
+    const bodyY = pad + hdrH;
+    const bodyH = Math.max(120, H - hdrH);
+    const zoneGap = 4;
+
     const prep = (list) => {
-      const arr = list.map((r) => ({ ...r, _mag: Math.abs(metricVal(r)) }));
-      arr.sort((a, b) => b._mag - a._mag);
+      const arr = list.map((r) => {
+        const mag = Math.abs(metricVal(r));
+        return { ...r, _mag: mag, _w: Math.pow(Math.max(mag, 0.18), 0.48) };
+      });
+      arr.sort((a, b) => b._w - a._w);
       return arr;
     };
-    const upList = prep(upRows);
-    const dnList = prep(dnRows);
+    const upW = prep(upRows);
+    const dnW = prep(dnRows);
+    const sumUp = upW.reduce((s, x) => s + x._w, 0);
+    const sumDn = dnW.reduce((s, x) => s + x._w, 0);
+
     const zones = [];
-    if (upList.length) {
-      const sumUp = upRows.reduce((s, x) => s + (Number(x.net_yi) || 0), 0);
-      zones.push({ side: "up", isUp: true, items: upList, title: byPct ? `领涨阵营 · ${upList.length}` : `主力净流入 · ${upList.length}`, sumTxt: byPct ? "" : fmtYi(sumUp) });
-    }
-    if (dnList.length) {
-      const sumDn = dnRows.reduce((s, x) => s + (Number(x.net_yi) || 0), 0);
-      zones.push({ side: "down", isUp: false, items: dnList, title: byPct ? `领跌阵营 · ${dnList.length}` : `主力净流出 · ${dnList.length}`, sumTxt: byPct ? "" : fmtYi(sumDn) });
+    if (upW.length && dnW.length) {
+      const upRatio = Math.max(0.32, Math.min(0.68, sumUp / Math.max(0.01, sumUp + sumDn)));
+      const wUp = Math.round((W - zoneGap) * upRatio);
+      const wDn = W - zoneGap - wUp;
+      const netSumUp = upRows.reduce((s, x) => s + (Number(x.net_yi) || 0), 0);
+      const netSumDn = dnRows.reduce((s, x) => s + (Number(x.net_yi) || 0), 0);
+      zones.push({ isUp: true, items: upW, x: pad, w: wUp, title: byPct ? `领涨阵营 · ${upW.length}` : `主力净流入 · ${upW.length}`, sumTxt: byPct ? "" : fmtYi(netSumUp) });
+      zones.push({ isUp: false, items: dnW, x: pad + wUp + zoneGap, w: wDn, title: byPct ? `领跌阵营 · ${dnW.length}` : `主力净流出 · ${dnW.length}`, sumTxt: byPct ? "" : fmtYi(netSumDn) });
+    } else if (upW.length) {
+      zones.push({ isUp: true, items: upW, x: pad, w: W, title: byPct ? `领涨阵营 · ${upW.length}` : `主力净流入 · ${upW.length}`, sumTxt: "" });
+    } else {
+      zones.push({ isUp: false, items: dnW, x: pad, w: W, title: byPct ? `领跌阵营 · ${dnW.length}` : `主力净流出 · ${dnW.length}`, sumTxt: "" });
     }
 
+    const dark = state.theme !== "light";
     const selCode = state.mfChartMode === "stock" ? state.mfSelectedStock?.code : "";
     state.mfTileMap.clear();
     let tileUid = 0;
+    const chunks = [];
 
-    const colHtml = zones.map((z) => {
+    for (const z of zones) {
+      chunks.push(
+        `<div class="mf-zone-hdr ${z.isUp ? "up" : "down"}" style="left:${z.x}px;top:${pad}px;width:${z.w}px;height:${hdrH - 1}px">
+          <span>${z.title}</span>
+          ${z.sumTxt ? `<span class="mf-zone-sum">${z.sumTxt}</span>` : ""}
+        </div>`
+      );
+      const rects = [];
+      squarifyRects(z.items, z.x, bodyY, z.w, bodyH, rects);
       const refMag = Math.max(0.5, z.items.length > 2 ? z.items[1]._mag : z.items[0]._mag);
-      const cards = z.items.map((r) => {
-        const heat = Math.min(1, Math.pow(r._mag / refMag, 0.58));
-        const lvl = heat >= 0.72 ? "l4" : heat >= 0.44 ? "l3" : heat >= 0.2 ? "l2" : "l1";
-        const pctNum = Number(r.pct_chg) || 0;
-        const pctTxt = fmtPct(pctNum);
-        const netTxt = fmtYi(r.net_yi);
-        const primaryVal = byPct ? pctTxt : netTxt;
-        const secondaryVal = byPct ? netTxt : pctTxt;
-        const subHint = isStock ? (r.sector || "") : (r.leader_name || "");
+
+      for (const { item: r, x, y, w, h } of rects) {
+        const gap = state.mfLimit > 36 ? 1 : 2;
+        const bx = x + gap;
+        const by = y + gap;
+        const bw = Math.max(2, w - gap * 2);
+        const bh = Math.max(2, h - gap * 2);
+        const t = Math.min(1, Math.pow(r._mag / refMag, 0.65));
+        const pal = heatTilePalette(z.isUp, t, dark);
+
+        const pctTxt = fmtPct(r.pct_chg);
+        const primaryVal = byPct ? pctTxt : fmtYi(r.net_yi);
+        const minDim = Math.min(bw, bh * 1.45);
+        const nameSize = minDim >= 130 ? 16 : minDim >= 98 ? 14 : minDim >= 72 ? 12.5 : minDim >= 52 ? 11 : 10;
+        const valSize = minDim >= 130 ? 14 : minDim >= 98 ? 12.5 : minDim >= 72 ? 11 : 10;
+        const showVal = bh >= 34 && bw >= 50;
+        const showSub = bh >= 58 && bw >= 86;
+        const subText = showSub
+          ? (isStock
+              ? (bw >= 120 && r.sector ? `${pctTxt} · ${r.sector}` : pctTxt)
+              : (bw >= 122 && r.leader_name ? `${pctTxt} · ${r.leader_name}` : pctTxt))
+          : "";
+
         const targetCode = isStock ? (r.code || "") : (r.leader_code || "");
         const targetName = isStock ? (r.name || "") : (r.leader_name || r.name || "");
         const selectedCls = selCode && targetCode === selCode ? " is-selected" : "";
+        const inkCls = pal.lightInk ? " is-light-ink" : "";
         const id = String(++tileUid);
         state.mfTileMap.set(id, r);
 
-        return `
-          <button class="mf-card ${z.isUp ? "is-up" : "is-down"} ${lvl}${selectedCls}" type="button"
+        chunks.push(`
+          <button class="mf-tile${inkCls}${selectedCls}" type="button"
+            style="left:${bx.toFixed(1)}px;top:${by.toFixed(1)}px;width:${bw.toFixed(1)}px;height:${bh.toFixed(1)}px;background:${pal.bg};color:${pal.ink}"
             data-tid="${id}" data-code="${escHtml(targetCode)}" data-name="${escHtml(targetName)}">
-            <div class="mf-card-top">
-              <span class="mf-card-name">${escHtml(r.name)}</span>
-              <span class="mf-card-pct">${secondaryVal}</span>
-            </div>
-            <div class="mf-card-meta">
-              <span class="mf-card-val">${primaryVal}</span>
-              ${subHint ? `<span class="mf-card-hint">${escHtml(subHint)}</span>` : ""}
-            </div>
-          </button>`;
-      }).join("");
+            ${bh >= 18 && bw >= 28 ? `<div class="mf-tile-name" style="font-size:${nameSize}px">${escHtml(r.name)}</div>` : ""}
+            ${showVal ? `<div class="mf-tile-net" style="font-size:${valSize}px">${primaryVal}</div>` : ""}
+            ${subText ? `<div class="mf-tile-sub">${escHtml(subText)}</div>` : ""}
+          </button>`);
+      }
+    }
 
-      return `
-        <div class="mf-col ${z.side}">
-          <div class="mf-col-hdr ${z.side}">
-            <span>${z.title}</span>
-            ${z.sumTxt ? `<span class="mf-zone-sum">${z.sumTxt}</span>` : ""}
-          </div>
-          <div class="mf-col-grid" data-side="${z.side}">${cards}</div>
-        </div>`;
-    }).join("");
-
-    host.innerHTML = `<div class="mf-matrix-split${zones.length === 1 ? " is-single" : ""}">${colHtml}</div>`;
-    host.querySelectorAll(".mf-col-grid").forEach((el) => {
-      if (prevScrolls[el.dataset.side]) el.scrollTop = prevScrolls[el.dataset.side];
-    });
+    host.innerHTML = chunks.join("");
 
     host.onclick = (e) => {
-      const card = e.target.closest(".mf-card");
-      if (!card || !card.dataset.code) return;
-      loadStockIntradayFlow(card.dataset.code, card.dataset.name, false);
+      const tile = e.target.closest(".mf-tile");
+      if (!tile || !tile.dataset.code) return;
+      loadStockIntradayFlow(tile.dataset.code, tile.dataset.name, false);
     };
     host.ondblclick = (e) => {
-      const card = e.target.closest(".mf-card");
-      if (!card || !card.dataset.code) return;
-      if (state.mfFullscreen) toggleMfFullscreen(false);
+      const tile = e.target.closest(".mf-tile");
+      if (!tile || !tile.dataset.code) return;
       switchView("terminal");
-      openStock(card.dataset.code, card.dataset.name, { useScanRange: false, fromView: "market" });
+      openStock(tile.dataset.code, tile.dataset.name, { useScanRange: false, fromView: "market" });
     };
     host.onmousemove = (e) => {
-      const card = e.target.closest(".mf-card");
-      if (!card) {
+      const tile = e.target.closest(".mf-tile");
+      if (!tile) {
         hideMfTooltip();
         return;
       }
-      const row = state.mfTileMap.get(card.dataset.tid);
+      const row = state.mfTileMap.get(tile.dataset.tid);
       if (row) showMfTooltip(row, e, isStock);
     };
     host.onmouseleave = hideMfTooltip;
@@ -7246,11 +7293,11 @@
       const liveTxt = data.is_live ? "盘中实时" : "收盘保留";
       tsEl.textContent = `${liveTxt} · ${data.updated_at || "--"}`;
     }
-    if ($("mfTreemapTitle")) $("mfTreemapTitle").textContent = isStock ? "全市场个股资金矩阵" : "板块资金热力矩阵";
+    if ($("mfTreemapTitle")) $("mfTreemapTitle").textContent = isStock ? "全市场个股资金云图" : "板块资金云图";
     if ($("mfTreemapSub")) {
       $("mfTreemapSub").textContent = isStock
-        ? "左红吸筹 · 右绿派发 · 左右独立滚动浏览全部标的 · 单击看个股曲线 / 双击开K线"
-        : "左红吸筹 · 右绿派发 · 左右独立滚动浏览全部板块 · 单击看领涨股曲线 / 双击开K线";
+        ? "左红吸筹 · 右绿派发 · 颜色深浅代表资金强度 · 单击看个股曲线 / 双击开K线"
+        : "左红吸筹 · 右绿派发 · 颜色深浅代表资金强度 · 单击看领涨股曲线 / 双击开K线";
     }
 
     const latest = data.market_flow?.latest;
