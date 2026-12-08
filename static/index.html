@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=83" />
+  <link rel="stylesheet" href="/static/app.css?v=84" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=83" defer></script>
+  <script src="/static/app.js?v=84" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -902,6 +902,52 @@
       </div>
     </div>
   </main>
+
+  <div class="sm-overlay hidden" id="starMapOverlay" role="dialog" aria-label="大盘星图全屏">
+    <div class="sm-topbar">
+      <div class="sm-top-left">
+        <span class="sm-brand">大盘星图</span>
+        <span class="sm-time mono" id="smUpdatedAt">--:--:--</span>
+        <span class="sm-breadth mono" id="smBreadth"></span>
+      </div>
+      <div class="sm-top-controls">
+        <span class="sm-ctrl-label">面积</span>
+        <div class="sm-seg" id="smAreaSeg">
+          <button class="sm-seg-btn active" data-area="cap" type="button">流通市值</button>
+          <button class="sm-seg-btn" data-area="amt" type="button">成交额</button>
+        </div>
+        <span class="sm-ctrl-label">色彩</span>
+        <div class="sm-seg" id="smColorSeg">
+          <button class="sm-seg-btn active" data-color="pct" type="button">涨跌幅</button>
+          <button class="sm-seg-btn" data-color="net" type="button">主力净流</button>
+        </div>
+        <button class="sm-btn" id="btnSmRefresh" type="button">刷新</button>
+        <button class="sm-btn sm-btn-close" id="btnSmClose" type="button">退出全屏</button>
+      </div>
+    </div>
+    <div class="sm-stage" id="smStage">
+      <canvas id="starMapCanvas"></canvas>
+      <div class="sm-loading hidden" id="smLoading">
+        <span class="spinner"></span>
+        <span>正在构建全市场大盘星图…</span>
+      </div>
+      <div class="sm-popover hidden" id="smPopover"></div>
+    </div>
+    <div class="sm-botbar">
+      <span class="sm-summary" id="smSummary">正在加载全市场行业与个股…</span>
+      <div class="sm-legend" aria-label="涨跌幅色阶">
+        <span style="background:#0b8a42">-4%</span>
+        <span style="background:#159c50">-3%</span>
+        <span style="background:#22ad5f">-2%</span>
+        <span style="background:#2f8a57">-1%</span>
+        <span style="background:#414854">0%</span>
+        <span style="background:#8f363c">1%</span>
+        <span style="background:#b8323a">2%</span>
+        <span style="background:#d62834">3%</span>
+        <span style="background:#eb1e2c">4%</span>
+      </div>
+    </div>
+  </div>
 
   <div class="toast-host" id="toastHost"></div>
 </body>

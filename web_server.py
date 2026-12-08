@@ -882,6 +882,13 @@ async def api_market_flow(request):
     return JSONResponse(data)
 
 
+async def api_market_hotmap(request):
+    """全屏「大盘星图」嵌套行业×个股热力图数据。"""
+    force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
+    data = await asyncio.to_thread(sync.fetch_market_hotmap, force=force)
+    return JSONResponse(data)
+
+
 async def api_stock_flow(request):
     """单只个股当日 240 分钟主力/超大单/大单/小单分时资金流向。"""
     code = request.path_params["code"].strip()
@@ -1170,6 +1177,7 @@ routes = [
     Route("/api/auction/stats", api_auction_stats),
     Route("/api/leaders", api_leaders),
     Route("/api/market/flow", api_market_flow),
+    Route("/api/market/hotmap", api_market_hotmap),
     Route("/api/market/stock-flow/{code:path}", api_stock_flow),
     Route("/api/index", api_market_index),
     Route("/api/watchlist", api_watchlist_list, methods=["GET"]),

@@ -80,6 +80,12 @@
     mfLimit: 0, // 0(全部) | 30 | 80
     mfPrevLimit: 24,
     mfFullscreen: false,
+    smData: null,
+    smArea: "cap",
+    smColor: "pct",
+    smLayout: null,
+    smHover: null,
+    smTimer: null,
     mfTopTargets: { in: null, out: null },
     mfTileMap: new Map(),
     mfChartMode: "market", // "market" | "stock"
@@ -6366,27 +6372,310 @@
     return `${sign}${n.toFixed(2)}亿`;
   }
 
+  function squarifyRects(items, x, y, w, h, out) {
+    if (!items.length || w <= 1 || h <= 1) return;
+    const totalW = items.reduce((s, it) => s + it._w, 0);
+    if (totalW <= 0) return;
+    const scale = (w * h) / totalW;
+    const queue = items.map((it) => ({ item: it, a: it._w * scale }));
+    const worstAspect = (row, side) => {
+      const s = row.reduce((acc, r) => acc + r.a, 0);
+      if (s <= 0 || side <= 0) return Infinity;
+      let maxA = 0, minA = Infinity;
+      for (const r of row) {
+        if (r.a > maxA) maxA = r.a;
+        if (r.a < minA) minA = r.a;
+      }
+      const s2 = s * s, side2 = side * side;
+      return Math.max((side2 * maxA) / s2, s2 / (side2 * Math.max(minA, 1e-6)));
+    };
+    let rx = x, ry = y, rw = w, rh = h, idx = 0;
+    while (idx < queue.length && rw > 1 && rh > 1) {
+      const horiz = rw >= rh;
+      const shortSide = horiz ? rh : rw;
+      const row = [queue[idx++]];
+      let curWorst = worstAspect(row, shortSide);
+      while (idx < queue.length) {
+        row.push(queue[idx]);
+        const nextWorst = worstAspect(row, shortSide);
+        if (nextWorst <= curWorst) { curWorst = nextWorst; idx++; }
+        else { row.pop(); break; }
+      }
+      const rowArea = row.reduce((s, r) => s + r.a, 0);
+      const thick = shortSide > 0 ? rowArea / shortSide : 0;
+      if (horiz) {
+        let cy = ry;
+        for (const r of row) {
+          const itemH = thick > 0 ? r.a / thick : 0;
+          out.push({ item: r.item, x: rx, y: cy, w: thick, h: itemH });
+          cy += itemH;
+        }
+        rx += thick;
+        rw = Math.max(0, rw - thick);
+      } else {
+        let cx = rx;
+        for (const r of row) {
+          const itemW = thick > 0 ? r.a / thick : 0;
+          out.push({ item: r.item, x: cx, y: ry, w: itemW, h: thick });
+          cx += itemW;
+        }
+        ry += thick;
+        rh = Math.max(0, rh - thick);
+      }
+    }
+  }
+
+  function starMapColor(val, mode) {
+    if (mode === "net") {
+      if (val === null || val === undefined || !Number.isFinite(val)) return "#3b4250";
+      if (val >= 5) return "#eb1e2c";
+      if (val >= 2) return "#d62834";
+      if (val >= 0.8) return "#b8323a";
+      if (val > 0.05) return "#8f363c";
+      if (val <= -5) return "#0b8a42";
+      if (val <= -2) return "#159c50";
+      if (val <= -0.8) return "#22ad5f";
+      if (val < -0.05) return "#2f8a57";
+      return "#414854";
+    }
+    const p = Number(val) || 0;
+    if (p >= 4) return "#eb1e2c";
+    if (p >= 2.5) return "#d62834";
+    if (p >= 1.2) return "#b8323a";
+    if (p > 0.15) return "#8f363c";
+    if (p <= -4) return "#0b8a42";
+    if (p <= -2.5) return "#159c50";
+    if (p <= -1.2) return "#22ad5f";
+    if (p < -0.15) return "#2f8a57";
+    return "#414854";
+  }
+
+  function renderStarMapCanvas(recompute = true) {
+    const canvas = $("starMapCanvas");
+    const stage = $("smStage");
+    if (!canvas || !stage || !state.smData?.sectors?.length) return;
+    const rect = stage.getBoundingClientRect();
+    const W = Math.max(320, Math.floor(rect.width));
+    const H = Math.max(240, Math.floor(rect.height));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+      recompute = true;
+    }
+
+    const areaKey = state.smArea === "amt" ? "amt" : "cap";
+    if (recompute || !state.smLayout || state.smLayout.W !== W || state.smLayout.H !== H || state.smLayout.areaKey !== areaKey) {
+      const secItems = state.smData.sectors
+        .map((s) => ({ ...s, _w: Math.max(Number(s[areaKey]) || 0, 1) }))
+        .sort((a, b) => b._w - a._w);
+      const secRects = [];
+      squarifyRects(secItems, 0, 0, W, H, secRects);
+      const boxes = [];
+      for (const sr of secRects) {
+        const hdrH = sr.h >= 30 && sr.w >= 42 ? 17 : 0;
+        const innerX = sr.x + 1;
+        const innerY = sr.y + hdrH;
+        const innerW = Math.max(0, sr.w - 2);
+        const innerH = Math.max(0, sr.h - hdrH - 1);
+        const stItems = (sr.item.stocks || [])
+          .map((st) => ({ ...st, _w: Math.max(Number(st[areaKey]) || 0, 0.2) }))
+          .sort((a, b) => b._w - a._w);
+        const stRects = [];
+        if (innerW > 1 && innerH > 1) squarifyRects(stItems, innerX, innerY, innerW, innerH, stRects);
+        boxes.push({ sec: sr.item, x: sr.x, y: sr.y, w: sr.w, h: sr.h, hdrH, stocks: stRects });
+      }
+      state.smLayout = { W, H, areaKey, boxes };
+    }
+
+    const g = canvas.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.fillStyle = "#14171d";
+    g.fillRect(0, 0, W, H);
+
+    const colorMode = state.smColor;
+    const hoverSec = state.smHover?.secName || "";
+    const hoverCode = state.smHover?.stock?.c || "";
+
+    for (const b of state.smLayout.boxes) {
+      // 行业外框底色与顶栏标题
+      if (b.hdrH > 0) {
+        g.fillStyle = b.sec.name === hoverSec ? "#2d3546" : "#1f242e";
+        g.fillRect(b.x + 1, b.y + 1, Math.max(0, b.w - 2), b.hdrH - 1);
+        g.save();
+        g.beginPath();
+        g.rect(b.x + 3, b.y + 1, Math.max(0, b.w - 6), b.hdrH - 1);
+        g.clip();
+        g.fillStyle = b.sec.name === hoverSec ? "#facc15" : "#e2e8f0";
+        g.font = "700 11px 'PingFang SC','Microsoft YaHei',sans-serif";
+        g.textAlign = "left";
+        g.textBaseline = "middle";
+        g.fillText(b.sec.name, b.x + 4, b.y + b.hdrH / 2 + 0.5);
+        g.restore();
+      }
+      for (const st of b.stocks) {
+        const val = colorMode === "net" ? st.item.net : st.item.pct;
+        g.fillStyle = starMapColor(val, colorMode);
+        const rw = Math.max(0.5, st.w - 1);
+        const rh = Math.max(0.5, st.h - 1);
+        g.fillRect(st.x, st.y, rw, rh);
+
+        if (st.item.c === hoverCode) {
+          g.strokeStyle = "#ffffff";
+          g.lineWidth = 1.5;
+          g.strokeRect(st.x + 0.75, st.y + 0.75, Math.max(0, rw - 1.5), Math.max(0, rh - 1.5));
+        }
+
+        if (rw >= 34 && rh >= 18) {
+          g.save();
+          g.beginPath();
+          g.rect(st.x + 2, st.y + 1, rw - 4, rh - 2);
+          g.clip();
+          const minD = Math.min(rw, rh * 1.4);
+          const fName = minD >= 115 ? 16 : minD >= 82 ? 13.5 : minD >= 56 ? 11.5 : 10;
+          const showPct = rw >= 48 && rh >= 32;
+          g.fillStyle = "#ffffff";
+          g.textAlign = "center";
+          g.textBaseline = "middle";
+          g.font = `700 ${fName}px 'PingFang SC','Microsoft YaHei',sans-serif`;
+          const cy = showPct ? st.y + rh / 2 - fName * 0.56 : st.y + rh / 2;
+          g.fillText(st.item.n, st.x + rw / 2, cy);
+          if (showPct) {
+            const sub = colorMode === "net"
+              ? (st.item.net !== null && st.item.net !== undefined ? fmtYi(st.item.net) : fmtPct(st.item.pct))
+              : fmtPct(st.item.pct);
+            g.font = `600 ${Math.max(10, fName - 1.5)}px ui-monospace,Consolas,monospace`;
+            g.fillStyle = "rgba(255,255,255,0.92)";
+            g.fillText(sub, st.x + rw / 2, st.y + rh / 2 + fName * 0.56);
+          }
+          g.restore();
+        }
+      }
+      // 行业分隔细线
+      g.strokeStyle = "#0b0e14";
+      g.lineWidth = 1;
+      g.strokeRect(b.x + 0.5, b.y + 0.5, Math.max(0, b.w - 1), Math.max(0, b.h - 1));
+    }
+
+    // 悬停行业高亮金黄色外框（复刻东财大盘星图）
+    if (hoverSec) {
+      const hb = state.smLayout.boxes.find((x) => x.sec.name === hoverSec);
+      if (hb) {
+        g.strokeStyle = "#facc15";
+        g.lineWidth = 2;
+        g.strokeRect(hb.x + 1, hb.y + 1, Math.max(0, hb.w - 2), Math.max(0, hb.h - 2));
+      }
+    }
+  }
+
+  function updateStarMapPopover(hit, ev) {
+    const pop = $("smPopover");
+    const stage = $("smStage");
+    if (!pop || !stage) return;
+    if (!hit) {
+      pop.classList.add("hidden");
+      return;
+    }
+    const { sec, stock } = hit;
+    const pNum = Number(stock.pct) || 0;
+    const bCls = pNum > 0 ? "up" : pNum < 0 ? "down" : "flat";
+    const rows = (sec.stocks || []).slice(0, 14).map((st) => {
+      const sp = Number(st.pct) || 0;
+      const cls = sp > 0 ? "up" : sp < 0 ? "down" : "flat";
+      const act = st.c === stock.c ? " is-active" : "";
+      return `
+        <div class="sm-pop-row${act}">
+          <span class="sm-pop-row-name">${escHtml(st.n)}</span>
+          <span class="sm-pop-row-p">${fmtNum(st.p, 2)}</span>
+          <span class="sm-pop-row-pct ${cls}">${fmtPct(sp)}</span>
+        </div>`;
+    }).join("");
+    pop.innerHTML = `
+      <div class="sm-pop-sec">
+        <span>${escHtml(sec.name)}</span>
+        <span class="sm-pop-sec-meta">${(sec.stocks || []).length} 只</span>
+      </div>
+      <div class="sm-pop-banner ${bCls}">
+        <span class="sm-pop-banner-name">${escHtml(stock.n)}</span>
+        <span class="sm-pop-banner-vals">
+          <span>${fmtNum(stock.p, 2)}</span>
+          <span>${fmtPct(pNum)}</span>
+        </span>
+      </div>
+      <div class="sm-pop-list">${rows}</div>`;
+    pop.classList.remove("hidden");
+
+    const sr = stage.getBoundingClientRect();
+    const pw = pop.offsetWidth || 278;
+    const ph = pop.offsetHeight || 260;
+    let lx = ev.clientX - sr.left + 18;
+    let ly = ev.clientY - sr.top + 14;
+    if (lx + pw > sr.width - 8) lx = Math.max(8, ev.clientX - sr.left - pw - 18);
+    if (ly + ph > sr.height - 8) ly = Math.max(8, sr.height - ph - 8);
+    pop.style.left = `${Math.round(lx)}px`;
+    pop.style.top = `${Math.round(ly)}px`;
+  }
+
+  function hitTestStarMap(mx, my) {
+    const boxes = state.smLayout?.boxes;
+    if (!boxes) return null;
+    for (const b of boxes) {
+      if (mx < b.x || mx > b.x + b.w || my < b.y || my > b.y + b.h) continue;
+      for (const st of b.stocks) {
+        if (mx >= st.x && mx <= st.x + st.w && my >= st.y && my <= st.y + st.h) {
+          return { sec: b.sec, secName: b.sec.name, stock: st.item };
+        }
+      }
+      if (b.sec.stocks?.length) return { sec: b.sec, secName: b.sec.name, stock: b.sec.stocks[0] };
+    }
+    return null;
+  }
+
+  async function loadStarMap(force = false) {
+    const loading = $("smLoading");
+    if (!state.smData || force) loading?.classList.remove("hidden");
+    try {
+      const qs = force ? "?force=1" : "";
+      const data = await apiJson(`/api/market/hotmap${qs}`);
+      if (!state.mfFullscreen) return;
+      if (data?.available && data.sectors?.length) {
+        state.smData = data;
+        if ($("smUpdatedAt")) $("smUpdatedAt").textContent = data.updated_at || "--";
+        const br = state.mfData?.breadth;
+        if ($("smBreadth") && br) {
+          $("smBreadth").innerHTML = `<span class="up">涨 ${br.up}</span><span class="flat">平 ${br.flat}</span><span class="down">跌 ${br.down}</span>`;
+        }
+        if ($("smSummary")) {
+          $("smSummary").textContent = `共 ${data.sector_count} 个行业 · ${data.stock_count} 只个股 · 悬停查看行业成分股 · 双击直达 K 线 · Esc 退出`;
+        }
+        renderStarMapCanvas(true);
+      }
+    } catch (err) {
+      if (state.mfFullscreen && !state.smData) showToast(`大盘星图加载失败：${err.message}`, true);
+    } finally {
+      loading?.classList.add("hidden");
+    }
+  }
+
   function toggleMfFullscreen(forceState = null) {
-    const panel = $("mfHeatmapPanel");
-    const btn = $("btnMfExpand");
-    if (!panel) return;
+    const overlay = $("starMapOverlay");
+    if (!overlay) return;
     const next = forceState !== null ? Boolean(forceState) : !state.mfFullscreen;
     state.mfFullscreen = next;
-    panel.classList.toggle("is-fullscreen", next);
+    overlay.classList.toggle("hidden", !next);
+    if (state.smTimer) {
+      clearInterval(state.smTimer);
+      state.smTimer = null;
+    }
     if (next) {
-      state.mfPrevLimit = state.mfLimit;
-      state.mfLimit = 0;
-    } else if (state.mfPrevLimit !== undefined) {
-      state.mfLimit = state.mfPrevLimit;
+      loadStarMap(false);
+      state.smTimer = setInterval(() => {
+        if (state.mfFullscreen && !document.hidden) loadStarMap(false);
+      }, 30000);
+    } else {
+      state.smHover = null;
+      $("smPopover")?.classList.add("hidden");
     }
-    $("mfDensitySeg")?.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.limit) === state.mfLimit));
-    if (btn) {
-      btn.textContent = next ? "退出" : "全屏";
-      btn.classList.toggle("active", next);
-    }
-    requestAnimationFrame(() => {
-      if (state.mfData) renderMarketTreemap(state.mfData);
-    });
   }
 
   function showMfTooltip(row, ev, isStock) {
@@ -7018,7 +7307,51 @@
       $("mfDensitySeg").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.limit) === lim));
       if (state.mfData) renderMarketTreemap(state.mfData);
     });
-    $("btnMfExpand")?.addEventListener("click", () => toggleMfFullscreen());
+    $("btnMfExpand")?.addEventListener("click", () => toggleMfFullscreen(true));
+    $("btnSmClose")?.addEventListener("click", () => toggleMfFullscreen(false));
+    $("btnSmRefresh")?.addEventListener("click", () => loadStarMap(true));
+    $("smAreaSeg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".sm-seg-btn");
+      if (!btn || btn.dataset.area === state.smArea) return;
+      state.smArea = btn.dataset.area;
+      $("smAreaSeg").querySelectorAll(".sm-seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      renderStarMapCanvas(true);
+    });
+    $("smColorSeg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".sm-seg-btn");
+      if (!btn || btn.dataset.color === state.smColor) return;
+      state.smColor = btn.dataset.color;
+      $("smColorSeg").querySelectorAll(".sm-seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      renderStarMapCanvas(false);
+    });
+    const smCanvas = $("starMapCanvas");
+    if (smCanvas) {
+      smCanvas.addEventListener("mousemove", (e) => {
+        const r = smCanvas.getBoundingClientRect();
+        const hit = hitTestStarMap(e.clientX - r.left, e.clientY - r.top);
+        const prevKey = `${state.smHover?.secName || ""}:${state.smHover?.stock?.c || ""}`;
+        const nextKey = `${hit?.secName || ""}:${hit?.stock?.c || ""}`;
+        state.smHover = hit;
+        if (prevKey !== nextKey) renderStarMapCanvas(false);
+        updateStarMapPopover(hit, e);
+      });
+      smCanvas.addEventListener("mouseleave", () => {
+        state.smHover = null;
+        $("smPopover")?.classList.add("hidden");
+        renderStarMapCanvas(false);
+      });
+      smCanvas.addEventListener("dblclick", (e) => {
+        const r = smCanvas.getBoundingClientRect();
+        const hit = hitTestStarMap(e.clientX - r.left, e.clientY - r.top);
+        if (!hit?.stock?.c) return;
+        toggleMfFullscreen(false);
+        switchView("terminal");
+        openStock(hit.stock.c, hit.stock.n, { useScanRange: false, fromView: "market" });
+      });
+      window.addEventListener("resize", () => {
+        if (state.mfFullscreen && state.smData) renderStarMapCanvas(true);
+      });
+    }
     $("mfTopInBtn")?.addEventListener("click", () => {
       const t = state.mfTopTargets?.in;
       if (t?.code) loadStockIntradayFlow(t.code, t.name, false);

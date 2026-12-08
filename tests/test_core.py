@@ -1953,6 +1953,12 @@ def test_market_flow_parser_and_api(monkeypatch):
     assert sf_body["available"] is True and sf_body["unit"] == "万" and sf_body["latest"]["main"] == 1500.0
     st_bad, _, _ = _asgi_call(web_server.web_app, "GET", "/api/market/stock-flow/invalid")
     assert st_bad == 400
+    monkeypatch.setattr(sync, "fetch_market_hotmap", lambda force=False: {
+        "available": True, "sector_count": 1, "stock_count": 1,
+        "sectors": [{"name": "白酒Ⅱ", "cap": 18000.0, "amt": 45.0, "net": 12.6, "stocks": [{"c": "sh.600519", "n": "贵州茅台", "p": 1520.5, "pct": 2.35, "cap": 18000.0, "amt": 45.0, "net": 12.6}]}],
+    })
+    st_hm, _, raw_hm = _asgi_call(web_server.web_app, "GET", "/api/market/hotmap")
+    assert st_hm == 200 and json.loads(raw_hm)["sectors"][0]["name"] == "白酒Ⅱ"
 
 
 def test_audit_bug_regressions(isolated_db):

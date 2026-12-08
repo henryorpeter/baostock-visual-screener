@@ -3613,6 +3613,200 @@ def fetch_market_flow(board="industry", sort_by="net", force=False):
     return res
 
 
+_HOTMAP_LOCK = threading.Lock()
+_HOTMAP_CACHE = {"ts": 0.0, "data": None}
+_HOTMAP_TTL_LIVE = 30.0
+_HOTMAP_TTL_IDLE = 120.0
+
+
+def fetch_market_hotmap(force=False):
+    """全屏「大盘星图」嵌套行业×个股数据：融合东财市值/成交额龙头 + 本地行业画像实时截面，避免多页翻页触发东财风控。"""
+    now = time.monotonic()
+    is_live = _is_mflow_trading_time()
+    ttl = _HOTMAP_TTL_LIVE if is_live else _HOTMAP_TTL_IDLE
+    with _HOTMAP_LOCK:
+        if (not force) and _HOTMAP_CACHE["data"] and (now - _HOTMAP_CACHE["ts"]) < ttl:
+            return _HOTMAP_CACHE["data"]
+
+    # 读取历史沉淀的东财 code -> {sec, cap} 元数据，让星图覆盖面持续稳定在 600~1000+ 只核心标的
+    meta_map = {}
+    try:
+        raw_meta = db._setting_get("mflow_hotmap_meta", "")
+        if raw_meta:
+            meta_map = json.loads(raw_meta)
+    except Exception:
+        meta_map = {}
+
+    stocks_by_code = {}
+
+    def _ingest_em_rows(diff):
+        for r in diff or []:
+            norm_c = _norm_ashare_code(str(r.get("f12") or "").strip())
+            if not norm_c:
+                continue
+            name = str(r.get("f14") or "").replace(" ", "").strip()
+            sec = str(r.get("f100") or "").strip()
+            if not name or not sec or sec == "-":
+                continue
+            price = _num_or_none(r.get("f2"), 2) or 0.0
+            pct = _num_or_none(r.get("f3"), 2) or 0.0
+            amt_raw = _num_or_none(r.get("f6"), 2) or 0.0
+            cap_raw = _num_or_none(r.get("f21"), 2) or 0.0
+            net_raw = _num_or_none(r.get("f62"), 2)
+            cap_yi = round(cap_raw / 1e8, 2) if cap_raw > 0 else 0.0
+            amt_yi = round(amt_raw / 1e8, 2) if amt_raw > 0 else 0.0
+            net_yi = round(net_raw / 1e8, 2) if net_raw is not None else None
+            stocks_by_code[norm_c] = {
+                "c": norm_c, "n": name, "p": price, "pct": pct,
+                "cap": cap_yi, "amt": amt_yi, "net": net_yi, "sec": sec,
+            }
+            meta_map[norm_c] = {"sec": sec, "cap": cap_yi or (meta_map.get(norm_c) or {}).get("cap", 0.0)}
+
+    # 仅发 2 次单页 pn=1 请求（流通市值 Top100 + 成交额 Top100），零翻页风控风险
+    for idx_q, fid_q in enumerate(("f21", "f6")):
+        try:
+            p = _https_json(
+                "https://push2.eastmoney.com/api/qt/clist/get",
+                {
+                    "pn": 1, "pz": 100, "po": 1, "np": 1,
+                    "ut": "bd1d9ddb04089700cf9c27f6f7426281",
+                    "fltt": 2, "invt": 2, "fid": fid_q,
+                    "fs": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
+                    "fields": "f12,f14,f2,f3,f6,f21,f62,f100",
+                },
+                "https://quote.eastmoney.com/",
+                timeout=3.5,
+                retries=2,
+            )
+            _ingest_em_rows(((p or {}).get("data") or {}).get("diff") or [])
+        except Exception:
+            pass
+        if idx_q == 0:
+            time.sleep(0.08)
+
+    # 合并内存里已拉取的东财个股主力资金流（含主力流入/流出 Top200 + 东财行业 f100）
+    with _MFLOW_LOCK:
+        for (b_k, _), (_, snap_v) in list(_MFLOW_CACHE.items()):
+            if b_k != "stock" or not isinstance(snap_v, dict):
+                continue
+            for r in (snap_v.get("inflow") or []) + (snap_v.get("outflow") or []):
+                c = r.get("code")
+                sec = str(r.get("sector") or "").strip()
+                if not c or not sec or sec == "-":
+                    continue
+                if c in stocks_by_code:
+                    if stocks_by_code[c]["net"] is None and r.get("net_yi") is not None:
+                        stocks_by_code[c]["net"] = r.get("net_yi")
+                    continue
+                cap_est = float((meta_map.get(c) or {}).get("cap") or 0.0)
+                stocks_by_code[c] = {
+                    "c": c, "n": r.get("name") or c, "p": r.get("price") or 0.0,
+                    "pct": r.get("pct_chg") or 0.0, "cap": cap_est, "amt": 0.0,
+                    "net": r.get("net_yi"), "sec": sec,
+                }
+                meta_map[c] = {"sec": sec, "cap": cap_est}
+
+    # 补充本地 stock_profile + 历史东财元数据股票，并用极速批量截面补齐实时价格/涨跌幅/成交额/流通市值
+    extra_codes = []
+    try:
+        with db.connect(timeout=5) as conn:
+            for c, ind_js in conn.execute("SELECT code, industries_json FROM stock_profile"):
+                if not c or c in stocks_by_code:
+                    continue
+                try:
+                    inds = json.loads(ind_js) if ind_js else []
+                except Exception:
+                    inds = []
+                if inds:
+                    sec = str(inds[0]).strip()
+                    if sec:
+                        meta_map.setdefault(c, {"sec": sec, "cap": 0.0})
+                        extra_codes.append(c)
+    except Exception:
+        pass
+    for c in list(meta_map.keys()):
+        if c not in stocks_by_code and c not in extra_codes:
+            extra_codes.append(c)
+
+    if extra_codes:
+        snaps = _fetch_tencent_snapshots(extra_codes[:900], progress=None)
+        for c, sp in snaps.items():
+            if sp.get("is_delisted") or sp.get("close", 0) <= 0:
+                continue
+            m_info = meta_map.get(c) or {}
+            sec = str(m_info.get("sec") or "").strip()
+            if not sec:
+                continue
+            amt_yi = round(float(sp.get("amount") or 0.0) / 1e8, 2)
+            turn = sp.get("turn")
+            cap_yi = float(m_info.get("cap") or 0.0)
+            # 流通市值 = 成交额 / (换手率 / 100)，无东财 f21 时按实盘成交额与换手率精确反推
+            if cap_yi <= 0 and amt_yi > 0 and turn is not None and not pd.isna(turn) and float(turn) > 0.05:
+                cap_yi = round(amt_yi / (float(turn) / 100.0), 2)
+            stocks_by_code[c] = {
+                "c": c, "n": sp.get("name") or c, "p": round(float(sp.get("close") or 0.0), 2),
+                "pct": round(float(sp.get("pctChg") or 0.0), 2),
+                "cap": max(cap_yi, amt_yi * 8.0, 5.0),
+                "amt": amt_yi,
+                "net": None,
+                "sec": sec,
+            }
+
+    # 按行业聚合并按流通市值降序排列（与东财大盘星图结构一致）
+    sec_buckets = {}
+    for st in stocks_by_code.values():
+        if st["cap"] <= 0:
+            st["cap"] = max(st["amt"] * 10.0, 20.0)
+        b = sec_buckets.setdefault(st["sec"], [])
+        b.append(st)
+
+    sectors = []
+    for sec_name, st_list in sec_buckets.items():
+        st_list.sort(key=lambda x: x["cap"], reverse=True)
+        tot_cap = round(sum(x["cap"] for x in st_list), 2)
+        tot_amt = round(sum(x["amt"] for x in st_list), 2)
+        tot_net = round(sum((x["net"] or 0.0) for x in st_list), 2)
+        sectors.append({
+            "name": sec_name,
+            "cap": tot_cap,
+            "amt": tot_amt,
+            "net": tot_net,
+            "stocks": [
+                {"c": x["c"], "n": x["n"], "p": x["p"], "pct": x["pct"], "cap": x["cap"], "amt": x["amt"], "net": x["net"]}
+                for x in st_list
+            ],
+        })
+    sectors.sort(key=lambda x: x["cap"], reverse=True)
+
+    if not sectors:
+        try:
+            raw_old = db._setting_get("mflow_hotmap", "")
+            if raw_old:
+                return json.loads(raw_old)
+        except Exception:
+            pass
+        return {"available": False, "updated_at": datetime.now().strftime("%H:%M:%S"), "stock_count": 0, "sector_count": 0, "sectors": []}
+
+    res = {
+        "available": True,
+        "is_live": is_live,
+        "updated_at": datetime.now().strftime("%H:%M:%S"),
+        "stock_count": sum(len(s["stocks"]) for s in sectors),
+        "sector_count": len(sectors),
+        "sectors": sectors,
+    }
+    with _HOTMAP_LOCK:
+        _HOTMAP_CACHE["ts"] = time.monotonic()
+        _HOTMAP_CACHE["data"] = res
+    try:
+        db._setting_set("mflow_hotmap", json.dumps(res, ensure_ascii=False))
+        if len(meta_map) <= 2500:
+            db._setting_set("mflow_hotmap_meta", json.dumps(meta_map, ensure_ascii=False))
+    except Exception:
+        pass
+    return res
+
+
 # ==================== 全市场人气热榜（同花顺 + 东方财富双榜聚合 · 30秒缓存） ====================
 
 _HOT_LOCK = threading.Lock()
