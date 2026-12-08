@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=91" />
+  <link rel="stylesheet" href="/static/app.css?v=92" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=91" defer></script>
+  <script src="/static/app.js?v=92" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -327,7 +327,7 @@
               </div>
             </div>
 
-            <button class="ind-chip tf-toggle-btn" id="btnToggleTermFlow" type="button" title="展开/收起底部东财个股实时资金流向面板">资金流</button>
+            <button class="ind-chip tf-toggle-btn active" id="btnToggleTermFlow" type="button" title="定位或展开/收起底部东财个股实时资金流向面板">资金流</button>
 
             <div class="tb-intraday-meta hidden" id="intradayToolbarMeta">
               <span class="tb-range-meta mono" id="intradayInfoText">当日实时分时 · 蓝线现价 / 黄线均价</span>
@@ -347,16 +347,14 @@
           <!-- Live Crosshair OHLCV + Main Overlay Legend -->
           <div class="crosshair-legend" id="crosshairLegend"></div>
 
-          <!-- Multi-pane LightweightCharts Canvas -->
+          <!-- Multi-pane LightweightCharts Canvas + Scrollable Bottom Capital Flow Section -->
           <div class="chart-scroll-wrap" id="chartScrollWrap">
             <div class="chart-canvas-host" id="chartMount"></div>
             <div class="subpane-legends" id="subpaneLegends"></div>
             <div class="chart-loading hidden" id="chartLoading">加载行情中...</div>
-          </div>
 
-          <!-- Centered Floating EastMoney Stock Capital Flow Panel (works across 分时/日/周/月 without squishing charts) -->
-          <div class="tf-backdrop hidden" id="termFlowDrawer">
-            <div class="tf-modal" role="dialog" aria-label="东财个股资金流向">
+            <!-- Scrollable Bottom EastMoney Stock Capital Flow Panel (works seamlessly below 分时/日/周/月) -->
+            <div class="tf-section" id="termFlowDrawer">
               <div class="tf-left">
                 <div class="tf-head tf-head-center">
                   <span class="tf-title">实时成交分布图</span>
@@ -375,7 +373,7 @@
                   </div>
                   <div class="tf-head-actions">
                     <button class="btn-mini" id="btnTfRefresh" type="button" title="立即刷新东财资金流">刷新</button>
-                    <button class="btn-mini" id="btnTfClose" type="button" title="关闭 (Esc)">✕</button>
+                    <button class="btn-mini" id="btnTfClose" type="button" title="收起资金流面板">收起</button>
                   </div>
                 </div>
                 <div class="tf-readout-bar mono" id="tfReadout">--</div>

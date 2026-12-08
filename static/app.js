@@ -90,7 +90,7 @@
     smPanX: 0,
     smPanY: 0,
     smDrag: null,
-    tfOpen: false,
+    tfOpen: true,
     tfMode: "intraday",
     tfData: null,
     tfHoverIdx: null,
@@ -1045,10 +1045,6 @@
         $("globalSearchInput").focus();
         $("globalSearchInput").select();
       } else if (e.key === "Escape") {
-        if (state.tfOpen) {
-          toggleTermFlow(false);
-          return;
-        }
         if (state.mfFullscreen) {
           toggleMfFullscreen(false);
           return;
@@ -6250,7 +6246,7 @@
     return state.tfData.points || [];
   }
 
-  function toggleTermFlow(forceState = null) {
+  function toggleTermFlow(forceState = null, scrollIntoView = false) {
     const drawer = $("termFlowDrawer");
     const btn = $("btnToggleTermFlow");
     if (!drawer) return;
@@ -6274,6 +6270,9 @@
       if (next && state.tfData) {
         drawTermFlowPie();
         drawTermFlowLine();
+      }
+      if (next && scrollIntoView) {
+        drawer.scrollIntoView({ behavior: "smooth", block: "start" });
       }
     });
   }
@@ -7754,11 +7753,21 @@
       $("mfDensitySeg").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.limit) === lim));
       if (state.mfData) renderMarketTreemap(state.mfData);
     });
-    $("btnToggleTermFlow")?.addEventListener("click", () => toggleTermFlow());
-    $("btnTfClose")?.addEventListener("click", () => toggleTermFlow(false));
-    $("termFlowDrawer")?.addEventListener("click", (e) => {
-      if (e.target === $("termFlowDrawer")) toggleTermFlow(false);
+    $("btnToggleTermFlow")?.addEventListener("click", () => {
+      if (!state.tfOpen) {
+        toggleTermFlow(true, true);
+      } else {
+        const wrap = $("chartScrollWrap");
+        const drawer = $("termFlowDrawer");
+        // 已展开且还在顶部看图时，点「资金流」直接平滑滑到底部资金流；已滑到底部时再点则收起
+        if (wrap && drawer && wrap.scrollTop < 60) {
+          drawer.scrollIntoView({ behavior: "smooth", block: "start" });
+        } else {
+          toggleTermFlow(false);
+        }
+      }
     });
+    $("btnTfClose")?.addEventListener("click", () => toggleTermFlow(false));
     $("btnTfRefresh")?.addEventListener("click", () => {
       if (state.currentCode) loadTermFlow(state.currentCode, true);
     });
