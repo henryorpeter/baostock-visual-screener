@@ -73,6 +73,7 @@
     diagReqSeq: 0,
     diagData: null,
     mfData: null,
+    mfBoardCache: new Map(), // `${board}:${sort}` -> { ts, data }
     mfBoard: "industry",
     mfSort: "net",
     mfRankSide: "inflow",
@@ -6231,13 +6232,43 @@
     }, ms);
   }
 
+  function setMfLoading(show, text = "正在加载实时资金…") {
+    const mask = $("mfLoading");
+    const txt = $("mfLoadingText");
+    if (txt && text) txt.textContent = text;
+    if (mask) mask.classList.toggle("hidden", !show);
+  }
+
+  function setMfChartLoading(show, text = "正在加载分时资金…") {
+    const mask = $("mfChartLoading");
+    const txt = $("mfChartLoadingText");
+    if (txt && text) txt.textContent = text;
+    if (mask) mask.classList.toggle("hidden", !show);
+  }
+
   async function loadMarketFlow(force = false, isPoll = false) {
     if (isPoll && state.mfInFlight) return;
     const seq = ++state.mfReqSeq;
     const reqBoard = state.mfBoard;
+    const reqSort = state.mfSort;
+    const ckey = `${reqBoard}:${reqSort}`;
+    const boardNames = { industry: "行业板块", concept: "概念板块", stock: "个股资金" };
     state.mfInFlight = true;
+
+    // 切换板块/排序时：若 60 秒内曾看过该板块则 0ms 秒切缓存并后台静默更新；首次加载则立刻弹出加载框
+    const cached = !force ? state.mfBoardCache.get(ckey) : null;
+    const hasWarmCache = Boolean(cached && (Date.now() - cached.ts) < 60000);
+    if (!isPoll) {
+      if (hasWarmCache) {
+        state.mfData = cached.data;
+        if (state.view === "market") renderMarketFlow(cached.data);
+      } else {
+        setMfLoading(true, force ? `正在刷新${boardNames[reqBoard] || ""}…` : `正在切换至 ${boardNames[reqBoard] || ""}…`);
+      }
+    }
+
     try {
-      const qs = new URLSearchParams({ board: reqBoard, sort: state.mfSort });
+      const qs = new URLSearchParams({ board: reqBoard, sort: reqSort });
       if (force) qs.set("force", "1");
       const data = await apiJson(`/api/market/flow?${qs.toString()}`);
       if (seq !== state.mfReqSeq) return;
@@ -6245,13 +6276,19 @@
         return;
       }
       state.mfData = data;
+      if (data.available) {
+        state.mfBoardCache.set(ckey, { ts: Date.now(), data });
+      }
       if (state.view === "market") renderMarketFlow(data);
     } catch (err) {
       if (seq !== state.mfReqSeq) return;
       const hm = $("mfTreemap");
       if (hm && !state.mfData) hm.innerHTML = `<div class="mf-empty">盘面资金数据加载失败：${escHtml(err.message)}</div>`;
     } finally {
-      if (seq === state.mfReqSeq) state.mfInFlight = false;
+      if (seq === state.mfReqSeq) {
+        state.mfInFlight = false;
+        setMfLoading(false);
+      }
     }
   }
 
@@ -6287,6 +6324,7 @@
     }
     const rd = $("mfChartReadout");
     if (rd && !silent) rd.textContent = `正在加载 ${name || code} 分时主力资金…`;
+    if (!silent) setMfChartLoading(true, `正在加载 ${name || code} 实时分时资金…`);
     try {
       const qs = force ? "?force=1" : "";
       const data = await apiJson(`/api/market/stock-flow/${encodeURIComponent(code)}${qs}`);
@@ -6301,6 +6339,8 @@
       if (seq !== state.mfStockFlowSeq || silent) return;
       state.mfStockFlow = { available: false, code, name, unit: "万", points: [] };
       if (state.view === "market") drawMarketFlowChart();
+    } finally {
+      if (seq === state.mfStockFlowSeq) setMfChartLoading(false);
     }
   }
 

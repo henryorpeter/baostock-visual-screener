@@ -5092,6 +5092,47 @@ body {
 }
 
 /* Instant Glassmorphic Treemap Hover Tooltip */
+.mf-loading-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 15;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: rgba(10, 13, 18, 0.58);
+  backdrop-filter: blur(3px);
+  color: #f0f2f5;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.mf-loading-mask.mf-loading-soft {
+  background: rgba(10, 13, 18, 0.42);
+  font-size: 12px;
+}
+
+[data-theme="light"] .mf-loading-mask {
+  background: rgba(255, 255, 255, 0.72);
+  color: #111827;
+}
+
+.mf-spinner {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.25);
+  border-top-color: var(--up);
+  animation: spin 0.7s linear infinite;
+  flex-shrink: 0;
+}
+
+[data-theme="light"] .mf-spinner {
+  border-color: rgba(15, 23, 42, 0.16);
+  border-top-color: var(--up);
+}
+
 .mf-tooltip {
   position: absolute;
   z-index: 20;

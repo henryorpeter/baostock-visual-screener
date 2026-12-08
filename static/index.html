@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=76" />
+  <link rel="stylesheet" href="/static/app.css?v=77" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=76" defer></script>
+  <script src="/static/app.js?v=77" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -743,6 +743,10 @@
               <div class="mf-treemap" id="mfTreemap">
                 <div class="mf-empty">正在加载实时资金云图…</div>
               </div>
+              <div class="mf-loading-mask hidden" id="mfLoading">
+                <span class="mf-spinner" aria-hidden="true"></span>
+                <span id="mfLoadingText">正在切换数据…</span>
+              </div>
               <div class="mf-tooltip hidden" id="mfTooltip"></div>
             </div>
           </section>
@@ -769,6 +773,10 @@
             </div>
             <div class="mf-canvas-wrap">
               <canvas class="mf-flow-canvas" id="mfFlowCanvas"></canvas>
+              <div class="mf-loading-mask mf-loading-soft hidden" id="mfChartLoading">
+                <span class="mf-spinner" aria-hidden="true"></span>
+                <span id="mfChartLoadingText">正在加载分时资金…</span>
+              </div>
             </div>
           </section>
         </div>
