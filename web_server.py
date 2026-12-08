@@ -895,7 +895,8 @@ async def api_stock_flow(request):
     if not _valid_code(code):
         return JSONResponse({"error": "股票代码格式无效"}, status_code=400)
     force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
-    data = await asyncio.to_thread(sync.fetch_stock_intraday_flow, code, force)
+    detail = str(request.query_params.get("detail", "0")).strip().lower() in ("1", "true", "yes")
+    data = await asyncio.to_thread(sync.fetch_stock_intraday_flow, code, force, detail)
     return JSONResponse(data)
 
 

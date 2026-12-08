@@ -5465,6 +5465,250 @@ body {
   border-radius: 2px;
 }
 
+/* Terminal Bottom Collapsible Capital Flow Drawer (EastMoney Pie + 5-Tier Flow Curves) */
+.tf-toggle-btn.active {
+  background: rgba(232, 56, 197, 0.14);
+  border-color: rgba(232, 56, 197, 0.55);
+  color: #e838c5;
+  font-weight: 700;
+}
+
+[data-theme="light"] .tf-toggle-btn.active {
+  background: #fdf2f8;
+  border-color: #db2777;
+  color: #be185d;
+}
+
+.tf-drawer {
+  flex-shrink: 0;
+  height: 274px;
+  display: grid;
+  grid-template-columns: 310px 1fr;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.tf-drawer.hidden {
+  display: none;
+}
+
+.tf-left {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-right: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+}
+
+.tf-right {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--bg-surface);
+}
+
+.tf-head {
+  height: 32px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
+.tf-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.tf-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.tf-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tf-tab {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.tf-tab.active {
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.tf-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tf-readout {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 340px;
+}
+
+.tf-pie-wrap {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  padding: 2px 4px;
+}
+
+#tfPieCanvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.tf-dist-cols {
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px 10px;
+  padding: 5px 10px 7px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11px;
+}
+
+.tf-dist-hdr {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+
+.tf-dist-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.tf-dist-row i {
+  display: inline-block;
+  width: 10px;
+  height: 7px;
+  border-radius: 1.5px;
+  flex-shrink: 0;
+}
+
+.tf-dist-row .v {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  margin-left: auto;
+}
+
+.tf-dist-row .v.up { color: var(--up); }
+.tf-dist-row .v.down { color: var(--down); }
+
+.tf-line-wrap {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+
+#tfLineCanvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+}
+
+.tf-legend {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 3px 10px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.tf-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tf-legend i {
+  display: inline-block;
+  width: 10px;
+  height: 8px;
+  border-radius: 2px;
+}
+
+.tf-summary-grid {
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 3px 12px;
+  padding: 5px 12px 7px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  font-size: 11px;
+}
+
+.tf-sum-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.tf-sum-k {
+  color: var(--text-muted);
+}
+
+.tf-sum-v {
+  font-weight: 700;
+}
+
+.tf-sum-v.up { color: var(--up); }
+.tf-sum-v.down { color: var(--down); }
+
+@media (max-width: 980px) {
+  .tf-drawer {
+    height: auto;
+    grid-template-columns: 1fr;
+  }
+  .tf-left {
+    border-right: 0;
+    border-bottom: 1px solid var(--border-subtle);
+    height: 220px;
+  }
+  .tf-right {
+    height: 250px;
+  }
+}
+
 .mf-rank-num {
   display: inline-flex;
   align-items: center;

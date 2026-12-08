@@ -1938,9 +1938,11 @@ def test_market_flow_parser_and_api(monkeypatch):
         "market_flow": {"latest": {"t": "15:00", "main": -381.74, "super": -166.8, "big": -214.94, "retail": 350.84}, "points": []},
         "inflow": s_rows if board == "stock" else rows, "outflow": [], "heatmap": s_rows if board == "stock" else rows,
     })
-    monkeypatch.setattr(sync, "fetch_stock_intraday_flow", lambda code, force=False: {
+    monkeypatch.setattr(sync, "fetch_stock_intraday_flow", lambda code, force=False, detail=False: {
         "available": True, "code": code, "name": "贵州茅台", "unit": "万",
         "latest": parsed_sf["latest"], "points": parsed_sf["points"],
+        "dist": {"main_net": 1500.0, "main_pct": 8.18} if detail else None,
+        "daily_points": [] if detail else [],
     })
     st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/market/flow", urlencode({"board": "stock", "sort": "net"}))
     assert st == 200

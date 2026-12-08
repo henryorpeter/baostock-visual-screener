@@ -90,6 +90,12 @@
     smPanX: 0,
     smPanY: 0,
     smDrag: null,
+    tfOpen: false,
+    tfMode: "intraday",
+    tfData: null,
+    tfHoverIdx: null,
+    tfReqSeq: 0,
+    tfTimer: null,
     mfTopTargets: { in: null, out: null },
     mfTileMap: new Map(),
     mfChartMode: "market", // "market" | "stock"
@@ -2701,6 +2707,7 @@
     state.klineData = null;
     state.intradayData = null;
     state.lastLiveOb = null;
+    if (state.tfOpen) loadTermFlow(code, false);
     state.klineUseScanRange = Boolean(opts.useScanRange);
     state.openedFromView = opts.fromView || (opts.fromHot ? "hot" : null);
     const backBtn = $("btnBackHot");
@@ -6221,6 +6228,339 @@
     initMarketFlowEvents();
   });
 
+  // ==================== TERMINAL BOTTOM COLLAPSIBLE CAPITAL FLOW DRAWER ====================
+  function fmtWanAuto(v, signed = false) {
+    if (v === null || v === undefined || !Number.isFinite(Number(v))) return "--";
+    const n = Number(v);
+    const sign = signed ? (n > 0 ? "+" : n < 0 ? "-" : "") : (n < 0 ? "-" : "");
+    const a = Math.abs(n);
+    if (a >= 10000) return `${sign}${(a / 10000).toFixed(3).replace(/\.?0+$/, "")}亿`;
+    if (a >= 1000) return `${sign}${Math.round(a)}万`;
+    if (a >= 100) return `${sign}${a.toFixed(1)}万`;
+    return `${sign}${a.toFixed(2)}万`;
+  }
+
+  function getTermFlowPoints() {
+    if (!state.tfData) return [];
+    if (state.tfMode === "daily") return state.tfData.daily_points || [];
+    return state.tfData.points || [];
+  }
+
+  function toggleTermFlow(forceState = null) {
+    const drawer = $("termFlowDrawer");
+    const btn = $("btnToggleTermFlow");
+    if (!drawer) return;
+    const next = forceState !== null ? Boolean(forceState) : !state.tfOpen;
+    state.tfOpen = next;
+    drawer.classList.toggle("hidden", !next);
+    btn?.classList.toggle("active", next);
+    if (state.tfTimer) {
+      clearInterval(state.tfTimer);
+      state.tfTimer = null;
+    }
+    if (next) {
+      if (state.currentCode) loadTermFlow(state.currentCode, false);
+      state.tfTimer = setInterval(() => {
+        if (state.tfOpen && state.view === "terminal" && !document.hidden && state.currentCode) {
+          loadTermFlow(state.currentCode, false, true);
+        }
+      }, 12000);
+    }
+    requestAnimationFrame(() => {
+      if (state.interval === "分时" && state.intradayData) renderIntradayChart(state.intradayData);
+      else if (state.klineData) renderCharts(state.klineData);
+      if (next && state.tfData) {
+        drawTermFlowPie();
+        drawTermFlowLine();
+      }
+    });
+  }
+
+  async function loadTermFlow(code, force = false, silent = false) {
+    if (!code || code === "sh.000001") {
+      state.tfData = null;
+      drawTermFlowPie();
+      drawTermFlowLine();
+      return;
+    }
+    const seq = ++state.tfReqSeq;
+    if (!silent && $("tfReadout")) $("tfReadout").textContent = "正在加载东财资金流…";
+    try {
+      const qs = force ? "?detail=1&force=1" : "?detail=1";
+      const data = await apiJson(`/api/market/stock-flow/${encodeURIComponent(code)}${qs}`);
+      if (seq !== state.tfReqSeq || code !== state.currentCode) return;
+      state.tfData = data;
+      if ($("tfStockLabel")) $("tfStockLabel").textContent = `${data.name || state.currentName || code} ${shortCode(code)}`;
+      renderTermFlowMeta(data);
+      drawTermFlowPie();
+      drawTermFlowLine();
+    } catch (err) {
+      if (seq === state.tfReqSeq && $("tfReadout")) $("tfReadout").textContent = `加载失败：${err.message}`;
+    }
+  }
+
+  function renderTermFlowMeta(data) {
+    const dist = data?.dist;
+    const colsEl = $("tfDistCols");
+    const sumEl = $("tfSummaryGrid");
+    if (colsEl) {
+      if (!dist) {
+        colsEl.innerHTML = `<div class="tf-sub">暂无成交分布数据</div>`;
+      } else {
+        const inRows = [
+          ["超大单", dist.super_in, "#7f0000"],
+          ["大单", dist.big_in, "#c00000"],
+          ["中单", dist.mid_in, "#ef3b3b"],
+          ["小单", dist.retail_in, "#ff7a7a"],
+        ];
+        const outRows = [
+          ["超大单", dist.super_out, "#004d1a"],
+          ["大单", dist.big_out, "#0a7e2f"],
+          ["中单", dist.mid_out, "#22b14c"],
+          ["小单", dist.retail_out, "#6fe085"],
+        ];
+        const mk = (hdr, list, cls) =>
+          `<div><div class="tf-dist-hdr">${hdr}</div>${list
+            .map(([k, v, c]) => `<div class="tf-dist-row"><i style="background:${c}"></i><span>${k}</span><span class="v ${cls}">${fmtWanAuto(v)}</span></div>`)
+            .join("")}</div>`;
+        colsEl.innerHTML = mk("流入", inRows, "up") + mk("流出", outRows, "down");
+      }
+    }
+    if (sumEl) {
+      if (!dist) {
+        sumEl.innerHTML = "";
+      } else {
+        const pair = (k1, v1, k2, v2) => {
+          const c1 = (Number(v1) || 0) >= 0 ? "up" : "down";
+          const c2 = (Number(v2) || 0) >= 0 ? "up" : "down";
+          const pTxt = v2 !== null && v2 !== undefined ? `${Number(v2).toFixed(2)}%` : "--";
+          return `
+            <div class="tf-sum-item"><span class="tf-sum-k">${k1}</span><span class="tf-sum-v ${c1}">${fmtWanAuto(v1, true)}</span></div>
+            <div class="tf-sum-item"><span class="tf-sum-k">${k2}</span><span class="tf-sum-v ${c2}">${pTxt}</span></div>`;
+        };
+        sumEl.innerHTML = [
+          pair("主力净流入", dist.main_net, "主力净占比", dist.main_pct),
+          pair("超大单净流入", dist.super_net, "超大单净占比", dist.super_pct),
+          pair("大单净流入", dist.big_net, "大单净占比", dist.big_pct),
+          pair("中单净流入", dist.mid_net, "中单净占比", dist.mid_pct),
+          pair("小单净流入", dist.retail_net, "小单净占比", dist.retail_pct),
+        ].join("");
+        // 2-column paired grid (3 rows x 4 cells = 2 pairs per row looks crisp, keep 2 columns on 3rd row)
+        sumEl.style.gridTemplateColumns = "repeat(4, 1fr)";
+      }
+    }
+  }
+
+  function drawTermFlowPie() {
+    const canvas = $("tfPieCanvas");
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const W = Math.max(180, Math.floor(rect.width));
+    const H = Math.max(110, Math.floor(rect.height));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+    }
+    const g = canvas.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, W, H);
+
+    const dist = state.tfData?.dist;
+    const dark = state.theme !== "light";
+    if (!dist) {
+      g.fillStyle = dark ? "#8b98ad" : "#64748b";
+      g.font = "11.5px sans-serif";
+      g.textAlign = "center";
+      g.fillText("暂无分布数据", W / 2, H / 2);
+      return;
+    }
+
+    // 东财顺时针 8 瓣：12点顺时针先画红(流入: 超大/大/中/小)，再画绿(流出: 小/中/大/超大)
+    const slices = [
+      { label: "超大单流入", v: Math.max(0, Number(dist.super_in) || 0), c: "#7f0000" },
+      { label: "大单流入", v: Math.max(0, Number(dist.big_in) || 0), c: "#c00000" },
+      { label: "中单流入", v: Math.max(0, Number(dist.mid_in) || 0), c: "#ef3b3b" },
+      { label: "小单流入", v: Math.max(0, Number(dist.retail_in) || 0), c: "#ff7a7a" },
+      { label: "小单流出", v: Math.max(0, Number(dist.retail_out) || 0), c: "#6fe085" },
+      { label: "中单流出", v: Math.max(0, Number(dist.mid_out) || 0), c: "#22b14c" },
+      { label: "大单流出", v: Math.max(0, Number(dist.big_out) || 0), c: "#0a7e2f" },
+      { label: "超大单流出", v: Math.max(0, Number(dist.super_out) || 0), c: "#004d1a" },
+    ];
+    const total = slices.reduce((s, x) => s + x.v, 0);
+    if (total <= 0) return;
+
+    const cx = W / 2;
+    const cy = H / 2;
+    const R = Math.max(28, Math.min(W * 0.25, H * 0.43));
+    let ang = -Math.PI / 2;
+
+    g.font = "10px 'PingFang SC','Microsoft YaHei',sans-serif";
+    g.textBaseline = "middle";
+    for (const sl of slices) {
+      const sweep = (sl.v / total) * Math.PI * 2;
+      if (sweep <= 0.002) continue;
+      const mid = ang + sweep / 2;
+      g.beginPath();
+      g.moveTo(cx, cy);
+      g.arc(cx, cy, R, ang, ang + sweep);
+      g.closePath();
+      g.fillStyle = sl.c;
+      g.fill();
+
+      if (sweep >= 0.16) {
+        const cos = Math.cos(mid), sin = Math.sin(mid);
+        const x1 = cx + cos * (R + 2), y1 = cy + sin * (R + 2);
+        const x2 = cx + cos * (R + 11), y2 = cy + sin * (R + 11);
+        const right = cos >= 0;
+        const x3 = x2 + (right ? 10 : -10);
+        g.strokeStyle = sl.c;
+        g.lineWidth = 1;
+        g.beginPath();
+        g.moveTo(x1, y1);
+        g.lineTo(x2, y2);
+        g.lineTo(x3, y2);
+        g.stroke();
+        g.fillStyle = dark ? "#cbd5e1" : "#334155";
+        g.textAlign = right ? "left" : "right";
+        g.fillText(sl.label, x3 + (right ? 3 : -3), y2);
+      }
+      ang += sweep;
+    }
+  }
+
+  function drawTermFlowLine() {
+    const canvas = $("tfLineCanvas");
+    if (!canvas) return;
+    const pts = getTermFlowPoints();
+    const rect = canvas.getBoundingClientRect();
+    const W = Math.max(260, Math.floor(rect.width));
+    const H = Math.max(110, Math.floor(rect.height));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+    }
+    const g = canvas.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, W, H);
+
+    const dark = state.theme !== "light";
+    const gridCol = dark ? "rgba(148,163,184,0.14)" : "rgba(15,23,42,0.1)";
+    const textCol = dark ? "#94a3b8" : "#64748b";
+    if (!pts.length) {
+      g.fillStyle = textCol;
+      g.font = "12px sans-serif";
+      g.textAlign = "center";
+      g.fillText("暂无东财个股资金流向曲线", W / 2, H / 2);
+      if ($("tfReadout")) $("tfReadout").textContent = "暂无资金流向数据";
+      return;
+    }
+
+    const padL = 56, padR = 14, padT = 10, padB = 20;
+    const cw = W - padL - padR;
+    const ch = H - padT - padB;
+    let maxAbs = 50;
+    for (const p of pts) {
+      for (const k of ["main", "super", "big", "mid", "retail"]) {
+        const v = Math.abs(Number(p[k]) || 0);
+        if (v > maxAbs) maxAbs = v;
+      }
+    }
+    maxAbs *= 1.12;
+    const minV = -maxAbs, maxV = maxAbs;
+    const isIntra = state.tfMode === "intraday";
+    const totalSlots = isIntra ? Math.max(240, pts.length - 1) : Math.max(1, pts.length - 1);
+    const xOf = (i) => padL + (i / totalSlots) * cw;
+    const yOf = (v) => padT + ((maxV - v) / (maxV - minV)) * ch;
+
+    g.font = "10px ui-monospace, Consolas, monospace";
+    g.textAlign = "right";
+    g.textBaseline = "middle";
+    for (let s = 0; s <= 4; s++) {
+      const v = minV + ((maxV - minV) * s) / 4;
+      const y = Math.round(yOf(v)) + 0.5;
+      g.strokeStyle = gridCol;
+      g.lineWidth = 1;
+      g.beginPath();
+      g.moveTo(padL, y);
+      g.lineTo(W - padR, y);
+      g.stroke();
+      g.fillStyle = textCol;
+      const lbl = Math.abs(v) < 1 ? "0" : (Math.abs(v) >= 10000 ? `${(v / 10000).toFixed(1)}亿` : `${Math.round(v)}`);
+      g.fillText(lbl, padL - 6, y);
+    }
+
+    const y0 = Math.round(yOf(0)) + 0.5;
+    g.save();
+    g.strokeStyle = dark ? "rgba(226,232,240,0.35)" : "rgba(15,23,42,0.28)";
+    g.setLineDash([3, 3]);
+    g.beginPath();
+    g.moveTo(padL, y0);
+    g.lineTo(W - padR, y0);
+    g.stroke();
+    g.restore();
+
+    const series = [
+      ["retail", "#60a5fa", 1.2],
+      ["mid", "#f59e0b", 1.2],
+      ["big", "#ef4444", 1.35],
+      ["super", "#7f1d1d", 1.35],
+      ["main", "#e838c5", 1.9],
+    ];
+    for (const [k, col, w] of series) {
+      g.save();
+      g.strokeStyle = col;
+      g.lineWidth = w;
+      g.lineJoin = "round";
+      g.beginPath();
+      let started = false;
+      pts.forEach((p, i) => {
+        const v = p[k];
+        if (v === null || v === undefined || !Number.isFinite(v)) return;
+        const x = xOf(i), y = yOf(v);
+        if (!started) { g.moveTo(x, y); started = true; }
+        else g.lineTo(x, y);
+      });
+      g.stroke();
+      g.restore();
+    }
+
+    // X 轴时间刻度（分时模式固定 09:31 / 10:30 / 11:30 / 14:00 / 15:00 与东财完全一致）
+    g.fillStyle = textCol;
+    g.textAlign = "center";
+    g.textBaseline = "top";
+    if (isIntra) {
+      const marks = [[0, "09:31"], [60, "10:30"], [120, "11:30"], [180, "14:00"], [240, "15:00"]];
+      for (const [idx, lbl] of marks) g.fillText(lbl, xOf(idx), H - padB + 4);
+    } else {
+      const marks = [0, Math.floor(pts.length * 0.25), Math.floor(pts.length * 0.5), Math.floor(pts.length * 0.75), pts.length - 1];
+      const seenX = new Set();
+      for (const ti of marks) {
+        if (ti < 0 || ti >= pts.length || seenX.has(ti)) continue;
+        seenX.add(ti);
+        g.fillText(pts[ti].t, xOf(ti), H - padB + 4);
+      }
+    }
+
+    const activeIdx = state.tfHoverIdx !== null && pts[state.tfHoverIdx] ? state.tfHoverIdx : pts.length - 1;
+    const hp = pts[activeIdx];
+    if (state.tfHoverIdx !== null && hp) {
+      const hx = Math.round(xOf(state.tfHoverIdx)) + 0.5;
+      g.save();
+      g.strokeStyle = dark ? "rgba(226,232,240,0.4)" : "rgba(15,23,42,0.3)";
+      g.setLineDash([3, 3]);
+      g.beginPath();
+      g.moveTo(hx, padT);
+      g.lineTo(hx, H - padB);
+      g.stroke();
+      g.restore();
+    }
+    if (hp && $("tfReadout")) {
+      $("tfReadout").textContent = `${hp.t} · 主力 ${fmtWanAuto(hp.main, true)} · 超大 ${fmtWanAuto(hp.super, true)} · 大单 ${fmtWanAuto(hp.big, true)} · 小单 ${fmtWanAuto(hp.retail, true)}`;
+    }
+  }
+
   // ==================== MARKET FLOW MONITOR (盘面实时动向 · 板块/个股热力图 + 分时资金曲线) ====================
   function stopMarketFlowPolling() {
     state.mfPollGen++;
@@ -7412,6 +7752,47 @@
       $("mfDensitySeg").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.limit) === lim));
       if (state.mfData) renderMarketTreemap(state.mfData);
     });
+    $("btnToggleTermFlow")?.addEventListener("click", () => toggleTermFlow());
+    $("btnTfClose")?.addEventListener("click", () => toggleTermFlow(false));
+    $("btnTfRefresh")?.addEventListener("click", () => {
+      if (state.currentCode) loadTermFlow(state.currentCode, true);
+    });
+    $("tfModeSeg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".tf-tab");
+      if (!btn || btn.dataset.mode === state.tfMode) return;
+      state.tfMode = btn.dataset.mode;
+      state.tfHoverIdx = null;
+      $("tfModeSeg").querySelectorAll(".tf-tab").forEach((b) => b.classList.toggle("active", b === btn));
+      drawTermFlowLine();
+    });
+    const tfLine = $("tfLineCanvas");
+    if (tfLine) {
+      tfLine.addEventListener("mousemove", (e) => {
+        const pts = getTermFlowPoints();
+        if (!pts.length) return;
+        const r = tfLine.getBoundingClientRect();
+        const padL = 54, padR = 14;
+        const ratio = Math.max(0, Math.min(1, (e.clientX - r.left - padL) / Math.max(1, r.width - padL - padR)));
+        const idx = Math.round(ratio * (pts.length - 1));
+        if (idx !== state.tfHoverIdx) {
+          state.tfHoverIdx = idx;
+          drawTermFlowLine();
+        }
+      });
+      tfLine.addEventListener("mouseleave", () => {
+        if (state.tfHoverIdx !== null) {
+          state.tfHoverIdx = null;
+          drawTermFlowLine();
+        }
+      });
+    }
+    window.addEventListener("resize", () => {
+      if (state.tfOpen && state.tfData) {
+        drawTermFlowPie();
+        drawTermFlowLine();
+      }
+    });
+
     $("btnMfExpand")?.addEventListener("click", () => toggleMfFullscreen(true));
     $("btnSmClose")?.addEventListener("click", () => toggleMfFullscreen(false));
     $("btnSmRefresh")?.addEventListener("click", () => loadStarMap(true));

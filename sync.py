@@ -3285,20 +3285,52 @@ def _fetch_em_day_flow(secid, secid2=None, unit_div=1e8):
     return None
 
 
-def fetch_stock_intraday_flow(code, force=False):
-    """获取单只个股当日 240 分钟主力/超大单/大单/小单分时资金流向（东财源，单位：万元，盘中 10s / 盘后 25s 缓存）。"""
-    empty = {"available": False, "code": code, "unit": "万", "period": "intraday", "latest": None, "points": []}
+def _fetch_em_stock_dist(secid):
+    """获取东财个股实时 8 档流入/流出成交分布及今日各档净流入与净占比（单位：万元 / %）。"""
+    try:
+        p = _https_json(
+            "https://push2.eastmoney.com/api/qt/stock/get",
+            {
+                "secid": secid, "fltt": 2, "invt": 2,
+                "fields": "f57,f58,f135,f136,f137,f138,f139,f140,f141,f142,f143,f144,f145,f146,f147,f148,f149,f193,f194,f195,f196,f197",
+            },
+            "https://data.eastmoney.com/",
+            timeout=3.5,
+            retries=2,
+        )
+        d = (p or {}).get("data") or {}
+        if not d:
+            return None
+        def _w(key):
+            v = _num_or_none(d.get(key), 2)
+            return round(v / 1e4, 2) if v is not None else None
+        return {
+            "name": str(d.get("f58") or "").strip(),
+            "super_in": _w("f138"), "super_out": _w("f139"), "super_net": _w("f140"), "super_pct": _num_or_none(d.get("f194"), 2),
+            "big_in": _w("f141"), "big_out": _w("f142"), "big_net": _w("f143"), "big_pct": _num_or_none(d.get("f195"), 2),
+            "mid_in": _w("f144"), "mid_out": _w("f145"), "mid_net": _w("f146"), "mid_pct": _num_or_none(d.get("f196"), 2),
+            "retail_in": _w("f147"), "retail_out": _w("f148"), "retail_net": _w("f149"), "retail_pct": _num_or_none(d.get("f197"), 2),
+            "main_in": _w("f135"), "main_out": _w("f136"), "main_net": _w("f137"), "main_pct": _num_or_none(d.get("f193"), 2),
+        }
+    except Exception:
+        return None
+
+
+def fetch_stock_intraday_flow(code, force=False, detail=False):
+    """获取单只个股当日 240 分钟主力/超大单/大单/中单/小单分时资金流向（东财源，detail=True 时附带 8 档成交分布与近20日盘后趋势）。"""
+    empty = {"available": False, "code": code, "unit": "万", "period": "intraday", "latest": None, "points": [], "dist": None, "daily_points": []}
     if not code or code == "sh.000001" or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
         return empty
     now = time.monotonic()
     ttl = _SFLOW_TTL_LIVE if _is_mflow_trading_time() else _SFLOW_TTL_IDLE
+    ckey = (code, bool(detail))
     prev_good = None
     with _SFLOW_LOCK:
-        cached = _SFLOW_CACHE.get(code)
+        cached = _SFLOW_CACHE.get(ckey)
         if cached is not None:
             prev_good = cached[1]
             if not force and (now - cached[0]) < ttl:
-                _SFLOW_CACHE.move_to_end(code)
+                _SFLOW_CACHE.move_to_end(ckey)
                 return cached[1]
     market, num = code.split(".", 1)
     secid = f"{'1' if market == 'sh' else '0'}.{num}"
@@ -3306,29 +3338,51 @@ def fetch_stock_intraday_flow(code, force=False):
     stock_name = ""
     period = "intraday"
 
-    try:
-        p = _https_json(
-            "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get",
-            {"lmt": 0, "klt": 1, "secid": secid, "fields1": "f1,f2,f3,f7", "fields2": "f51,f52,f53,f54,f55,f56"},
-            "https://data.eastmoney.com/",
-            timeout=3.5,
-            retries=2,
-        )
-        d = (p or {}).get("data") or {}
-        stock_name = str(d.get("name") or "").strip()
-        parsed = _parse_fflow_klines(d.get("klines") or [], unit_div=1e4)
-    except Exception:
-        parsed = {"latest": None, "points": []}
+    def _get_intraday():
+        try:
+            p = _https_json(
+                "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get",
+                {"lmt": 0, "klt": 1, "secid": secid, "fields1": "f1,f2,f3,f7", "fields2": "f51,f52,f53,f54,f55,f56"},
+                "https://data.eastmoney.com/",
+                timeout=3.5,
+                retries=2,
+            )
+            d = (p or {}).get("data") or {}
+            return str(d.get("name") or "").strip(), _parse_fflow_klines(d.get("klines") or [], unit_div=1e4)
+        except Exception:
+            return "", {"latest": None, "points": []}
+
+    dist = None
+    daily_points = []
+    if detail:
+        f_intra = _LIVE_POOL.submit(_get_intraday)
+        f_dist = _LIVE_POOL.submit(_fetch_em_stock_dist, secid)
+        f_day = _LIVE_POOL.submit(_fetch_em_day_flow, secid, None, 1e4)
+        stock_name, parsed = f_intra.result()
+        dist = f_dist.result()
+        em_day = f_day.result()
+        if em_day:
+            daily_points = em_day.get("points") or []
+            stock_name = stock_name or em_day.get("name") or ""
+        if dist and dist.get("name"):
+            stock_name = stock_name or dist["name"]
+    else:
+        stock_name, parsed = _get_intraday()
 
     # 东财 push2his 近20日真实5档资金（仅在分时接口无数据时兜底，始终保持东财口径）
     if not parsed["points"]:
-        em_day = _fetch_em_day_flow(secid, unit_div=1e4)
-        if em_day:
-            parsed = {"latest": em_day["latest"], "points": em_day["points"]}
-            stock_name = stock_name or em_day.get("name") or ""
+        if daily_points:
+            parsed = {"latest": daily_points[-1], "points": daily_points}
             period = "daily"
+        else:
+            em_day = _fetch_em_day_flow(secid, unit_div=1e4)
+            if em_day:
+                parsed = {"latest": em_day["latest"], "points": em_day["points"]}
+                daily_points = em_day["points"]
+                stock_name = stock_name or em_day.get("name") or ""
+                period = "daily"
 
-    if not parsed["points"]:
+    if not parsed["points"] and not dist:
         return prev_good or empty
     res = {
         "available": True,
@@ -3338,11 +3392,13 @@ def fetch_stock_intraday_flow(code, force=False):
         "period": period,
         "latest": parsed["latest"],
         "points": parsed["points"],
+        "dist": dist,
+        "daily_points": daily_points,
     }
     with _SFLOW_LOCK:
-        _SFLOW_CACHE[code] = (time.monotonic(), res)
-        _SFLOW_CACHE.move_to_end(code)
-        while len(_SFLOW_CACHE) > 48:
+        _SFLOW_CACHE[ckey] = (time.monotonic(), res)
+        _SFLOW_CACHE.move_to_end(ckey)
+        while len(_SFLOW_CACHE) > 64:
             _SFLOW_CACHE.popitem(last=False)
     return res
 
