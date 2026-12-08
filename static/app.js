@@ -6243,7 +6243,8 @@
   function getTermFlowPoints() {
     if (!state.tfData) return [];
     if (state.tfMode === "daily") return state.tfData.daily_points || [];
-    return state.tfData.points || [];
+    // 实时页签只画当日 1 分钟曲线，绝不把 20 日日线当分时画（否则折线乱成一团）
+    return state.tfData.period === "intraday" ? (state.tfData.points || []) : [];
   }
 
   function toggleTermFlow(forceState = null, scrollIntoView = false) {
@@ -6453,12 +6454,14 @@
       g.fillStyle = textCol;
       g.font = "12px sans-serif";
       g.textAlign = "center";
-      g.fillText("暂无东财个股资金流向曲线", W / 2, H / 2);
-      if ($("tfReadout")) $("tfReadout").textContent = "暂无资金流向数据";
+      const intraMissing = state.tfMode === "intraday" && state.tfData && state.tfData.period !== "intraday";
+      const msg = intraMissing ? "东财分时资金暂未返回（12 秒后自动重试），可切到「盘后资金流向趋势」查看" : "暂无东财个股资金流向曲线";
+      g.fillText(msg, W / 2, H / 2);
+      if ($("tfReadout")) $("tfReadout").textContent = intraMissing ? "分时资金加载中…" : "暂无资金流向数据";
       return;
     }
 
-    const padL = 56, padR = 14, padT = 10, padB = 20;
+    const padL = 58, padR = 16, padT = 12, padB = 22;
     const cw = W - padL - padR;
     const ch = H - padT - padB;
     let maxAbs = 50;
@@ -6468,46 +6471,79 @@
         if (v > maxAbs) maxAbs = v;
       }
     }
-    maxAbs *= 1.12;
-    const minV = -maxAbs, maxV = maxAbs;
+    // 对齐东财整百/整千刻度（3 档对称刻度：±maxV、±2/3、±1/3、0）
+    const stepRaw = (maxAbs * 1.1) / 3;
+    const mag = Math.pow(10, Math.floor(Math.log10(Math.max(1, stepRaw))));
+    const niceStep = Math.ceil(stepRaw / mag) * mag;
+    const maxV = niceStep * 3;
+    const minV = -maxV;
     const isIntra = state.tfMode === "intraday" && state.tfData?.period === "intraday";
     const totalSlots = isIntra ? Math.max(240, pts.length - 1) : Math.max(1, pts.length - 1);
     const xOf = (i) => padL + (i / totalSlots) * cw;
     const yOf = (v) => padT + ((maxV - v) / (maxV - minV)) * ch;
 
-    g.font = "10px ui-monospace, Consolas, monospace";
+    // 外框 + 水平虚线网格（复刻东财样式）
+    g.strokeStyle = gridCol;
+    g.lineWidth = 1;
+    g.strokeRect(padL + 0.5, padT + 0.5, cw, ch);
+
+    g.font = "10.5px ui-monospace, Consolas, monospace";
     g.textAlign = "right";
     g.textBaseline = "middle";
-    for (let s = 0; s <= 4; s++) {
-      const v = minV + ((maxV - minV) * s) / 4;
+    for (let s = -3; s <= 3; s++) {
+      const v = niceStep * s;
       const y = Math.round(yOf(v)) + 0.5;
-      g.strokeStyle = gridCol;
-      g.lineWidth = 1;
-      g.beginPath();
-      g.moveTo(padL, y);
-      g.lineTo(W - padR, y);
-      g.stroke();
+      if (s > -3 && s < 3) {
+        g.save();
+        g.strokeStyle = s === 0 ? (dark ? "rgba(226,232,240,0.34)" : "rgba(15,23,42,0.28)") : gridCol;
+        g.setLineDash([3, 3]);
+        g.beginPath();
+        g.moveTo(padL, y);
+        g.lineTo(W - padR, y);
+        g.stroke();
+        g.restore();
+      }
       g.fillStyle = textCol;
-      const lbl = Math.abs(v) < 1 ? "0" : (Math.abs(v) >= 10000 ? `${(v / 10000).toFixed(1)}亿` : `${Math.round(v)}`);
+      const lbl = s === 0 ? "0" : (Math.abs(v) >= 10000 ? `${(v / 10000).toFixed(1)}亿` : `${Math.round(v)}`);
       g.fillText(lbl, padL - 6, y);
     }
 
-    const y0 = Math.round(yOf(0)) + 0.5;
-    g.save();
-    g.strokeStyle = dark ? "rgba(226,232,240,0.35)" : "rgba(15,23,42,0.28)";
-    g.setLineDash([3, 3]);
-    g.beginPath();
-    g.moveTo(padL, y0);
-    g.lineTo(W - padR, y0);
-    g.stroke();
-    g.restore();
+    // 垂直时间虚线与 X 轴刻度
+    g.fillStyle = textCol;
+    g.textAlign = "center";
+    g.textBaseline = "top";
+    if (isIntra) {
+      const marks = [[0, "09:31"], [60, "10:30"], [120, "11:30"], [180, "14:00"], [240, "15:00"]];
+      for (const [idx, lbl] of marks) {
+        const vx = Math.round(xOf(idx)) + 0.5;
+        if (idx > 0 && idx < 240) {
+          g.save();
+          g.strokeStyle = gridCol;
+          g.setLineDash([3, 3]);
+          g.beginPath();
+          g.moveTo(vx, padT);
+          g.lineTo(vx, H - padB);
+          g.stroke();
+          g.restore();
+        }
+        g.fillText(lbl, vx, H - padB + 5);
+      }
+    } else {
+      const marks = [0, Math.floor(pts.length * 0.25), Math.floor(pts.length * 0.5), Math.floor(pts.length * 0.75), pts.length - 1];
+      const seenX = new Set();
+      for (const ti of marks) {
+        if (ti < 0 || ti >= pts.length || seenX.has(ti)) continue;
+        seenX.add(ti);
+        g.fillText(pts[ti].t, xOf(ti), H - padB + 5);
+      }
+    }
 
     const series = [
       ["retail", "#60a5fa", 1.2],
       ["mid", "#f59e0b", 1.2],
       ["big", "#ef4444", 1.35],
       ["super", "#7f1d1d", 1.35],
-      ["main", "#e838c5", 1.9],
+      ["main", "#e838c5", 1.85],
     ];
     for (const [k, col, w] of series) {
       g.save();
@@ -6525,23 +6561,6 @@
       });
       g.stroke();
       g.restore();
-    }
-
-    // X 轴时间刻度（分时模式固定 09:31 / 10:30 / 11:30 / 14:00 / 15:00 与东财完全一致）
-    g.fillStyle = textCol;
-    g.textAlign = "center";
-    g.textBaseline = "top";
-    if (isIntra) {
-      const marks = [[0, "09:31"], [60, "10:30"], [120, "11:30"], [180, "14:00"], [240, "15:00"]];
-      for (const [idx, lbl] of marks) g.fillText(lbl, xOf(idx), H - padB + 4);
-    } else {
-      const marks = [0, Math.floor(pts.length * 0.25), Math.floor(pts.length * 0.5), Math.floor(pts.length * 0.75), pts.length - 1];
-      const seenX = new Set();
-      for (const ti of marks) {
-        if (ti < 0 || ti >= pts.length || seenX.has(ti)) continue;
-        seenX.add(ti);
-        g.fillText(pts[ti].t, xOf(ti), H - padB + 4);
-      }
     }
 
     const activeIdx = state.tfHoverIdx !== null && pts[state.tfHoverIdx] ? state.tfHoverIdx : pts.length - 1;

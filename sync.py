@@ -142,6 +142,31 @@ def _query(fn):
     )
 
 
+def _curl_json(url, params, referer, timeout=6):
+    """使用系统内置 curl（HTTP/2 + 原生 TLS）兜底请求，绕过 Python OpenSSL 指纹被东财 push2 偶发断开的问题。"""
+    import subprocess
+    from urllib.parse import urlencode
+    full_url = f"{url}?{urlencode(params, safe=',:+!')}" if params else url
+    proc = subprocess.run(
+        [
+            "curl", "-sS", "--noproxy", "*",
+            "--max-time", str(max(2, int(timeout))),
+            "-H", f"Referer: {referer}",
+            "-H", "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            full_url,
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+        timeout=max(3, int(timeout) + 2),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError(proc.stderr.strip() or f"curl exit {proc.returncode}")
+    return json.loads(proc.stdout)
+
+
 def _https_json(url, params, referer, timeout=12, retries=3):
     error = None
     session = _http_session()
@@ -157,7 +182,9 @@ def _https_json(url, params, referer, timeout=12, retries=3):
                 req_session = requests.Session()
                 req_session.trust_env = False
                 req_session.headers.update(session.headers)
-            response = req_session.get(url, params=params, headers=headers, timeout=timeout)
+            # 东财 WAF 会直接断开 %2C 编码逗号的请求，保留原始 , : + ! 字符
+            req_url = f"{url}?{urllib.parse.urlencode(params, safe=',:+!')}" if params else url
+            response = req_session.get(req_url, headers=headers, timeout=timeout)
             response.raise_for_status()
             return response.json()
         except (requests.RequestException, ValueError) as exc:
@@ -165,7 +192,12 @@ def _https_json(url, params, referer, timeout=12, retries=3):
             if isinstance(exc, requests.exceptions.ProxyError):
                 use_direct = True
             if attempt < retries - 1:
-                time.sleep(0.4 * (attempt + 1))
+                time.sleep(0.3 * (attempt + 1))
+    if "eastmoney.com" in url:
+        try:
+            return _curl_json(url, params, referer, timeout=min(timeout, 6))
+        except Exception as exc:
+            error = exc
     raise RuntimeError(f"HTTPS 行情备用源请求失败：{error}")
 
 
@@ -3332,6 +3364,10 @@ def fetch_stock_intraday_flow(code, force=False, detail=False):
             if not force and (now - cached[0]) < ttl:
                 _SFLOW_CACHE.move_to_end(ckey)
                 return cached[1]
+        if prev_good is None or prev_good.get("period") != "intraday":
+            alt = _SFLOW_CACHE.get((code, not bool(detail)))
+            if alt is not None and alt[1].get("period") == "intraday":
+                prev_good = alt[1]
     market, num = code.split(".", 1)
     secid = f"{'1' if market == 'sh' else '0'}.{num}"
     parsed = {"latest": None, "points": []}
@@ -3342,7 +3378,7 @@ def fetch_stock_intraday_flow(code, force=False, detail=False):
         try:
             p = _https_json(
                 "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get",
-                {"lmt": 0, "klt": 1, "secid": secid, "fields1": "f1,f2,f3,f7", "fields2": "f51,f52,f53,f54,f55,f56"},
+                {"lmt": 0, "klt": 1, "secid": secid, "fields1": "f1,f2,f3,f7", "fields2": "f51,f52,f53,f54,f55,f56", "ut": "b2884a393a59ad64002292a3e90d46a5"},
                 "https://data.eastmoney.com/",
                 timeout=3.5,
                 retries=2,
@@ -3355,11 +3391,11 @@ def fetch_stock_intraday_flow(code, force=False, detail=False):
     dist = None
     daily_points = []
     if detail:
-        f_intra = _LIVE_POOL.submit(_get_intraday)
-        f_dist = _LIVE_POOL.submit(_fetch_em_stock_dist, secid)
+        # push2his 与 push2 不同主机可并发；同主机 push2 的分时曲线与 8 档分布错峰 80ms 顺序拉取，避免双并发触发东财断连
         f_day = _LIVE_POOL.submit(_fetch_em_day_flow, secid, None, 1e4)
-        stock_name, parsed = f_intra.result()
-        dist = f_dist.result()
+        stock_name, parsed = _get_intraday()
+        time.sleep(0.08)
+        dist = _fetch_em_stock_dist(secid)
         em_day = f_day.result()
         if em_day:
             daily_points = em_day.get("points") or []
@@ -3368,6 +3404,11 @@ def fetch_stock_intraday_flow(code, force=False, detail=False):
             stock_name = stock_name or dist["name"]
     else:
         stock_name, parsed = _get_intraday()
+
+    # 分时接口偶发限流时，优先复用上次成功的当日 1 分钟曲线，绝不用日线覆盖
+    if not parsed["points"] and prev_good and prev_good.get("period") == "intraday" and prev_good.get("points"):
+        parsed = {"latest": prev_good["latest"], "points": prev_good["points"]}
+        stock_name = stock_name or prev_good.get("name") or ""
 
     # 东财 push2his 近20日真实5档资金（仅在分时接口无数据时兜底，始终保持东财口径）
     if not parsed["points"]:
