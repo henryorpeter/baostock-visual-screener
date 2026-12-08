@@ -6466,8 +6466,12 @@
 
     const areaKey = state.smArea === "amt" ? "amt" : "cap";
     if (recompute || !state.smLayout || state.smLayout.W !== W || state.smLayout.H !== H || state.smLayout.areaKey !== areaKey) {
+      // 幂次压缩权重：保留龙头大块辨识度，同时防止几只超巨银行/白酒吞掉半屏，让 60+ 行业分布均衡清晰
       const secItems = state.smData.sectors
-        .map((s) => ({ ...s, _w: Math.max(Number(s[areaKey]) || 0, 1) }))
+        .map((s) => {
+          const stWeighted = (s.stocks || []).reduce((acc, st) => acc + Math.pow(Math.max(Number(st[areaKey]) || 0, 1), 0.54), 0);
+          return { ...s, _w: Math.max(Math.pow(stWeighted, 0.88), 2) };
+        })
         .sort((a, b) => b._w - a._w);
       const secRects = [];
       squarifyRects(secItems, 0, 0, W, H, secRects);
@@ -6479,7 +6483,7 @@
         const innerW = Math.max(0, sr.w - 2);
         const innerH = Math.max(0, sr.h - hdrH - 1);
         const stItems = (sr.item.stocks || [])
-          .map((st) => ({ ...st, _w: Math.max(Number(st[areaKey]) || 0, 0.2) }))
+          .map((st) => ({ ...st, _w: Math.pow(Math.max(Number(st[areaKey]) || 0, 1), 0.54) }))
           .sort((a, b) => b._w - a._w);
         const stRects = [];
         if (innerW > 1 && innerH > 1) squarifyRects(stItems, innerX, innerY, innerW, innerH, stRects);
@@ -6532,9 +6536,11 @@
           g.rect(st.x + 2, st.y + 1, rw - 4, rh - 2);
           g.clip();
           const minD = Math.min(rw, rh * 1.4);
-          const fName = minD >= 115 ? 16 : minD >= 82 ? 13.5 : minD >= 56 ? 11.5 : 10;
+          const fName = minD >= 115 ? 15 : minD >= 82 ? 13 : minD >= 56 ? 11.5 : 10;
           const showPct = rw >= 48 && rh >= 32;
           g.fillStyle = "#ffffff";
+          g.shadowColor = "rgba(0,0,0,0.45)";
+          g.shadowBlur = 2;
           g.textAlign = "center";
           g.textBaseline = "middle";
           g.font = `700 ${fName}px 'PingFang SC','Microsoft YaHei',sans-serif`;
@@ -6545,7 +6551,7 @@
               ? (st.item.net !== null && st.item.net !== undefined ? fmtYi(st.item.net) : fmtPct(st.item.pct))
               : fmtPct(st.item.pct);
             g.font = `600 ${Math.max(10, fName - 1.5)}px ui-monospace,Consolas,monospace`;
-            g.fillStyle = "rgba(255,255,255,0.92)";
+            g.fillStyle = "rgba(255,255,255,0.95)";
             g.fillText(sub, st.x + rw / 2, st.y + rh / 2 + fName * 0.56);
           }
           g.restore();
@@ -6578,10 +6584,10 @@
     }
     const { sec, stock } = hit;
     const pNum = Number(stock.pct) || 0;
-    const bCls = pNum > 0 ? "up" : pNum < 0 ? "down" : "flat";
+    const bCls = pNum > 0 ? "is-up" : pNum < 0 ? "is-down" : "is-flat";
     const rows = (sec.stocks || []).slice(0, 14).map((st) => {
       const sp = Number(st.pct) || 0;
-      const cls = sp > 0 ? "up" : sp < 0 ? "down" : "flat";
+      const cls = sp > 0 ? "is-up" : sp < 0 ? "is-down" : "is-flat";
       const act = st.c === stock.c ? " is-active" : "";
       return `
         <div class="sm-pop-row${act}">
@@ -6801,35 +6807,32 @@
 
     const colHtml = zones.map((z) => {
       const refMag = Math.max(0.5, z.items.length > 2 ? z.items[1]._mag : z.items[0]._mag);
-      const cards = z.items.map((r, idx) => {
-        const heat = Math.min(1, Math.pow(r._mag / refMag, 0.62));
-        const barW = Math.max(8, Math.round(heat * 100));
+      const cards = z.items.map((r) => {
+        const heat = Math.min(1, Math.pow(r._mag / refMag, 0.58));
+        const lvl = heat >= 0.72 ? "l4" : heat >= 0.44 ? "l3" : heat >= 0.2 ? "l2" : "l1";
         const pctNum = Number(r.pct_chg) || 0;
         const pctTxt = fmtPct(pctNum);
         const netTxt = fmtYi(r.net_yi);
         const primaryVal = byPct ? pctTxt : netTxt;
         const secondaryVal = byPct ? netTxt : pctTxt;
-        const secCls = byPct ? ((Number(r.net_yi) || 0) >= 0 ? "up" : "down") : (pctNum >= 0 ? "up" : "down");
+        const subHint = isStock ? (r.sector || "") : (r.leader_name || "");
         const targetCode = isStock ? (r.code || "") : (r.leader_code || "");
         const targetName = isStock ? (r.name || "") : (r.leader_name || r.name || "");
         const selectedCls = selCode && targetCode === selCode ? " is-selected" : "";
-        const hotCls = idx < 3 ? " is-hot" : "";
         const id = String(++tileUid);
         state.mfTileMap.set(id, r);
 
         return `
-          <button class="mf-card ${z.isUp ? "is-up" : "is-down"}${hotCls}${selectedCls}" type="button"
-            style="--heat:${heat.toFixed(3)};--bar-w:${barW}%"
+          <button class="mf-card ${z.isUp ? "is-up" : "is-down"} ${lvl}${selectedCls}" type="button"
             data-tid="${id}" data-code="${escHtml(targetCode)}" data-name="${escHtml(targetName)}">
             <div class="mf-card-top">
               <span class="mf-card-name">${escHtml(r.name)}</span>
-              ${idx < 3 ? `<span class="mf-card-rank">${idx + 1}</span>` : ""}
+              <span class="mf-card-pct">${secondaryVal}</span>
             </div>
             <div class="mf-card-meta">
               <span class="mf-card-val">${primaryVal}</span>
-              <span class="mf-card-pct ${secCls}">${secondaryVal}</span>
+              ${subHint ? `<span class="mf-card-hint">${escHtml(subHint)}</span>` : ""}
             </div>
-            <span class="mf-card-bar" aria-hidden="true"></span>
           </button>`;
       }).join("");
 

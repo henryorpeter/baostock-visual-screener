@@ -3752,12 +3752,13 @@ def fetch_market_hotmap(force=False):
                 "sec": sec,
             }
 
-    # 按行业聚合并按流通市值降序排列（与东财大盘星图结构一致）
+    # 按行业聚合并合并「银行Ⅱ / 银行」这类同名后缀重复行业，按流通市值降序排列
     sec_buckets = {}
     for st in stocks_by_code.values():
         if st["cap"] <= 0:
             st["cap"] = max(st["amt"] * 10.0, 20.0)
-        b = sec_buckets.setdefault(st["sec"], [])
+        sec_clean = re.sub(r"[ⅡⅢ]+$", "", st["sec"]).strip() or st["sec"]
+        b = sec_buckets.setdefault(sec_clean, [])
         b.append(st)
 
     sectors = []
