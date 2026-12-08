@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=87" />
+  <link rel="stylesheet" href="/static/app.css?v=88" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=87" defer></script>
+  <script src="/static/app.js?v=88" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -921,6 +921,7 @@
           <button class="sm-seg-btn active" data-color="pct" type="button">涨跌幅</button>
           <button class="sm-seg-btn" data-color="net" type="button">主力净流</button>
         </div>
+        <button class="sm-btn mono" id="btnSmResetZoom" type="button" title="点击还原 100% 缩放"><span id="smZoomLabel">100%</span> 还原</button>
         <button class="sm-btn" id="btnSmRefresh" type="button">刷新</button>
         <button class="sm-btn sm-btn-close" id="btnSmClose" type="button">退出全屏</button>
       </div>
@@ -936,15 +937,15 @@
     <div class="sm-botbar">
       <span class="sm-summary" id="smSummary">正在加载全市场行业与个股…</span>
       <div class="sm-legend" aria-label="涨跌幅色阶">
-        <span style="background:#14b282">-4%</span>
-        <span style="background:#169a72">-3%</span>
-        <span style="background:#197e5f">-2%</span>
-        <span style="background:#1c5c4a">-1%</span>
-        <span style="background:#2a303c">0%</span>
-        <span style="background:#742836">1%</span>
-        <span style="background:#a42a3c">2%</span>
-        <span style="background:#ca2e42">3%</span>
-        <span style="background:#e4384c">4%</span>
+        <span style="background:#2ba84e">-4%</span>
+        <span style="background:#2c8d4c">-3%</span>
+        <span style="background:#2f744a">-2%</span>
+        <span style="background:#365c49">-1%</span>
+        <span style="background:#424852">0%</span>
+        <span style="background:#7a3e43">1%</span>
+        <span style="background:#a3393e">2%</span>
+        <span style="background:#c73539">3%</span>
+        <span style="background:#e13838">4%</span>
       </div>
     </div>
   </div>
