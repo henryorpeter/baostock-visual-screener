@@ -77,8 +77,10 @@
     mfBoard: "industry",
     mfSort: "net",
     mfRankSide: "inflow",
-    mfLimit: 30, // 16 | 30 | 60
+    mfLimit: 24, // 16 | 24 | 60
+    mfPrevLimit: 24,
     mfFullscreen: false,
+    mfTopTargets: { in: null, out: null },
     mfTileMap: new Map(),
     mfChartMode: "market", // "market" | "stock"
     mfSelectedStock: null, // { code, name }
@@ -6430,6 +6432,13 @@
     const next = forceState !== null ? Boolean(forceState) : !state.mfFullscreen;
     state.mfFullscreen = next;
     panel.classList.toggle("is-fullscreen", next);
+    if (next) {
+      state.mfPrevLimit = state.mfLimit;
+      state.mfLimit = 60;
+    } else if (state.mfPrevLimit) {
+      state.mfLimit = state.mfPrevLimit;
+    }
+    $("mfDensitySeg")?.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.limit) === state.mfLimit));
     if (btn) {
       btn.textContent = next ? "退出" : "全屏";
       btn.classList.toggle("active", next);
@@ -6439,15 +6448,15 @@
     });
   }
 
-  // 5 段感知热力色阶（仿 TradingView / 东财大盘云图：小额温和低饱和，龙头高饱和点亮视觉焦点）
+  // 丝绒柔和 5 段热力色阶（仿富途/TradingView：耐看护眼、深浅层次分明，无刺眼荧光）
   function heatTilePalette(isUp, t, dark) {
     const stops = dark
       ? (isUp
-          ? [[74, 34, 42], [116, 40, 54], [160, 44, 63], [201, 52, 74], [229, 67, 86]]
-          : [[24, 62, 52], [27, 92, 73], [28, 126, 95], [30, 158, 117], [30, 184, 134]])
+          ? [[62, 32, 40], [96, 39, 52], [134, 44, 62], [174, 51, 72], [208, 62, 82]]
+          : [[24, 54, 48], [26, 80, 67], [27, 108, 86], [28, 138, 106], [30, 164, 124]])
       : (isUp
-          ? [[246, 179, 188], [234, 120, 136], [216, 70, 92], [192, 42, 66], [160, 26, 49]]
-          : [[170, 224, 203], [102, 194, 160], [46, 162, 120], [23, 132, 94], [15, 106, 74]]);
+          ? [[248, 198, 205], [238, 138, 152], [218, 82, 102], [192, 48, 72], [160, 28, 52]]
+          : [[188, 232, 214], [122, 202, 172], [58, 168, 128], [28, 136, 98], [16, 108, 76]]);
     const clamped = Math.max(0, Math.min(1, t));
     const scaled = clamped * (stops.length - 1);
     const i0 = Math.min(stops.length - 2, Math.floor(scaled));
@@ -6456,9 +6465,10 @@
     const r = Math.round(c0[0] + (c1[0] - c0[0]) * f);
     const g = Math.round(c0[1] + (c1[1] - c0[1]) * f);
     const b = Math.round(c0[2] + (c1[2] - c0[2]) * f);
-    const lightInk = !dark && clamped < 0.24;
+    const r2 = Math.max(0, r - 16), g2 = Math.max(0, g - 14), b2 = Math.max(0, b - 12);
+    const lightInk = !dark && clamped < 0.26;
     return {
-      bg: `rgb(${r},${g},${b})`,
+      bg: `linear-gradient(155deg, rgb(${r},${g},${b}), rgb(${r2},${g2},${b2}))`,
       ink: lightInk ? (isUp ? "#4f0f1d" : "#0b3d2b") : "#ffffff",
       lightInk,
     };
@@ -6615,7 +6625,7 @@
       const refMag = Math.max(0.5, z.items.length > 2 ? z.items[1]._mag : z.items[0]._mag);
 
       for (const { item: r, x, y, w, h } of rects) {
-        const gap = 0.75;
+        const gap = state.mfLimit > 36 ? 1 : 2;
         const bx = x + gap;
         const by = y + gap;
         const bw = Math.max(2, w - gap * 2);
@@ -6734,7 +6744,7 @@
       return;
     }
 
-    const padL = 62, padR = 16, padT = 12, padB = 22;
+    const padL = 62, padR = 66, padT = 12, padB = 22;
     const cw = W - padL - padR;
     const ch = H - padT - padB;
     let minV = 0, maxV = 0;
@@ -6844,18 +6854,31 @@
     drawCurve("super", colSuper, 1.35);
     drawCurve("main", mainColor, 2.15);
 
-    // Live tip glow on latest main point
+    // Live tip glow + floating latest value pill on right margin
     const lastX = xOf(pts.length - 1);
     const lastY = yOf(latestMain);
     g.save();
     g.fillStyle = latestMain >= 0 ? "rgba(232,93,112,0.28)" : "rgba(38,194,129,0.28)";
     g.beginPath();
-    g.arc(lastX, lastY, 5.5, 0, Math.PI * 2);
+    g.arc(lastX, lastY, 6, 0, Math.PI * 2);
     g.fill();
     g.fillStyle = mainColor;
     g.beginPath();
-    g.arc(lastX, lastY, 2.8, 0, Math.PI * 2);
+    g.arc(lastX, lastY, 3, 0, Math.PI * 2);
     g.fill();
+    const pillTxt = fmtFlowVal(latestMain, unit);
+    g.font = "600 10.5px ui-monospace, Consolas, monospace";
+    const pw = Math.min(padR - 8, g.measureText(pillTxt).width + 10);
+    const px = lastX + 6;
+    const py = Math.max(padT + 9, Math.min(H - padB - 9, lastY));
+    g.fillStyle = mainColor;
+    g.beginPath();
+    g.roundRect(px, py - 9, pw, 18, 4);
+    g.fill();
+    g.fillStyle = "#ffffff";
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.fillText(pillTxt, px + pw / 2, py + 0.5);
     g.restore();
 
     // X time ticks
@@ -6921,7 +6944,9 @@
     const selCode = state.mfChartMode === "stock" ? state.mfSelectedStock?.code : "";
 
     tbody.innerHTML = rows
-      .map((r) => {
+      .map((r, idx) => {
+        const rk = idx + 1;
+        const rkCls = rk <= 3 ? ` r-${rk}` : "";
         const pctNum = Number(r.pct_chg);
         const netNum = Number(r.net_yi);
         const netPctNum = Number(r.net_pct);
@@ -6955,8 +6980,13 @@
         return `
           <tr class="mf-rank-row${selCls}" data-code="${escHtml(targetCode)}" data-name="${escHtml(targetName)}" title="点击在左侧查看 ${escHtml(targetName)} 资金曲线">
             <td>
-              <div class="mf-sec-name">${escHtml(r.name)}</div>
-              <div class="mf-sec-br mono">${col1Sub}</div>
+              <div class="mf-sec-wrap">
+                <span class="mf-rank-num${rkCls}">${rk}</span>
+                <div>
+                  <div class="mf-sec-name">${escHtml(r.name)}</div>
+                  <div class="mf-sec-br mono">${col1Sub}</div>
+                </div>
+              </div>
             </td>
             <td class="num mono ${pCls}">${col2}</td>
             <td class="num mono ${nCls} mf-net-cell">
@@ -7002,14 +7032,20 @@
 
     const latest = data.market_flow?.latest;
     const mfLabel = data.market_flow?.label;
+    const mainCard = $("mfMainCard");
     if ($("mfMainLabel")) {
       $("mfMainLabel").textContent = mfLabel ? `${mfLabel} 主力净流（容灾）` : "两市主力净流";
+    }
+    if ($("mfMainPeriod")) {
+      $("mfMainPeriod").textContent = data.market_flow?.period === "daily" ? "近20日趋势" : (data.is_live ? "盘中分时" : "收盘定格");
     }
     const mainEl = $("mfMainNet");
     const tiersEl = $("mfOrderTiers");
     if (mainEl && latest) {
       mainEl.textContent = fmtYi(latest.main);
       mainEl.className = `mf-tape-big mono ${latest.main >= 0 ? "up" : "down"}`;
+      mainCard?.classList.toggle("is-up", latest.main >= 0);
+      mainCard?.classList.toggle("is-down", latest.main < 0);
     }
     if (tiersEl && latest) {
       const chips = [];
@@ -7029,15 +7065,25 @@
     if (br && (br.up + br.down) > 0) {
       const tot = br.up + br.down;
       const upPct = Math.round((br.up / tot) * 100);
-      $("mfBreadthUp").textContent = `涨 ${br.up.toLocaleString()}`;
+      $("mfBreadthUp").textContent = `涨 ${br.up.toLocaleString()} (${upPct}%)`;
       $("mfBreadthFlat").textContent = `平 ${br.flat}`;
       $("mfBreadthDn").textContent = `跌 ${br.down.toLocaleString()}`;
       $("mfBreadthUpBar").style.width = `${upPct}%`;
       $("mfBreadthDnBar").style.width = `${100 - upPct}%`;
+      const mood = $("mfMoodTag");
+      if (mood) {
+        const lbl = upPct >= 75 ? "普涨格局" : upPct >= 58 ? "多头主导" : upPct <= 25 ? "普跌承压" : upPct <= 42 ? "空头占优" : "多空拉锯";
+        mood.textContent = lbl;
+        mood.className = `mf-mood-pill ${upPct >= 58 ? "up" : upPct <= 42 ? "down" : ""}`;
+      }
     }
 
     const in0 = (data.inflow || [])[0];
     const out0 = (data.outflow || [])[0];
+    state.mfTopTargets = {
+      in: in0 ? { code: isStock ? in0.code : in0.leader_code, name: isStock ? in0.name : (in0.leader_name || in0.name) } : null,
+      out: out0 ? { code: isStock ? out0.code : out0.leader_code, name: isStock ? out0.name : (out0.leader_name || out0.name) } : null,
+    };
     if ($("mfTopIn")) {
       $("mfTopIn").textContent = in0 ? `${in0.name} ${fmtYi(in0.net_yi)} (${fmtPct(in0.pct_chg)})` : "--";
     }
@@ -7083,6 +7129,14 @@
       if (state.mfData) renderMarketTreemap(state.mfData);
     });
     $("btnMfExpand")?.addEventListener("click", () => toggleMfFullscreen());
+    $("mfTopInBtn")?.addEventListener("click", () => {
+      const t = state.mfTopTargets?.in;
+      if (t?.code) loadStockIntradayFlow(t.code, t.name, false);
+    });
+    $("mfTopOutBtn")?.addEventListener("click", () => {
+      const t = state.mfTopTargets?.out;
+      if (t?.code) loadStockIntradayFlow(t.code, t.name, false);
+    });
     $("mfChartModeSeg")?.addEventListener("click", (e) => {
       const btn = e.target.closest(".seg-btn");
       if (!btn || btn.disabled || !btn.dataset.mode || btn.dataset.mode === state.mfChartMode) return;
@@ -7113,7 +7167,7 @@
         const { points: pts } = getActiveFlowSeries();
         if (!pts.length) return;
         const rect = canvas.getBoundingClientRect();
-        const padL = 62, padR = 16;
+        const padL = 62, padR = 66;
         const rel = Math.max(0, Math.min(1, (ev.clientX - rect.left - padL) / Math.max(40, rect.width - padL - padR)));
         state.mfHoverIdx = Math.round(rel * (pts.length - 1));
         drawMarketFlowChart();

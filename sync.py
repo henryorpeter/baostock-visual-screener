@@ -3578,7 +3578,7 @@ def fetch_market_flow(board="industry", sort_by="net", force=False):
     else:
         fs = "m:90+t:2+f:!50"
         sec_fields = "f12,f14,f3,f62,f184,f66,f104,f105,f128,f140,f136"
-        pz = 100  # 行业板块总数约 86 个，单次请求即可拿到全部多空，请求数减半
+        pz = 60
     fid = "f3" if sort_by == "pct" else "f62"
 
     em_ready = force or (now >= _EM_MFLOW_COOLDOWN_UNTIL)
@@ -3649,12 +3649,8 @@ def fetch_market_flow(board="industry", sort_by="net", force=False):
         cached_mf = _MFLOW_SHARED_MEM["mflow"] if shared_fresh else None
         cached_br = _MFLOW_SHARED_MEM["breadth"] if shared_fresh else None
 
-    if board == "industry":
-        f_in = _LIVE_POOL.submit(_get_sectors, 1)
-        f_out = None
-    else:
-        f_in = _LIVE_POOL.submit(_get_sectors, 1)
-        f_out = _LIVE_POOL.submit(_get_sectors, 0)
+    f_in = _LIVE_POOL.submit(_get_sectors, 1)
+    f_out = _LIVE_POOL.submit(_get_sectors, 0)
     f_flow = None if cached_mf else _LIVE_POOL.submit(_get_intraday_flow)
     f_br = None if cached_br else _LIVE_POOL.submit(_get_breadth)
 
@@ -3669,14 +3665,7 @@ def fetch_market_flow(board="industry", sort_by="net", force=False):
             return default
 
     inflow_all = _wait(f_in, [])
-    if board == "industry":
-        if em_used[0] and len(inflow_all) > 10:
-            # 东财单次拉全行业已按降序排列，直接逆序取净流出/领跌
-            outflow_all = list(reversed(inflow_all))
-        else:
-            outflow_all = _fetch_sina_market_rows(board, sort_by, asc=True)
-    else:
-        outflow_all = _wait(f_out, [])
+    outflow_all = _wait(f_out, [])
     mflow = cached_mf if cached_mf else _wait(f_flow, {"latest": None, "points": [], "period": "intraday"})
     breadth = cached_br if cached_br else _wait(f_br, None)
     if (mflow.get("points") or breadth) and not shared_fresh:

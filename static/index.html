@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=77" />
+  <link rel="stylesheet" href="/static/app.css?v=78" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=77" defer></script>
+  <script src="/static/app.js?v=78" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -682,18 +682,25 @@
         </div>
       </div>
 
-      <!-- Continuous Exchange Telemetry Strip -->
+      <!-- Sculpted 3-Card Hero Telemetry Deck -->
       <section class="mf-tape" id="mfTape">
-        <div class="mf-tape-main">
-          <span class="mf-tape-k" id="mfMainLabel">两市主力净流</span>
+        <div class="mf-tape-card mf-tape-main" id="mfMainCard">
+          <div class="mf-tape-top">
+            <span class="mf-tape-k" id="mfMainLabel">两市主力净流</span>
+            <span class="mf-tape-badge mono" id="mfMainPeriod">分时实时</span>
+          </div>
           <strong class="mf-tape-big mono" id="mfMainNet">--</strong>
           <div class="mf-tape-tiers mono" id="mfOrderTiers">
             <span>超大单 --</span>
             <span>大单 --</span>
-            <span>小单 --</span>
+            <span>中小单 --</span>
           </div>
         </div>
-        <div class="mf-tape-breadth">
+        <div class="mf-tape-card mf-tape-breadth">
+          <div class="mf-tape-top">
+            <span class="mf-tape-k">市场情绪宽度</span>
+            <span class="mf-mood-pill" id="mfMoodTag">观察中</span>
+          </div>
           <div class="mf-breadth-nums mono">
             <span class="up" id="mfBreadthUp">涨 --</span>
             <span class="muted" id="mfBreadthFlat">平 --</span>
@@ -704,9 +711,17 @@
             <div class="mf-breadth-dn" id="mfBreadthDnBar" style="width:50%"></div>
           </div>
         </div>
-        <div class="mf-tape-leaders" id="mfTapeLeaders">
-          <div class="mf-tl-row"><span class="mf-tl-tag up">吸筹最强</span><span class="mf-tl-val" id="mfTopIn">--</span></div>
-          <div class="mf-tl-row"><span class="mf-tl-tag down">派发最重</span><span class="mf-tl-val" id="mfTopOut">--</span></div>
+        <div class="mf-tape-card mf-tape-leaders" id="mfTapeLeaders">
+          <button class="mf-tl-row up" id="mfTopInBtn" type="button" title="点击查看吸筹最强标的资金曲线">
+            <span class="mf-tl-dot up"></span>
+            <span class="mf-tl-label">吸筹最强</span>
+            <span class="mf-tl-val" id="mfTopIn">--</span>
+          </button>
+          <button class="mf-tl-row down" id="mfTopOutBtn" type="button" title="点击查看派发最重标的资金曲线">
+            <span class="mf-tl-dot down"></span>
+            <span class="mf-tl-label">派发最重</span>
+            <span class="mf-tl-val" id="mfTopOut">--</span>
+          </button>
         </div>
       </section>
 
@@ -733,7 +748,7 @@
                 </div>
                 <div class="seg-mini" id="mfDensitySeg" title="切换热力云图显示密度">
                   <button class="seg-btn" data-limit="16" type="button">16</button>
-                  <button class="seg-btn active" data-limit="30" type="button">30</button>
+                  <button class="seg-btn active" data-limit="24" type="button">24</button>
                   <button class="seg-btn" data-limit="60" type="button">全览</button>
                 </div>
                 <button class="mf-expand-btn" id="btnMfExpand" type="button" title="全屏放大查看全部板块/个股云图 (Esc 退出)">全屏</button>
