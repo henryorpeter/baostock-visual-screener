@@ -88,6 +88,7 @@
     mfStockFlowSeq: 0,
     mfReqSeq: 0,
     mfTimer: null,
+    mfPollGen: 0,
     mfInFlight: false,
     mfHoverIdx: null,
     mfResizeRaf: 0,
@@ -6212,6 +6213,7 @@
 
   // ==================== MARKET FLOW MONITOR (盘面实时动向 · 板块/个股热力图 + 分时资金曲线) ====================
   function stopMarketFlowPolling() {
+    state.mfPollGen++;
     if (state.mfTimer) {
       clearTimeout(state.mfTimer);
       state.mfTimer = null;
@@ -6220,17 +6222,18 @@
 
   function startMarketFlowPolling(delayMs = null) {
     stopMarketFlowPolling();
-    const ms = delayMs ?? (state.mfData?.poll_ms || (state.mfData?.is_live ? 3000 : 30000));
+    const gen = state.mfPollGen;
+    const ms = delayMs ?? (state.mfData?.poll_ms || (state.mfData?.is_live ? 12000 : 30000));
     state.mfTimer = setTimeout(async () => {
       state.mfTimer = null;
-      if (state.view !== "market") return;
+      if (gen !== state.mfPollGen || state.view !== "market") return;
       if (!document.hidden) {
         await loadMarketFlow(false, true);
         if (state.mfChartMode === "stock" && state.mfSelectedStock?.code) {
           loadStockIntradayFlow(state.mfSelectedStock.code, state.mfSelectedStock.name, false, true);
         }
       }
-      if (state.view === "market") startMarketFlowPolling();
+      if (gen === state.mfPollGen && state.view === "market") startMarketFlowPolling();
     }, ms);
   }
 
@@ -6281,7 +6284,7 @@
       if (data.available) {
         state.mfBoardCache.set(ckey, { ts: Date.now(), data });
       }
-      if (state.view === "market") renderMarketFlow(data);
+      if (state.view === "market") renderMarketFlow(data, isPoll);
     } catch (err) {
       if (seq !== state.mfReqSeq) return;
       const hm = $("mfTreemap");
@@ -6522,10 +6525,10 @@
     $("mfTooltip")?.classList.add("hidden");
   }
 
-  function renderMarketTreemap(data) {
+  function renderMarketTreemap(data, isPoll = false) {
     const host = $("mfTreemap");
     if (!host) return;
-    hideMfTooltip();
+    if (!isPoll || !host.matches(":hover")) hideMfTooltip();
     const isStock = data?.board === "stock";
     const byPct = data?.sort_by === "pct";
     const halfCap = Math.max(6, Math.floor((state.mfLimit || 30) / 2));
@@ -7013,15 +7016,13 @@
     };
   }
 
-  function renderMarketFlow(data) {
+  function renderMarketFlow(data, isPoll = false) {
     if (!data) return;
     const isStock = data.board === "stock";
     const tsEl = $("mfUpdatedAt");
     if (tsEl) {
       const liveTxt = data.is_live ? "盘中实时" : "收盘保留";
-      const sec = Math.round((data.poll_ms || (data.is_live ? 3000 : 30000)) / 1000);
-      const srcTxt = data.source === "eastmoney" ? "东财" : data.source === "sina" ? "新浪" : "";
-      tsEl.textContent = `${liveTxt} · ${data.updated_at || "--"} (${sec}s${srcTxt ? ` · ${srcTxt}` : ""})`;
+      tsEl.textContent = `${liveTxt} · ${data.updated_at || "--"}`;
     }
     if ($("mfTreemapTitle")) $("mfTreemapTitle").textContent = isStock ? "全市场个股资金云图" : "板块资金云图";
     if ($("mfTreemapSub")) {
@@ -7031,10 +7032,9 @@
     }
 
     const latest = data.market_flow?.latest;
-    const mfLabel = data.market_flow?.label;
     const mainCard = $("mfMainCard");
     if ($("mfMainLabel")) {
-      $("mfMainLabel").textContent = mfLabel ? `${mfLabel} 主力净流（容灾）` : "两市主力净流";
+      $("mfMainLabel").textContent = "两市主力净流";
     }
     if ($("mfMainPeriod")) {
       $("mfMainPeriod").textContent = data.market_flow?.period === "daily" ? "近20日趋势" : (data.is_live ? "盘中分时" : "收盘定格");
@@ -7058,7 +7058,7 @@
       if (latest.retail !== null && latest.retail !== undefined) {
         chips.push(`<span class="${latest.retail >= 0 ? "up" : "down"}">中小单 ${fmtYi(latest.retail)}</span>`);
       }
-      tiersEl.innerHTML = chips.join("") || `<span>仅主力净额（新浪口径）</span>`;
+      tiersEl.innerHTML = chips.join("");
     }
 
     const br = data.breadth;
@@ -7092,7 +7092,7 @@
     }
 
     syncMfChartHeader();
-    renderMarketTreemap(data);
+    renderMarketTreemap(data, isPoll);
     drawMarketFlowChart();
     renderMarketRankTable(data);
   }
