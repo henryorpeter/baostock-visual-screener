@@ -77,7 +77,7 @@
     mfBoard: "industry",
     mfSort: "net",
     mfRankSide: "inflow",
-    mfLimit: 60, // 16 | 24 | 60(全览)
+    mfLimit: 24, // 16 | 24 | 60(全览)
     mfPrevLimit: 24,
     mfFullscreen: false,
     smData: null,
@@ -6483,8 +6483,12 @@
       const secItems = state.smData.sectors
         .map((s) => {
           const stList = s.stocks || [];
-          const stWeighted = stList.reduce((acc, st) => acc + Math.pow(Math.max(Number(st[areaKey]) || 0, 1), 0.56), 0);
-          return { ...s, _w: Math.max(Math.pow(stWeighted, 0.9), 2) };
+          // 接近真实市值的 0.82 次幂权重（仅对万亿级超级大盘温和封顶，既清晰拉开大中小盘面积差距，又不吞屏）
+          const stWeighted = stList.reduce((acc, st) => {
+            const v = Math.max(Number(st[areaKey]) || 0, 1);
+            return acc + Math.pow(Math.min(v, 10000), 0.82);
+          }, 0);
+          return { ...s, _w: Math.max(stWeighted, 2) };
         })
         .sort((a, b) => b._w - a._w);
       const secRects = [];
@@ -6497,7 +6501,10 @@
         const innerW = Math.max(0, sr.w - 2);
         const innerH = Math.max(0, sr.h - hdrH - 1);
         const stItems = (sr.item.stocks || [])
-          .map((st) => ({ ...st, _w: Math.pow(Math.max(Number(st[areaKey]) || 0, 1), 0.56) }))
+          .map((st) => {
+            const v = Math.max(Number(st[areaKey]) || 0, 1);
+            return { ...st, _w: Math.pow(Math.min(v, 10000), 0.82) };
+          })
           .sort((a, b) => b._w - a._w);
         const stRects = [];
         if (innerW > 1 && innerH > 1) squarifyRects(stItems, innerX, innerY, innerW, innerH, stRects);
@@ -6857,7 +6864,8 @@
     const prep = (list) => {
       const arr = list.map((r) => {
         const mag = Math.abs(metricVal(r));
-        return { ...r, _mag: mag, _w: Math.pow(Math.max(mag, 0.18), 0.48) };
+        // 接近线性比例（0.88 次幂）：真实拉开数据差距（如 45亿 vs 15亿、18亿 vs 7亿），避免所有方块看起来一样大
+        return { ...r, _mag: mag, _w: Math.pow(Math.max(mag, 0.15), 0.88) };
       });
       arr.sort((a, b) => b._w - a._w);
       return arr;
@@ -6869,7 +6877,7 @@
 
     const zones = [];
     if (upW.length && dnW.length) {
-      const upRatio = Math.max(0.32, Math.min(0.68, sumUp / Math.max(0.01, sumUp + sumDn)));
+      const upRatio = Math.max(0.24, Math.min(0.76, sumUp / Math.max(0.01, sumUp + sumDn)));
       const wUp = Math.round((W - zoneGap) * upRatio);
       const wDn = W - zoneGap - wUp;
       const netSumUp = upRows.reduce((s, x) => s + (Number(x.net_yi) || 0), 0);
@@ -6897,7 +6905,10 @@
       );
       const rects = [];
       squarifyRects(z.items, z.x, bodyY, z.w, bodyH, rects);
-      const refMag = Math.max(0.5, z.items.length > 2 ? z.items[1]._mag : z.items[0]._mag);
+      // 以本阵营真实最大值为 100% 基准，融合绝对倍率与区间梯度，确保 18亿 vs 7亿、45亿 vs 36亿 层次一眼分明
+      const maxMag = Math.max(0.5, z.items[0]._mag);
+      const minMag = z.items.length > 1 ? z.items[z.items.length - 1]._mag : 0;
+      const magSpan = Math.max(0.1, maxMag - minMag);
 
       for (const { item: r, x, y, w, h } of rects) {
         const gap = state.mfLimit > 36 ? 1 : 2;
@@ -6905,7 +6916,9 @@
         const by = y + gap;
         const bw = Math.max(2, w - gap * 2);
         const bh = Math.max(2, h - gap * 2);
-        const t = Math.min(1, Math.pow(r._mag / refMag, 0.65));
+        const absT = r._mag / maxMag;
+        const relT = (r._mag - minMag) / magSpan;
+        const t = Math.max(0, Math.min(1, absT * 0.72 + relT * 0.28));
         const pal = heatTilePalette(z.isUp, t, dark);
 
         const pctTxt = fmtPct(r.pct_chg);
