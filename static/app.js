@@ -77,7 +77,7 @@
     mfBoard: "industry",
     mfSort: "net",
     mfRankSide: "inflow",
-    mfLimit: 24, // 16 | 24 | 60
+    mfLimit: 0, // 0(全部) | 30 | 80
     mfPrevLimit: 24,
     mfFullscreen: false,
     mfTopTargets: { in: null, out: null },
@@ -6437,8 +6437,8 @@
     panel.classList.toggle("is-fullscreen", next);
     if (next) {
       state.mfPrevLimit = state.mfLimit;
-      state.mfLimit = 60;
-    } else if (state.mfPrevLimit) {
+      state.mfLimit = 0;
+    } else if (state.mfPrevLimit !== undefined) {
       state.mfLimit = state.mfPrevLimit;
     }
     $("mfDensitySeg")?.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.limit) === state.mfLimit));
@@ -6531,7 +6531,7 @@
     if (!isPoll || !host.matches(":hover")) hideMfTooltip();
     const isStock = data?.board === "stock";
     const byPct = data?.sort_by === "pct";
-    const halfCap = Math.max(6, Math.floor((state.mfLimit || 30) / 2));
+    const halfCap = state.mfLimit > 0 ? Math.max(6, Math.floor(state.mfLimit / 2)) : Infinity;
 
     // 从 inflow / outflow 构建「左红吸筹阵营 / 右绿派发阵营」，彻底消除红绿杂乱花屏
     const keyOf = (r) => (isStock ? r.code : r.name);
@@ -6628,7 +6628,7 @@
       const refMag = Math.max(0.5, z.items.length > 2 ? z.items[1]._mag : z.items[0]._mag);
 
       for (const { item: r, x, y, w, h } of rects) {
-        const gap = state.mfLimit > 36 ? 1 : 2;
+        const gap = (state.mfLimit === 0 || state.mfLimit > 36) ? 1 : 2;
         const bx = x + gap;
         const by = y + gap;
         const bw = Math.max(2, w - gap * 2);

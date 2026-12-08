@@ -145,16 +145,25 @@ def _query(fn):
 def _https_json(url, params, referer, timeout=12, retries=3):
     error = None
     session = _http_session()
+    use_direct = False
     for attempt in range(retries):
         try:
             headers = {"Referer": referer}
             if attempt > 0:
                 headers["Connection"] = "close"
-            response = session.get(url, params=params, headers=headers, timeout=timeout)
+            req_session = session
+            if use_direct:
+                # 绕过系统代理异常断连（ProxyError）直连国内行情节点
+                req_session = requests.Session()
+                req_session.trust_env = False
+                req_session.headers.update(session.headers)
+            response = req_session.get(url, params=params, headers=headers, timeout=timeout)
             response.raise_for_status()
             return response.json()
         except (requests.RequestException, ValueError) as exc:
             error = exc
+            if isinstance(exc, requests.exceptions.ProxyError):
+                use_direct = True
             if attempt < retries - 1:
                 time.sleep(0.4 * (attempt + 1))
     raise RuntimeError(f"HTTPS 行情备用源请求失败：{error}")
@@ -3435,16 +3444,17 @@ def fetch_market_flow(board="industry", sort_by="net", force=False):
     if board == "stock":
         fs = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
         sec_fields = "f12,f14,f2,f3,f8,f62,f184,f66,f100"
-        pz = 45
+        pz = 100
     elif board == "concept":
         fs = "m:90+t:3+f:!50"
         sec_fields = "f12,f14,f3,f62,f184,f66,f104,f105,f128,f140,f136"
-        pz = 60
+        pz = 100
     else:
         fs = "m:90+t:2+f:!50"
         sec_fields = "f12,f14,f3,f62,f184,f66,f104,f105,f128,f140,f136"
-        pz = 60
+        pz = 100
     fid = "f3" if sort_by == "pct" else "f62"
+    total_cnt = [0]
 
     def _get_sectors(po):
         try:
@@ -3455,7 +3465,10 @@ def fetch_market_flow(board="industry", sort_by="net", force=False):
                 timeout=3.5,
                 retries=2,
             )
-            return _parse_sector_rows(((p or {}).get("data") or {}).get("diff") or [], board)
+            data_node = (p or {}).get("data") or {}
+            if data_node.get("total"):
+                total_cnt[0] = max(total_cnt[0], int(data_node["total"]))
+            return _parse_sector_rows(data_node.get("diff") or [], board)
         except Exception:
             return []
 
@@ -3557,15 +3570,15 @@ def fetch_market_flow(board="industry", sort_by="net", force=False):
     if not outflow_all and prev_good and prev_good.get("outflow"):
         outflow_all = prev_good["outflow"]
 
-    # 保留多空各最多 30 条供前端热力云图按「16 / 30 / 全览」自由展开与全屏浏览
+    # 保留东财单页上限（多空各最多 100 条、合计最高 200 条），不再人为截断为 30 条
     hm_map = {}
-    for row in inflow_all[:18] + outflow_all[:18]:
+    for row in inflow_all + outflow_all:
         hm_map[row["code"] if board == "stock" else row["name"]] = row
     heatmap = sorted(
         hm_map.values(),
         key=lambda x: abs(x["pct_chg"]) if sort_by == "pct" else abs(x["net_yi"]),
         reverse=True,
-    )[:36]
+    )
 
     available = bool(inflow_all or outflow_all or mflow.get("points"))
     if not available and prev_good:
@@ -3577,12 +3590,13 @@ def fetch_market_flow(board="industry", sort_by="net", force=False):
         "source": "eastmoney",
         "board": board,
         "sort_by": sort_by,
+        "total": total_cnt[0] or len(heatmap),
         "trade_date": datetime.now().strftime("%Y-%m-%d"),
         "updated_at": datetime.now().strftime("%H:%M:%S"),
         "breadth": breadth,
         "market_flow": mflow,
-        "inflow": inflow_all[:30],
-        "outflow": outflow_all[:30],
+        "inflow": inflow_all,
+        "outflow": outflow_all,
         "heatmap": heatmap,
     }
     if available:
