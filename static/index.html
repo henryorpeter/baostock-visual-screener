@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=90" />
+  <link rel="stylesheet" href="/static/app.css?v=91" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=90" defer></script>
+  <script src="/static/app.js?v=91" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -354,41 +354,43 @@
             <div class="chart-loading hidden" id="chartLoading">加载行情中...</div>
           </div>
 
-          <!-- Collapsible EastMoney Stock Capital Flow Drawer (Left: 8-Slice Distribution Pie, Right: 5-Tier Intraday / Daily Curves) -->
-          <div class="tf-drawer hidden" id="termFlowDrawer">
-            <div class="tf-left">
-              <div class="tf-head">
-                <span class="tf-title">实时成交分布图</span>
-                <span class="tf-sub mono" id="tfStockLabel">--</span>
-              </div>
-              <div class="tf-pie-wrap">
-                <canvas id="tfPieCanvas"></canvas>
-              </div>
-              <div class="tf-dist-cols" id="tfDistCols"></div>
-            </div>
-            <div class="tf-right">
-              <div class="tf-head tf-head-right">
-                <div class="tf-tabs" id="tfModeSeg">
-                  <button class="tf-tab active" data-mode="intraday" type="button">实时资金流向图</button>
-                  <button class="tf-tab" data-mode="daily" type="button">盘后资金流向趋势</button>
+          <!-- Centered Floating EastMoney Stock Capital Flow Panel (works across 分时/日/周/月 without squishing charts) -->
+          <div class="tf-backdrop hidden" id="termFlowDrawer">
+            <div class="tf-modal" role="dialog" aria-label="东财个股资金流向">
+              <div class="tf-left">
+                <div class="tf-head tf-head-center">
+                  <span class="tf-title">实时成交分布图</span>
+                  <span class="tf-sub mono" id="tfStockLabel">--</span>
                 </div>
-                <div class="tf-head-actions">
-                  <span class="tf-readout mono" id="tfReadout">--</span>
-                  <button class="btn-mini" id="btnTfRefresh" type="button" title="立即刷新东财资金流">刷新</button>
-                  <button class="btn-mini" id="btnTfClose" type="button" title="收起资金流面板">收起 ✕</button>
+                <div class="tf-pie-wrap">
+                  <canvas id="tfPieCanvas"></canvas>
                 </div>
+                <div class="tf-dist-cols" id="tfDistCols"></div>
               </div>
-              <div class="tf-line-wrap">
-                <canvas id="tfLineCanvas"></canvas>
+              <div class="tf-right">
+                <div class="tf-head tf-head-right">
+                  <div class="tf-tabs" id="tfModeSeg">
+                    <button class="tf-tab active" data-mode="intraday" type="button">实时资金流向图</button>
+                    <button class="tf-tab" data-mode="daily" type="button">盘后资金流向趋势</button>
+                  </div>
+                  <div class="tf-head-actions">
+                    <button class="btn-mini" id="btnTfRefresh" type="button" title="立即刷新东财资金流">刷新</button>
+                    <button class="btn-mini" id="btnTfClose" type="button" title="关闭 (Esc)">✕</button>
+                  </div>
+                </div>
+                <div class="tf-readout-bar mono" id="tfReadout">--</div>
+                <div class="tf-line-wrap">
+                  <canvas id="tfLineCanvas"></canvas>
+                </div>
+                <div class="tf-legend">
+                  <span><i style="background:#e838c5"></i>主力净流入</span>
+                  <span><i style="background:#7f1d1d"></i>超大单净流入</span>
+                  <span><i style="background:#ef4444"></i>大单净流入</span>
+                  <span><i style="background:#f59e0b"></i>中单净流入</span>
+                  <span><i style="background:#60a5fa"></i>小单净流入</span>
+                </div>
+                <div class="tf-summary-grid mono" id="tfSummaryGrid"></div>
               </div>
-              <div class="tf-legend">
-                <span><i style="background:#e838c5"></i>主力净流入</span>
-                <span><i style="background:#7f1d1d"></i>超大单净流入</span>
-                <span><i style="background:#ef4444"></i>大单净流入</span>
-                <span><i style="background:#f59e0b"></i>中单净流入</span>
-                <span><i style="background:#60a5fa"></i>小单净流入</span>
-              </div>
-              <div class="tf-summary-grid mono" id="tfSummaryGrid"></div>
             </div>
           </div>
 

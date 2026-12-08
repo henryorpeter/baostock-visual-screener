@@ -1045,6 +1045,10 @@
         $("globalSearchInput").focus();
         $("globalSearchInput").select();
       } else if (e.key === "Escape") {
+        if (state.tfOpen) {
+          toggleTermFlow(false);
+          return;
+        }
         if (state.mfFullscreen) {
           toggleMfFullscreen(false);
           return;
@@ -6267,8 +6271,6 @@
       }, 12000);
     }
     requestAnimationFrame(() => {
-      if (state.interval === "分时" && state.intradayData) renderIntradayChart(state.intradayData);
-      else if (state.klineData) renderCharts(state.klineData);
       if (next && state.tfData) {
         drawTermFlowPie();
         drawTermFlowLine();
@@ -6469,7 +6471,7 @@
     }
     maxAbs *= 1.12;
     const minV = -maxAbs, maxV = maxAbs;
-    const isIntra = state.tfMode === "intraday";
+    const isIntra = state.tfMode === "intraday" && state.tfData?.period === "intraday";
     const totalSlots = isIntra ? Math.max(240, pts.length - 1) : Math.max(1, pts.length - 1);
     const xOf = (i) => padL + (i / totalSlots) * cw;
     const yOf = (v) => padT + ((maxV - v) / (maxV - minV)) * ch;
@@ -7754,6 +7756,9 @@
     });
     $("btnToggleTermFlow")?.addEventListener("click", () => toggleTermFlow());
     $("btnTfClose")?.addEventListener("click", () => toggleTermFlow(false));
+    $("termFlowDrawer")?.addEventListener("click", (e) => {
+      if (e.target === $("termFlowDrawer")) toggleTermFlow(false);
+    });
     $("btnTfRefresh")?.addEventListener("click", () => {
       if (state.currentCode) loadTermFlow(state.currentCode, true);
     });
