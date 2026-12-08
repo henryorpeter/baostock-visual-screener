@@ -3124,16 +3124,16 @@ def fetch_stock_fundamentals(code, force=False):
     }
 
 
-# ==================== 盘面实时监控：板块资金流向 + 两市分时主力资金 + 涨跌家数（盘中 3.5s / 盘后 20s 缓存） ====================
+# ==================== 盘面实时监控：板块资金流向 + 两市分时主力资金 + 涨跌家数（盘中 2.5s 缓存 / 3s 刷新，盘后 20s） ====================
 
 _MFLOW_LOCK = threading.Lock()
 _MFLOW_CACHE = {}
 _MFLOW_SHARED_MEM = {"ts": 0.0, "mflow": None, "breadth": None}
-_MFLOW_TTL_LIVE = 3.5
+_MFLOW_TTL_LIVE = 2.5
 _MFLOW_TTL_IDLE = 20.0
 _SFLOW_LOCK = threading.Lock()
 _SFLOW_CACHE = OrderedDict()
-_SFLOW_TTL_LIVE = 3.5
+_SFLOW_TTL_LIVE = 2.5
 _SFLOW_TTL_IDLE = 20.0
 _EM_MFLOW_FAIL_STREAK = 0
 _EM_MFLOW_COOLDOWN_UNTIL = 0.0
@@ -3751,7 +3751,7 @@ def fetch_market_flow(board="industry", sort_by="net", force=False):
     res = {
         "available": available,
         "is_live": is_live,
-        "poll_ms": 5000 if is_live else 30000,
+        "poll_ms": 3000 if is_live else 30000,
         "source": "eastmoney" if em_used[0] else "sina",
         "board": board,
         "sort_by": sort_by,

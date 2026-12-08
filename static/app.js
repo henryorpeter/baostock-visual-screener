@@ -6220,7 +6220,7 @@
 
   function startMarketFlowPolling(delayMs = null) {
     stopMarketFlowPolling();
-    const ms = delayMs ?? (state.mfData?.poll_ms || (state.mfData?.is_live ? 5000 : 30000));
+    const ms = delayMs ?? (state.mfData?.poll_ms || (state.mfData?.is_live ? 3000 : 30000));
     state.mfTimer = setTimeout(async () => {
       state.mfTimer = null;
       if (state.view !== "market") return;
@@ -7019,7 +7019,7 @@
     const tsEl = $("mfUpdatedAt");
     if (tsEl) {
       const liveTxt = data.is_live ? "盘中实时" : "收盘保留";
-      const sec = Math.round((data.poll_ms || (data.is_live ? 5000 : 30000)) / 1000);
+      const sec = Math.round((data.poll_ms || (data.is_live ? 3000 : 30000)) / 1000);
       const srcTxt = data.source === "eastmoney" ? "东财" : data.source === "sina" ? "新浪" : "";
       tsEl.textContent = `${liveTxt} · ${data.updated_at || "--"} (${sec}s${srcTxt ? ` · ${srcTxt}` : ""})`;
     }
