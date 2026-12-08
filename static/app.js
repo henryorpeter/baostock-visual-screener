@@ -6425,29 +6425,25 @@
     }
   }
 
-  function starMapColor(val, mode) {
-    if (mode === "net") {
-      if (val === null || val === undefined || !Number.isFinite(val)) return "#3b4250";
-      if (val >= 5) return "#eb1e2c";
-      if (val >= 2) return "#d62834";
-      if (val >= 0.8) return "#b8323a";
-      if (val > 0.05) return "#8f363c";
-      if (val <= -5) return "#0b8a42";
-      if (val <= -2) return "#159c50";
-      if (val <= -0.8) return "#22ad5f";
-      if (val < -0.05) return "#2f8a57";
-      return "#414854";
-    }
-    const p = Number(val) || 0;
-    if (p >= 4) return "#eb1e2c";
-    if (p >= 2.5) return "#d62834";
-    if (p >= 1.2) return "#b8323a";
-    if (p > 0.15) return "#8f363c";
-    if (p <= -4) return "#0b8a42";
-    if (p <= -2.5) return "#159c50";
-    if (p <= -1.2) return "#22ad5f";
-    if (p < -0.15) return "#2f8a57";
-    return "#414854";
+  // 丝绒机构连续色阶（仿 TradingView / 富途专业星图：柔和耐看、层次细腻、无刺眼荧光）
+  function starMapColorRGB(val, mode) {
+    const scale = mode === "net" ? 5.0 : 4.2;
+    const raw = (val === null || val === undefined || !Number.isFinite(val)) ? 0 : Number(val);
+    if (Math.abs(raw) < (mode === "net" ? 0.04 : 0.08)) return [42, 48, 60];
+    const isUp = raw > 0;
+    const t = Math.min(1, Math.pow(Math.abs(raw) / scale, 0.78));
+    const stops = isUp
+      ? [[66, 36, 46], [116, 40, 54], [164, 42, 60], [202, 46, 66], [228, 56, 76]]
+      : [[30, 58, 52], [28, 92, 74], [25, 126, 95], [22, 154, 114], [20, 178, 130]];
+    const scaled = t * (stops.length - 1);
+    const i0 = Math.min(stops.length - 2, Math.floor(scaled));
+    const f = scaled - i0;
+    const c0 = stops[i0], c1 = stops[i0 + 1];
+    return [
+      Math.round(c0[0] + (c1[0] - c0[0]) * f),
+      Math.round(c0[1] + (c1[1] - c0[1]) * f),
+      Math.round(c0[2] + (c1[2] - c0[2]) * f),
+    ];
   }
 
   function renderStarMapCanvas(recompute = true) {
@@ -6465,36 +6461,43 @@
     }
 
     const areaKey = state.smArea === "amt" ? "amt" : "cap";
+    const padOuter = 4;
     if (recompute || !state.smLayout || state.smLayout.W !== W || state.smLayout.H !== H || state.smLayout.areaKey !== areaKey) {
       // 幂次压缩权重：保留龙头大块辨识度，同时防止几只超巨银行/白酒吞掉半屏，让 60+ 行业分布均衡清晰
       const secItems = state.smData.sectors
         .map((s) => {
-          const stWeighted = (s.stocks || []).reduce((acc, st) => acc + Math.pow(Math.max(Number(st[areaKey]) || 0, 1), 0.54), 0);
-          return { ...s, _w: Math.max(Math.pow(stWeighted, 0.88), 2) };
+          const stList = s.stocks || [];
+          const stWeighted = stList.reduce((acc, st) => acc + Math.pow(Math.max(Number(st[areaKey]) || 0, 1), 0.54), 0);
+          const avgPct = stList.length ? stList.reduce((acc, st) => acc + (Number(st.pct) || 0), 0) / stList.length : 0;
+          return { ...s, _avgPct: avgPct, _w: Math.max(Math.pow(stWeighted, 0.88), 2) };
         })
         .sort((a, b) => b._w - a._w);
       const secRects = [];
-      squarifyRects(secItems, 0, 0, W, H, secRects);
+      squarifyRects(secItems, padOuter, padOuter, W - padOuter * 2, H - padOuter * 2, secRects);
       const boxes = [];
       for (const sr of secRects) {
-        const hdrH = sr.h >= 30 && sr.w >= 42 ? 17 : 0;
-        const innerX = sr.x + 1;
-        const innerY = sr.y + hdrH;
-        const innerW = Math.max(0, sr.w - 2);
-        const innerH = Math.max(0, sr.h - hdrH - 1);
+        const bx = sr.x + 2;
+        const by = sr.y + 2;
+        const bw = Math.max(0, sr.w - 4);
+        const bh = Math.max(0, sr.h - 4);
+        const hdrH = bh >= 36 && bw >= 48 ? 20 : 0;
+        const innerX = bx + 2;
+        const innerY = by + hdrH + (hdrH ? 1 : 2);
+        const innerW = Math.max(0, bw - 4);
+        const innerH = Math.max(0, bh - hdrH - (hdrH ? 3 : 4));
         const stItems = (sr.item.stocks || [])
           .map((st) => ({ ...st, _w: Math.pow(Math.max(Number(st[areaKey]) || 0, 1), 0.54) }))
           .sort((a, b) => b._w - a._w);
         const stRects = [];
-        if (innerW > 1 && innerH > 1) squarifyRects(stItems, innerX, innerY, innerW, innerH, stRects);
-        boxes.push({ sec: sr.item, x: sr.x, y: sr.y, w: sr.w, h: sr.h, hdrH, stocks: stRects });
+        if (innerW > 2 && innerH > 2) squarifyRects(stItems, innerX, innerY, innerW, innerH, stRects);
+        boxes.push({ sec: sr.item, x: bx, y: by, w: bw, h: bh, hdrH, stocks: stRects });
       }
       state.smLayout = { W, H, areaKey, boxes };
     }
 
     const g = canvas.getContext("2d");
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.fillStyle = "#14171d";
+    g.fillStyle = "#090c11";
     g.fillRect(0, 0, W, H);
 
     const colorMode = state.smColor;
@@ -6502,75 +6505,112 @@
     const hoverCode = state.smHover?.stock?.c || "";
 
     for (const b of state.smLayout.boxes) {
-      // 行业外框底色与顶栏标题
+      if (b.w < 3 || b.h < 3) continue;
+      const isHoverSec = b.sec.name === hoverSec;
+
+      // 独立行业模块底框（圆角深黑曜石卡片感）
+      g.fillStyle = isHoverSec ? "#1b2333" : "#121720";
+      g.beginPath();
+      g.roundRect(b.x, b.y, b.w, b.h, 4);
+      g.fill();
+
+      // 行业标题条（左侧行业名 + 右侧均涨跌幅）
       if (b.hdrH > 0) {
-        g.fillStyle = b.sec.name === hoverSec ? "#2d3546" : "#1f242e";
-        g.fillRect(b.x + 1, b.y + 1, Math.max(0, b.w - 2), b.hdrH - 1);
         g.save();
         g.beginPath();
-        g.rect(b.x + 3, b.y + 1, Math.max(0, b.w - 6), b.hdrH - 1);
+        g.rect(b.x + 5, b.y, Math.max(0, b.w - 10), b.hdrH);
         g.clip();
-        g.fillStyle = b.sec.name === hoverSec ? "#facc15" : "#e2e8f0";
-        g.font = "700 11px 'PingFang SC','Microsoft YaHei',sans-serif";
+        g.fillStyle = isHoverSec ? "#fde047" : "#dbe4f0";
+        g.font = "700 11.5px 'PingFang SC','Microsoft YaHei',sans-serif";
         g.textAlign = "left";
         g.textBaseline = "middle";
-        g.fillText(b.sec.name, b.x + 4, b.y + b.hdrH / 2 + 0.5);
+        g.fillText(b.sec.name, b.x + 5, b.y + b.hdrH / 2 + 0.5);
+        if (b.w >= 106) {
+          const ap = b.sec._avgPct || 0;
+          g.fillStyle = ap > 0.05 ? "#fb7185" : ap < -0.05 ? "#34d399" : "#94a3b8";
+          g.font = "600 10.5px ui-monospace,Consolas,monospace";
+          g.textAlign = "right";
+          g.fillText(`${ap >= 0 ? "+" : ""}${ap.toFixed(1)}%`, b.x + b.w - 5, b.y + b.hdrH / 2 + 0.5);
+        }
         g.restore();
       }
+
       for (const st of b.stocks) {
         const val = colorMode === "net" ? st.item.net : st.item.pct;
-        g.fillStyle = starMapColor(val, colorMode);
-        const rw = Math.max(0.5, st.w - 1);
-        const rh = Math.max(0.5, st.h - 1);
-        g.fillRect(st.x, st.y, rw, rh);
+        const [r, gr, bl] = starMapColorRGB(val, colorMode);
+        const padT = st.w > 10 && st.h > 10 ? 1.5 : 0.75;
+        const tx = st.x + padT * 0.5;
+        const ty = st.y + padT * 0.5;
+        const rw = Math.max(1, st.w - padT);
+        const rh = Math.max(1, st.h - padT);
+        const rad = rw >= 18 && rh >= 18 ? 3 : 0;
+
+        if (rh >= 22) {
+          const grad = g.createLinearGradient(0, ty, 0, ty + rh);
+          grad.addColorStop(0, `rgb(${Math.min(255, r + 14)},${Math.min(255, gr + 12)},${Math.min(255, bl + 12)})`);
+          grad.addColorStop(1, `rgb(${Math.max(0, r - 14)},${Math.max(0, gr - 12)},${Math.max(0, bl - 10)})`);
+          g.fillStyle = grad;
+        } else {
+          g.fillStyle = `rgb(${r},${gr},${bl})`;
+        }
+
+        if (rad > 0) {
+          g.beginPath();
+          g.roundRect(tx, ty, rw, rh, rad);
+          g.fill();
+        } else {
+          g.fillRect(tx, ty, rw, rh);
+        }
+
+        // 顶部柔和微高光，呈现丝绒立体质感
+        if (rw >= 28 && rh >= 24) {
+          g.fillStyle = "rgba(255,255,255,0.09)";
+          g.fillRect(tx + 2, ty + 0.5, rw - 4, 1);
+        }
 
         if (st.item.c === hoverCode) {
           g.strokeStyle = "#ffffff";
-          g.lineWidth = 1.5;
-          g.strokeRect(st.x + 0.75, st.y + 0.75, Math.max(0, rw - 1.5), Math.max(0, rh - 1.5));
+          g.lineWidth = 1.6;
+          g.beginPath();
+          g.roundRect(tx + 0.8, ty + 0.8, Math.max(0, rw - 1.6), Math.max(0, rh - 1.6), rad);
+          g.stroke();
         }
 
-        if (rw >= 34 && rh >= 18) {
+        if (rw >= 40 && rh >= 21) {
           g.save();
           g.beginPath();
-          g.rect(st.x + 2, st.y + 1, rw - 4, rh - 2);
+          g.rect(tx + 3, ty + 1, rw - 6, rh - 2);
           g.clip();
-          const minD = Math.min(rw, rh * 1.4);
-          const fName = minD >= 115 ? 15 : minD >= 82 ? 13 : minD >= 56 ? 11.5 : 10;
-          const showPct = rw >= 48 && rh >= 32;
+          const minD = Math.min(rw, rh * 1.45);
+          const fName = minD >= 125 ? 15.5 : minD >= 88 ? 13 : minD >= 58 ? 11.5 : 10;
+          const showPct = rw >= 50 && rh >= 36;
           g.fillStyle = "#ffffff";
-          g.shadowColor = "rgba(0,0,0,0.45)";
-          g.shadowBlur = 2;
+          g.shadowColor = "rgba(0,0,0,0.42)";
+          g.shadowOffsetY = 1;
+          g.shadowBlur = 0;
           g.textAlign = "center";
           g.textBaseline = "middle";
           g.font = `700 ${fName}px 'PingFang SC','Microsoft YaHei',sans-serif`;
-          const cy = showPct ? st.y + rh / 2 - fName * 0.56 : st.y + rh / 2;
-          g.fillText(st.item.n, st.x + rw / 2, cy);
+          const cy = showPct ? ty + rh / 2 - fName * 0.58 : ty + rh / 2;
+          g.fillText(st.item.n, tx + rw / 2, cy);
           if (showPct) {
             const sub = colorMode === "net"
               ? (st.item.net !== null && st.item.net !== undefined ? fmtYi(st.item.net) : fmtPct(st.item.pct))
               : fmtPct(st.item.pct);
             g.font = `600 ${Math.max(10, fName - 1.5)}px ui-monospace,Consolas,monospace`;
-            g.fillStyle = "rgba(255,255,255,0.95)";
-            g.fillText(sub, st.x + rw / 2, st.y + rh / 2 + fName * 0.56);
+            g.fillStyle = "rgba(255,255,255,0.9)";
+            g.fillText(sub, tx + rw / 2, ty + rh / 2 + fName * 0.62);
           }
           g.restore();
         }
       }
-      // 行业分隔细线
-      g.strokeStyle = "#0b0e14";
-      g.lineWidth = 1;
-      g.strokeRect(b.x + 0.5, b.y + 0.5, Math.max(0, b.w - 1), Math.max(0, b.h - 1));
-    }
 
-    // 悬停行业高亮金黄色外框（复刻东财大盘星图）
-    if (hoverSec) {
-      const hb = state.smLayout.boxes.find((x) => x.sec.name === hoverSec);
-      if (hb) {
-        g.strokeStyle = "#facc15";
-        g.lineWidth = 2;
-        g.strokeRect(hb.x + 1, hb.y + 1, Math.max(0, hb.w - 2), Math.max(0, hb.h - 2));
-      }
+      // 行业外框细描边
+      g.strokeStyle = isHoverSec ? "#facc15" : "rgba(148,163,184,0.14)";
+      g.lineWidth = isHoverSec ? 1.8 : 1;
+      g.beginPath();
+      g.roundRect(b.x + 0.5, b.y + 0.5, Math.max(0, b.w - 1), Math.max(0, b.h - 1), 4);
+      g.stroke();
     }
   }
 
