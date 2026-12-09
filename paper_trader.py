@@ -763,6 +763,27 @@ class PaperTradingManager:
             target=send_wechat_notify, args=(title, body, dict(cfg)), name="paper-notify", daemon=True
         ).start()
 
+    @staticmethod
+    def _format_buy_wechat_md(exec_px, shares, amt, fee, pos_pct, strategy, sl, tp, cfg, reason):
+        """生成可直接照抄填进券商 App 条件单的微信买入指令卡。"""
+        limit_px = round(exec_px * 1.005, 2)
+        act_pct = float(cfg.get("trailing_activate_pct", 8.0))
+        drop_pct = float(cfg.get("trailing_drop_pct", 2.5))
+        trail_trig = round(exec_px * (1.0 + act_pct / 100.0), 2)
+        sl_pct = ((sl / exec_px) - 1.0) * 100.0 if exec_px > 0 else -float(cfg.get("stop_loss_pct", 5.0))
+        tp_line = f"\n  - 目标阻力止盈：触及 **`{tp:.2f}`**（+{((tp / exec_px) - 1.0) * 100.0:.1f}%）可分批止盈" if tp else ""
+        return (
+            f"- **买入参考**：成交参考 `{exec_px:.2f}` ｜ 建议限价 `≤ {limit_px:.2f}`\n"
+            f"- **建议仓位**：`{shares}` 股（{amt:,.2f} 元，约 {pos_pct:.1f}% 仓位，预估费 {fee:.2f} 元）\n"
+            f"- **触发策略**：{strategy}\n"
+            f"- **券商条件单照抄参数**：\n"
+            f"  - 止损条件单：跌破 **`{sl:.2f}`**（{sl_pct:.1f}%）卖出（委托价选**买三/买五价**或**市价最优五档**）\n"
+            f"  - 回落止盈单：涨超 **`{trail_trig:.2f}`**（+{act_pct:.0f}%）后回落 **`{drop_pct:.1f}%`** 自动卖出"
+            f"{tp_line}\n"
+            f"  - 监控时段：`09:30-14:57` 连续竞价（有效期 20~30 天）\n"
+            f"- **选股依据**：{reason}"
+        )
+
     def refresh_picks(self, live=True):
         cfg = get_config()
         res = select_good_stocks(cfg=cfg, live=live, top_n=12)
@@ -846,11 +867,10 @@ class PaperTradingManager:
             pos_pct = (amt / total_eq * 100.0) if total_eq > 0 else 0.0
             self._dispatch_notify_async(
                 f"【模拟买入】{pos_name} ({code})",
-                f"- **买入价**：`{exec_px:.2f}`（含滑点）\n"
-                f"- **数量/金额**：{shares} 股（{amt:,.2f} 元，约 {pos_pct:.1f}% 仓位，费 {fee:.2f} 元）\n"
-                f"- **触发策略**：{pos['buy_strategy']}\n"
-                f"- **画线风控**：止损 `{sl:.2f}`" + (f" ｜ 目标阻力 `{tp:.2f}`" if tp else "") + "\n"
-                f"- **理由**：{pos['buy_reason']}",
+                self._format_buy_wechat_md(
+                    exec_px, shares, amt, fee, pos_pct, pos["buy_strategy"], sl, tp, cfg,
+                    pos["draw_note"] or pos["buy_reason"],
+                ),
                 cfg,
             )
             return True, f"已模拟买入 {pos_name} {shares} 股 @ {exec_px:.2f}"
@@ -1038,12 +1058,13 @@ class PaperTradingManager:
                     held_codes.add(item["code"])
                     slots_free -= 1
                     actions.append(f"买入 {item['name']} {shares}股 @ {exec_px:.2f}（评分{item['score']}）")
+                    pos_pct = (amt / total_eq * 100.0) if total_eq > 0 else 0.0
                     self._dispatch_notify_async(
                         f"【自动精选买入】{item['name']} ({item['code']}) 评分{item['score']}",
-                        f"- **买入价**：`{exec_px:.2f}` ｜ **股数**：{shares} 股（{amt:,.2f} 元）\n"
-                        f"- **共振策略**：{'、'.join(item['strategies'][:3])}\n"
-                        f"- **画线风控**：止损 `{sl:.2f}`" + (f" ｜ 阻力 `{tp:.2f}`" if tp else "") + "\n"
-                        f"- **依据**：{item['draw_note'] or item['reason']}",
+                        self._format_buy_wechat_md(
+                            exec_px, shares, amt, fee, pos_pct, "、".join(item["strategies"][:3]), sl, tp, cfg,
+                            item["draw_note"] or item["reason"],
+                        ),
                         cfg,
                     )
 

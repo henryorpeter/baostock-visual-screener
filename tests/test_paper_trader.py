@@ -130,6 +130,8 @@ def test_wechat_ssrf_and_token_masking(paper_db):
     assert pt._validate_wecom_url("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc123")
     assert not pt._validate_wecom_url("http://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc123")
     assert not pt._validate_wecom_url("https://evil.example/cgi-bin/webhook/send?key=abc123")
+    md = pt.PaperTradingManager._format_buy_wechat_md(10.0, 1000, 10000.0, 5.1, 20.0, "海龟突破", 9.5, 11.2, cfg, "箱体突破")
+    assert "券商条件单照抄参数" in md and "9.50" in md and "10.80" in md and "11.20" in md and "买三/买五价" in md
 
 
 def test_drawing_filter_blocks_overhead_resistance(monkeypatch):
