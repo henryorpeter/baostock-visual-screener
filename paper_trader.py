@@ -138,6 +138,10 @@ def save_config(patch):
             merged["notify_token"] = ""
         cur = _normalize_config(merged)
     db._setting_set("paper_config", json.dumps(cur, ensure_ascii=False))
+    # 若当前模拟账户为空白（无持仓且无交割记录），同步更新初始资金与可用现金，所见即所得
+    if isinstance(patch, dict) and "initial_cash" in patch:
+        if not db.paper_positions_load() and not db.paper_trades_load(limit=1):
+            db.paper_account_reset(cur["initial_cash"])
     return cur
 
 
@@ -390,22 +394,30 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
     if not newest:
         return {"date": "", "items": [], "rejected": [], "summary": "本地暂无日线缓存，请先同步行情"}
 
-    start_dt = (pd.Timestamp(newest) - pd.Timedelta(days=365)).strftime("%Y-%m-%d")
+    start_dt = (pd.Timestamp(newest) - pd.Timedelta(days=240)).strftime("%Y-%m-%d")
     strategies = [s for s in (c.get("strategies") or DEFAULT_STRATEGIES) if s in engine.STRATEGIES]
     if not strategies:
         strategies = list(DEFAULT_STRATEGIES)
 
-    raw_df, _ = engine.screen_batch(
-        strategies=strategies,
-        start=start_dt,
-        end=newest,
+    universe = db.cache_universe_load()
+    if not universe:
+        return {"date": newest, "items": [], "rejected": [], "summary": "本地暂无股票池缓存，请先同步行情"}
+    db_rows, db_newest, db_rev = db._cache_version()
+    frames = engine.load_market_arrays(start_dt, newest, db_rows, db_newest, db_rev)
+    if not frames:
+        return {"date": newest, "items": [], "rejected": [], "summary": f"{newest} 区间暂无日线缓存"}
+
+    raw_df, _ = engine.screen(
+        universe,
+        frames,
+        strategies,
         min_change=0.0,
         min_turn=0.5,
         max_turn=30.0,
-        min_amount_yi=float(c.get("min_amount_yi", 1.0)),
-        max_stocks=6000,
+        window_start=start_dt,
         exclude_st=bool(c.get("exclude_st", True)),
         exclude_gem_star=bool(c.get("exclude_gem_star", False)),
+        min_amount=float(c.get("min_amount_yi", 1.0)),
     )
     if raw_df is None or raw_df.empty:
         return {"date": newest, "items": [], "rejected": [], "summary": f"{newest} 暂无满足初筛条件的标的"}
@@ -466,10 +478,10 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
         except Exception:
             hot_dual = set()
         try:
-            ldr = sync.fetch_leaders(days=5, force=False) or {}
-            for x in (ldr.get("leaders") or []):
-                if x.get("code"):
-                    leader_map[x["code"]] = x.get("role") or "龙头"
+            ldr = sync.fetch_market_leaders(force=False, days=5) or {}
+            for lcode, info in (ldr.get("leader_map") or {}).items():
+                if isinstance(info, dict):
+                    leader_map[lcode] = info.get("role") or "龙头"
         except Exception:
             leader_map = {}
 

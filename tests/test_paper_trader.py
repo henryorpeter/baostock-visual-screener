@@ -200,7 +200,16 @@ def test_backtest_zero_lookahead_and_paper_api(paper_db):
 
     code_st, data_st = asyncio.run(_asgi("GET", "/api/paper/state"))
     assert code_st == 200 and data_st["metrics"]["initial_cash"] == 100000.0
-    code_cfg, _ = asyncio.run(_asgi("POST", "/api/paper/config", {"enabled": "invalid_bool"}))
-    assert code_cfg == 400
+    code_cfg_bad, _ = asyncio.run(_asgi("POST", "/api/paper/config", {"enabled": "invalid_bool"}))
+    assert code_cfg_bad == 400
+    # 空白账户修改 initial_cash 与 max_positions 应立即同步到账户与返回 state
+    code_cfg_ok, data_cfg_ok = asyncio.run(_asgi("POST", "/api/paper/config", {"initial_cash": 10000, "max_positions": 2}))
+    assert code_cfg_ok == 200
+    assert data_cfg_ok["state"]["metrics"]["initial_cash"] == 10000.0
+    assert data_cfg_ok["state"]["metrics"]["cash"] == 10000.0
+    assert data_cfg_ok["state"]["config"]["max_positions"] == 2
+    # 精选好票接口必须正常跑通 engine.screen + 画线评估，不报 AttributeError
+    code_pk, data_pk = asyncio.run(_asgi("POST", "/api/paper/picks", {"live": False}))
+    assert code_pk == 200 and "items" in data_pk and "summary" in data_pk
     code_rst, data_rst = asyncio.run(_asgi("POST", "/api/paper/reset", {"initial_cash": 200000}))
     assert code_rst == 200 and data_rst["state"]["metrics"]["initial_cash"] == 200000.0

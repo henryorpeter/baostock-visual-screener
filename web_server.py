@@ -1279,7 +1279,8 @@ async def api_paper_config(request):
             return JSONResponse({"error": f"{bkey} 参数必须为布尔值"}, status_code=400)
     cfg = await asyncio.to_thread(paper_trader.save_config, body)
     paper_trader.get_manager().wake()
-    return JSONResponse({"ok": True, "config": paper_trader.public_config(cfg)})
+    state = await asyncio.to_thread(paper_trader.get_manager().get_state, False)
+    return JSONResponse({"ok": True, "config": paper_trader.public_config(cfg), "state": state})
 
 
 async def api_paper_picks(request):

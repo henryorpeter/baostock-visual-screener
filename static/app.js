@@ -8811,9 +8811,19 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
-        if (state.paperState && res.config) state.paperState.config = res.config;
-        syncPaperConfigForm(res.config);
-        showToast("模拟盘风控与推送配置已保存");
+        if (res.state) {
+          state.paperState = res.state;
+          renderPaperAll();
+        } else if (state.paperState && res.config) {
+          state.paperState.config = res.config;
+          syncPaperConfigForm(res.config);
+          renderPaperKpis(state.paperState.metrics, res.config);
+        }
+        const activeInit = res.state?.metrics?.initial_cash;
+        const note = activeInit && Math.abs(activeInit - payload.initial_cash) > 1
+          ? "（当前已有交易记录，新初始资金点「重置」后生效）"
+          : "";
+        showToast("模拟盘风控与推送配置已保存" + note);
       } catch (err) {
         showToast("保存失败：" + err.message, true);
       }
