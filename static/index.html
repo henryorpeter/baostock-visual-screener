@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=107" />
+  <link rel="stylesheet" href="/static/app.css?v=108" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=107" defer></script>
+  <script src="/static/app.js?v=108" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -926,20 +926,24 @@
         </div>
 
         <div class="pt-cmd-actions">
-          <button class="btn-primary" id="btnPtPicks" type="button">精选今日好票</button>
-          <button class="btn-ghost" id="btnPtRunCycle" type="button" title="执行一轮止盈止损巡检与自动建仓">模拟一轮</button>
-          <div class="pt-bt-group">
-            <select class="dock-select" id="ptBtDays" aria-label="历史回放天数">
-              <option value="30">30日</option>
-              <option value="60" selected>60日</option>
-              <option value="120">120日</option>
-              <option value="200">200日</option>
-            </select>
-            <button class="btn-ghost" id="btnPtBacktest" type="button" title="零未来函数 T+1 开盘价历史回放">历史回放</button>
+          <div class="pt-act-row">
+            <button class="btn-primary" id="btnPtPicks" type="button">精选今日好票</button>
+            <button class="btn-ghost" id="btnPtRunCycle" type="button" title="执行一轮止盈止损巡检与自动建仓">模拟一轮</button>
+            <button class="btn-ghost pt-auto-btn" id="btnPtToggleAuto" type="button">开启自动</button>
           </div>
-          <button class="btn-ghost pt-auto-btn" id="btnPtToggleAuto" type="button">开启自动</button>
-          <button class="btn-ghost" id="btnPtSettings" type="button">风控 / 微信</button>
-          <button class="btn-ghost pt-danger-btn" id="btnPtReset" type="button">重置</button>
+          <div class="pt-act-row">
+            <div class="pt-bt-group">
+              <select class="pt-bt-select" id="ptBtDays" aria-label="历史回放天数">
+                <option value="30">30日</option>
+                <option value="60" selected>60日</option>
+                <option value="120">120日</option>
+                <option value="200">200日</option>
+              </select>
+              <button class="pt-bt-btn" id="btnPtBacktest" type="button" title="零未来函数 T+1 开盘价历史回放">历史回放</button>
+            </div>
+            <button class="btn-ghost" id="btnPtSettings" type="button">风控 / 微信</button>
+            <button class="btn-ghost pt-danger-btn" id="btnPtReset" type="button">重置</button>
+          </div>
         </div>
       </section>
 

@@ -6365,10 +6365,23 @@ textarea:focus-visible {
 
 .pt-cmd-actions {
   display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.pt-act-row {
+  display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
+  flex-wrap: nowrap;
+}
+
+.pt-act-row > button {
+  height: 30px;
+  padding: 0 11px;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .pt-status-pill {
@@ -6398,8 +6411,50 @@ textarea:focus-visible {
 
 .pt-bt-group {
   display: inline-flex;
-  align-items: center;
-  gap: 4px;
+  align-items: stretch;
+  height: 30px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.pt-bt-select {
+  height: 100%;
+  border: 0;
+  border-right: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-family: var(--font-mono);
+  padding: 0 6px 0 8px;
+  cursor: pointer;
+  outline: none;
+}
+
+.pt-bt-select option {
+  background: var(--bg-panel);
+  color: var(--text-primary);
+}
+
+.pt-bt-btn {
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  padding: 0 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pt-bt-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.pt-bt-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .pt-auto-btn.active {
@@ -7033,7 +7088,10 @@ textarea:focus-visible {
     padding-bottom: 10px;
   }
   .pt-cmd-actions {
-    justify-content: flex-start;
+    align-items: flex-start;
+  }
+  .pt-act-row {
+    flex-wrap: wrap;
   }
   .pt-desk-grid,
   .pt-set-grid {
