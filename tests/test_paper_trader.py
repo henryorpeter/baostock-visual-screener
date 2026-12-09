@@ -130,8 +130,17 @@ def test_wechat_ssrf_and_token_masking(paper_db):
     assert pt._validate_wecom_url("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc123")
     assert not pt._validate_wecom_url("http://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc123")
     assert not pt._validate_wecom_url("https://evil.example/cgi-bin/webhook/send?key=abc123")
-    md = pt.PaperTradingManager._format_buy_wechat_md(10.0, 1000, 10000.0, 5.1, 20.0, "海龟突破", 9.5, 11.2, cfg, "箱体突破")
-    assert "券商条件单照抄参数" in md and "9.50" in md and "10.80" in md and "11.20" in md and "买三/买五价" in md
+    md = pt.PaperTradingManager._format_buy_wechat_md(10.0, 1000, 10000.0, 5.1, 20.0, "海龟突破", 9.5, 11.2, cfg, "箱体突破", name="测试股", code="sz.002361", score=95)
+    assert "9.50" in md and "10.80" in md and "11.20" in md and "买三/买五价" in md
+    merged = pt.PaperTradingManager._format_cycle_wechat_md(
+        bought_items=[
+            {"code": "sh.600930", "name": "华电新能", "price": 4.17, "shares": 400, "amount": 1668.0, "fee": 5.02, "pos_pct": 16.7, "strategy": "海龟突破", "sl": 3.96, "tp": 4.36, "score": 99, "reason": "箱体突破"},
+            {"code": "sh.600623", "name": "华谊集团", "price": 8.46, "shares": 200, "amount": 1692.0, "fee": 5.02, "pos_pct": 16.9, "strategy": "趋势加速", "sl": 8.10, "tp": 8.83, "score": 97, "reason": "贴近支撑"},
+        ],
+        sold_items=[{"code": "sz.002242", "name": "九阳股份", "price": 19.36, "cost": 17.63, "pnl": 162.09, "pnl_pct": 9.17, "reason": "移动止盈"}],
+        total_eq=10162.09, ret_pct=1.62, cash=6802.09, pos_pct=33.1, cfg=cfg, now_str="2026-12-09 17:25",
+    )
+    assert "华电新能" in merged and "华谊集团" in merged and "九阳股份" in merged and "本轮精选买入" in merged and "本轮卖出明细" in merged
 
 
 def test_drawing_filter_blocks_overhead_resistance(monkeypatch):

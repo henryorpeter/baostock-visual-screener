@@ -764,25 +764,65 @@ class PaperTradingManager:
         ).start()
 
     @staticmethod
-    def _format_buy_wechat_md(exec_px, shares, amt, fee, pos_pct, strategy, sl, tp, cfg, reason):
-        """生成可直接照抄填进券商 App 条件单的微信买入指令卡。"""
+    def _format_buy_item_md(name, code, exec_px, shares, amt, fee, pos_pct, strategy, sl, tp, cfg, reason, score=None, index=None):
+        """格式化单只买入标的的券商条件单照抄卡片（支持单发与多只合并发）。"""
         limit_px = round(exec_px * 1.005, 2)
         act_pct = float(cfg.get("trailing_activate_pct", 8.0))
         drop_pct = float(cfg.get("trailing_drop_pct", 2.5))
         trail_trig = round(exec_px * (1.0 + act_pct / 100.0), 2)
         sl_pct = ((sl / exec_px) - 1.0) * 100.0 if exec_px > 0 else -float(cfg.get("stop_loss_pct", 5.0))
-        tp_line = f"\n  - 目标阻力止盈：触及 **`{tp:.2f}`**（+{((tp / exec_px) - 1.0) * 100.0:.1f}%）可分批止盈" if tp else ""
+        prefix = f"{index}. " if index is not None else ""
+        sc_txt = f" · 评分 {int(score)}" if score is not None else ""
+        tp_txt = f" ｜ 阻力止盈 **`{tp:.2f}`**" if tp else ""
         return (
-            f"- **买入参考**：成交参考 `{exec_px:.2f}` ｜ 建议限价 `≤ {limit_px:.2f}`\n"
-            f"- **建议仓位**：`{shares}` 股（{amt:,.2f} 元，约 {pos_pct:.1f}% 仓位，预估费 {fee:.2f} 元）\n"
-            f"- **触发策略**：{strategy}\n"
-            f"- **券商条件单照抄参数**：\n"
-            f"  - 止损条件单：跌破 **`{sl:.2f}`**（{sl_pct:.1f}%）卖出（委托价选**买三/买五价**或**市价最优五档**）\n"
-            f"  - 回落止盈单：涨超 **`{trail_trig:.2f}`**（+{act_pct:.0f}%）后回落 **`{drop_pct:.1f}%`** 自动卖出"
-            f"{tp_line}\n"
-            f"  - 监控时段：`09:30-14:57` 连续竞价（有效期 20~30 天）\n"
-            f"- **选股依据**：{reason}"
+            f"#### {prefix}{name}（`{code}`）{sc_txt}\n"
+            f"- 买入参考：`{exec_px:.2f}`（限价 `≤ {limit_px:.2f}`）｜ `{shares}` 股（{amt:,.2f} 元 / 约 {pos_pct:.1f}% 仓）\n"
+            f"- 策略依据：{strategy} · {reason}\n"
+            f"- 止损条件单：跌破 **`{sl:.2f}`**（{sl_pct:.1f}%）卖出\n"
+            f"- 回落止盈单：涨超 **`{trail_trig:.2f}`**（+{act_pct:.0f}%）回落 **`{drop_pct:.1f}%`** 卖出{tp_txt}"
         )
+
+    @staticmethod
+    def _format_buy_wechat_md(exec_px, shares, amt, fee, pos_pct, strategy, sl, tp, cfg, reason, name="", code="", score=None):
+        """单笔手动买入微信通知正文。"""
+        body = PaperTradingManager._format_buy_item_md(
+            name or "标的", code or "", exec_px, shares, amt, fee, pos_pct, strategy, sl, tp, cfg, reason, score=score
+        )
+        return (
+            f"{body}\n\n"
+            f"> 券商条件单提示：止损委托价选**买三/买五价或市价最优五档**，监控时段 `09:30-14:57`，有效期 20~30 天。"
+        )
+
+    @staticmethod
+    def _format_cycle_wechat_md(bought_items, sold_items, total_eq, ret_pct, cash, pos_pct, cfg, now_str):
+        """将本轮全部买入/卖出合并为一条结构清晰、不刷屏的微信交易指令卡。"""
+        parts = []
+        sign_r = "+" if ret_pct >= 0 else ""
+        parts.append(
+            f"**时间**：{now_str} ｜ **总资产**：`{total_eq:,.2f}` 元（**{sign_r}{ret_pct:.2f}%**）\n"
+            f"**仓位**：{pos_pct:.1f}% ｜ **可用现金**：`{cash:,.2f}` 元"
+        )
+        if sold_items:
+            lines = ["### 📤 本轮卖出明细"]
+            for idx, s in enumerate(sold_items, 1):
+                sg = "+" if s["pnl"] >= 0 else ""
+                lines.append(
+                    f"{idx}. **{s['name']}（`{s['code']}`）** 卖出 `{s['price']:.2f}`（成本 `{s['cost']:.2f}`）｜ "
+                    f"净盈亏 **{sg}{s['pnl']:,.2f} 元（{sg}{s['pnl_pct']:.2f}%）**\n"
+                    f"   - 原因：{s['reason']}"
+                )
+            parts.append("\n".join(lines))
+        if bought_items:
+            lines = ["### 📥 本轮精选买入 · 券商条件单照抄"]
+            for idx, b in enumerate(bought_items, 1):
+                lines.append(PaperTradingManager._format_buy_item_md(
+                    b["name"], b["code"], b["price"], b["shares"], b["amount"], b["fee"],
+                    b["pos_pct"], b["strategy"], b["sl"], b["tp"], cfg, b["reason"],
+                    score=b.get("score"), index=idx,
+                ))
+            lines.append("> 券商条件单提示：止损委托价选**买三/买五价或市价最优五档**，监控时段 `09:30-14:57`，有效期 20~30 天。")
+            parts.append("\n\n".join(lines))
+        return "\n\n---\n\n".join(parts)
 
     def refresh_picks(self, live=True):
         cfg = get_config()
@@ -869,7 +909,7 @@ class PaperTradingManager:
                 f"【模拟买入】{pos_name} ({code})",
                 self._format_buy_wechat_md(
                     exec_px, shares, amt, fee, pos_pct, pos["buy_strategy"], sl, tp, cfg,
-                    pos["draw_note"] or pos["buy_reason"],
+                    pos["draw_note"] or pos["buy_reason"], name=pos_name, code=code, score=score,
                 ),
                 cfg,
             )
@@ -933,6 +973,8 @@ class PaperTradingManager:
             now_dt = _now_cn()
             today_s = now_dt.strftime("%Y-%m-%d")
             actions = []
+            sold_events = []
+            bought_events = []
 
             # 1. 更新持仓现价并检查卖出条件（严格 T+1）
             pos_codes = [p["code"] for p in positions]
@@ -986,14 +1028,10 @@ class PaperTradingManager:
                     }
                     db.paper_execute_sell(p["code"], trade, cash)
                     actions.append(f"卖出 {p['name']} @ {exec_px:.2f}（{sell_reason}）")
-                    sign = "+" if pnl >= 0 else ""
-                    self._dispatch_notify_async(
-                        f"【自动止盈止损】卖出 {p['name']} ({p['code']}) {sign}{pnl_pct:.2f}%",
-                        f"- **卖出价**：`{exec_px:.2f}` ｜ **成本**：`{p['cost_price']:.2f}`\n"
-                        f"- **净盈亏**：**{sign}{pnl:,.2f} 元（{sign}{pnl_pct:.2f}%）**\n"
-                        f"- **原因**：{sell_reason}",
-                        cfg,
-                    )
+                    sold_events.append({
+                        "code": p["code"], "name": p["name"], "price": exec_px,
+                        "cost": p["cost_price"], "pnl": pnl, "pnl_pct": pnl_pct, "reason": sell_reason,
+                    })
                 else:
                     remaining.append((p, cur_px))
 
@@ -1059,14 +1097,12 @@ class PaperTradingManager:
                     slots_free -= 1
                     actions.append(f"买入 {item['name']} {shares}股 @ {exec_px:.2f}（评分{item['score']}）")
                     pos_pct = (amt / total_eq * 100.0) if total_eq > 0 else 0.0
-                    self._dispatch_notify_async(
-                        f"【自动精选买入】{item['name']} ({item['code']}) 评分{item['score']}",
-                        self._format_buy_wechat_md(
-                            exec_px, shares, amt, fee, pos_pct, "、".join(item["strategies"][:3]), sl, tp, cfg,
-                            item["draw_note"] or item["reason"],
-                        ),
-                        cfg,
-                    )
+                    bought_events.append({
+                        "code": item["code"], "name": item["name"], "price": exec_px,
+                        "shares": shares, "amount": amt, "fee": fee, "pos_pct": pos_pct,
+                        "strategy": "、".join(item["strategies"][:3]), "sl": sl, "tp": tp,
+                        "score": item["score"], "reason": item["draw_note"] or item["reason"],
+                    })
 
             # 3. 记录当日真实交易日净值（优先用实盘行情日期，避免周末写入假日期或盘中覆盖昨日）
             quote_dates = [q["date"] for q in quotes.values() if q.get("date")]
@@ -1074,6 +1110,25 @@ class PaperTradingManager:
                 quote_dates.extend(p["buy_date"] for p, _ in remaining if p.get("buy_date"))
             eq_day = max(quote_dates) if quote_dates else (db.cache_status().get("newest") or today_s)
             self._record_equity_snapshot(cash, remaining, acct["initial_cash"], eq_day)
+
+            # 4. 本轮所有买卖合并为一条微信通知发送（不刷屏、省配额）
+            if sold_events or bought_events:
+                mv_end = round(sum(p["shares"] * px for p, px in remaining), 2)
+                tot_end = round(cash + mv_end, 2)
+                ret_end = ((tot_end / acct["initial_cash"]) - 1.0) * 100.0 if acct["initial_cash"] > 0 else 0.0
+                pos_ratio_end = (mv_end / tot_end * 100.0) if tot_end > 0 else 0.0
+                title_bits = []
+                if bought_events:
+                    names_b = "、".join(x["name"] for x in bought_events[:3]) + ("等" if len(bought_events) > 3 else "")
+                    title_bits.append(f"买{len(bought_events)}只({names_b})")
+                if sold_events:
+                    title_bits.append(f"卖{len(sold_events)}只")
+                title = f"【KLineRadar 模拟盘】{' · '.join(title_bits)}"
+                body = self._format_cycle_wechat_md(
+                    bought_events, sold_events, tot_end, ret_end, cash, pos_ratio_end, cfg,
+                    now_dt.strftime("%Y-%m-%d %H:%M"),
+                )
+                self._dispatch_notify_async(title, body, cfg)
 
             self._last_run_at = now_dt.strftime("%H:%M:%S")
             self._last_run_msg = "；".join(actions) if actions else "已完成巡检，当前无新触发买卖信号"
