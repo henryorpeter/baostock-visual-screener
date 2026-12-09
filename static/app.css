@@ -7021,6 +7021,46 @@ textarea:focus-visible {
   cursor: not-allowed;
 }
 
+.pt-context-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-base);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.pt-ctx-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pt-ctx-pill {
+  padding: 1px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+}
+
+.pt-ctx-pill.up {
+  background: var(--up-soft);
+  border-color: var(--up-border);
+  color: var(--up);
+}
+
+.pt-ctx-pill.down {
+  background: var(--down-soft);
+  border-color: rgba(34, 184, 126, 0.45);
+  color: var(--down);
+}
+
 .pt-rejected-bar {
   padding: 9px 14px;
   border-bottom: 1px solid var(--border);

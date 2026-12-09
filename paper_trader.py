@@ -1,4 +1,5 @@
 """精选好票 + 全自动模拟测试盘 + 历史零未来函数回放 + 画线风控 + 微信买卖推送引擎。"""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -463,27 +464,125 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
     if not shortlist:
         return {"date": newest, "items": [], "rejected": [], "summary": f"{newest} 初筛标的均已涨停或不可买"}
 
-    # 第三层辅助数据（仅实时模式取快照与热榜，不阻塞离线场景）
+    # 第三层：并发拉取全站五大模块实时上下文（盘面监控 + 主线龙头 + 竞价选股 + 人气热榜 + 实时快照）
     live_snaps = {}
     hot_dual = set()
+    hot_single_top = set()
     leader_map = {}
+    leader_sectors = []
+    inflow_sectors = []
+    outflow_sectors = set()
+    stock_inflow_map = {}
+    stock_outflow_set = set()
+    auction_map = {}
+    market_context = None
+
+    def _load_auction_today():
+        # 优先复用内存缓存与 SQLite auction_log，避免冷启动拖慢选股
+        with sync._AUCTION_LOCK:
+            for _, (_, cached_auc) in sync._AUCTION_CACHE.items():
+                if cached_auc and cached_auc.get("items"):
+                    return cached_auc.get("items") or []
+        try:
+            with db.connect(timeout=10) as conn:
+                rows = conn.execute(
+                    "SELECT code, pattern, auc_score FROM auction_log WHERE day = ? ORDER BY auc_score DESC",
+                    (newest,),
+                ).fetchall()
+            if rows:
+                return [{"code": r[0], "pattern": r[1] or "竞价强票", "auc_score": r[2]} for r in rows]
+        except Exception:
+            pass
+        return []
+
     if live:
-        try:
-            live_snaps = sync._fetch_tencent_snapshots([x["code"] for x in shortlist], progress=None) or {}
-        except Exception:
-            live_snaps = {}
-        try:
-            hot = sync.fetch_hot_ranks(force=False) or {}
-            hot_dual = {x["code"] for x in (hot.get("dual") or []) if x.get("code")}
-        except Exception:
-            hot_dual = set()
-        try:
-            ldr = sync.fetch_market_leaders(force=False, days=5) or {}
-            for lcode, info in (ldr.get("leader_map") or {}).items():
-                if isinstance(info, dict):
-                    leader_map[lcode] = info.get("role") or "龙头"
-        except Exception:
-            leader_map = {}
+        with ThreadPoolExecutor(max_workers=5, thread_name_prefix="paper-ctx") as pool:
+            f_snap = pool.submit(sync._fetch_tencent_snapshots, [x["code"] for x in shortlist], None)
+            f_hot = pool.submit(sync.fetch_hot_ranks, False)
+            f_ldr = pool.submit(sync.fetch_market_leaders, False, 5)
+            f_mflow_ind = pool.submit(sync.fetch_market_flow, "industry", "net", False)
+            f_mflow_stk = pool.submit(sync.fetch_market_flow, "stock", "net", False)
+            f_auc = pool.submit(_load_auction_today)
+
+            try:
+                live_snaps = f_snap.result(timeout=6.0) or {}
+            except Exception:
+                live_snaps = {}
+            try:
+                hot = f_hot.result(timeout=6.0) or {}
+                hot_dual = {x["code"] for x in (hot.get("dual") or []) if x.get("code")}
+                for k in ("ths", "em"):
+                    for x in (hot.get(k) or [])[:30]:
+                        if x.get("code"):
+                            hot_single_top.add(x["code"])
+            except Exception:
+                pass
+            try:
+                ldr = f_ldr.result(timeout=6.0) or {}
+                for lcode, info in (ldr.get("leader_map") or {}).items():
+                    if isinstance(info, dict):
+                        leader_map[lcode] = info.get("role") or "龙头"
+                leader_sectors = [
+                    str(s.get("name") or s.get("sector") or "").strip()
+                    for s in (ldr.get("sectors") or [])[:6]
+                    if (s.get("name") or s.get("sector"))
+                ]
+            except Exception:
+                pass
+            try:
+                mf_ind = f_mflow_ind.result(timeout=6.0) or {}
+                inflow_sectors = [str(x.get("name") or "").strip() for x in (mf_ind.get("inflow") or [])[:10] if x.get("name")]
+                outflow_sectors = {str(x.get("name") or "").strip() for x in (mf_ind.get("outflow") or [])[:5] if x.get("name")}
+                br = mf_ind.get("breadth") or {}
+                up_cnt = int(br.get("up") or 0)
+                down_cnt = int(br.get("down") or 0)
+                tot_br = up_cnt + down_cnt
+                up_ratio = (up_cnt / tot_br) if tot_br > 0 else 0.5
+                mf_latest = (mf_ind.get("market_flow") or {}).get("latest") or {}
+                main_flow_yi = float(mf_latest.get("main")) if mf_latest.get("main") is not None and math.isfinite(float(mf_latest.get("main"))) else None
+                if up_ratio >= 0.55 or (main_flow_yi is not None and main_flow_yi >= 50.0):
+                    regime, regime_tone, regime_delta = "偏强进攻", "up", 2.0
+                elif up_ratio < 0.35 and (main_flow_yi is None or main_flow_yi <= -120.0):
+                    regime, regime_tone, regime_delta = "偏弱防守", "down", -6.0
+                else:
+                    regime, regime_tone, regime_delta = "结构震荡", "flat", 0.0
+                market_context = {
+                    "regime": regime,
+                    "regime_tone": regime_tone,
+                    "regime_delta": regime_delta,
+                    "up_cnt": up_cnt,
+                    "down_cnt": down_cnt,
+                    "main_flow_yi": round(main_flow_yi, 1) if main_flow_yi is not None else None,
+                    "inflow_sectors": inflow_sectors[:3],
+                    "leader_sectors": leader_sectors[:3],
+                    "auction_cnt": 0,
+                    "hot_dual_cnt": len(hot_dual),
+                }
+            except Exception:
+                market_context = None
+            try:
+                mf_stk = f_mflow_stk.result(timeout=6.0) or {}
+                for x in (mf_stk.get("inflow") or [])[:80]:
+                    if x.get("code") and x.get("net_yi") is not None:
+                        stock_inflow_map[x["code"]] = float(x["net_yi"])
+                for x in (mf_stk.get("outflow") or [])[:50]:
+                    if x.get("code"):
+                        stock_outflow_set.add(x["code"])
+            except Exception:
+                pass
+            try:
+                auc_items = f_auc.result(timeout=3.0) or []
+                for x in auc_items:
+                    if x.get("code"):
+                        auction_map[x["code"]] = str(x.get("pattern") or "竞价强票")
+                if market_context is not None:
+                    market_context["auction_cnt"] = len(auction_map)
+            except Exception:
+                pass
+
+    leader_sec_set = set(leader_sectors)
+    inflow_sec_set = set(inflow_sectors)
+    regime_delta = float((market_context or {}).get("regime_delta") or 0.0)
 
     # 一次性读取候选股历史 K 线供画线过滤
     acct = db.paper_account_get(c["initial_cash"])
@@ -533,12 +632,46 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
             draw_info = di
 
         if live:
+            score += regime_delta
+            # 1. 竞价选股共振
+            if code in auction_map:
+                score += 8.0
+                tags.append(f"竞价·{auction_map[code]}")
+            # 2. 主线龙头 & 主线板块共振
             if code in leader_map:
                 score += 8.0
                 tags.append(f"主线{leader_map[code]}")
-            elif code in hot_dual:
+            # 3. 盘面监控：个股主力资金 + 行业板块资金流向 + 主线板块匹配
+            if code in stock_inflow_map:
+                net_yi = stock_inflow_map[code]
+                score += 7.0
+                tags.append(f"主力+{net_yi:.1f}亿")
+            elif code in stock_outflow_set:
+                score -= 8.0
+            try:
+                prof = db.stock_profile_get(code, max_age_days=30) or {}
+                inds = prof.get("industries") or []
+                matched_in = next((ind for ind in inds if ind in inflow_sec_set), None)
+                matched_ldr = next((ind for ind in inds if ind in leader_sec_set), None)
+                matched_out = next((ind for ind in inds if ind in outflow_sectors), None)
+                if matched_in:
+                    score += 6.0
+                    tags.append(f"资金板块·{matched_in}")
+                elif matched_out:
+                    score -= 5.0
+                if matched_ldr and code not in leader_map:
+                    score += 5.0
+                    tags.append(f"主线板块·{matched_ldr}")
+            except Exception:
+                pass
+            # 4. 人气热榜共振（双榜 + 单榜 Top30）
+            if code in hot_dual:
                 score += 6.0
                 tags.append("双榜人气")
+            elif code in hot_single_top:
+                score += 3.0
+                tags.append("热榜Top30")
+            # 5. 实时盘口主动买比
             if snap:
                 ov = float(snap.get("outer_vol") or 0.0)
                 iv = float(snap.get("inner_vol") or 0.0)
@@ -581,7 +714,7 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
             "score": final_score,
             "strategies": ent["strategies"],
             "strategy_main": ent["strategies"][0],
-            "tags": tags[:4],
+            "tags": tags[:5],
             "support": draw_info["support"],
             "resistance": draw_info["resistance"],
             "stop_loss": draw_info["stop_loss"],
@@ -596,9 +729,10 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
     return {
         "date": newest,
         "updated_at": _now_cn().strftime("%H:%M:%S"),
+        "market_context": market_context,
         "items": picked,
         "rejected": rejected[:10],
-        "summary": f"精选 {len(picked)} 只好票（已通过画线/风控过滤淘汰 {len(rejected)} 只）",
+        "summary": f"五维共振精选 {len(picked)} 只好票（已通过画线/排雷淘汰 {len(rejected)} 只）",
     }
 
 

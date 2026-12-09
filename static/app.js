@@ -8418,13 +8418,33 @@
     const metaEl = $("ptPicksMeta");
     const rejEl = $("ptRejectedBar");
     const rejBtn = $("btnPtToggleRej");
+    const ctxEl = $("ptContextStrip");
     if (!listEl) return;
     if (!picks) {
       if (metaEl) metaEl.textContent = "点击「精选今日好票」生成";
-      listEl.innerHTML = `<div class="pt-empty">点击上方「精选今日好票」，系统将用多策略共振 + 画线支撑阻力 + 排雷为您挑出高分标的</div>`;
+      listEl.innerHTML = `<div class="pt-empty">点击上方「精选今日好票」，系统将综合盘面监控 + 主线龙头 + 竞价选股 + 人气热榜 + 策略矩阵 + 画线排雷为您挑出高分标的</div>`;
+      ctxEl?.classList.add("hidden");
       rejEl?.classList.add("hidden");
       rejBtn?.classList.add("hidden");
       return;
+    }
+    if (ctxEl) {
+      const mc = picks.market_context;
+      if (mc) {
+        ctxEl.classList.remove("hidden");
+        const flowTxt = mc.main_flow_yi !== null && mc.main_flow_yi !== undefined
+          ? ` · 两市主力 ${mc.main_flow_yi >= 0 ? "+" : ""}${fmtNum(mc.main_flow_yi, 1)}亿`
+          : "";
+        const inSec = (mc.inflow_sectors || []).length ? `<span class="pt-ctx-item">资金前排：<strong style="color:var(--text-primary)">${escHtml(mc.inflow_sectors.join(" · "))}</strong></span>` : "";
+        const ldrSec = (mc.leader_sectors || []).length ? `<span class="pt-ctx-item">主线板块：<strong style="color:var(--text-primary)">${escHtml(mc.leader_sectors.join(" · "))}</strong></span>` : "";
+        ctxEl.innerHTML = `
+          <span class="pt-ctx-item">盘面情绪 <span class="pt-ctx-pill ${escHtml(mc.regime_tone || "")}">${escHtml(mc.regime || "震荡")}</span> <span class="mono">涨${mc.up_cnt || 0}/跌${mc.down_cnt || 0}${escHtml(flowTxt)}</span></span>
+          ${inSec}${ldrSec}
+          <span class="pt-ctx-item mono">竞价强票 <strong>${mc.auction_cnt || 0}</strong> 只</span>
+          <span class="pt-ctx-item mono">双榜人气 <strong>${mc.hot_dual_cnt || 0}</strong> 只</span>`;
+      } else {
+        ctxEl.classList.add("hidden");
+      }
     }
     if (metaEl) metaEl.textContent = `${picks.date || ""} ${picks.updated_at || ""} · ${picks.summary || ""}`;
     const rawItems = picks.items || [];
@@ -8442,7 +8462,7 @@
         const scCls = sc >= 85 ? "sc-high" : sc >= 65 ? "sc-mid" : "";
         const held = heldSet.has(it.code);
         const stratTags = (it.strategies || []).slice(0, 2).map((s) => `<span class="pt-tag">${escHtml(s)}</span>`).join("");
-        const drawTags = (it.tags || []).slice(0, 3).map((t) => `<span class="pt-tag is-draw">${escHtml(t)}</span>`).join("");
+        const drawTags = (it.tags || []).slice(0, 5).map((t) => `<span class="pt-tag is-draw">${escHtml(t)}</span>`).join("");
         const lvls = [
           it.stop_loss ? `止损 ${fmtNum(it.stop_loss, 2)}` : "",
           it.take_profit ? `目标阻 ${fmtNum(it.take_profit, 2)}` : "",
