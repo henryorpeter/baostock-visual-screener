@@ -96,6 +96,49 @@ def _init_cache():
                 close_px REAL, day_pct REAL, hit_limit INTEGER DEFAULT 0,
                 PRIMARY KEY (day, code))""")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_auction_day ON auction_log(day)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS paper_account (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                initial_cash REAL NOT NULL,
+                cash REAL NOT NULL,
+                updated_at TEXT NOT NULL)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS paper_positions (
+                code TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                shares INTEGER NOT NULL,
+                cost_price REAL NOT NULL,
+                buy_fee REAL NOT NULL DEFAULT 0.0,
+                buy_date TEXT NOT NULL,
+                buy_strategy TEXT,
+                buy_reason TEXT,
+                stop_loss REAL,
+                take_profit REAL,
+                high_water REAL NOT NULL,
+                score REAL,
+                draw_note TEXT)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS paper_trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trade_date TEXT NOT NULL,
+                trade_time TEXT NOT NULL,
+                action TEXT NOT NULL,
+                code TEXT NOT NULL,
+                name TEXT NOT NULL,
+                price REAL NOT NULL,
+                shares INTEGER NOT NULL,
+                amount REAL NOT NULL,
+                fee REAL NOT NULL,
+                pnl REAL,
+                pnl_pct REAL,
+                strategy TEXT,
+                reason TEXT)""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_paper_trades_date ON paper_trades(trade_date)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS paper_equity (
+                day TEXT PRIMARY KEY,
+                cash REAL NOT NULL,
+                market_value REAL NOT NULL,
+                total_equity REAL NOT NULL,
+                return_pct REAL NOT NULL,
+                positions_cnt INTEGER NOT NULL,
+                benchmark_close REAL)""")
             # 主键 (code, date) 已覆盖该组合索引，移除冗余索引并补建 date 索引以加速区间查询与 MAX(date)
             conn.execute("DROP INDEX IF EXISTS idx_daily_code_date")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_date ON daily(date)")
@@ -659,3 +702,175 @@ def auction_log_stats(days=30):
             "day_avg": round(sum(dp) / len(dp), 2) if dp else None,
         })
     return out
+
+
+# ==================== 全自动模拟测试盘持久化存储 ====================
+
+def paper_account_get(default_initial=100000.0):
+    """读取模拟盘资金账户；首次访问自动以 default_initial 初始化。"""
+    _init_cache()
+    now_s = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    with connect(timeout=30) as conn:
+        row = conn.execute("SELECT initial_cash, cash, updated_at FROM paper_account WHERE id=1").fetchone()
+        if not row:
+            init_c = float(default_initial)
+            conn.execute(
+                "INSERT INTO paper_account(id, initial_cash, cash, updated_at) VALUES (1, ?, ?, ?)",
+                (init_c, init_c, now_s),
+            )
+            return {"initial_cash": init_c, "cash": init_c, "updated_at": now_s}
+        return {"initial_cash": float(row[0]), "cash": float(row[1]), "updated_at": row[2] or ""}
+
+
+def paper_account_reset(initial_cash=100000.0):
+    """重置模拟盘：清空持仓、交割单、净值曲线并重新注资。"""
+    _init_cache()
+    init_c = float(initial_cash)
+    now_s = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    with connect(timeout=30) as conn:
+        conn.execute("DELETE FROM paper_positions")
+        conn.execute("DELETE FROM paper_trades")
+        conn.execute("DELETE FROM paper_equity")
+        conn.execute(
+            "INSERT OR REPLACE INTO paper_account(id, initial_cash, cash, updated_at) VALUES (1, ?, ?, ?)",
+            (init_c, init_c, now_s),
+        )
+    return {"initial_cash": init_c, "cash": init_c, "updated_at": now_s}
+
+
+def paper_positions_load():
+    _init_cache()
+    with connect(timeout=30) as conn:
+        rows = conn.execute(
+            "SELECT code, name, shares, cost_price, buy_fee, buy_date, buy_strategy, buy_reason, "
+            "stop_loss, take_profit, high_water, score, draw_note "
+            "FROM paper_positions ORDER BY buy_date DESC, code"
+        ).fetchall()
+    return [
+        {
+            "code": r[0], "name": r[1], "shares": int(r[2]), "cost_price": float(r[3]),
+            "buy_fee": float(r[4] or 0.0), "buy_date": r[5], "buy_strategy": r[6] or "",
+            "buy_reason": r[7] or "", "stop_loss": float(r[8]) if r[8] is not None else None,
+            "take_profit": float(r[9]) if r[9] is not None else None,
+            "high_water": float(r[10]), "score": float(r[11]) if r[11] is not None else None,
+            "draw_note": r[12] or "",
+        }
+        for r in rows
+    ]
+
+
+def paper_execute_buy(pos, trade, new_cash):
+    """单事务原子买入：扣减现金 + 写入持仓 + 记录交割单。"""
+    _init_cache()
+    now_s = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    with connect(timeout=30) as conn:
+        conn.execute("UPDATE paper_account SET cash=?, updated_at=? WHERE id=1", (float(new_cash), now_s))
+        conn.execute(
+            "INSERT OR REPLACE INTO paper_positions "
+            "(code, name, shares, cost_price, buy_fee, buy_date, buy_strategy, buy_reason, "
+            "stop_loss, take_profit, high_water, score, draw_note) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                pos["code"], pos["name"], int(pos["shares"]), float(pos["cost_price"]),
+                float(pos.get("buy_fee", 0.0)), pos["buy_date"], pos.get("buy_strategy", ""),
+                pos.get("buy_reason", ""), pos.get("stop_loss"), pos.get("take_profit"),
+                float(pos["high_water"]), pos.get("score"), pos.get("draw_note", ""),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO paper_trades "
+            "(trade_date, trade_time, action, code, name, price, shares, amount, fee, pnl, pnl_pct, strategy, reason) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                trade["trade_date"], trade["trade_time"], "BUY", trade["code"], trade["name"],
+                float(trade["price"]), int(trade["shares"]), float(trade["amount"]),
+                float(trade["fee"]), None, None, trade.get("strategy", ""), trade.get("reason", ""),
+            ),
+        )
+
+
+def paper_execute_sell(code, trade, new_cash):
+    """单事务原子卖出：返还现金 + 删除持仓 + 记录交割单。"""
+    _init_cache()
+    now_s = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    with connect(timeout=30) as conn:
+        conn.execute("UPDATE paper_account SET cash=?, updated_at=? WHERE id=1", (float(new_cash), now_s))
+        conn.execute("DELETE FROM paper_positions WHERE code=?", (code,))
+        conn.execute(
+            "INSERT INTO paper_trades "
+            "(trade_date, trade_time, action, code, name, price, shares, amount, fee, pnl, pnl_pct, strategy, reason) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                trade["trade_date"], trade["trade_time"], "SELL", trade["code"], trade["name"],
+                float(trade["price"]), int(trade["shares"]), float(trade["amount"]),
+                float(trade["fee"]), float(trade["pnl"]), float(trade["pnl_pct"]),
+                trade.get("strategy", ""), trade.get("reason", ""),
+            ),
+        )
+
+
+def paper_update_high_waters(updates):
+    """批量更新持仓最高价（用于移动止盈追踪）：updates = [(high_water, code), ...]。"""
+    if not updates:
+        return
+    _init_cache()
+    with connect(timeout=30) as conn:
+        conn.executemany(
+            "UPDATE paper_positions SET high_water = MAX(high_water, ?) WHERE code = ?",
+            [(float(hw), c) for hw, c in updates],
+        )
+
+
+def paper_trades_load(limit=200):
+    _init_cache()
+    with connect(timeout=30) as conn:
+        rows = conn.execute(
+            "SELECT id, trade_date, trade_time, action, code, name, price, shares, amount, fee, pnl, pnl_pct, strategy, reason "
+            "FROM paper_trades ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    return [
+        {
+            "id": int(r[0]), "trade_date": r[1], "trade_time": r[2], "action": r[3],
+            "code": r[4], "name": r[5], "price": float(r[6]), "shares": int(r[7]),
+            "amount": float(r[8]), "fee": float(r[9]),
+            "pnl": float(r[10]) if r[10] is not None else None,
+            "pnl_pct": float(r[11]) if r[11] is not None else None,
+            "strategy": r[12] or "", "reason": r[13] or "",
+        }
+        for r in rows
+    ]
+
+
+def paper_equity_upsert(day, cash, market_value, total_equity, return_pct, positions_cnt, benchmark_close=None):
+    _init_cache()
+    with connect(timeout=30) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO paper_equity "
+            "(day, cash, market_value, total_equity, return_pct, positions_cnt, benchmark_close) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (
+                str(day), round(float(cash), 2), round(float(market_value), 2),
+                round(float(total_equity), 2), round(float(return_pct), 2),
+                int(positions_cnt), float(benchmark_close) if benchmark_close is not None else None,
+            ),
+        )
+
+
+def paper_equity_load(limit=365):
+    _init_cache()
+    with connect(timeout=30) as conn:
+        rows = conn.execute(
+            "SELECT day, cash, market_value, total_equity, return_pct, positions_cnt, benchmark_close "
+            "FROM paper_equity ORDER BY day ASC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    return [
+        {
+            "day": r[0], "cash": float(r[1]), "market_value": float(r[2]),
+            "total_equity": float(r[3]), "return_pct": float(r[4]),
+            "positions_cnt": int(r[5]),
+            "benchmark_close": float(r[6]) if r[6] is not None else None,
+        }
+        for r in rows
+    ]

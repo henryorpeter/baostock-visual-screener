@@ -31,6 +31,7 @@ import uvicorn
 import charts
 import db
 import engine
+import paper_trader
 import patterns
 import sync
 
@@ -1263,6 +1264,136 @@ async def api_export(request):
     )
 
 
+async def api_paper_state(request):
+    live = request.query_params.get("live", "1") != "0"
+    data = await asyncio.to_thread(paper_trader.get_manager().get_state, live)
+    return JSONResponse(data)
+
+
+async def api_paper_config(request):
+    body, err = await _read_json_dict(request, max_bytes=32_768)
+    if err:
+        return JSONResponse({"error": err[0]}, status_code=err[1])
+    for bkey in ("enabled", "use_drawing_filter", "use_fundamental_filter", "exclude_st", "exclude_gem_star", "notify_enabled", "clear_token"):
+        if bkey in body and not isinstance(body[bkey], bool):
+            return JSONResponse({"error": f"{bkey} 参数必须为布尔值"}, status_code=400)
+    cfg = await asyncio.to_thread(paper_trader.save_config, body)
+    paper_trader.get_manager().wake()
+    return JSONResponse({"ok": True, "config": paper_trader.public_config(cfg)})
+
+
+async def api_paper_picks(request):
+    body, err = await _read_json_dict(request, max_bytes=8_192)
+    if err:
+        return JSONResponse({"error": err[0]}, status_code=err[1])
+    live = body.get("live", True)
+    if not isinstance(live, bool):
+        return JSONResponse({"error": "live 参数必须为布尔值"}, status_code=400)
+    res = await asyncio.to_thread(paper_trader.get_manager().refresh_picks, live)
+    return JSONResponse(res)
+
+
+async def api_paper_run(_request):
+    res = await asyncio.to_thread(paper_trader.get_manager().run_cycle, True, True)
+    state = await asyncio.to_thread(paper_trader.get_manager().get_state, True)
+    return JSONResponse({"ok": True, "result": res, "state": state})
+
+
+async def api_paper_buy(request):
+    body, err = await _read_json_dict(request, max_bytes=16_384)
+    if err:
+        return JSONResponse({"error": err[0]}, status_code=err[1])
+    code = str(body.get("code") or "").strip()
+    if not _valid_code(code):
+        return JSONResponse({"error": "股票代码格式无效"}, status_code=400)
+    ok, msg = await asyncio.to_thread(
+        paper_trader.get_manager().manual_buy,
+        code,
+        _clean_text(body.get("name"), 40),
+        _clean_text(body.get("strategy"), 40) or "精选好票",
+        _clean_text(body.get("reason"), 200),
+        body.get("stop_loss"),
+        body.get("take_profit"),
+        body.get("score"),
+        _clean_text(body.get("draw_note"), 120),
+    )
+    if not ok:
+        return JSONResponse({"error": msg}, status_code=400)
+    state = await asyncio.to_thread(paper_trader.get_manager().get_state, True)
+    return JSONResponse({"ok": True, "message": msg, "state": state})
+
+
+async def api_paper_sell(request):
+    body, err = await _read_json_dict(request, max_bytes=8_192)
+    if err:
+        return JSONResponse({"error": err[0]}, status_code=err[1])
+    code = str(body.get("code") or "").strip()
+    if not _valid_code(code):
+        return JSONResponse({"error": "股票代码格式无效"}, status_code=400)
+    reason = _clean_text(body.get("reason"), 120) or "手动一键模拟卖出"
+    ok, msg = await asyncio.to_thread(paper_trader.get_manager().manual_sell, code, reason)
+    if not ok:
+        return JSONResponse({"error": msg}, status_code=400)
+    state = await asyncio.to_thread(paper_trader.get_manager().get_state, True)
+    return JSONResponse({"ok": True, "message": msg, "state": state})
+
+
+async def api_paper_reset(request):
+    body, err = await _read_json_dict(request, max_bytes=8_192)
+    if err:
+        return JSONResponse({"error": err[0]}, status_code=err[1])
+    cfg = paper_trader.get_config()
+    init_cash = cfg["initial_cash"]
+    if "initial_cash" in body and body["initial_cash"] is not None:
+        v = _clean_num(body["initial_cash"])
+        if v is None or v < 10000 or v > 1e8:
+            return JSONResponse({"error": "初始资金需在 1 万至 1 亿之间"}, status_code=400)
+        init_cash = v
+        paper_trader.save_config({"initial_cash": init_cash})
+    await asyncio.to_thread(db.paper_account_reset, init_cash)
+    state = await asyncio.to_thread(paper_trader.get_manager().get_state, False)
+    return JSONResponse({"ok": True, "state": state})
+
+
+async def api_paper_backtest(request):
+    body, err = await _read_json_dict(request, max_bytes=16_384)
+    if err:
+        return JSONResponse({"error": err[0]}, status_code=err[1])
+    days, d_err = _parse_bounded_int(body.get("days"), 60, 10, 250, "days")
+    if d_err:
+        return JSONResponse({"error": d_err}, status_code=400)
+    if not _SCREEN_SEM.acquire(blocking=False):
+        return JSONResponse({"error": "当前已有扫描或回放任务运行中，请稍候再试"}, status_code=429)
+    try:
+        res = await asyncio.to_thread(paper_trader.run_backtest, days)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    finally:
+        _SCREEN_SEM.release()
+    return JSONResponse({"ok": True, **res})
+
+
+async def api_paper_notify_test(request):
+    body, err = await _read_json_dict(request, max_bytes=8_192)
+    if err:
+        return JSONResponse({"error": err[0]}, status_code=err[1])
+    cfg = paper_trader.get_config()
+    if body.get("notify_channel"):
+        cfg["notify_channel"] = str(body["notify_channel"]).strip().lower()
+    if isinstance(body.get("notify_token"), str) and body["notify_token"].strip() and not body["notify_token"].strip().startswith("••••"):
+        cfg["notify_token"] = body["notify_token"].strip()
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ok, msg = await asyncio.to_thread(
+        paper_trader.send_wechat_notify,
+        "【KLineRadar 模拟盘】微信推送连通测试",
+        f"- **状态**：连接正常\n- **时间**：{now_s}\n- **说明**：开启实时模拟盘后，买卖触发将自动推送到此微信通道。",
+        cfg,
+    )
+    if not ok:
+        return JSONResponse({"error": msg}, status_code=400)
+    return JSONResponse({"ok": True, "message": msg})
+
+
 async def _handle_unexpected_error(_request, exc):
     print(f"[web_server] unhandled error: {exc}", file=sys.stderr)
     return JSONResponse({"error": "服务器内部错误，请稍后重试"}, status_code=500)
@@ -1299,6 +1430,15 @@ routes = [
     Route("/api/radar/stats", api_radar_stats, methods=["GET"]),
     Route("/api/radar/config", api_radar_config, methods=["POST"]),
     Route("/api/radar/clear", api_radar_clear, methods=["POST"]),
+    Route("/api/paper/state", api_paper_state, methods=["GET"]),
+    Route("/api/paper/config", api_paper_config, methods=["POST"]),
+    Route("/api/paper/picks", api_paper_picks, methods=["POST"]),
+    Route("/api/paper/run", api_paper_run, methods=["POST"]),
+    Route("/api/paper/buy", api_paper_buy, methods=["POST"]),
+    Route("/api/paper/sell", api_paper_sell, methods=["POST"]),
+    Route("/api/paper/reset", api_paper_reset, methods=["POST"]),
+    Route("/api/paper/backtest", api_paper_backtest, methods=["POST"]),
+    Route("/api/paper/notify/test", api_paper_notify_test, methods=["POST"]),
     Route("/api/export", api_export, methods=["POST"]),
     Mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static"),
 ]
@@ -1433,6 +1573,7 @@ def run_server(host="127.0.0.1", port=8506, open_browser=False, allowed_hosts=No
     db._init_cache()
     sync.get_sync_manager_singleton()
     sync.get_radar_singleton().apply_saved_autostart()
+    paper_trader.get_manager().ensure_background()
     if open_browser:
         threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
     uvicorn.run(web_app, host=host, port=port, log_level="warning", limit_concurrency=64,
