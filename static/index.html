@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>KLineRadar · A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=93" />
+  <title>KLineRadar · 沪深A股选股与看盘终端</title>
+  <link rel="stylesheet" href="/static/app.css?v=102" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=93" defer></script>
+  <script src="/static/app.js?v=102" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -27,7 +27,7 @@
       <nav class="nav-tabs" id="navTabs">
         <button class="nav-tab active" data-view="terminal" type="button">行情终端</button>
         <button class="nav-tab" data-view="market" type="button" title="实时监听两市主力资金流向、涨跌家数与板块资金热力地图">盘面监控</button>
-        <button class="nav-tab" data-view="leaders" type="button" title="全市场实时涨停天梯、主线板块与真实龙头识别">主线龙头</button>
+        <button class="nav-tab" data-view="leaders" type="button" title="沪深 A 股实时涨停天梯、主线板块与真实龙头识别">主线龙头</button>
         <button class="nav-tab" data-view="auction" type="button" title="09:25 集合竞价爆量抢筹与弱转强选股">竞价选股</button>
         <button class="nav-tab" data-view="hot" type="button">人气热榜</button>
         <button class="nav-tab" data-view="strategies" type="button">策略矩阵</button>
@@ -49,7 +49,7 @@
           <circle cx="7" cy="7" r="4.8" fill="none" stroke="currentColor" stroke-width="1.5" />
           <line x1="10.6" y1="10.6" x2="14" y2="14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
         </svg>
-        <input id="globalSearchInput" type="text" autocomplete="off" placeholder="搜索股票代码或简称" />
+        <input id="globalSearchInput" type="text" autocomplete="off" placeholder="搜索股票代码或简称" aria-label="搜索股票代码或中文名称" />
         <kbd class="kbd-hint">/</kbd>
         <div class="search-dropdown hidden" id="globalSearchResults"></div>
       </div>
@@ -186,14 +186,14 @@
           <div class="screen-modal">
             <div class="screen-modal-head">
               <span class="screen-ring"></span>
-              <span class="screen-modal-title">正在全市场选股</span>
+              <span class="screen-modal-title">正在扫描沪深 A 股</span>
               <span class="screen-modal-pct mono" id="screenPct">0%</span>
             </div>
             <div class="screen-bar-track">
               <div class="screen-bar-fill" id="screenBarFill" style="width: 0%"></div>
             </div>
             <div class="screen-modal-meta">
-              <span class="screen-detail" id="screenDetail">准备扫描全市场日线行情…</span>
+              <span class="screen-detail" id="screenDetail">准备扫描沪深 A 股日线行情…</span>
               <span class="screen-elapsed mono" id="screenElapsed">0.0s</span>
             </div>
             <div class="screen-modal-stats mono" id="screenLiveStats">已扫描 0 只 · 命中 0 条信号</div>
@@ -213,7 +213,7 @@
               <rect x="49" y="6" width="6" height="14" rx="1" fill="var(--up)" />
             </svg>
             <h1 class="empty-title">请先选股或搜索个股</h1>
-            <p class="empty-sub" id="emptySubtitle">已默认勾选「趋势突破」策略组 · 点击下方按钮立即全市场扫描，或按 <kbd>/</kbd> 搜索任意股票看盘</p>
+            <p class="empty-sub" id="emptySubtitle">已默认勾选「趋势突破」策略组 · 点击下方按钮扫描沪深 A 股（暂不支持北交所），或按 <kbd>/</kbd> 搜索股票看盘</p>
 
             <div class="empty-actions">
               <button class="btn-primary btn-lg" id="btnEmptyRunScreen" type="button">按当前策略开始选股</button>
@@ -290,11 +290,12 @@
                 <div class="tb-chips" id="subChips"></div>
               </div>
 
-              <span class="v-sep"></span>
+            </div>
 
-              <div class="popover-anchor">
-                <button class="ind-chip draw-picker-btn" id="drawPickerBtn" type="button" title="自动画线、形态识别、支撑阻力与缠论">
-                  画线 <span class="draw-cnt hidden" id="drawCountBadge">0</span><span class="caret">▾</span>
+            <div class="toolbar-actions" role="group" aria-label="图表工具">
+              <div class="popover-anchor" id="drawPickerWrap">
+                <button class="ind-chip toolbar-action draw-picker-btn" id="drawPickerBtn" type="button" title="自动画线、形态识别、支撑阻力与缠论">
+                  <span>画线</span><span class="draw-cnt hidden" id="drawCountBadge">0</span><span class="caret" aria-hidden="true">▾</span>
                 </button>
                 <div class="popover draw-popover hidden" id="drawPickerPopover">
                   <div class="popover-head">
@@ -307,11 +308,10 @@
                   <div class="draw-summary-bar" id="drawSummaryBar">开启任意画线层即可即时叠加显示</div>
                 </div>
               </div>
-            </div>
 
             <div class="popover-anchor" id="diagPickerWrap">
-              <button class="ind-chip diag-picker-btn" id="diagPickerBtn" type="button" title="技术结构 + 量能配合 + 基本面体检 三维综合诊断">
-                诊断 <span class="diag-score-pill hidden" id="diagScoreBadge">--</span><span class="caret">▾</span>
+              <button class="ind-chip toolbar-action diag-picker-btn" id="diagPickerBtn" type="button" title="技术结构 + 量能配合 + 基本面体检 三维综合诊断">
+                <span>诊断</span><span class="diag-score-pill hidden" id="diagScoreBadge">--</span><span class="caret" aria-hidden="true">▾</span>
               </button>
               <div class="popover diag-popover hidden" id="diagPickerPopover">
                 <div class="popover-head">
@@ -327,7 +327,8 @@
               </div>
             </div>
 
-            <button class="ind-chip tf-toggle-btn active" id="btnToggleTermFlow" type="button" title="定位或展开/收起底部东财个股实时资金流向面板">资金流</button>
+            <button class="ind-chip toolbar-action tf-toggle-btn active" id="btnToggleTermFlow" type="button" title="定位或展开/收起底部东财个股实时资金流向面板"><span>资金流</span></button>
+            </div>
 
             <div class="tb-intraday-meta hidden" id="intradayToolbarMeta">
               <span class="tb-range-meta mono" id="intradayInfoText">当日实时分时 · 蓝线现价 / 黄线均价</span>
@@ -380,9 +381,9 @@
                 <div class="tf-line-wrap">
                   <canvas id="tfLineCanvas"></canvas>
                 </div>
-                <div class="tf-legend">
+                <div class="tf-legend" id="tfLegend">
                   <span><i style="background:#e838c5"></i>主力净流入</span>
-                  <span><i style="background:#7f1d1d"></i>超大单净流入</span>
+                  <span><i style="background:var(--tf-c-super)"></i>超大单净流入</span>
                   <span><i style="background:#ef4444"></i>大单净流入</span>
                   <span><i style="background:#f59e0b"></i>中单净流入</span>
                   <span><i style="background:#60a5fa"></i>小单净流入</span>
@@ -468,7 +469,7 @@
 
         <div class="dock-search-row" id="dockSearchRow">
           <select class="dock-select hidden" id="dockStrategyFilter" title="按命中策略筛选"></select>
-          <input class="dock-search" id="dockSearchInput" type="text" placeholder="列表内过滤代码 / 简称" />
+          <input class="dock-search" id="dockSearchInput" type="text" placeholder="列表内过滤代码 / 简称" aria-label="过滤选股与自选列表" />
         </div>
 
         <div class="dock-summary hidden" id="dockSummary"></div>
@@ -506,7 +507,7 @@
                 <span class="radar-dot"></span>
                 <span id="radarToggleLabel">开启</span>
               </button>
-              <div class="seg-mini" title="盯盘：自选池+当前选股池（3秒/轮）；全市：巡检全A股（8秒/轮）">
+              <div class="seg-mini" title="盯盘：自选池+当前选股池（3秒/轮）；全市：巡检沪深 A 股（8秒/轮），暂不支持北交所">
                 <button class="seg-btn active" id="radarScopeFocus" type="button">盯盘</button>
                 <button class="seg-btn" id="radarScopeAll" type="button">全市</button>
               </div>
@@ -532,7 +533,7 @@
                 <button class="btn-mini" id="btnRadarClear" type="button" title="清空当前异动记录">清空</button>
               </div>
             </div>
-            <label class="radar-auto-row" title="开启后每次启动软件自动待命，09:33 / 13:00 开盘自动盯紧全市场，休市与午休零请求休眠">
+            <label class="radar-auto-row" title="开启后每次启动软件自动待命，09:33 / 13:00 开盘自动盯紧沪深 A 股，休市与午休零请求休眠">
               <input type="checkbox" id="radarAutoAll" />
               <span>开盘自动盯紧全市（09:33 / 13:00 自动启动 · 休市零占用）</span>
             </label>
@@ -592,7 +593,7 @@
             </tr>
           </thead>
           <tbody id="leadersTableBody">
-            <tr><td colspan="7" class="hot-empty">正在加载全市场实时涨停天梯与主线龙头…</td></tr>
+            <tr><td colspan="7" class="hot-empty">正在加载沪深 A 股实时涨停天梯与主线龙头…</td></tr>
           </tbody>
         </table>
       </div>
@@ -664,7 +665,7 @@
     <div class="page-wrap">
       <div class="page-head">
         <div>
-          <h2 class="page-title">全市场人气热榜</h2>
+          <h2 class="page-title">沪深 A 股人气热榜</h2>
           <p class="page-sub" id="hotMetaSub">聚合「同花顺热榜 + 东方财富人气榜」实时龙头 · 点击任意标的立即打开分时看盘</p>
         </div>
         <div class="hot-head-actions">
@@ -673,7 +674,7 @@
             <button class="seg-btn" data-board="ths" type="button">同花顺热榜 <span class="mono" id="hotCntThs">0</span></button>
             <button class="seg-btn" data-board="em" type="button">东财人气榜 <span class="mono" id="hotCntEm">0</span></button>
           </div>
-          <input class="dock-search hot-search" id="hotSearchInput" type="text" placeholder="过滤代码 / 名称 / 概念" />
+          <input class="dock-search hot-search" id="hotSearchInput" type="text" placeholder="过滤代码 / 名称 / 概念" aria-label="过滤人气热榜" />
           <button class="btn-secondary" id="btnHotRefresh" type="button">刷新</button>
         </div>
       </div>
@@ -871,7 +872,7 @@
       <div class="page-head">
         <div>
           <h2 class="page-title">20 套形态与指标策略矩阵</h2>
-          <p class="page-sub">全市场高速扫描 · 支持自由组合多策略共振，点击任一流派或单策略即可应用</p>
+          <p class="page-sub">沪深 A 股高速扫描 · 支持自由组合多策略共振，点击任一流派或单策略即可应用</p>
         </div>
         <button class="btn-primary" id="btnMatrixRun" type="button">使用已选策略开始选股</button>
       </div>
@@ -885,7 +886,7 @@
       <div class="page-head">
         <div>
           <h2 class="page-title">本地行情数据库与增量同步</h2>
-          <p class="page-sub">全市场日线保存在本地 SQLite，断网可用；交易日收盘后支持自动增量补齐</p>
+          <p class="page-sub">沪深 A 股日线保存在本地 SQLite，断网可用；交易日收盘后支持自动增量补齐，暂不支持北交所</p>
         </div>
         <button class="btn-primary" id="btnManualSync" type="button">立即增量同步</button>
       </div>
@@ -969,13 +970,13 @@
     <div class="sm-stage" id="smStage">
       <canvas id="starMapCanvas"></canvas>
       <div class="sm-loading hidden" id="smLoading">
-        <span class="spinner"></span>
-        <span>正在构建全市场大盘星图…</span>
+        <span class="mf-spinner" aria-hidden="true"></span>
+        <span>正在构建沪深 A 股大盘星图…</span>
       </div>
       <div class="sm-popover hidden" id="smPopover"></div>
     </div>
     <div class="sm-botbar">
-      <span class="sm-summary" id="smSummary">正在加载全市场行业与个股…</span>
+      <span class="sm-summary" id="smSummary">正在加载沪深行业与个股…</span>
       <div class="sm-legend" aria-label="涨跌幅色阶">
         <span style="background:#2ba84e">-4%</span>
         <span style="background:#2c8d4c">-3%</span>
@@ -990,6 +991,6 @@
     </div>
   </div>
 
-  <div class="toast-host" id="toastHost"></div>
+  <div class="toast-host" id="toastHost" role="status" aria-live="polite"></div>
 </body>
 </html>

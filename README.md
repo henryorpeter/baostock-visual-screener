@@ -8,7 +8,7 @@
     <img src="https://img.shields.io/github/forks/henryorpeter/baostock-visual-screener?style=for-the-badge&logo=git&logoColor=white&color=0284c7" alt="GitHub forks" />
   </a>
   <a href="https://www.python.org/">
-    <img src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+" />
+    <img src="https://img.shields.io/badge/Python-3.12%20%7C%203.13-3776ab?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.12 / 3.13" />
   </a>
   <a href="https://www.starlette.io/">
     <img src="https://img.shields.io/badge/Starlette%20%2B%20TradingView%20v5-Native%20Web-f6465d?style=for-the-badge" alt="Starlette + TradingView v5" />
@@ -78,7 +78,8 @@ baostock-visual-screener/
 ├── tests/
 │   └── test_core.py         # pytest 核心模块与 Web API 回归测试套件
 ├── assets/                  # README 演示动图与赞赏码素材
-├── start.bat                # Windows 一键双击启动脚本（固定 8506 端口并自动清理残留进程）
+├── start.bat                # Windows 一键启动（复用已运行实例，不终止其他程序）
+├── launcher.py              # 依赖版本检查、端口应用身份验证与安全启动
 ├── requirements.txt         # Python 依赖清单
 ├── LICENSE                  # 非商业署名许可协议（严禁商用）
 └── stock_cache.sqlite3      # 本地行情与自选池缓存库（首次同步后生成，已加入 .gitignore）
@@ -90,7 +91,7 @@ baostock-visual-screener/
 
 ### 环境要求
 
-- **Python**：建议 `3.10` ~ `3.13`
+- **Python**：`3.12` 或 `3.13`；依赖已锁定版本，升级时重新安装 `requirements.txt`。本次本地验收使用 Python 3.13。
 - **网络**：首次同步行情需联网拉取公开市场历史日线；缓存建立后日常选股与看盘完全离线可用。
 
 ---
@@ -130,13 +131,13 @@ baostock-visual-screener/
 
 4. **启动终端**
 
-   直接双击根目录的 `start.bat`（自动清理旧进程、固定监听 `8506` 端口并打开浏览器），或在 PowerShell 运行：
+   直接双击根目录的 `start.bat`（自动检查依赖、固定监听 `8506` 端口并打开浏览器）。已运行的本项目会直接打开；端口被其他程序占用时明确报错，绝不强制终止占用进程。也可在 PowerShell 运行：
 
    ```powershell
    python web_server.py --port 8506 --open
    ```
 
-   打开浏览器访问 `http://localhost:8506`（同一局域网下的手机或平板可直接访问 `http://<电脑局域网IP>:8506`）。
+   打开浏览器访问 `http://localhost:8506`。默认只接受本机连接；如需受信任局域网内的手机访问，用 `python web_server.py --host 0.0.0.0 --port 8506` 启动，再访问 `http://<电脑局域网IP>:8506`。本工具没有账号体系，不应直接暴露公网。
 
 ---
 
@@ -156,7 +157,9 @@ python web_server.py --port 8506
 
 ---
 
-### 方式三：Linux 服务器长期后台部署（局域网 / 公网访问）
+### 方式三：Linux 服务器长期后台部署
+
+默认绑定回环地址。跨网络使用时，由反向代理提供 HTTPS 和身份认证，并通过 `--allowed-hosts market.example.com` 显式指定域名；仅设置允许域名不等于用户认证。
 
 1. **准备环境与依赖**
 
@@ -171,7 +174,7 @@ python web_server.py --port 8506
 2. **快速后台启动（`nohup`）**
 
    ```bash
-   nohup ./.venv/bin/python web_server.py --host 0.0.0.0 --port 8506 > screener.log 2>&1 &
+   nohup ./.venv/bin/python web_server.py --host 127.0.0.1 --port 8506 > screener.log 2>&1 &
    tail -f screener.log
    ```
 
@@ -186,9 +189,9 @@ python web_server.py --port 8506
 
    [Service]
    Type=simple
-   User=root
+   User=klineradar
    WorkingDirectory=/opt/baostock-visual-screener
-   ExecStart=/opt/baostock-visual-screener/.venv/bin/python web_server.py --host 0.0.0.0 --port 8506
+   ExecStart=/opt/baostock-visual-screener/.venv/bin/python web_server.py --host 127.0.0.1 --port 8506 --allowed-hosts market.example.com
    Restart=always
    RestartSec=5
 
@@ -196,7 +199,7 @@ python web_server.py --port 8506
    WantedBy=multi-user.target
    ```
 
-   启用并启动服务：
+   先创建专用 `klineradar` 系统用户并给予项目目录及数据库写入权限，替换示例域名，再启用服务：
 
    ```bash
    sudo systemctl daemon-reload
@@ -206,13 +209,16 @@ python web_server.py --port 8506
 
 4. **Nginx 反向代理提示**
 
-   若通过 Nginx 代理域名访问，建议关闭代理缓冲以确保 `/api/screen/stream` 实时进度条逐条推送：
+   配好 TLS 后，在 Nginx 中启用身份认证并关闭代理缓冲，确保 `/api/screen/stream` 实时进度推送。示例片段放在已配置证书的 HTTPS `server` 中，密码文件需由管理员先创建：
 
    ```nginx
    location / {
+       auth_basic "KLineRadar";
+       auth_basic_user_file /etc/nginx/klineradar.htpasswd;
        proxy_pass http://127.0.0.1:8506;
        proxy_http_version 1.1;
        proxy_set_header Host $http_host;
+       proxy_set_header X-Forwarded-Proto $scheme;
        proxy_buffering off;
        proxy_read_timeout 300;
    }
@@ -222,7 +228,13 @@ python web_server.py --port 8506
 
 ### 离线行情缓存跨机迁移
 
-本地行情与自选池完整保存在项目根目录的 `stock_cache.sqlite3` 单文件中。已在某台机器完成同步后，直接复制该文件到另一台机器同目录并重启服务即可免等待使用。
+本地行情与自选池保存在项目根目录的 `stock_cache.sqlite3` 中。复制前先正常停止源服务，等待 SQLite 关闭并完成 WAL 检查点；不要在服务写入时只拷贝主数据库文件。目标电脑先备份原库、停止服务，再放入数据库并启动。在线备份请使用 Python 标准库的 `sqlite3.Connection.backup()`。
+
+## 数据口径与异常显示
+
+- 换手率优先采用东财/腾讯的流通口径；同花顺公开日线只作明确标注的备用口径，不能保证等同于同花顺终端的默认口径。历史换手率不会用当前股本反推，来源不明的旧缓存显示为缺失；启用换手率筛选时会跳过缺失项并报告数量。
+- 实时资金曲线只绘制实际取得的东财分钟点。日线、成交分布和分钟曲线分别处理；接口失败会显示原因，不以日线或最终净额伪造分时线。已成功取得的曲线保存在本地，收盘及重启后可重用并标明交易日；盘中不会把前一日当成实时。
+- 日期与交易时段按 `Asia/Shanghai` 对应的中国时间解释。历史技术诊断没有当时财务快照时，只评估技术和量价，不使用当前财报/估值生成历史基本面分。
 
 ---
 
@@ -255,11 +267,11 @@ python web_server.py --port 8506
 - **Q：如何切换暗黑模式和亮色模式？**  
   A：点击右上角太阳 / 月亮图标即可一键切换，浏览器会自动记住偏好，K 线画布与网格同步换肤。
 - **Q：双击 `start.bat` 启动后端口会变吗？**  
-  A：不会。`start.bat` 已固定监听 `8506` 端口，并在启动前自动清理同端口残留进程，收藏 `http://localhost:8506` 即可长期直达。
+  A：不会。`start.bat` 固定 `8506`，已运行则直接打开；被其他程序占用时会提示换端口，不会误杀程序。手动可用 `python launcher.py --port 8507 --prepare`。
 - **Q：同步行情时偶发少量标的超时或缺失怎么办？**  
   A：再次点击「同步行情」即可，程序会自动跳过已完成项、仅增量补齐缺失的标的。
 - **Q：想运行自动化回归测试怎么执行？**  
-  A：在虚拟环境中运行 `pytest -v` 即可执行全部本地数据库、指标精度、策略引擎与 Web API 回归测试（测试使用隔离临时库，不会修改本地行情缓存）。
+  A：先运行 `python -m pip install -r requirements-dev.txt`，再执行 `python -m pytest -q`、`node tests/test_stock_flow.cjs`、`node tests/test_frontend.cjs`。测试使用隔离临时库；Node 检查不需要安装前端包。GitHub Actions 会对 Windows/Linux 的 Python 3.12/3.13 运行同组回归。
 
 ---
 

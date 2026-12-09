@@ -8,6 +8,7 @@ import asyncio
 from datetime import date, datetime, timedelta
 import json
 import math
+import ipaddress
 from pathlib import Path
 import re
 import sys
@@ -21,6 +22,7 @@ import numpy as np
 import pandas as pd
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
+from starlette.requests import ClientDisconnect
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
@@ -37,16 +39,26 @@ STATIC_DIR = Path(__file__).with_name("static")
 _UNIVERSE_CACHE = {"ts": 0.0, "data": []}
 _UNIVERSE_LOCK = threading.Lock()
 _SCREEN_SEM = threading.BoundedSemaphore(2)
-_CODE_RE = re.compile(r"^(?:sh|sz|bj)\.\d{6}$")
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_WATCHLIST_LOCK = threading.Lock()
+_CODE_RE = re.compile(r"^(?:sh|sz|bj)\.[0-9]{6}$")
+_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MB 请求体上限，防止大包内存耗尽
 _MAX_EXPORT_ROWS = 10000
 _MAX_WATCHLIST_SIZE = 500
+_ALLOWED_HOSTS = set()
 _CSP_HEADER = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'"
+    "img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
 )
+
+
+def _today():
+    return datetime.now(sync._CHINA_TZ).date()
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"非法 JSON 数值: {value}")
 
 
 def _valid_code(code):
@@ -57,8 +69,8 @@ def _valid_date_str(s):
     if not isinstance(s, str) or not _DATE_RE.fullmatch(s):
         return False
     try:
-        datetime.strptime(s, "%Y-%m-%d")
-        return True
+        parsed = datetime.strptime(s, "%Y-%m-%d").date()
+        return date(1990, 1, 1) <= parsed <= date(2100, 12, 31)
     except ValueError:
         return False
 
@@ -66,9 +78,11 @@ def _valid_date_str(s):
 def _parse_finite_float(val, default, lo, hi, field_name):
     if val is None or val == "":
         return default, None
+    if isinstance(val, bool):
+        return None, f"参数 {field_name} 必须是有效数字"
     try:
         f = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, f"参数 {field_name} 必须是有效数字"
     if not math.isfinite(f):
         return None, f"参数 {field_name} 不能为 NaN 或无穷大"
@@ -78,9 +92,11 @@ def _parse_finite_float(val, default, lo, hi, field_name):
 def _parse_bounded_int(val, default, lo, hi, field_name):
     if val is None or val == "":
         return default, None
+    if isinstance(val, bool) or isinstance(val, float) and not val.is_integer():
+        return None, f"参数 {field_name} 必须是整数"
     try:
         n = int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, f"参数 {field_name} 必须是整数"
     return max(lo, min(hi, n)), None
 
@@ -90,27 +106,38 @@ def _csv_safe_cell(val):
     if val is None:
         return ""
     s = str(val)
-    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+    if s.lstrip()[:1] in ("=", "+", "-", "@") or s[:1] in ("\t", "\r", "\n"):
         return "'" + s
     return s
 
 
 async def _read_json_dict(request, max_bytes=_MAX_BODY_BYTES):
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type and content_type != "application/json":
+        return None, ("请求体必须使用 application/json", 415)
     cl = request.headers.get("content-length")
     if cl is not None:
         try:
-            if int(cl) > max_bytes:
+            length = int(cl)
+            if length < 0:
+                return None, ("无效的 Content-Length", 400)
+            if length > max_bytes:
                 return None, ("请求体过大", 413)
         except ValueError:
             return None, ("无效的 Content-Length", 400)
-    raw = await request.body()
-    if len(raw) > max_bytes:
-        return None, ("请求体过大", 413)
+    raw = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > max_bytes:
+                return None, ("请求体过大", 413)
+            raw.extend(chunk)
+    except ClientDisconnect:
+        return None, ("请求已断开", 400)
     if not raw:
         return {}, None
     try:
-        parsed = json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
+        parsed = json.loads(raw, parse_constant=_reject_json_constant)
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return None, ("请求 JSON 格式错误", 400)
     if not isinstance(parsed, dict):
         return None, ("请求体必须为 JSON 对象", 400)
@@ -122,7 +149,7 @@ def _clean_num(val, ndigits=None):
         return None
     try:
         f = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if math.isnan(f) or math.isinf(f):
         return None
@@ -159,7 +186,8 @@ def _watchlist_with_quotes():
                     FROM wl_q w LEFT JOIN daily d ON d.code = w.code
                     GROUP BY w.code
                 )
-                SELECT m.code, d.date, d.close, d.pctChg, d.turn, d.amount
+                SELECT m.code, d.date, d.close, d.pctChg,
+                    CASE WHEN d.turn_source IS NOT NULL THEN d.turn END, d.amount
                 FROM mx m LEFT JOIN daily d ON d.code = m.code AND d.date = m.last_d
                 """
             )
@@ -193,6 +221,11 @@ async def api_index(_request):
     return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
 
+async def api_health(_request):
+    """只用于确认本地端口上的应用身份，不读取用户数据或启动后台任务。"""
+    return JSONResponse({"app": "KLineRadar", "status": "ok"})
+
+
 async def api_bootstrap(_request):
     def _gather():
         local_status = db.cache_status()
@@ -214,8 +247,8 @@ async def api_bootstrap(_request):
         "sub_indicators": list(charts.SUB_INDICATORS),
         "draw_layers": patterns.DRAW_LAYERS,
         "watchlist": wl,
-        "today": date.today().strftime("%Y-%m-%d"),
-        "default_start": (date.today() - timedelta(days=180)).strftime("%Y-%m-%d"),
+        "today": _today().strftime("%Y-%m-%d"),
+        "default_start": (_today() - timedelta(days=180)).strftime("%Y-%m-%d"),
     })
 
 
@@ -236,8 +269,6 @@ async def api_search(request):
             prefix.append({"code": code, "name": name})
         elif q in c_low or q in n_low:
             contains.append({"code": code, "name": name})
-        if len(exact) + len(prefix) + len(contains) >= 60:
-            break
     return JSONResponse({"items": (exact + prefix + contains)[:25]})
 
 
@@ -254,13 +285,13 @@ def _run_screen_core(body, emit=None):
                 "hits": hits,
             })
 
-    today_dt = date.today()
-    start_str = str(body.get("start") or (today_dt - timedelta(days=180)).strftime("%Y-%m-%d"))[:10]
-    end_str = str(body.get("end") or today_dt.strftime("%Y-%m-%d"))[:10]
+    today_dt = _today()
+    start_str = str(body.get("start") or (today_dt - timedelta(days=180)).strftime("%Y-%m-%d"))
+    end_str = str(body.get("end") or today_dt.strftime("%Y-%m-%d"))
     raw_strats = body.get("strategies")
     if not isinstance(raw_strats, list):
         return None, ("策略列表格式无效", 400)
-    strategies = [s for s in raw_strats if isinstance(s, str) and s in engine.STRATEGIES]
+    strategies = list(dict.fromkeys(s for s in raw_strats if isinstance(s, str) and s in engine.STRATEGIES))
     if not strategies:
         return None, ("请至少选择 1 套选股策略", 400)
 
@@ -277,8 +308,10 @@ def _run_screen_core(body, emit=None):
     max_stocks, err_msg = _parse_bounded_int(body.get("max_stocks"), 6000, 10, 6000, "max_stocks")
     if err_msg:
         return None, (err_msg, 400)
-    exclude_st = bool(body.get("exclude_st", True))
-    exclude_gem_star = bool(body.get("exclude_gem_star", False))
+    exclude_st = body.get("exclude_st", True)
+    exclude_gem_star = body.get("exclude_gem_star", False)
+    if not isinstance(exclude_st, bool) or not isinstance(exclude_gem_star, bool):
+        return None, ("排除选项必须为布尔值", 400)
 
     if not (_valid_date_str(start_str) and _valid_date_str(end_str)):
         return None, ("日期格式无效，请使用 YYYY-MM-DD", 400)
@@ -415,10 +448,19 @@ async def api_screen(request):
         return JSONResponse({"error": body_err[0]}, status_code=body_err[1])
     if not _SCREEN_SEM.acquire(blocking=False):
         return JSONResponse({"error": "当前选股任务繁忙，请稍后再试"}, status_code=429)
+    def _run():
+        try:
+            return _run_screen_core(body)
+        finally:
+            # 客户端取消请求不会停止工作线程，任务真正退出后才归还并发名额。
+            _SCREEN_SEM.release()
     try:
-        data, err = await asyncio.to_thread(_run_screen_core, body)
-    finally:
+        task = asyncio.create_task(asyncio.to_thread(_run))
+    except BaseException:
         _SCREEN_SEM.release()
+        raise
+    task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+    data, err = await asyncio.shield(task)
     if err is not None:
         return JSONResponse({"error": err[0]}, status_code=err[1])
     return JSONResponse(data)
@@ -433,10 +475,22 @@ async def api_screen_stream(request):
         return JSONResponse({"error": "当前选股任务繁忙，请稍后再试"}, status_code=429)
 
     loop = asyncio.get_running_loop()
-    queue = asyncio.Queue()
+    queue = asyncio.Queue(maxsize=64)
+    disconnected = threading.Event()
+
+    def _enqueue(payload):
+        if disconnected.is_set():
+            return
+        if queue.full():
+            queue.get_nowait()
+        queue.put_nowait(payload)
 
     def _emit(payload):
-        loop.call_soon_threadsafe(queue.put_nowait, payload)
+        if not disconnected.is_set():
+            try:
+                loop.call_soon_threadsafe(_enqueue, payload)
+            except RuntimeError:
+                disconnected.set()
 
     def _worker():
         try:
@@ -450,16 +504,23 @@ async def api_screen_stream(request):
             _emit({"type": "error", "error": f"选股计算发生内部异常（{type(exc).__name__}），请查看启动黑窗日志", "status": 500})
         finally:
             _SCREEN_SEM.release()
-            loop.call_soon_threadsafe(queue.put_nowait, None)
+            _emit(None)
 
-    threading.Thread(target=_worker, daemon=True).start()
+    try:
+        threading.Thread(target=_worker, daemon=True).start()
+    except BaseException:
+        _SCREEN_SEM.release()
+        raise
 
     async def _gen():
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            yield (json.dumps(item, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield (json.dumps(item, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        finally:
+            disconnected.set()
 
     return StreamingResponse(
         _gen(),
@@ -586,9 +647,9 @@ async def api_kline(request):
     interval = request.query_params.get("interval", "日线")
     if interval not in ("日线", "周线", "月线"):
         interval = "日线"
-    today_dt = date.today()
+    today_dt = _today()
     today_str = today_dt.strftime("%Y-%m-%d")
-    end_str = (request.query_params.get("end") or today_str).strip()[:10]
+    end_str = (request.query_params.get("end") or today_str).strip()
     if not _valid_date_str(end_str):
         return JSONResponse({"error": "截止日期格式无效，请使用 YYYY-MM-DD"}, status_code=400)
 
@@ -636,7 +697,7 @@ async def api_kline(request):
         ticker_date = q["date"]
         t_open, t_high, t_low, t_close = q["open"], q["high"], q["low"], q["close"]
         change, amp = q["pctChg"], q["amp"]
-        latest_turn, latest_amt, latest_vol = q["turn"], q["amount"], q["volume"]
+        latest_amt, latest_vol = q["amount"], q["volume"]
         t_limit_up, t_limit_down = q.get("limit_up"), q.get("limit_down")
         is_live = bool(q.get("is_live"))
         quote_time = q.get("quote_time") or ""
@@ -652,34 +713,61 @@ async def api_kline(request):
         t_open, t_high, t_low, t_close = latest.open, latest.high, latest.low, latest.close
         change = (float(latest.close) / float(prior) - 1.0) * 100.0 if prior else 0.0
         amp = ((float(latest.high) - float(latest.low)) / float(prior) * 100.0) if prior else 0.0
-        latest_turn = getattr(latest, "turn", None)
         latest_amt = getattr(latest, "amount", None)
         latest_vol = latest.volume
+        quote = (live_info or {}).get("quote")
+        if quote and quote.get("date") == ticker_date:
+            quote_vol = _clean_num(quote.get("volume"))
+            quote_amt = _clean_num(quote.get("amount"))
+            latest_vol_num = _clean_num(latest_vol)
+            if quote_vol and quote_amt is not None and latest_vol_num is not None and abs(quote_vol - latest_vol_num) <= 100:
+                latest_amt = quote_amt
         t_limit_up, t_limit_down = None, None
         is_daily_src = (not use_ext_ticker) or interval == "日线"
         if is_daily_src and code != "sh.000001" and prior and float(prior) > 0:
             ratio = sync._board_limit_ratio(code, name)
             t_limit_up = round(float(prior) * (1.0 + ratio), 2)
             t_limit_down = round(float(prior) * (1.0 - ratio), 2)
-        if latest_amt is None or (isinstance(latest_amt, float) and math.isnan(latest_amt)):
-            if code == "sh.000001":
-                idx_q = await asyncio.to_thread(sync.fetch_index_quote, code)
-                if idx_q and idx_q.get("date") == ticker_date and idx_q.get("amount_yi"):
-                    latest_amt = float(idx_q["amount_yi"]) * 1e8
-                else:
-                    latest_amt = None
-            else:
-                latest_amt = float(latest.close) * float(latest.volume)
+        if code == "sh.000001" and _clean_num(latest_amt) is None:
+            idx_q = await asyncio.to_thread(sync.fetch_index_quote, code)
+            if idx_q and idx_q.get("date") == ticker_date and idx_q.get("amount_yi") is not None:
+                latest_amt = float(idx_q["amount_yi"]) * 1e8
         is_live = False
         quote_time = ""
 
     # 全套 14 项指标（不按 180 天截断，保留完整多年历史供左拖/缩放与长周期均线/布林带计算）
     base_kline = ext_frame if use_ext else local_frame
     history_source = "extended" if use_ext else "local"
-    (bars, analysis), wl_rows = await asyncio.gather(
+    local_turns = {
+        row.date.strftime("%Y-%m-%d"): (float(row.turn), row.turn_source)
+        for row in local_frame.itertuples(index=False)
+        if isinstance(row.turn_source, str) and _clean_num(row.turn) is not None
+    }
+    turn_days = {ticker_date}
+    if interval == "日线":
+        turn_days.update(base_kline["date"].dt.strftime("%Y-%m-%d"))
+    if is_live:
+        turn_days.discard(ticker_date)
+    (bars, analysis), wl_rows, daily_stats = await asyncio.gather(
         asyncio.to_thread(_build_kline_bars, base_kline, interval, use_ext, use_live_ticker, live_info),
         asyncio.to_thread(db.watchlist_load),
+        asyncio.to_thread(sync.fetch_kline_daily_stats, code, turn_days, latest_vol),
     )
+    provider_turns = {day: (turn, source) for day, (turn, source, _) in daily_stats.items()}
+    amount_src = daily_stats.get(ticker_date)
+    if not is_live and amount_src and amount_src[2] is not None and amount_src[2] >= 0:
+        latest_amt = amount_src[2]
+    turns = local_turns | provider_turns
+    if use_live_ticker:
+        quote_turn = _clean_num(q.get("turn"), 3)
+        if is_live:
+            turns.pop(ticker_date, None)
+        if quote_turn is not None and quote_turn >= 0:
+            turns.setdefault(ticker_date, (quote_turn, "腾讯行情"))
+    latest_turn, turn_source = turns.get(ticker_date, (None, None))
+    if interval == "日线":
+        for bar in bars:
+            bar["turn"], bar["turn_source"] = turns.get(bar["time"], (None, None))
 
     last_bar = bars[-1] if bars else {}
     dif_v = last_bar.get("dif")
@@ -697,7 +785,8 @@ async def api_kline(request):
         "close": _clean_num(t_close, 2),
         "pctChg": _clean_num(change, 2),
         "amp": _clean_num(amp, 2),
-        "turn": _clean_num(latest_turn, 2),
+        "turn": _clean_num(latest_turn, 3),
+        "turn_source": turn_source,
         "amount": _clean_num(latest_amt, 0),
         "amount_str": charts._fmt_amount(latest_amt),
         "volume_str": charts._fmt_volume(latest_vol),
@@ -730,14 +819,17 @@ async def api_diagnosis(request):
     interval = request.query_params.get("interval", "日线")
     if interval not in ("日线", "周线", "月线"):
         interval = "日线"
-    today_str = date.today().strftime("%Y-%m-%d")
-    end_str = (request.query_params.get("end") or today_str).strip()[:10]
+    today_str = _today().strftime("%Y-%m-%d")
+    end_str = (request.query_params.get("end") or today_str).strip()
     if not _valid_date_str(end_str):
         return JSONResponse({"error": "截止日期格式无效，请使用 YYYY-MM-DD"}, status_code=400)
     force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
 
     cached = _cache_analysis_get(code, interval, end_str)
-    fund_task = asyncio.to_thread(sync.fetch_stock_fundamentals, code, force)
+    historical = end_str < today_str
+    # 当前估值/最新财报不能作为历史当日已知信息参与复盘评分。
+    fund_task = (asyncio.sleep(0, result={"available": False}) if historical else
+                 asyncio.to_thread(sync.fetch_stock_fundamentals, code, force))
     prof_task = asyncio.to_thread(sync.fetch_stock_profile, code)
 
     if cached is not None:
@@ -758,6 +850,7 @@ async def api_diagnosis(request):
             prev_c = float(kdf.iloc[-2]["close"]) if len(kdf) > 1 else float(last["close"])
             pct = (float(last["close"]) / prev_c - 1.0) * 100.0 if prev_c > 0 else 0.0
             tkr = {
+                "date": pd.Timestamp(last["date"]).date().isoformat(),
                 "close": _clean_num(last["close"], 2),
                 "pctChg": _clean_num(pct, 2),
                 "turn": _clean_num(getattr(local_df.iloc[-1], "turn", None), 2),
@@ -771,7 +864,7 @@ async def api_diagnosis(request):
         if analysis is None:
             return JSONResponse({"error": f"本地暂无 {code} 的 K 线缓存"}, status_code=404)
 
-    diag = patterns.diagnose_stock(
+    diag = await asyncio.to_thread(patterns.diagnose_stock,
         analysis,
         fundamentals=fundamentals,
         profile=profile,
@@ -781,6 +874,11 @@ async def api_diagnosis(request):
     )
     diag["code"] = code
     diag["name"] = name
+    diag["as_of"] = ticker_payload.get("date") or end_str
+    diag["fundamental_status"] = "historical_unavailable" if historical else "latest"
+    diag["fundamental_as_of"] = None
+    if historical:
+        diag["points"]["fundamental"] = ["未提供当时已披露的财报与历史估值，本次仅按技术结构和量能评估"]
     return JSONResponse(diag)
 
 
@@ -820,6 +918,7 @@ async def api_intraday(request):
             "pctChg": _clean_num(q["pctChg"], 2),
             "amp": _clean_num(q["amp"], 2),
             "turn": _clean_num(q["turn"], 2),
+            "turn_source": "腾讯行情" if _clean_num(q["turn"]) is not None else None,
             "amount": _clean_num(q["amount"], 0),
             "amount_str": charts._fmt_amount(q["amount"]),
             "volume_str": charts._fmt_volume(q["volume"]),
@@ -845,7 +944,8 @@ async def api_intraday_mini(request):
     codes = body.get("codes")
     if not isinstance(codes, list):
         return JSONResponse({"error": "codes 必须是数组"}, status_code=400)
-    data = await asyncio.to_thread(sync.fetch_intraday_mini_batch, codes[:30])
+    codes = list(dict.fromkeys(code for code in codes[:30] if _valid_code(code)))
+    data = await asyncio.to_thread(sync.fetch_intraday_mini_batch, codes)
     return JSONResponse({"items": data})
 
 
@@ -973,10 +1073,11 @@ async def api_watchlist_add(request):
 
     def _add():
         name = raw_name or dict(_get_universe_cached()).get(code, code)
-        existing = db.watchlist_load()
-        if len(existing) >= _MAX_WATCHLIST_SIZE and code not in {r[0] for r in existing}:
-            return None
-        db.watchlist_add(code, name)
+        with _WATCHLIST_LOCK:
+            existing = db.watchlist_load()
+            if len(existing) >= _MAX_WATCHLIST_SIZE and code not in {r[0] for r in existing}:
+                return None
+            db.watchlist_add(code, name)
         return _watchlist_with_quotes()
 
     items = await asyncio.to_thread(_add)
@@ -991,7 +1092,8 @@ async def api_watchlist_delete(request):
         return JSONResponse({"error": "股票代码格式无效"}, status_code=400)
 
     def _del():
-        db.watchlist_remove(code)
+        with _WATCHLIST_LOCK:
+            db.watchlist_remove(code)
         return _watchlist_with_quotes()
 
     return JSONResponse({"ok": True, "items": await asyncio.to_thread(_del)})
@@ -1024,7 +1126,9 @@ async def api_sync_config(request):
     body, body_err = await _read_json_dict(request)
     if body_err is not None:
         return JSONResponse({"error": body_err[0]}, status_code=body_err[1])
-    enabled = bool(body.get("enabled", True))
+    enabled = body.get("enabled", True)
+    if not isinstance(enabled, bool):
+        return JSONResponse({"error": "enabled 必须是布尔值"}, status_code=400)
     sync_time = str(body.get("sync_time") or "15:35").strip()
     if sync_time not in db.AUTO_SYNC_TIMES:
         return JSONResponse({"error": "不支持的自动同步时间"}, status_code=400)
@@ -1046,8 +1150,9 @@ async def api_radar_status(request):
             return JSONResponse({"error": "参数 since 必须是整数"}, status_code=400)
         if since < 0:
             since = None
-    radar = sync.get_radar_singleton()
-    return JSONResponse(radar.snapshot(since=since))
+    def _snapshot():
+        return sync.get_radar_singleton().snapshot(since=since)
+    return JSONResponse(await asyncio.to_thread(_snapshot))
 
 
 async def api_radar_stats(request):
@@ -1062,9 +1167,10 @@ async def api_radar_config(request):
     body, body_err = await _read_json_dict(request)
     if body_err is not None:
         return JSONResponse({"error": body_err[0]}, status_code=body_err[1])
+    for field in ("enabled", "exclude_st", "auto_all"):
+        if body.get(field) is not None and not isinstance(body[field], bool):
+            return JSONResponse({"error": f"{field} 必须是布尔值"}, status_code=400)
     enabled = body.get("enabled")
-    if enabled is not None:
-        enabled = bool(enabled)
     scope = body.get("scope")
     if scope is not None:
         scope = str(scope).strip().lower()
@@ -1076,11 +1182,7 @@ async def api_radar_config(request):
         if err_msg:
             return JSONResponse({"error": err_msg}, status_code=400)
     exclude_st = body.get("exclude_st")
-    if exclude_st is not None:
-        exclude_st = bool(exclude_st)
     auto_all = body.get("auto_all")
-    if auto_all is not None:
-        auto_all = bool(auto_all)
     focus_codes = None
     if "focus_codes" in body and body.get("focus_codes") is not None:
         raw_fc = body.get("focus_codes")
@@ -1088,7 +1190,7 @@ async def api_radar_config(request):
             return JSONResponse({"error": "focus_codes 必须为数组"}, status_code=400)
         focus_codes = [c for c in raw_fc[:300] if _valid_code(c)]
 
-    radar = sync.get_radar_singleton()
+    radar = await asyncio.to_thread(sync.get_radar_singleton)
     snap = await asyncio.to_thread(
         radar.configure,
         enabled=enabled,
@@ -1102,8 +1204,9 @@ async def api_radar_config(request):
 
 
 async def api_radar_clear(_request):
-    radar = sync.get_radar_singleton()
-    return JSONResponse({"ok": True, "radar": radar.clear_alerts()})
+    def _clear():
+        return sync.get_radar_singleton().clear_alerts()
+    return JSONResponse({"ok": True, "radar": await asyncio.to_thread(_clear)})
 
 
 async def api_export(request):
@@ -1119,7 +1222,7 @@ async def api_export(request):
         return JSONResponse({"error": "导出数据格式无效"}, status_code=400)
     codes = [c for c in raw_codes[:_MAX_EXPORT_ROWS] if _valid_code(c)]
     rows = [r for r in raw_rows[:_MAX_EXPORT_ROWS] if isinstance(r, dict)]
-    today_tag = date.today().strftime("%Y%m%d")
+    today_tag = _today().strftime("%Y%m%d")
 
     if fmt == "ebk":
         content = engine._format_tdx_ebk(codes)
@@ -1135,22 +1238,26 @@ async def api_export(request):
             media_type="text/plain; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="klineradar_codes_{today_tag}.txt"'},
         )
-    # Default: CSV（文本列中和公式注入风险）
-    df = pd.DataFrame([
-        {
-            "策略": _csv_safe_cell(r.get("strategy", "")),
-            "代码": _csv_safe_cell(r.get("code", "")),
-            "名称": _csv_safe_cell(r.get("name", "")),
-            "收盘": r.get("close"),
-            "涨跌幅%": r.get("pctChg"),
-            "换手率%": r.get("turn"),
-            "成交额(亿)": r.get("amount_yi"),
-            "信号说明": _csv_safe_cell(r.get("reason", "")),
-        }
-        for r in rows
-    ])
+    # Default: CSV（文本列中和公式注入风险，空列表保留表头并放工作线程避免阻塞事件循环）
+    csv_cols = ["策略", "代码", "名称", "收盘", "涨跌幅%", "换手率%", "成交额(亿)", "信号说明"]
+    def _build_csv():
+        df = pd.DataFrame([
+            {
+                "策略": _csv_safe_cell(r.get("strategy", "")),
+                "代码": _csv_safe_cell(r.get("code", "")),
+                "名称": _csv_safe_cell(r.get("name", "")),
+                "收盘": _clean_num(r.get("close")),
+                "涨跌幅%": _clean_num(r.get("pctChg")),
+                "换手率%": _clean_num(r.get("turn")),
+                "成交额(亿)": _clean_num(r.get("amount_yi")),
+                "信号说明": _csv_safe_cell(r.get("reason", "")),
+            }
+            for r in rows
+        ], columns=csv_cols)
+        return df.to_csv(index=False).encode("utf-8-sig")
+    csv_bytes = await asyncio.to_thread(_build_csv)
     return Response(
-        content=df.to_csv(index=False).encode("utf-8-sig"),
+        content=csv_bytes,
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="klineradar_screen_{today_tag}.csv"'},
     )
@@ -1163,6 +1270,7 @@ async def _handle_unexpected_error(_request, exc):
 
 routes = [
     Route("/", api_index),
+    Route("/api/health", api_health),
     Route("/api/bootstrap", api_bootstrap),
     Route("/api/search", api_search),
     Route("/api/screen", api_screen, methods=["POST"]),
@@ -1213,22 +1321,6 @@ class _SecurityMiddleware:
             await self.app(scope, receive, send)
             return
 
-        method = scope.get("method", "GET").upper()
-        if method in ("POST", "PUT", "PATCH", "DELETE"):
-            hdrs = {k.lower(): v.decode("latin1").strip() for k, v in scope.get("headers", [])}
-            if hdrs.get(b"sec-fetch-site", "").lower() == "cross-site":
-                resp = JSONResponse({"error": "拒绝跨站请求"}, status_code=403)
-                await resp(scope, receive, send)
-                return
-            origin = hdrs.get(b"origin", "")
-            if origin:
-                host = hdrs.get(b"host", "").lower()
-                origin_netloc = (urlparse(origin).netloc or "").strip().lower()
-                if not origin_netloc or origin_netloc != host:
-                    resp = JSONResponse({"error": "拒绝异源请求"}, status_code=403)
-                    await resp(scope, receive, send)
-                    return
-
         async def _send_with_headers(message):
             if message["type"] == "http.response.start":
                 raw_hdrs = list(message.get("headers", []))
@@ -1236,8 +1328,69 @@ class _SecurityMiddleware:
                 for hk, hv in self._SEC_HEADERS:
                     if hk not in present:
                         raw_hdrs.append((hk, hv))
+                if scope.get("path", "").startswith("/api/") and b"cache-control" not in present:
+                    raw_hdrs.append((b"cache-control", b"no-store"))
                 message = {**message, "headers": raw_hdrs}
             await send(message)
+
+        async def _reject(message, status):
+            await JSONResponse({"error": message}, status_code=status)(scope, receive, _send_with_headers)
+
+        headers = scope.get("headers", [])
+        hdrs = {k.lower(): v.decode("latin1").strip() for k, v in headers}
+        if sum(k.lower() == b"host" for k, _ in headers) != 1:
+            await _reject("无效的 Host 请求头", 400)
+            return
+        if sum(k.lower() == b"origin" for k, _ in headers) > 1 or sum(k.lower() == b"sec-fetch-site" for k, _ in headers) > 1:
+            await _reject("检测到重复的安全请求头", 400)
+            return
+        try:
+            host_url = urlparse("//" + hdrs.get(b"host", ""))
+            hostname = (host_url.hostname or "").rstrip(".").lower()
+            default_port = 443 if scope.get("scheme") == "https" else 80
+            host_port = host_url.port if host_url.port is not None else default_port
+            if not hostname or host_port == 0 or host_url.username is not None or host_url.password is not None or host_url.path or host_url.query or host_url.fragment:
+                raise ValueError("invalid host")
+        except ValueError:
+            await _reject("无效的 Host 请求头", 400)
+            return
+        local_host = str((scope.get("server") or ("", 0))[0]).rstrip(".").lower()
+        allowed = _ALLOWED_HOSTS | {"localhost", "127.0.0.1", "::1", local_host}
+        if hostname not in allowed:
+            await _reject("未授权的访问主机，请通过本机或已配置的地址访问", 400)
+            return
+
+        method = scope.get("method", "GET").upper()
+        is_mutating = method in ("POST", "PUT", "PATCH", "DELETE")
+        if scope.get("path", "").startswith("/api/") or is_mutating:
+            sfs = hdrs.get(b"sec-fetch-site", "").lower()
+            if sfs and sfs not in ("same-origin", "none"):
+                await _reject("拒绝跨站或同站异端口请求", 403)
+                return
+            if is_mutating and sfs == "none":
+                await _reject("拒绝非页面同源变更请求", 403)
+                return
+            if is_mutating:
+                ct = hdrs.get(b"content-type", "")
+                if ct and ct.split(";", 1)[0].strip().lower() != "application/json":
+                    await _reject("变更请求仅接受 application/json", 415)
+                    return
+            origin = hdrs.get(b"origin", "")
+            if origin:
+                try:
+                    parsed = urlparse(origin)
+                    origin_default = 443 if parsed.scheme == "https" else 80
+                    origin_port = parsed.port if parsed.port is not None else origin_default
+                    same_origin = (parsed.scheme == scope.get("scheme") and
+                                   (parsed.hostname or "").rstrip(".").lower() == hostname and
+                                   origin_port != 0 and origin_port == host_port and
+                                   parsed.username is None and parsed.password is None and
+                                   not parsed.path and not parsed.query and not parsed.fragment)
+                except ValueError:
+                    same_origin = False
+                if not same_origin:
+                    await _reject("拒绝异源请求", 403)
+                    return
 
         await self.app(scope, receive, _send_with_headers)
 
@@ -1258,14 +1411,32 @@ def _ensure_utf8_stdio():
                 pass
 
 
-def run_server(host="127.0.0.1", port=8506, open_browser=False):
+def _parse_allowed_hosts(value):
+    hosts = set()
+    for raw in value.split(","):
+        host = raw.strip().lower().rstrip(".").strip("[]")
+        if not host:
+            continue
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            if len(host) > 253 or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part) for part in host.split(".")):
+                raise argparse.ArgumentTypeError("allowed-hosts 仅接受逗号分隔的域名/IP，不支持端口或通配符")
+        hosts.add(host)
+    return hosts
+
+
+def run_server(host="127.0.0.1", port=8506, open_browser=False, allowed_hosts=None):
+    global _ALLOWED_HOSTS
+    _ALLOWED_HOSTS = set(allowed_hosts or ())
     _ensure_utf8_stdio()
     db._init_cache()
     sync.get_sync_manager_singleton()
     sync.get_radar_singleton().apply_saved_autostart()
     if open_browser:
-        threading.Timer(1.0, lambda: webbrowser.open(f"http://localhost:{port}")).start()
-    uvicorn.run(web_app, host=host, port=port, log_level="warning")
+        threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
+    uvicorn.run(web_app, host=host, port=port, log_level="warning", limit_concurrency=64,
+                forwarded_allow_ips="127.0.0.1,::1", h11_max_incomplete_event_size=16384)
 
 
 if __name__ == "__main__":
@@ -1274,6 +1445,7 @@ if __name__ == "__main__":
     parser.add_argument("--host", default="127.0.0.1", help="监听地址（如需局域网手机访问可传 0.0.0.0）")
     parser.add_argument("--port", type=int, default=8506)
     parser.add_argument("--open", action="store_true", help="自动打开浏览器")
+    parser.add_argument("--allowed-hosts", type=_parse_allowed_hosts, default=set(), help="显式允许的反向代理域名或别名，逗号分隔，不含协议/端口")
     args = parser.parse_args()
     print(f"KLineRadar running at http://localhost:{args.port}")
-    run_server(host=args.host, port=args.port, open_browser=args.open)
+    run_server(host=args.host, port=args.port, open_browser=args.open, allowed_hosts=args.allowed_hosts)

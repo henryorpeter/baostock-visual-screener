@@ -967,6 +967,8 @@ def _detect_patterns_and_abc(high, low, close, atr_arr, offset):
                 ):
                     nslope = (n2["px"] - n1["px"]) / float(n2["idx"] - n1["idx"])
                     neck_now = n1["px"] + nslope * (n - 1 - n1["idx"])
+                    if neck_now <= 0 or abs(neck_now - n_avg) > 0.35 * n_avg:
+                        continue
                     height = hd["px"] - (n1["px"] + n2["px"]) / 2.0
                     if last_c > hd["px"] * 1.02:
                         continue  # 现价已创新高，旧头肩顶失效
@@ -1011,6 +1013,8 @@ def _detect_patterns_and_abc(high, low, close, atr_arr, offset):
                 ):
                     nslope = (n2["px"] - n1["px"]) / float(n2["idx"] - n1["idx"])
                     neck_now = n1["px"] + nslope * (n - 1 - n1["idx"])
+                    if neck_now <= 0 or abs(neck_now - n_avg) > 0.35 * n_avg:
+                        continue
                     height = (n1["px"] + n2["px"]) / 2.0 - hd["px"]
                     if last_c < hd["px"] * 0.98:
                         continue  # 现价已创新低，旧头肩底失效
@@ -1053,6 +1057,8 @@ def _detect_patterns_and_abc(high, low, close, atr_arr, offset):
                         continue
                     nslope = (n2["px"] - n1["px"]) / float(n2["idx"] - n1["idx"])
                     neck_now = n1["px"] + nslope * (n - 1 - n1["idx"])
+                    if neck_now <= 0 or abs(neck_now - n_avg) > 0.35 * n_avg:
+                        continue
                     height = (ls["px"] + hd["px"] + rs["px"]) / 3.0 - n_avg
                     target = round(max(0.01, neck_now - height), 2)
                     reached = last_c <= target
@@ -1092,6 +1098,8 @@ def _detect_patterns_and_abc(high, low, close, atr_arr, offset):
                         continue
                     nslope = (n2["px"] - n1["px"]) / float(n2["idx"] - n1["idx"])
                     neck_now = n1["px"] + nslope * (n - 1 - n1["idx"])
+                    if neck_now <= 0 or abs(neck_now - n_avg) > 0.35 * n_avg:
+                        continue
                     height = n_avg - (ls["px"] + hd["px"] + rs["px"]) / 3.0
                     target = round(neck_now + height, 2)
                     reached = last_c >= target

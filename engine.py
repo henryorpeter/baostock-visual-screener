@@ -1,6 +1,6 @@
 """纯 NumPy 向量化技术指标、20 套选股策略引擎、历史胜率速验与外部软件导出工具。"""
 from collections import OrderedDict
-from datetime import date
+from datetime import datetime, timedelta, timezone
 import threading
 import time
 import requests
@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 import db
+import charts
 
 _ARRAY_CACHE_LOCK = threading.Lock()
 _ARRAY_CACHE = OrderedDict()
@@ -111,6 +112,8 @@ def _to_float64_arr(buf):
                 except (ValueError, TypeError):
                     cleaned.append(np.nan)
         arr = np.asarray(cleaned, dtype=np.float64)
+    if not np.isfinite(arr).all():
+        arr = np.where(np.isfinite(arr), arr, np.nan)
     arr.setflags(write=False)
     return arr
 
@@ -121,7 +124,8 @@ def _load_market_arrays_raw(start, end):
     with db.connect(timeout=30) as conn:
         # +date 抑制 idx_daily_date，直接按主键 (code, date) 顺序扫描：零临时盘排序，速度快 3 倍且规避 Windows %TEMP% 报错
         rows = conn.execute(
-            "SELECT code,date,open,high,low,close,volume,amount,turn,pctChg "
+            "SELECT code,date,open,high,low,close,volume,amount,"
+            "CASE WHEN turn_source IS NOT NULL THEN turn END,pctChg "
             "FROM daily WHERE +date BETWEEN ? AND ? AND close IS NOT NULL ORDER BY code,date",
             (start, end),
         ).fetchall()
@@ -217,27 +221,13 @@ def _fast_indicators_np(o, h, l, c, v, amt, pct):
     ma25 = _rolling_mean_1d(c, 25)
     ma60 = _rolling_mean_1d(c, 60)
 
-    # RSI(14): delta[0] 为 NaN，故滚动均值从第 14 个索引开始有效
-    if np.isnan(c).any():
-        delta_s = pd.Series(c).diff()
-        gain_s, loss_s = delta_s.clip(lower=0), -delta_s.clip(upper=0)
-        ag = gain_s.rolling(14).mean().to_numpy(dtype=np.float64)
-        al = loss_s.rolling(14).mean().to_numpy(dtype=np.float64)
-    else:
-        diff = np.diff(c)
-        gain = np.where(diff > 0.0, diff, 0.0)
-        loss = np.where(diff < 0.0, -diff, 0.0)
-        ag = np.full(n, np.nan, dtype=np.float64)
-        al = np.full(n, np.nan, dtype=np.float64)
-        if n >= 15:
-            g_cs = np.empty(n, dtype=np.float64)
-            l_cs = np.empty(n, dtype=np.float64)
-            g_cs[0] = 0.0
-            l_cs[0] = 0.0
-            np.cumsum(gain, out=g_cs[1:])
-            np.cumsum(loss, out=l_cs[1:])
-            ag[14:] = (g_cs[14:] - g_cs[:-14]) / 14.0
-            al[14:] = (l_cs[14:] - l_cs[:-14]) / 14.0
+    # Wilder RSI 与看盘图表一致，避免策略金叉与图表读数采用不同算法。
+    diff = np.diff(c)
+    ag = np.full(n, np.nan, dtype=np.float64)
+    al = np.full(n, np.nan, dtype=np.float64)
+    ag[1:] = _ema_1d(np.maximum(diff, 0.0), 27)
+    al[1:] = _ema_1d(np.maximum(-diff, 0.0), 27)
+    ag[:14] = al[:14] = np.nan
 
     rsi = np.full(n, np.nan, dtype=np.float64)
     has_r = (~np.isnan(ag)) & (~np.isnan(al))
@@ -267,8 +257,12 @@ def _fast_indicators_np(o, h, l, c, v, amt, pct):
     k_arr[(~np.isnan(diff_hl)) & (diff_hl == 0.0) & (~np.isnan(c))] = 50.0
 
     d_arr = np.full(n, np.nan, dtype=np.float64)
-    if n >= 11:
-        d_arr[10:] = (k_arr[8:-2] + k_arr[9:-1] + k_arr[10:]) / 3.0
+    k_prev = d_prev = 50.0
+    for idx, rsv in enumerate(k_arr):
+        if np.isfinite(rsv):
+            k_prev = (2.0 * k_prev + rsv) / 3.0
+            d_prev = (2.0 * d_prev + k_prev) / 3.0
+            k_arr[idx], d_arr[idx] = k_prev, d_prev
 
     vol_ma5 = _rolling_mean_1d(v, 5)
     vol_ma20 = _rolling_mean_1d(v, 20)
@@ -330,7 +324,9 @@ def _eval_strategies_np(feat, strategies, limit_pct=9.5):
                 )
         elif name == "启明星策略":
             ok = (
-                c[-1] > o[-1]
+                c[-3] > 0
+                and o[-1] > 0
+                and c[-1] > o[-1]
                 and c[-1] > c[-2]
                 and c[-3] < o[-3]
                 and c[-3] < ma10[-3]
@@ -402,9 +398,9 @@ def _eval_strategies_np(feat, strategies, limit_pct=9.5):
                     max_h40 = np.nanmax(h[-40:]) if h[-40:].size > 0 else np.nan
                     ok = min_l40 > 0 and max_h40 / min_l40 > 1.6 and min_l10 >= max_h40 * 0.8
         elif name == "涨停洗盘策略":
-            ok = c[-2] >= c[-3] * lim_up_ratio and c[-1] < o[-1] and v[-1] > v[-2] * 2 and l[-1] >= c[-2]
+            ok = c[-3] > 0 and c[-2] >= c[-3] * lim_up_ratio and c[-1] < o[-1] and v[-1] > v[-2] * 2 and l[-1] >= c[-2]
         elif name == "上升趋势跌停反包":
-            ok = ma20[-2] > ma60[-2] and c[-1] <= c[-2] * lim_dn_ratio and v[-1] > vol_ma20[-1] * 2
+            ok = c[-2] > 0 and ma20[-2] > ma60[-2] and c[-1] <= c[-2] * lim_dn_ratio and v[-1] > vol_ma20[-1] * 2
 
         if bool(ok):
             matched.append((name, STRATEGIES[name]))
@@ -415,18 +411,11 @@ def indicators(frame):
     d = frame.copy()
     for n in (5, 10, 20, 25, 60):
         d[f"ma{n}"] = d.close.rolling(n).mean()
-    delta = d.close.diff()
-    gain, loss = delta.clip(lower=0), -delta.clip(upper=0)
-    avg_gain, avg_loss = gain.rolling(14).mean(), loss.rolling(14).mean()
-    d["rsi"] = 100 - 100 / (1 + avg_gain / avg_loss.replace(0, float("nan")))
-    d.loc[(avg_loss == 0) & (avg_gain > 0), "rsi"] = 100
-    d.loc[(avg_loss == 0) & (avg_gain == 0), "rsi"] = 50
+    d["rsi"] = charts._rsi_series(d.close, 14)
     ema12, ema26 = d.close.ewm(span=12, adjust=False).mean(), d.close.ewm(span=26, adjust=False).mean()
     d["macd"] = ema12 - ema26
     d["signal"] = d.macd.ewm(span=9, adjust=False).mean()
-    low9, high9 = d.low.rolling(9).min(), d.high.rolling(9).max()
-    d["k"] = 100 * (d.close - low9) / (high9 - low9).replace(0, float("nan"))
-    d["d"] = d.k.rolling(3).mean()
+    d["k"], d["d"], _ = charts._kdj_series(d.high, d.low, d.close, 9)
     d["vol_ma5"] = d.volume.rolling(5).mean()
     d["vol_ma20"] = d.volume.rolling(20).mean()
     return d.dropna(subset=["ma25", "rsi", "macd", "signal", "k", "d"])
@@ -439,12 +428,13 @@ def screen(
 ):
     rows = []
     sparks = {}
-    stats = {"ready": 0, "missing": 0, "short": 0, "filtered": 0}
+    stats = {"ready": 0, "missing": 0, "short": 0, "filtered": 0, "missing_turn": 0}
     window_start_str = pd.Timestamp(window_start).strftime("%Y-%m-%d") if window_start is not None else None
     non_rps = [s for s in strategies if s != "RPS强势突破"]
     bull_strats = [s for s in non_rps if s not in _PULLBACK_STRATEGIES]
     pullback_strats = [s for s in non_rps if s in _PULLBACK_STRATEGIES]
     need_rps = "RPS强势突破" in strategies
+    allow_missing_turn = min_turn <= 0 and max_turn >= 100
     min_amt_yuan = float(min_amount) * 1e8 if min_amount and min_amount > 0 else 0.0
 
     def _emit(ratio, stage, detail, hits=0, scanned=0, total=0):
@@ -501,11 +491,13 @@ def screen(
                         pct = item["pctChg"].to_numpy(dtype=np.float64)
                         last_close = float(c[-1])
                         last_turn = float(t[-1])
+                        if not allow_missing_turn and np.isnan(last_turn):
+                            stats["missing_turn"] += 1
                         last_pct = float(pct[-1])
                         last_amt = float(amt[-1])
                         if need_rps and len(c) >= 121:
                             rps_pool[code] = (name, c, h, last_close, last_turn, last_pct, last_amt)
-                        turn_ok = np.isnan(last_turn) or (min_turn <= last_turn <= max_turn)
+                        turn_ok = allow_missing_turn if np.isnan(last_turn) else min_turn <= last_turn <= max_turn
                         pct_ok = (not np.isnan(last_pct)) and (last_pct >= min_change)
                         pullback_pct_ok = (not np.isnan(last_pct)) and (min_change == 0.0 or last_pct >= min_change)
                         amt_ok = (min_amt_yuan <= 0.0) or ((not np.isnan(last_amt)) and last_amt >= min_amt_yuan)
@@ -530,11 +522,13 @@ def screen(
                     stats["ready"] += 1
                     last_close = float(c[-1])
                     last_turn = float(t[-1])
+                    if not allow_missing_turn and np.isnan(last_turn):
+                        stats["missing_turn"] += 1
                     last_pct = float(pct[-1])
                     last_amt = float(amt[-1])
                     if need_rps and n_bars >= 121:
                         rps_pool[code] = (name, c, h, last_close, last_turn, last_pct, last_amt)
-                    turn_ok = np.isnan(last_turn) or (min_turn <= last_turn <= max_turn)
+                    turn_ok = allow_missing_turn if np.isnan(last_turn) else min_turn <= last_turn <= max_turn
                     pct_ok = (not np.isnan(last_pct)) and (last_pct >= min_change)
                     pullback_pct_ok = (not np.isnan(last_pct)) and (min_change == 0.0 or last_pct >= min_change)
                     amt_ok = (min_amt_yuan <= 0.0) or ((not np.isnan(last_amt)) and last_amt >= min_amt_yuan)
@@ -583,7 +577,7 @@ def screen(
                 if rank < 90:
                     continue
                 name, c, h, last_close, last_turn, last_pct, last_amt = rps_pool[code]
-                turn_ok = np.isnan(last_turn) or (min_turn <= last_turn <= max_turn)
+                turn_ok = allow_missing_turn if np.isnan(last_turn) else min_turn <= last_turn <= max_turn
                 pct_ok = (not np.isnan(last_pct)) and (last_pct >= min_change)
                 amt_ok = (min_amt_yuan <= 0.0) or ((not np.isnan(last_amt)) and last_amt >= min_amt_yuan)
                 if pct_ok and turn_ok and amt_ok and last_close >= float(np.nanmax(h[-120:])) * 0.9:
@@ -700,12 +694,10 @@ def push_wechat(result, sendkey, strategy_names):
         lines.append(f"{row['代码']} {row['名称']} 收盘 {row['收盘']:.2f} 涨跌 {row['涨跌幅%']:.2f}%")
     response = requests.post(
         f"https://sctapi.ftqq.com/{key}.send",
-        data={"title": f"KLineRadar选股 {date.today():%Y-%m-%d}", "desp": "\n".join(lines)},
+        data={"title": f"KLineRadar选股 {datetime.now(timezone(timedelta(hours=8))).date():%Y-%m-%d}", "desp": "\n".join(lines)},
         timeout=15,
     )
     response.raise_for_status()
     payload = response.json()
     if payload.get("code") != 0:
         raise RuntimeError(payload.get("message", "Server酱推送失败"))
-
-

@@ -1,0 +1,172 @@
+"""发布前后端安全回归：仅在本机 ASGI 内调用，不访问外部站点。"""
+import asyncio
+import csv
+import io
+import json
+from pathlib import Path
+import sys
+import threading
+
+import pytest
+from starlette.requests import Request
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+import web_server as web
+
+
+def _request(method="POST", path="/api/export", body=b"{}", headers=None, server="127.0.0.1", chunks=None):
+    raw_headers = [(b"host", b"localhost:8506"), (b"content-type", b"application/json")]
+    if headers:
+        raw_headers = [(k.encode(), v.encode()) for k, v in headers]
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "scheme": "http",
+             "method": method, "path": path, "raw_path": path.encode(), "query_string": b"",
+             "headers": raw_headers, "server": (server, 8506), "client": ("127.0.0.1", 1)}
+    blocks = iter(chunks if chunks is not None else [body])
+    done = asyncio.Event()
+    async def receive():
+        try:
+            value = next(blocks)
+            return {"type": "http.request", "body": value, "more_body": chunks is not None}
+        except StopIteration:
+            if chunks is not None:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await done.wait()
+            return {"type": "http.disconnect"}
+    return Request(scope, receive), done
+
+
+def _call(method="GET", path="/", body=None, headers=None, server="127.0.0.1"):
+    async def run():
+        request, done = _request(method, path, json.dumps(body or {}).encode(), headers, server)
+        messages = []
+        async def send(message):
+            messages.append(message)
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                done.set()
+        await web.web_app(request.scope, request.receive, send)
+        start = next(m for m in messages if m["type"] == "http.response.start")
+        return start["status"], dict(start["headers"]), b"".join(m.get("body", b"") for m in messages)
+    return asyncio.run(run())
+
+
+def test_host_origin_and_csp_boundaries(monkeypatch):
+    monkeypatch.setattr(web, "_ALLOWED_HOSTS", set())
+    status, headers, _ = _call()
+    assert status == 200
+    csp = headers[b"content-security-policy"].decode()
+    assert "script-src 'self';" in csp and "eastmoney.com" not in csp
+    assert _call(headers=[("host", "attacker.example:8506")])[0] == 400
+    assert _call(headers=[("host", "localhost:bad")])[0] == 400
+    assert _call(headers=[("host", "@localhost:8506")])[0] == 400
+    assert _call(headers=[("host", "localhost"), ("host", "localhost")])[0] == 400
+    assert _call(headers=[("host", "192.168.1.8:8506")], server="192.168.1.8")[0] == 200
+    monkeypatch.setattr(web, "_ALLOWED_HOSTS", web._parse_allowed_hosts("market.example, [::1]"))
+    assert _call(headers=[("host", "market.example")])[0] == 200
+    with pytest.raises(Exception, match="allowed-hosts"):
+        web._parse_allowed_hosts("*.example")
+    status, headers, _ = _call("POST", "/api/export", headers=[("host", "localhost:8506"), ("origin", "https://localhost:8506")])
+    assert status == 403 and headers[b"x-content-type-options"] == b"nosniff"
+    status, headers, _ = _call("GET", "/api/search", headers=[("host", "localhost:8506"), ("sec-fetch-site", "cross-site")])
+    assert status == 403 and headers[b"cache-control"] == b"no-store"
+    assert _call("GET", "/api/search", headers=[("host", "localhost:8506"), ("sec-fetch-site", "same-site")])[0] == 403
+    assert _call("POST", "/api/export", headers=[("host", "localhost:8506"), ("sec-fetch-site", "none")])[0] == 403
+    assert _call("GET", "/api/search", headers=[("host", "localhost:8506"), ("origin", "http://localhost:8506"), ("origin", "http://evil.test")])[0] == 400
+    assert _call("GET", "/api/search", headers=[("host", "localhost:8506"), ("sec-fetch-site", "same-origin"), ("sec-fetch-site", "cross-site")])[0] == 400
+    assert _call(headers=[("host", "localhost:0")])[0] == 400
+    assert _call("POST", "/api/radar/clear", headers=[("host", "localhost:8506"), ("content-type", "text/plain")])[0] == 415
+    assert _call("POST", "/api/export", headers=[("host", "localhost:8506"), ("origin", "http://localhost:8506"), ("content-type", "application/json")])[0] == 200
+    st_empty, _, raw_empty = _call("POST", "/api/export", {"format": "csv", "signals": []})
+    assert st_empty == 200 and raw_empty.decode("utf-8-sig").startswith("策略,代码,名称,")
+
+
+def test_chunked_body_limit_stops_reading_and_rejects_invalid_numbers():
+    async def run():
+        request, _ = _request(chunks=[b"{", b"x" * 16, b"must not be consumed"])
+        _, error = await web._read_json_dict(request, max_bytes=8)
+        assert error[1] == 413
+        assert (await request.receive())["body"] == b"must not be consumed"
+        for body in (b'{"x":NaN}', b'{"x":Infinity}', b'{"x":-Infinity}', b"[1,2]"):
+            request, _ = _request(body=body)
+            assert (await web._read_json_dict(request))[1][1] == 400
+        request, _ = _request(headers=[("host", "localhost"), ("content-type", "text/plain")])
+        assert (await web._read_json_dict(request))[1][1] == 415
+        request, _ = _request(headers=[("host", "localhost"), ("content-length", "-1")])
+        assert (await web._read_json_dict(request))[1][1] == 400
+    asyncio.run(run())
+
+
+def test_strict_dates_booleans_numbers_and_csv_export():
+    assert not web._valid_date_str("0001-01-01") and not web._valid_date_str("2026-12-08junk")
+    assert not web._valid_code("sh.٦٠٠٥١٩")
+    for value in (True, 1.5, float("inf")):
+        assert web._parse_bounded_int(value, 1, 1, 10, "days")[1]
+    for endpoint, payload in (("/api/sync/config", {"enabled": "false"}), ("/api/radar/config", {"enabled": "false"})):
+        assert _call("POST", endpoint, payload)[0] == 400
+    status, _, content = _call("POST", "/api/export", {"signals": [{"name": "  =1+1", "reason": "\n@SUM(1)", "close": "=1+1", "pctChg": "NaN"}]})
+    assert status == 200
+    row = next(csv.DictReader(io.StringIO(content.decode("utf-8-sig"))))
+    assert row["名称"].startswith("'") and row["信号说明"].startswith("'")
+    assert row["收盘"] == "" and row["涨跌幅%"] == ""
+
+
+def test_health_has_no_user_state_and_historical_diagnosis_avoids_future_data(monkeypatch):
+    monkeypatch.setattr(web.db, "cache_status", lambda: (_ for _ in ()).throw(AssertionError("health reads database")))
+    status, _, content = _call("GET", "/api/health")
+    assert status == 200 and json.loads(content) == {"app": "KLineRadar", "status": "ok"}
+    monkeypatch.setattr(web, "_cache_analysis_get", lambda *args: ("测试股票", {"date": "2020-01-03", "close": 10}, {}))
+    monkeypatch.setattr(web.sync, "fetch_stock_fundamentals", lambda *args: (_ for _ in ()).throw(AssertionError("historical diagnosis fetched current fundamentals")))
+    monkeypatch.setattr(web.sync, "fetch_stock_profile", lambda *args: {})
+    async def run():
+        request, _ = _request(method="GET", path="/api/diagnosis/sh.600519")
+        request.scope["path_params"] = {"code": "sh.600519"}
+        request.scope["query_string"] = b"end=2020-01-03"
+        response = await web.api_diagnosis(request)
+        payload = json.loads(response.body)
+        assert payload["scores"]["fundamental"] is None
+        assert payload["fundamentals"]["valuation"] is None and payload["fundamentals"]["financial"] is None
+        assert payload["fundamental_status"] == "historical_unavailable" and payload["as_of"] == "2020-01-03"
+        assert "未提供当时" in payload["points"]["fundamental"][0]
+    asyncio.run(run())
+
+
+def test_cancelled_screen_keeps_slot_until_worker_finishes(monkeypatch):
+    slots = threading.BoundedSemaphore(1)
+    started, release = threading.Event(), threading.Event()
+    def work(body):
+        started.set()
+        assert release.wait(5)
+        return {"ok": True}, None
+    monkeypatch.setattr(web, "_SCREEN_SEM", slots)
+    monkeypatch.setattr(web, "_run_screen_core", work)
+    async def run():
+        request, _ = _request(path="/api/screen")
+        task = asyncio.create_task(web.api_screen(request))
+        assert await asyncio.to_thread(started.wait, 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not slots.acquire(blocking=False)
+        release.set()
+        assert await asyncio.to_thread(slots.acquire, True, 3)
+        slots.release()
+    try:
+        asyncio.run(run())
+    finally:
+        release.set()
+
+
+def test_stream_final_result_survives_progress_burst(monkeypatch):
+    def work(body, emit):
+        for n in range(500):
+            emit({"type": "progress", "pct": n % 100})
+        return {"signals": [], "done": True}, None
+    monkeypatch.setattr(web, "_SCREEN_SEM", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(web, "_run_screen_core", work)
+    async def run():
+        request, _ = _request(path="/api/screen/stream")
+        response = await web.api_screen_stream(request)
+        events = [json.loads(line) async for line in response.body_iterator]
+        assert events[-1] == {"type": "result", "data": {"signals": [], "done": True}}
+    asyncio.run(asyncio.wait_for(run(), timeout=5))

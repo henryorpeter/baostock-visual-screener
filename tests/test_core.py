@@ -31,6 +31,7 @@ def isolated_db(monkeypatch):
     test_db = tmp_dir / "test_cache.sqlite3"
     monkeypatch.setattr(db, "CACHE_DB", test_db)
     monkeypatch.setattr(db, "_CACHE_INIT_PATH", None)
+    monkeypatch.setattr(sync, "fetch_kline_daily_stats", lambda *a: {})
     db._invalidate_status_cache()
     db._init_cache()
     try:
@@ -61,6 +62,7 @@ def _make_ohlcv(n=140, seed=42, trend=0.002, start="2026-01-02", code="sh.600000
         "volume": vol,
         "amount": amt,
         "turn": turn,
+        "turn_source": "Baostock",
         "pctChg": pct,
         "isST": "0",
     })
@@ -1497,7 +1499,7 @@ def test_update_cache_ex_div_full_range_and_sina_amount(isolated_db, monkeypatch
     sina_df = sync._history_sina("sh.600111", "2026-11-01", "2026-11-25", "除权测试")
     assert len(sina_df) == 1
     assert float(sina_df.iloc[0]["close"]) == 10.0
-    assert float(sina_df.iloc[0]["amount"]) == 20.0 * 100000.0
+    assert pd.isna(sina_df.iloc[0]["amount"])
 
 
 def test_multi_day_leaders_and_orderbook_live_resilience(monkeypatch):
@@ -1961,6 +1963,130 @@ def test_market_flow_parser_and_api(monkeypatch):
     })
     st_hm, _, raw_hm = _asgi_call(web_server.web_app, "GET", "/api/market/hotmap")
     assert st_hm == 200 and json.loads(raw_hm)["sectors"][0]["name"] == "白酒Ⅱ"
+
+
+def test_daily_turnover_keeps_verified_values_by_trade_date(isolated_db, monkeypatch):
+    import json
+    import web_server
+
+    monkeypatch.setattr(sync, "fetch_kline_history", lambda *a: None)
+    monkeypatch.setattr(sync, "fetch_intraday_minute", lambda *a: None)
+    rows = _make_ohlcv(n=3, start="2026-12-03", code="sh.600519")
+    rows["turn"] = [0.36, 0.35, 0.36]
+    rows["turn_source"] = [None, "东方财富", None]
+    db._cache_write(rows)
+    missing = rows.assign(turn=np.nan, turn_source=None)
+    db._cache_write(missing)
+    stored = db._cache_read("sh.600519", "2026-12-03", "2026-12-07")
+    assert np.isnan(stored.turn.iloc[0]) and stored.turn.iloc[1] == 0.35
+    assert stored.turn_source.iloc[1] == "东方财富"
+
+    monkeypatch.setattr(sync, "fetch_kline_daily_stats", lambda code, days, volume: {"2026-12-07": (0.346, "同花顺", 6585975200.0)})
+    status, _, raw = _asgi_call(web_server.web_app, "GET", "/api/kline/sh.600519", "end=2026-12-07")
+    result = json.loads(raw)
+    assert status == 200
+    assert [bar["turn"] for bar in result["bars"]] == [None, 0.35, 0.346]
+    assert result["ticker"]["turn"] == 0.346 and result["ticker"]["turn_source"] == "同花顺"
+    assert result["ticker"]["amount"] == 6585975200.0
+
+
+def test_turnover_provider_parses_ths_and_checks_snapshot_date_and_volume(monkeypatch):
+    response = type("Response", (), {
+        "text": 'quotebridge({"data":"20261204,10,11,9,10,800,8000,0.350;20261207,10,11,9,10,900,9000,0.346"})',
+        "raise_for_status": lambda self: None,
+    })()
+    session = type("Session", (), {"get": lambda self, *a, **k: response})()
+    monkeypatch.setattr(sync, "_http_session", lambda: session)
+    monkeypatch.setattr(sync, "_em_turnover", lambda *a: {})
+    monkeypatch.setattr(sync, "_em_turnover_quote", lambda *a: None)
+    sync._ths_turnover.cache_clear()
+    try:
+        assert sync.fetch_kline_daily_stats("sh.600519", {"2026-12-07"}) == {"2026-12-07": (0.346, "同花顺公开日线口径", 9000.0)}
+    finally:
+        sync._ths_turnover.cache_clear()
+
+    today = datetime.now(sync._CHINA_TZ).date().isoformat()
+    monkeypatch.setattr(sync, "_ths_turnover", lambda *a: {today: (0.289, "同花顺", 3616779, 5486641500.0)})
+    monkeypatch.setattr(sync, "_em_turnover_quote", lambda *a: (today, 0.32, 4033500, 6113999599.0))
+    assert sync.fetch_kline_daily_stats("sh.600519", {today}, 4033500)[today] == (0.32, "东方财富快照", 6113999599.0)
+    assert not sync.fetch_kline_daily_stats("sh.600519", {today}, 2016750)
+
+
+def test_sync_backfills_turnover_for_matching_session_only(isolated_db, monkeypatch):
+    first, last = "2026-12-07", "2026-12-08"
+    matched, mismatched = "sh.600519", "sh.600111"
+    rows = pd.concat([_make_ohlcv(n=2, start=first, code=code) for code in (matched, mismatched)])
+    db._cache_write(rows.assign(volume=10000, turn=np.nan, turn_source=None))
+    monkeypatch.setattr(sync, "_recent_trade_days", lambda *a: (last, first))
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda *a, **k: {
+        matched: {"date": last, "turn": 0.32, "volume": 10000, "amount": 95000},
+        mismatched: {"date": last, "turn": 0.22, "volume": 9000, "amount": 90000},
+    })
+
+    result = sync.update_cache([(matched, ""), (mismatched, "")], first, last, None)
+    assert result["updated"] == 1
+    matched_daily = db._cache_read(matched, first, last)
+    assert pd.isna(matched_daily.turn.iloc[0])
+    assert matched_daily.turn.iloc[1] == 0.32 and matched_daily.amount.iloc[1] == 95000
+    assert db._cache_read(mismatched, first, last).turn.isna().all()
+
+
+def test_stock_flow_preserves_dates_and_does_not_reuse_previous_day(isolated_db, monkeypatch):
+    from collections import OrderedDict
+    from datetime import timedelta
+
+    now = datetime.now(sync._CHINA_TZ)
+    today = now.date().isoformat()
+    yesterday = (now.date() - timedelta(days=1)).isoformat()
+    dist = {"name": "贵州茅台", "date": today, "main_net": 1.5}
+    calls = {"fail": False}
+
+    def fake_json(url, *args, **kwargs):
+        if url.endswith("/daykline/get"):
+            return {"data": {"klines": ["invalid,1,2,3,4,5", f"{yesterday},10000,-,0,10000,0"]}}
+        if calls["fail"]:
+            raise RuntimeError("test outage")
+        return {"data": {"code": "600519", "klines": [f"{today} 09:32,10000,-,0,10000,0", f"{yesterday} 15:00,50000,0,0,0,50000"]}}
+
+    monkeypatch.setattr(sync, "_SFLOW_CACHE", OrderedDict())
+    monkeypatch.setattr(sync, "_https_json", fake_json)
+    monkeypatch.setattr(sync, "_fetch_em_stock_dist", lambda *a: dist)
+    live = sync.fetch_stock_intraday_flow("sh.600519", detail=True)
+    assert live["trade_date"] == today and len(live["points"]) == 1
+    assert live["latest"]["retail"] is None
+    assert live["daily_points"][0]["date"] == yesterday
+
+    calls["fail"] = True
+    cached = sync.fetch_stock_intraday_flow("sh.600519", force=True, detail=True)
+    assert cached["intraday_status"] == "cached"
+    elapsed, result, _ = sync._SFLOW_CACHE[("sh.600519", True)]
+    sync._SFLOW_CACHE[("sh.600519", True)] = (elapsed, result, yesterday)
+    with db.connect() as conn:
+        conn.execute("DELETE FROM stock_flow_snapshot")
+    unavailable = sync.fetch_stock_intraday_flow("sh.600519", detail=True)
+    assert unavailable["intraday_status"] == "unavailable" and unavailable["points"] == []
+    assert unavailable["available"] and unavailable["dist"] == dist and unavailable["daily_points"]
+
+
+def test_stock_flow_distribution_uses_complete_turnover_denominator(monkeypatch):
+    # 东财个别备用节点返回 +/-100，完整流入分档合计才是相同口径的成交额。
+    row = {"f12": "002361", "f13": 0, "f14": "神剑股份", "f124": 1796715240,
+           "f62": 32955343, "f184": 100, "f64": 26735940, "f65": 14499153,
+           "f66": 12236787, "f69": 100, "f70": 115429825, "f71": 94711269,
+           "f72": 20718556, "f75": 100, "f76": 193937140, "f77": 189630059,
+           "f78": 4307081, "f81": 100, "f82": 253526893, "f83": 290789312,
+           "f84": -37262419, "f87": -100}
+    def fake_json(url, params, *args, **kwargs):
+        assert url.endswith("/ulist.np/get") and params["secids"] == "0.002361"
+        return {"data": {"diff": [row]}}
+    monkeypatch.setattr(sync, "_https_json", fake_json)
+    dist = sync._fetch_em_stock_dist("0.002361", "push2")
+    assert [dist[f"{key}_pct"] for key in ("main", "super", "big", "mid", "retail")] == [5.59, 2.08, 3.51, 0.73, -6.32]
+    assert dist["main_net"] == 3295.5343
+    row["f64"] = "-"
+    assert sync._fetch_em_stock_dist("0.002361", "push2")["main_pct"] is None
+    row["f12"] = "600519"
+    assert sync._fetch_em_stock_dist("0.002361", "push2") is None
 
 
 def test_audit_bug_regressions(isolated_db):

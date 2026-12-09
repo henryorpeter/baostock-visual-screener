@@ -53,6 +53,7 @@ def _kdj_series(high, low, close, n=9):
     low_n = low.rolling(n).min()
     high_n = high.rolling(n).max()
     rsv = (close - low_n) / (high_n - low_n).replace(0, float("nan")) * 100.0
+    rsv = rsv.mask((high_n == low_n) & high_n.notna(), 50.0)
     k_vals, d_vals, j_vals = [], [], []
     k, d_v = 50.0, 50.0
     for val in rsv:
@@ -84,7 +85,9 @@ def _rsi_series(close, window):
 
 
 def _resample_kline(frame, interval, already_resampled=False):
-    d = frame.copy().sort_values("date").dropna(subset=["open", "high", "low", "close"])
+    d = frame.copy()
+    d["date"] = pd.to_datetime(d["date"])
+    d = d.sort_values("date").dropna(subset=["open", "high", "low", "close"])
     d["volume"] = pd.to_numeric(d.volume, errors="coerce").fillna(0)
     if already_resampled:
         period = None
@@ -137,10 +140,15 @@ def _resample_kline(frame, interval, already_resampled=False):
         hh = d.high.rolling(w).max()
         ll = d.low.rolling(w).min()
         d[f"wr{w}"] = 100.0 * (hh - d.close) / (hh - ll).replace(0, float("nan"))
-    # CCI (14) 顺势指标
+    # CCI (14) 顺势指标（向量化滑动平均绝对偏差，避免 ~800 次 Python lambda 回调）
     tp = (d.high + d.low + d.close) / 3.0
     tp_ma = tp.rolling(14).mean()
-    tp_md = tp.rolling(14).apply(lambda arr: float(np.mean(np.abs(arr - np.mean(arr)))), raw=True)
+    tp_vals = tp.to_numpy(dtype=float)
+    tp_md_arr = np.full(len(tp_vals), np.nan, dtype=float)
+    if len(tp_vals) >= 14:
+        win = np.lib.stride_tricks.sliding_window_view(tp_vals, 14)
+        tp_md_arr[13:] = np.mean(np.abs(win - np.mean(win, axis=1, keepdims=True)), axis=1)
+    tp_md = pd.Series(tp_md_arr, index=d.index)
     d["cci"] = (tp - tp_ma) / (0.015 * tp_md.replace(0, float("nan")))
     d["time"] = pd.to_datetime(d.date).dt.strftime("%Y-%m-%d")
     return d
