@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=111" />
+  <link rel="stylesheet" href="/static/app.css?v=112" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=111" defer></script>
+  <script src="/static/app.js?v=112" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -1094,11 +1094,14 @@
     </div>
     <div class="pt-loading-mask hidden" id="ptLoadingMask" role="status" aria-live="polite">
       <div class="pt-loading-card">
-        <span class="mf-spinner pt-spinner" aria-hidden="true"></span>
-        <div class="pt-loading-text">
-          <div class="pt-loading-title" id="ptLoadingTitle">正在处理…</div>
-          <div class="pt-loading-sub" id="ptLoadingSub">请稍候，完成后自动刷新数据</div>
+        <div class="pt-prog-head">
+          <span class="pt-loading-title" id="ptLoadingTitle">正在处理…</span>
+          <span class="pt-prog-pct mono" id="ptProgPct">0%</span>
         </div>
+        <div class="pt-prog-track">
+          <div class="pt-prog-fill" id="ptProgFill" style="width:0%"></div>
+        </div>
+        <div class="pt-loading-sub" id="ptLoadingSub">请稍候，完成后自动刷新数据</div>
       </div>
     </div>
   </main>
