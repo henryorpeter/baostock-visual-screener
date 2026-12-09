@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=104" />
+  <link rel="stylesheet" href="/static/app.css?v=105" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=104" defer></script>
+  <script src="/static/app.js?v=105" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -884,32 +884,64 @@
   <!-- ==================== VIEW: PAPER TRADING & SMART SELECTOR ==================== -->
   <main class="view" id="view-paper">
     <div class="page-wrap pt-wrap">
-      <div class="pt-head">
-        <div class="pt-head-left">
-          <div class="pt-title-row">
-            <h2 class="page-title">精选好票 · 全自动模拟测试盘</h2>
+      <!-- Compact High-Contrast Account Command Bar -->
+      <section class="pt-command-bar">
+        <div class="pt-cmd-hero">
+          <div class="pt-hero-top">
+            <span class="pt-hero-title">模拟交易台</span>
             <span class="pt-status-pill" id="ptStatusPill">手动模式</span>
             <span class="pt-runtime-msg mono" id="ptRuntimeMsg">就绪</span>
           </div>
-          <p class="page-sub">多策略共振 + 画线支撑阻力把关 + 基本面排雷 · 严格遵循 A 股 T+1、100 股整数手、涨跌停拦截与真实佣金印花税</p>
+          <div class="pt-hero-nums">
+            <span class="pt-equity-big mono" id="ptKpiEquity">--</span>
+            <span class="pt-ret-pill mono" id="ptKpiRet">--</span>
+            <span class="pt-hero-sub mono" id="ptKpiInit">初始 --</span>
+          </div>
         </div>
-        <div class="pt-actions">
-          <button class="btn-ghost pt-auto-btn" id="btnPtToggleAuto" type="button" title="盘中自动盯止盈止损并精选建仓">开启自动模拟</button>
+
+        <div class="pt-cmd-stats">
+          <div class="pt-stat-cell">
+            <span class="pt-stat-k">可用现金 / 仓位</span>
+            <div class="pt-stat-v mono" id="ptKpiCash">--</div>
+            <div class="pt-pos-bar-wrap">
+              <div class="pt-pos-bar"><div class="pt-pos-bar-fill" id="ptPosBarFill" style="width:0%"></div></div>
+              <span class="mono" id="ptKpiPosPct">0%</span>
+            </div>
+          </div>
+          <div class="pt-stat-cell">
+            <span class="pt-stat-k">持仓 / 浮盈</span>
+            <div class="pt-stat-v mono" id="ptKpiHold">--</div>
+            <div class="pt-stat-sub mono" id="ptKpiUnreal">浮盈 --</div>
+          </div>
+          <div class="pt-stat-cell">
+            <span class="pt-stat-k">最大回撤 / 费用</span>
+            <div class="pt-stat-v mono" id="ptKpiDd">--</div>
+            <div class="pt-stat-sub mono" id="ptKpiFees">费用 --</div>
+          </div>
+          <div class="pt-stat-cell">
+            <span class="pt-stat-k">胜率 / 盈亏比</span>
+            <div class="pt-stat-v mono" id="ptKpiWin">--</div>
+            <div class="pt-stat-sub mono" id="ptKpiClosed">已实现 <span id="ptKpiRealized">--</span> · 0笔</div>
+          </div>
+        </div>
+
+        <div class="pt-cmd-actions">
           <button class="btn-primary" id="btnPtPicks" type="button">精选今日好票</button>
-          <button class="btn-ghost" id="btnPtRunCycle" type="button" title="立刻执行一轮自动巡检、止盈止损与建仓">立即模拟一轮</button>
+          <button class="btn-ghost" id="btnPtRunCycle" type="button" title="执行一轮止盈止损巡检与自动建仓">模拟一轮</button>
           <div class="pt-bt-group">
             <select class="dock-select" id="ptBtDays" aria-label="历史回放天数">
-              <option value="30">近 30 日</option>
-              <option value="60" selected>近 60 日</option>
-              <option value="120">近 120 日</option>
-              <option value="200">近 200 日</option>
+              <option value="30">30日</option>
+              <option value="60" selected>60日</option>
+              <option value="120">120日</option>
+              <option value="200">200日</option>
             </select>
-            <button class="btn-ghost" id="btnPtBacktest" type="button" title="严格零未来函数 T+1 开盘价历史回放">历史回放</button>
+            <button class="btn-ghost" id="btnPtBacktest" type="button" title="零未来函数 T+1 开盘价历史回放">历史回放</button>
           </div>
+          <button class="btn-ghost pt-auto-btn" id="btnPtToggleAuto" type="button">开启自动</button>
           <button class="btn-ghost" id="btnPtSettings" type="button">风控 / 微信</button>
-          <button class="btn-ghost pt-danger-btn" id="btnPtReset" type="button" title="清空持仓与交割单，重新注资">重置</button>
+          <button class="btn-ghost pt-danger-btn" id="btnPtReset" type="button">重置</button>
         </div>
-      </div>
+      </section>
 
       <!-- Collapsible Risk, Strategy & WeChat Push Drawer -->
       <section class="pt-settings hidden" id="ptSettingsPanel">
@@ -928,21 +960,21 @@
               <label class="pt-field"><span>最低日成交额(亿)</span><input type="number" id="ptMinAmt" min="0" max="200" step="0.5" value="1" /></label>
             </div>
             <div class="pt-checks">
-              <label class="switch-row"><input type="checkbox" id="ptUseDrawing" checked /><span>启用画线把关（避开阻力/顶背离 + 支撑动态止损）</span></label>
-              <label class="switch-row"><input type="checkbox" id="ptUseFund" checked /><span>启用基本面排雷（剔除连亏与高负债）</span></label>
+              <label class="switch-row"><input type="checkbox" id="ptUseDrawing" checked /><span>画线把关（避阻力/顶背离 + 支撑止损）</span></label>
+              <label class="switch-row"><input type="checkbox" id="ptUseFund" checked /><span>基本面排雷（剔连亏/高负债）</span></label>
               <label class="switch-row"><input type="checkbox" id="ptExcludeSt" checked /><span>排除 ST</span></label>
               <label class="switch-row"><input type="checkbox" id="ptExcludeGem" /><span>排除双创(300/688)</span></label>
             </div>
           </div>
 
           <div class="pt-set-card">
-            <div class="pt-set-title">参与精选的共振策略（勾选即生效）</div>
+            <div class="pt-set-title">参与精选的共振策略（点击勾选）</div>
             <div class="pt-strat-chips" id="ptStrategyChips"></div>
           </div>
 
           <div class="pt-set-card">
             <div class="pt-set-title">买卖微信实时推送</div>
-            <label class="switch-row" style="margin-bottom:8px">
+            <label class="switch-row" style="margin-bottom:6px">
               <input type="checkbox" id="ptNotifyEnabled" />
               <span>实时模拟买卖触发时自动推送微信</span>
             </label>
@@ -969,52 +1001,57 @@
         </div>
       </section>
 
-      <!-- 6-Card Performance KPI Strip -->
-      <section class="pt-kpi-grid" id="ptKpiGrid">
-        <div class="pt-kpi-card">
-          <div class="pt-kpi-label">模拟总资产</div>
-          <div class="pt-kpi-val mono" id="ptKpiEquity">--</div>
-          <div class="pt-kpi-sub mono" id="ptKpiInit">初始 --</div>
-        </div>
-        <div class="pt-kpi-card">
-          <div class="pt-kpi-label">累计收益率</div>
-          <div class="pt-kpi-val mono" id="ptKpiRet">--</div>
-          <div class="pt-kpi-sub mono" id="ptKpiRealized">已实现 --</div>
-        </div>
-        <div class="pt-kpi-card">
-          <div class="pt-kpi-label">可用现金 / 仓位</div>
-          <div class="pt-kpi-val mono" id="ptKpiCash">--</div>
-          <div class="pt-pos-bar-wrap">
-            <div class="pt-pos-bar"><div class="pt-pos-bar-fill" id="ptPosBarFill" style="width:0%"></div></div>
-            <span class="mono" id="ptKpiPosPct">0%</span>
+      <!-- Primary Stage: Full-Visibility Positions/Trades Desk (Left) + Equity Curve (Right) -->
+      <section class="pt-desk-grid">
+        <div class="pt-panel pt-ledger-panel">
+          <div class="pt-panel-head">
+            <div class="seg-group" id="ptLedgerSeg">
+              <button class="seg-btn active" data-tab="positions" type="button">当前持仓盯盘 <span class="tab-badge" id="ptBadgePos">0</span></button>
+              <button class="seg-btn" data-tab="trades" type="button">历史交割单 <span class="tab-badge" id="ptBadgeTrades">0</span></button>
+            </div>
+            <span class="pt-ledger-hint" id="ptLedgerHint">止损 ← 现价 → 目标阻标尺实时盯盘 · 点击任意行看 K 线</span>
+          </div>
+          <div class="pt-table-wrap" id="ptPositionsWrap">
+            <table class="hot-table pt-table">
+              <thead>
+                <tr>
+                  <th>标的 / 买入策略</th>
+                  <th class="num">持仓 / 成本</th>
+                  <th class="num">现价 / 今日</th>
+                  <th class="num">浮动盈亏</th>
+                  <th style="min-width:175px">止损 ← 现价 → 目标阻</th>
+                  <th>状态 / 画线依据</th>
+                  <th class="num">操作</th>
+                </tr>
+              </thead>
+              <tbody id="ptPositionsBody"></tbody>
+            </table>
+          </div>
+          <div class="pt-table-wrap hidden" id="ptTradesWrap">
+            <table class="hot-table pt-table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>方向</th>
+                  <th>标的</th>
+                  <th class="num">成交价 / 数量</th>
+                  <th class="num">金额 / 费用</th>
+                  <th class="num">净盈亏</th>
+                  <th>策略与触发原因</th>
+                </tr>
+              </thead>
+              <tbody id="ptTradesBody"></tbody>
+            </table>
           </div>
         </div>
-        <div class="pt-kpi-card">
-          <div class="pt-kpi-label">最大回撤</div>
-          <div class="pt-kpi-val mono" id="ptKpiDd">--</div>
-          <div class="pt-kpi-sub mono" id="ptKpiFees">累计费用 --</div>
-        </div>
-        <div class="pt-kpi-card">
-          <div class="pt-kpi-label">已平仓胜率 / 盈亏比</div>
-          <div class="pt-kpi-val mono" id="ptKpiWin">--</div>
-          <div class="pt-kpi-sub mono" id="ptKpiClosed">平仓 0 笔</div>
-        </div>
-        <div class="pt-kpi-card">
-          <div class="pt-kpi-label">当前持仓</div>
-          <div class="pt-kpi-val mono" id="ptKpiHold">--</div>
-          <div class="pt-kpi-sub mono" id="ptKpiUnreal">浮盈 --</div>
-        </div>
-      </section>
 
-      <!-- Main 2-Column Workspace: Equity Curve + Today's Good Stock Picks -->
-      <section class="pt-main-grid">
         <div class="pt-panel pt-curve-panel">
           <div class="pt-panel-head">
             <div class="pt-panel-title-group">
-              <span class="pt-panel-title">净值收益曲线</span>
+              <span class="pt-panel-title">净值曲线</span>
               <div class="seg-group" id="ptCurveModeSeg">
-                <button class="seg-btn active" data-mode="live" type="button">实时模拟盘</button>
-                <button class="seg-btn" data-mode="backtest" type="button" id="ptBtTabBtn" disabled>历史回放结果</button>
+                <button class="seg-btn active" data-mode="live" type="button">实时模拟</button>
+                <button class="seg-btn" data-mode="backtest" type="button" id="ptBtTabBtn" disabled>历史回放</button>
               </div>
             </div>
             <span class="pt-curve-readout mono" id="ptCurveReadout">--</span>
@@ -1022,64 +1059,31 @@
           <div class="pt-bt-banner hidden" id="ptBtBanner"></div>
           <div class="pt-curve-canvas-wrap">
             <canvas id="ptEquityCanvas"></canvas>
+            <div class="pt-curve-empty hidden" id="ptCurveEmpty"></div>
           </div>
           <div class="pt-strat-breakdown" id="ptStratBreakdown"></div>
         </div>
-
-        <div class="pt-panel pt-picks-panel">
-          <div class="pt-panel-head">
-            <div class="pt-panel-title-group">
-              <span class="pt-panel-title">今日精选好票池</span>
-              <span class="pt-picks-meta mono" id="ptPicksMeta">点击「精选今日好票」生成</span>
-            </div>
-          </div>
-          <div class="pt-picks-list" id="ptPicksList">
-            <div class="pt-empty">点击右上角「精选今日好票」，系统将用多策略共振 + 画线支撑阻力 + 排雷为您挑出高分标的</div>
-          </div>
-          <div class="pt-rejected-bar hidden" id="ptRejectedBar"></div>
-        </div>
       </section>
 
-      <!-- Bottom Ledger: Positions & Trades -->
-      <section class="pt-panel pt-ledger-panel">
+      <!-- Full-Width 3-Column Good Stock Picks Grid -->
+      <section class="pt-panel pt-picks-panel">
         <div class="pt-panel-head">
-          <div class="seg-group" id="ptLedgerSeg">
-            <button class="seg-btn active" data-tab="positions" type="button">当前持仓盯盘 <span class="tab-badge" id="ptBadgePos">0</span></button>
-            <button class="seg-btn" data-tab="trades" type="button">历史交割单 <span class="tab-badge" id="ptBadgeTrades">0</span></button>
+          <div class="pt-panel-title-group">
+            <span class="pt-panel-title">今日精选好票池</span>
+            <span class="pt-picks-meta mono" id="ptPicksMeta">点击「精选今日好票」生成</span>
           </div>
-          <span class="pt-ledger-hint" id="ptLedgerHint">点击任意标的即可跳转行情终端查看 K 线与画线位置</span>
+          <div class="pt-picks-tools">
+            <div class="seg-group" id="ptPicksFilterSeg">
+              <button class="seg-btn active" data-filter="all" type="button">全部</button>
+              <button class="seg-btn" data-filter="top" type="button">90分+</button>
+              <button class="seg-btn" data-filter="buyable" type="button">仅看未持仓</button>
+            </div>
+            <button class="btn-mini hidden" id="btnPtToggleRej" type="button">已避坑过滤 0 只</button>
+          </div>
         </div>
-        <div class="pt-table-wrap" id="ptPositionsWrap">
-          <table class="hot-table pt-table">
-            <thead>
-              <tr>
-                <th>标的 / 策略</th>
-                <th class="num">持仓 / 成本</th>
-                <th class="num">现价 / 今日</th>
-                <th class="num">浮动盈亏</th>
-                <th class="num">止损位 / 空间</th>
-                <th>画线依据 / 持仓状态</th>
-                <th class="num">操作</th>
-              </tr>
-            </thead>
-            <tbody id="ptPositionsBody"></tbody>
-          </table>
-        </div>
-        <div class="pt-table-wrap hidden" id="ptTradesWrap">
-          <table class="hot-table pt-table">
-            <thead>
-              <tr>
-                <th>时间</th>
-                <th>方向</th>
-                <th>标的</th>
-                <th class="num">成交价 / 数量</th>
-                <th class="num">金额 / 费用</th>
-                <th class="num">净盈亏</th>
-                <th>策略与触发原因</th>
-              </tr>
-            </thead>
-            <tbody id="ptTradesBody"></tbody>
-          </table>
+        <div class="pt-rejected-bar hidden" id="ptRejectedBar"></div>
+        <div class="pt-picks-grid" id="ptPicksList">
+          <div class="pt-empty">点击上方「精选今日好票」，系统将用多策略共振 + 画线支撑阻力 + 排雷为您挑出高分标的</div>
         </div>
       </section>
     </div>

@@ -178,6 +178,8 @@
     paperHoverIdx: null,
     paperReqSeq: 0,
     paperSettingsOpen: false,
+    paperPicksFilter: "all",
+    paperShowRejected: false,
     paperSelectedStrats: new Set(),
     radar: {
       enabled: false,
@@ -8385,8 +8387,8 @@
 
     const retEl = $("ptKpiRet");
     retEl.textContent = fmtPct(retNum);
-    retEl.className = `pt-kpi-val mono ${retCls}`;
-    $("ptKpiRealized").textContent = `已实现 ${fmtYuan(metrics.realized_pnl, true)}`;
+    retEl.className = `pt-ret-pill mono ${retCls}`;
+    if ($("ptKpiRealized")) $("ptKpiRealized").textContent = fmtYuan(metrics.realized_pnl, true);
 
     $("ptKpiCash").textContent = fmtYuan(metrics.cash);
     const posPct = Math.max(0, Math.min(100, finiteNumber(metrics.position_pct) ?? 0));
@@ -8394,41 +8396,50 @@
     $("ptKpiPosPct").textContent = `${posPct.toFixed(1)}%`;
 
     $("ptKpiDd").textContent = `-${fmtNum(metrics.max_drawdown_pct, 2)}%`;
-    $("ptKpiFees").textContent = `累计费用 ${fmtYuan(metrics.total_fees)}`;
+    $("ptKpiFees").textContent = `费用 ${fmtYuan(metrics.total_fees)}`;
 
     const winTxt = metrics.win_rate !== null && metrics.win_rate !== undefined ? `${fmtNum(metrics.win_rate, 1)}%` : "--";
     const pfTxt = metrics.profit_factor !== null && metrics.profit_factor !== undefined ? fmtNum(metrics.profit_factor, 2) : "--";
     $("ptKpiWin").textContent = `${winTxt} / ${pfTxt}`;
-    $("ptKpiClosed").textContent = `平仓 ${fmtNum(metrics.closed_trades, 0)} 笔`;
+    if ($("ptKpiClosed")) {
+      $("ptKpiClosed").innerHTML = `已实现 <span class="${pctClass(metrics.realized_pnl)}">${fmtYuan(metrics.realized_pnl, true)}</span> · ${fmtNum(metrics.closed_trades, 0)}笔`;
+    }
 
     const maxPos = cfg?.max_positions ?? 5;
     $("ptKpiHold").textContent = `${fmtNum(metrics.positions_count, 0)} / ${maxPos} 只`;
     const uPnl = finiteNumber(metrics.unrealized_pnl);
     const uEl = $("ptKpiUnreal");
     uEl.textContent = `浮盈 ${fmtYuan(uPnl, true)}`;
-    uEl.className = `pt-kpi-sub mono ${pctClass(uPnl)}`;
+    uEl.className = `pt-stat-sub mono ${pctClass(uPnl)}`;
   }
 
   function renderPaperPicks(picks) {
     const listEl = $("ptPicksList");
     const metaEl = $("ptPicksMeta");
     const rejEl = $("ptRejectedBar");
+    const rejBtn = $("btnPtToggleRej");
     if (!listEl) return;
     if (!picks) {
       if (metaEl) metaEl.textContent = "点击「精选今日好票」生成";
-      listEl.innerHTML = `<div class="pt-empty">点击右上角「精选今日好票」，系统将用多策略共振 + 画线支撑阻力 + 排雷为您挑出高分标的</div>`;
+      listEl.innerHTML = `<div class="pt-empty">点击上方「精选今日好票」，系统将用多策略共振 + 画线支撑阻力 + 排雷为您挑出高分标的</div>`;
       rejEl?.classList.add("hidden");
+      rejBtn?.classList.add("hidden");
       return;
     }
     if (metaEl) metaEl.textContent = `${picks.date || ""} ${picks.updated_at || ""} · ${picks.summary || ""}`;
-    const items = picks.items || [];
-    if (!items.length) {
-      listEl.innerHTML = `<div class="pt-empty">${escHtml(picks.summary || "当前暂无符合精选门槛的标的")}</div>`;
+    const rawItems = picks.items || [];
+    const heldSet = new Set((state.paperState?.positions || []).map((p) => p.code));
+    const filtered = rawItems.map((it, origIdx) => ({ it, origIdx })).filter(({ it }) => {
+      if (state.paperPicksFilter === "top") return (finiteNumber(it.score) ?? 0) >= 90;
+      if (state.paperPicksFilter === "buyable") return !heldSet.has(it.code);
+      return true;
+    });
+    if (!filtered.length) {
+      listEl.innerHTML = `<div class="pt-empty">${escHtml(rawItems.length ? "当前筛选条件下无匹配好票，可切换「全部」查看" : (picks.summary || "当前暂无符合精选门槛的标的"))}</div>`;
     } else {
-      const heldSet = new Set((state.paperState?.positions || []).map((p) => p.code));
-      listEl.innerHTML = items.map((it, idx) => {
+      listEl.innerHTML = filtered.map(({ it, origIdx }) => {
         const sc = finiteNumber(it.score) ?? 0;
-        const scCls = sc >= 75 ? "sc-high" : sc >= 60 ? "sc-mid" : "";
+        const scCls = sc >= 85 ? "sc-high" : sc >= 65 ? "sc-mid" : "";
         const held = heldSet.has(it.code);
         const stratTags = (it.strategies || []).slice(0, 2).map((s) => `<span class="pt-tag">${escHtml(s)}</span>`).join("");
         const drawTags = (it.tags || []).slice(0, 3).map((t) => `<span class="pt-tag is-draw">${escHtml(t)}</span>`).join("");
@@ -8438,31 +8449,44 @@
           it.suggest_shares >= 100 ? `建议 ${it.suggest_shares}股` : "",
         ].filter(Boolean).join(" · ");
         return `
-          <div class="pt-pick-card" data-pick-idx="${idx}">
-            <div class="pt-pick-left">
-              <div class="pt-score-badge mono ${scCls}">${fmtNum(sc, 0)}<small>分</small></div>
-              <div class="pt-pick-info">
-                <div class="pt-pick-top">
-                  <span class="pt-pick-name">${escHtml(it.name)}</span>
-                  <span class="mono muted" style="font-size:11px">${escHtml(shortCode(it.code))}</span>
-                  <strong class="mono ${pctClass(it.pctChg)}" style="font-size:12px">${fmtNum(it.price, 2)} (${fmtPct(it.pctChg)})</strong>
+          <div class="pt-pick-card" data-pick-idx="${origIdx}">
+            <div class="pt-pick-head">
+              <div class="pt-pick-left">
+                <div class="pt-score-badge mono ${scCls}">${fmtNum(sc, 0)}<small>分</small></div>
+                <div>
+                  <div class="pt-pick-name">${escHtml(it.name)}</div>
+                  <div class="pt-stock-code mono">${escHtml(shortCode(it.code))}</div>
                 </div>
-                <div class="pt-pick-tags">${stratTags}${drawTags}</div>
-                <div class="pt-pick-levels mono">${escHtml(lvls || it.reason || "")}</div>
+              </div>
+              <div class="pt-pick-px mono ${pctClass(it.pctChg)}">
+                <div>${fmtNum(it.price, 2)}</div>
+                <div style="font-size:12px">${fmtPct(it.pctChg)}</div>
               </div>
             </div>
-            <div class="pt-pick-btns">
-              <button class="mf-row-kline" data-pt-kcode="${escHtml(it.code)}" data-pt-kname="${escHtml(it.name)}" type="button">看K线</button>
-              <button class="pt-btn-buy" data-pt-buy-idx="${idx}" type="button" ${held ? "disabled" : ""}>${held ? "已持仓" : "模拟买"}</button>
+            <div class="pt-pick-tags">${stratTags}${drawTags}</div>
+            <div class="pt-pick-foot">
+              <div class="pt-pick-levels mono">${escHtml(lvls || it.reason || "")}</div>
+              <div class="pt-pick-btns">
+                <button class="mf-row-kline" data-pt-kcode="${escHtml(it.code)}" data-pt-kname="${escHtml(it.name)}" type="button">看K线</button>
+                <button class="pt-btn-buy" data-pt-buy-idx="${origIdx}" type="button" ${held ? "disabled" : ""}>${held ? "已持仓" : "模拟买"}</button>
+              </div>
             </div>
           </div>`;
       }).join("");
     }
     const rej = picks.rejected || [];
-    if (rejEl) {
+    if (rejBtn) {
       if (rej.length) {
+        rejBtn.classList.remove("hidden");
+        rejBtn.textContent = state.paperShowRejected ? `收起避坑名单 (${rej.length})` : `已避坑过滤 ${rej.length} 只`;
+      } else {
+        rejBtn.classList.add("hidden");
+      }
+    }
+    if (rejEl) {
+      if (rej.length && state.paperShowRejected) {
         rejEl.classList.remove("hidden");
-        rejEl.textContent = `已自动避坑过滤 ${rej.length} 只：` + rej.slice(0, 4).map((r) => `${r.name}(${r.reason})`).join("、");
+        rejEl.textContent = `画线阻力/顶背离/基本面排雷已自动剔除：` + rej.map((r) => `${r.name}(${r.reason})`).join("、");
       } else {
         rejEl.classList.add("hidden");
       }
@@ -8488,37 +8512,50 @@
         posBody.innerHTML = positions.map((p) => {
           const uCls = pctClass(p.unrealized_pnl);
           const dCls = pctClass(p.day_pct);
-          const distTxt = p.stop_dist_pct !== null && p.stop_dist_pct !== undefined ? `距止损 ${fmtNum(p.stop_dist_pct, 1)}%` : "--";
+          const sl = finiteNumber(p.stop_loss);
+          const tp = finiteNumber(p.take_profit) ?? (p.cost_price ? Math.round(p.cost_price * 110) / 100 : null);
+          const cur = finiteNumber(p.current_price) ?? p.cost_price;
+          let rrPct = 50;
+          if (sl !== null && tp !== null && tp > sl) {
+            rrPct = Math.max(4, Math.min(96, ((cur - sl) / (tp - sl)) * 100));
+          }
+          const distTxt = p.stop_dist_pct !== null && p.stop_dist_pct !== undefined ? `距止损 +${fmtNum(p.stop_dist_pct, 1)}%` : "--";
           const t1Badge = p.sellable
             ? `<span class="pt-t1-pill ok">可卖 · 持${p.hold_days || 0}日</span>`
             : `<span class="pt-t1-pill">T+1 锁仓</span>`;
           return `
             <tr class="hot-row" data-code="${escHtml(p.code)}" data-name="${escHtml(p.name)}">
               <td>
-                <div class="hot-stock-name">${escHtml(p.name)} <span class="mono muted" style="font-size:11px">${escHtml(shortCode(p.code))}</span></div>
-                <div class="hot-stock-sub">${escHtml(p.buy_strategy || "精选好票")} · ${escHtml(p.buy_date)}</div>
+                <div class="pt-stock-main">${escHtml(p.name)} <span class="pt-stock-code mono">${escHtml(shortCode(p.code))}</span></div>
+                <div class="pt-cell-sub">${escHtml(p.buy_strategy || "精选好票")} · ${escHtml(p.buy_date)}</div>
               </td>
               <td class="num mono">
                 <div><strong>${p.shares}股</strong></div>
-                <div class="hot-stock-sub" style="justify-content:flex-end">成本 ${fmtNum(p.cost_price, 2)}</div>
+                <div class="pt-cell-sub">成本 ${fmtNum(p.cost_price, 2)} · 市值 ${fmtYuan(p.market_value)}</div>
               </td>
               <td class="num mono ${dCls}">
                 <div><strong>${fmtNum(p.current_price, 2)}</strong></div>
-                <div class="hot-stock-sub ${dCls}" style="justify-content:flex-end">${fmtPct(p.day_pct)}</div>
+                <div class="pt-cell-sub ${dCls}">${fmtPct(p.day_pct)}</div>
               </td>
               <td class="num mono ${uCls}">
                 <div><strong>${fmtYuan(p.unrealized_pnl, true)}</strong></div>
-                <div class="hot-stock-sub ${uCls}" style="justify-content:flex-end">${fmtPct(p.unrealized_pct)}</div>
+                <div class="pt-cell-sub ${uCls}">${fmtPct(p.unrealized_pct)}</div>
               </td>
-              <td class="num mono">
-                <div>${p.stop_loss ? fmtNum(p.stop_loss, 2) : "--"}</div>
-                <div class="hot-stock-sub" style="justify-content:flex-end">${escHtml(distTxt)}</div>
+              <td>
+                <div class="pt-rr-wrap mono">
+                  <div class="pt-rr-labels">
+                    <span>止损 ${sl !== null ? fmtNum(sl, 2) : "--"}</span>
+                    <span>目标 ${tp !== null ? fmtNum(tp, 2) : "--"}</span>
+                  </div>
+                  <div class="pt-rr-track"><span class="pt-rr-dot" style="left:${rrPct.toFixed(1)}%"></span></div>
+                  <div class="pt-rr-meta">${escHtml(distTxt)}</div>
+                </div>
               </td>
               <td>
                 <div>${t1Badge}</div>
-                <div class="hot-stock-sub">${escHtml(p.draw_note || p.buy_reason || "")}</div>
+                <div class="pt-draw-line">${escHtml(p.draw_note || p.buy_reason || "")}</div>
               </td>
-              <td class="num">
+              <td class="num" style="white-space:nowrap">
                 <button class="mf-row-kline" data-pt-kcode="${escHtml(p.code)}" data-pt-kname="${escHtml(p.name)}" type="button">K线</button>
                 <button class="pt-btn-sell" data-pt-sell-code="${escHtml(p.code)}" type="button" ${p.sellable ? "" : "disabled"} title="${p.sellable ? "立即模拟卖出" : "A股 T+1 限制：次一交易日可卖"}">卖出</button>
               </td>
@@ -8619,16 +8656,33 @@
     }
 
     const dark = state.theme !== "light";
-    const textCol = dark ? "#939cae" : "#64748b";
-    const gridCol = dark ? "rgba(148,163,184,0.12)" : "rgba(15,23,42,0.08)";
-    if (!rows.length) {
-      g.fillStyle = textCol;
-      g.font = "12px sans-serif";
-      g.textAlign = "center";
-      g.fillText("暂无净值记录 · 点击「立即模拟一轮」或「历史回放」生成收益曲线", W / 2, H / 2);
-      if ($("ptCurveReadout")) $("ptCurveReadout").textContent = "--";
+    const textCol = dark ? "#b6c0d2" : "#475569";
+    const gridCol = dark ? "rgba(148,163,184,0.16)" : "rgba(15,23,42,0.1)";
+    const emptyOverlay = $("ptCurveEmpty");
+    if (rows.length < 2) {
+      if (emptyOverlay) {
+        const m = metrics || state.paperState?.metrics || {};
+        const posPct = Math.max(0, Math.min(100, finiteNumber(m.position_pct) ?? 0));
+        const cashPct = Math.max(0, 100 - posPct);
+        emptyOverlay.classList.remove("hidden");
+        emptyOverlay.innerHTML = `
+          <div class="pt-curve-empty-title">${rows.length === 1 ? `已记录首日建仓快照（${escHtml(rows[0].day)}）` : "尚未生成多日净值曲线"}</div>
+          <div class="pt-alloc-bar" title="持仓 ${posPct.toFixed(1)}% / 现金 ${cashPct.toFixed(1)}%">
+            <div class="pt-alloc-seg-pos" style="width:${posPct.toFixed(1)}%"></div>
+            <div class="pt-alloc-seg-cash" style="width:${cashPct.toFixed(1)}%"></div>
+          </div>
+          <div class="pt-curve-empty-sub mono">持仓市值 ${fmtYuan(m.market_value)} (${posPct.toFixed(1)}%) · 现金 ${fmtYuan(m.cash)} (${cashPct.toFixed(1)}%)<br/>实时模拟满 2 个交易日自动成线，或立刻跑历史回放验证收益</div>
+          <button class="btn-primary" id="btnPtQuickBt" type="button">一键跑近 60 日历史回放</button>`;
+        $("btnPtQuickBt")?.addEventListener("click", () => $("btnPtBacktest")?.click());
+      }
+      if ($("ptCurveReadout")) {
+        $("ptCurveReadout").textContent = rows.length === 1
+          ? `${rows[0].day} · 资产 ${fmtYuan(rows[0].total_equity)} · ${fmtPct(rows[0].return_pct)}`
+          : "--";
+      }
       return;
     }
+    emptyOverlay?.classList.add("hidden");
 
     const padL = 56, padR = 16, padT = 14, padB = 24;
     const cw = W - padL - padR;
@@ -8966,6 +9020,19 @@
       state.paperLedgerTab = btn.dataset.tab;
       $("ptLedgerSeg").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
       renderPaperLedger();
+    });
+
+    $("ptPicksFilterSeg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn || !btn.dataset.filter) return;
+      state.paperPicksFilter = btn.dataset.filter;
+      $("ptPicksFilterSeg").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      renderPaperPicks(state.paperState?.picks);
+    });
+
+    $("btnPtToggleRej")?.addEventListener("click", () => {
+      state.paperShowRejected = !state.paperShowRejected;
+      renderPaperPicks(state.paperState?.picks);
     });
 
     $("ptPicksList")?.addEventListener("click", async (e) => {
