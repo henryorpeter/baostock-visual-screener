@@ -6519,6 +6519,82 @@ textarea:focus-visible {
   color: var(--text-secondary);
 }
 
+.pt-field-lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pt-help {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  margin-left: 3px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 700;
+  line-height: 1;
+  cursor: help;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+.pt-help:hover,
+.pt-help:focus-visible {
+  border-color: var(--accent);
+  color: var(--accent);
+  outline: none;
+}
+
+.pt-help::after {
+  content: attr(data-tip);
+  position: absolute;
+  bottom: calc(100% + 7px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: 228px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.5;
+  white-space: normal;
+  text-align: left;
+  box-shadow: var(--shadow-pop);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: 120;
+  transition: opacity 0.12s ease;
+}
+
+.pt-help.pt-help-l::after {
+  left: 0;
+  transform: none;
+}
+
+.pt-help.pt-help-r::after {
+  left: auto;
+  right: 0;
+  transform: none;
+}
+
+.pt-help:hover::after,
+.pt-help:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+}
+
 .pt-field input,
 .pt-field select {
   height: 30px;

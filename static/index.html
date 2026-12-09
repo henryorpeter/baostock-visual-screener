@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=110" />
+  <link rel="stylesheet" href="/static/app.css?v=111" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=110" defer></script>
+  <script src="/static/app.js?v=111" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -953,21 +953,21 @@
           <div class="pt-set-card">
             <div class="pt-set-title">资金与风控规则</div>
             <div class="pt-form-grid">
-              <label class="pt-field"><span>初始资金(元)</span><input type="number" id="ptInitialCash" min="10000" max="100000000" step="10000" value="100000" /></label>
-              <label class="pt-field"><span>最大持仓(只)</span><input type="number" id="ptMaxPos" min="1" max="20" value="5" /></label>
-              <label class="pt-field"><span>单票上限(%)</span><input type="number" id="ptMaxPosPct" min="5" max="100" step="5" value="20" /></label>
-              <label class="pt-field"><span>兜底硬止损(%)</span><input type="number" id="ptStopLoss" min="1" max="30" step="0.5" value="5" /></label>
-              <label class="pt-field"><span>移动止盈触发(%)</span><input type="number" id="ptTrailAct" min="2" max="100" step="1" value="8" /></label>
-              <label class="pt-field"><span>高点回撤卖出(%)</span><input type="number" id="ptTrailDrop" min="0.5" max="20" step="0.5" value="2.5" /></label>
-              <label class="pt-field"><span>最长持股(交易日)</span><input type="number" id="ptMaxHold" min="0" max="120" value="15" /></label>
-              <label class="pt-field"><span>最低精选评分</span><input type="number" id="ptMinScore" min="0" max="95" value="55" /></label>
-              <label class="pt-field"><span>最低日成交额(亿)</span><input type="number" id="ptMinAmt" min="0" max="200" step="0.5" value="1" /></label>
+              <label class="pt-field"><span class="pt-field-lbl">初始资金(元)<i class="pt-help pt-help-l" tabindex="0" data-tip="模拟盘初始本金，用于计算仓位与收益率。空白账户保存后立即生效；已有交易记录需点「重置」生效。">?</i></span><input type="number" id="ptInitialCash" min="10000" max="100000000" step="10000" value="100000" /></label>
+              <label class="pt-field"><span class="pt-field-lbl">最大持仓(只)<i class="pt-help" tabindex="0" data-tip="账户最多同时持有的股票数量，满仓后不再开新仓，卖出腾出空位后再自动买。1万资金建议2只，10万建议3~5只。">?</i></span><input type="number" id="ptMaxPos" min="1" max="20" value="5" /></label>
+              <label class="pt-field"><span class="pt-field-lbl">单票上限(%)<i class="pt-help pt-help-r" tabindex="0" data-tip="单只股票最多投入总资产的比例。例如1万资金持2只建议设45%~50%，否则20%仅2000元，超过20元的票连1手都买不起。">?</i></span><input type="number" id="ptMaxPosPct" min="5" max="100" step="5" value="20" /></label>
+              <label class="pt-field"><span class="pt-field-lbl">兜底硬止损(%)<i class="pt-help pt-help-l" tabindex="0" data-tip="最大允许亏损红线。开启画线把关时会优先按下方支撑位止损，但绝不会亏超过此比例，触发即自动砍仓。">?</i></span><input type="number" id="ptStopLoss" min="1" max="30" step="0.5" value="5" /></label>
+              <label class="pt-field"><span class="pt-field-lbl">移动止盈触发(%)<i class="pt-help" tabindex="0" data-tip="持仓从买入价最高涨超此幅度后，启动「追踪保利润」机制。短线建议6%~8%，未达此涨幅不触发回撤卖。">?</i></span><input type="number" id="ptTrailAct" min="2" max="100" step="1" value="8" /></label>
+              <label class="pt-field"><span class="pt-field-lbl">高点回撤卖出(%)<i class="pt-help pt-help-r" tabindex="0" data-tip="启动移动止盈后，价格从持仓最高点回落超过此比例即自动止盈卖出，锁住主升浪利润。建议2%~3%。">?</i></span><input type="number" id="ptTrailDrop" min="0.5" max="20" step="0.5" value="2.5" /></label>
+              <label class="pt-field"><span class="pt-field-lbl">最长持股(交易日)<i class="pt-help pt-help-l" tabindex="0" data-tip="持仓满指定交易日仍未触发止盈止损则强制换股轮动，提高资金效率。超短线建议5日，波段10~15日，填0不限制。">?</i></span><input type="number" id="ptMaxHold" min="0" max="120" value="15" /></label>
+              <label class="pt-field"><span class="pt-field-lbl">最低精选评分<i class="pt-help" tabindex="0" data-tip="满分99分，综合策略共振+盘面主力+主线+竞价+人气+画线。自动模拟只买高于此分的标的，宁缺毋滥建议设75~80。">?</i></span><input type="number" id="ptMinScore" min="0" max="95" value="55" /></label>
+              <label class="pt-field"><span class="pt-field-lbl">最低日成交额(亿)<i class="pt-help pt-help-r" tabindex="0" data-tip="过滤流动性差的冷门僵尸股，日成交额低于该值的标的直接跳过。常规建议1亿，偏好大票活跃股可设3~5亿。">?</i></span><input type="number" id="ptMinAmt" min="0" max="200" step="0.5" value="1" /></label>
             </div>
             <div class="pt-checks">
-              <label class="switch-row"><input type="checkbox" id="ptUseDrawing" checked /><span>画线把关（避阻力/顶背离 + 支撑止损）</span></label>
-              <label class="switch-row"><input type="checkbox" id="ptUseFund" checked /><span>基本面排雷（剔连亏/高负债）</span></label>
-              <label class="switch-row"><input type="checkbox" id="ptExcludeSt" checked /><span>排除 ST</span></label>
-              <label class="switch-row"><input type="checkbox" id="ptExcludeGem" /><span>排除双创(300/688)</span></label>
+              <label class="switch-row"><input type="checkbox" id="ptUseDrawing" checked /><span>画线把关<i class="pt-help pt-help-l" tabindex="0" data-tip="自动运行K线画线：上方3%内有强阻力、下降通道上轨压制、顶背离或缠论卖点直接淘汰，并用下方支撑位自动设动态止损。">?</i></span></label>
+              <label class="switch-row"><input type="checkbox" id="ptUseFund" checked /><span>基本面排雷<i class="pt-help" tabindex="0" data-tip="实时读取东财F10财报，自动剔除连续亏损2期及以上、非金融高负债(≥85%)风险股，对ROE高且净利正增长标的加分。">?</i></span></label>
+              <label class="switch-row"><input type="checkbox" id="ptExcludeSt" checked /><span>排除 ST<i class="pt-help" tabindex="0" data-tip="自动跳过所有 ST / *ST 风险警示股票。">?</i></span></label>
+              <label class="switch-row"><input type="checkbox" id="ptExcludeGem" /><span>排除双创(300/688)<i class="pt-help pt-help-r" tabindex="0" data-tip="勾选后不选创业板(300/301)和科创板(688/689)，仅做主板10%涨跌幅标的（适合无双创权限或偏稳健账户）。">?</i></span></label>
             </div>
           </div>
 
