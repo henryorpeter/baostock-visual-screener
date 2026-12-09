@@ -8789,6 +8789,18 @@
     }
   }
 
+  function setPtLoading(show, title = "正在处理…", sub = "请稍候，完成后自动刷新数据") {
+    const mask = $("ptLoadingMask");
+    if (!mask) return;
+    if (show) {
+      if ($("ptLoadingTitle")) $("ptLoadingTitle").textContent = title;
+      if ($("ptLoadingSub")) $("ptLoadingSub").textContent = sub;
+      mask.classList.remove("hidden");
+    } else {
+      mask.classList.add("hidden");
+    }
+  }
+
   function renderPaperAll() {
     const st = state.paperState;
     if (!st) return;
@@ -8859,6 +8871,7 @@
         notify_channel: $("ptNotifyChannel")?.value || "pushplus",
         notify_token: ($("ptNotifyToken")?.value || "").trim(),
       };
+      setPtLoading(true, "正在保存风控与微信配置…", "正在校验参数并写入本地数据库");
       try {
         const res = await apiJson("/api/paper/config", {
           method: "POST",
@@ -8880,12 +8893,15 @@
         showToast("模拟盘风控与推送配置已保存" + note);
       } catch (err) {
         showToast("保存失败：" + err.message, true);
+      } finally {
+        setPtLoading(false);
       }
     });
 
     $("btnPtTestNotify")?.addEventListener("click", async () => {
       const btn = $("btnPtTestNotify");
       if (btn) btn.disabled = true;
+      setPtLoading(true, "正在发送微信测试消息…", "请检查手机微信/企业微信是否收到推送");
       try {
         const res = await apiJson("/api/paper/notify/test", {
           method: "POST",
@@ -8900,11 +8916,13 @@
         showToast("推送测试失败：" + err.message, true);
       } finally {
         if (btn) btn.disabled = false;
+        setPtLoading(false);
       }
     });
 
     $("btnPtToggleAuto")?.addEventListener("click", async () => {
       const next = !Boolean(state.paperState?.config?.enabled);
+      setPtLoading(true, next ? "正在开启自动模拟盘…" : "正在暂停自动模拟盘…", "正在更新后台巡检状态");
       try {
         const res = await apiJson("/api/paper/config", {
           method: "POST",
@@ -8916,12 +8934,15 @@
         showToast(next ? "已开启盘中自动模拟盘（休市零占用）" : "已暂停自动模拟盘");
       } catch (err) {
         showToast(err.message, true);
+      } finally {
+        setPtLoading(false);
       }
     });
 
     $("btnPtPicks")?.addEventListener("click", async () => {
       const btn = $("btnPtPicks");
       if (btn) { btn.disabled = true; btn.textContent = "精选中…"; }
+      setPtLoading(true, "正在精选今日好票…", "全市场多策略共振 → 画线支撑阻力把关 → 基本面排雷");
       try {
         const res = await apiJson("/api/paper/picks", {
           method: "POST",
@@ -8935,12 +8956,14 @@
         showToast("精选失败：" + err.message, true);
       } finally {
         if (btn) { btn.disabled = false; btn.textContent = "精选今日好票"; }
+        setPtLoading(false);
       }
     });
 
     $("btnPtRunCycle")?.addEventListener("click", async () => {
       const btn = $("btnPtRunCycle");
       if (btn) { btn.disabled = true; btn.textContent = "执行中…"; }
+      setPtLoading(true, "正在执行一轮自动模拟…", "正在巡检持仓止盈止损、精选好票并按规则建仓记账");
       try {
         const res = await apiJson("/api/paper/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }, 90000);
         if (res.state) {
@@ -8953,7 +8976,8 @@
       } catch (err) {
         showToast("模拟执行失败：" + err.message, true);
       } finally {
-        if (btn) { btn.disabled = false; btn.textContent = "立即模拟一轮"; }
+        if (btn) { btn.disabled = false; btn.textContent = "模拟一轮"; }
+        setPtLoading(false);
       }
     });
 
@@ -8961,6 +8985,7 @@
       const btn = $("btnPtBacktest");
       const days = Number($("ptBtDays")?.value) || 60;
       if (btn) { btn.disabled = true; btn.textContent = "回放中…"; }
+      setPtLoading(true, `正在执行近 ${days} 日历史回放…`, "严格零未来函数（T日收盘选股 → T+1开盘撮合 + 画线把关）");
       try {
         const res = await apiJson("/api/paper/backtest", {
           method: "POST",
@@ -8982,11 +9007,13 @@
         showToast("历史回放失败：" + err.message, true);
       } finally {
         if (btn) { btn.disabled = false; btn.textContent = "历史回放"; }
+        setPtLoading(false);
       }
     });
 
     $("btnPtReset")?.addEventListener("click", async () => {
       if (!window.confirm("确定要清空当前模拟盘的所有持仓、交割单和净值曲线并重新注资吗？")) return;
+      setPtLoading(true, "正在重置模拟盘…", "正在清空持仓与交割记录并重新初始化账户");
       try {
         const initCash = Number($("ptInitialCash")?.value) || state.paperState?.config?.initial_cash || 100000;
         const res = await apiJson("/api/paper/reset", {
@@ -9001,6 +9028,8 @@
         showToast(`模拟盘已重置（初始资金 ${fmtYuan(initCash)}）`);
       } catch (err) {
         showToast("重置失败：" + err.message, true);
+      } finally {
+        setPtLoading(false);
       }
     });
 
@@ -9047,6 +9076,7 @@
         const it = (state.paperState?.picks?.items || [])[Number(bBtn.dataset.ptBuyIdx)];
         if (!it) return;
         bBtn.disabled = true;
+        setPtLoading(true, `正在模拟买入 ${it.name}…`, "正在校验涨跌停、100 股整数手与可用现金");
         try {
           const res = await apiJson("/api/paper/buy", {
             method: "POST",
@@ -9062,6 +9092,8 @@
         } catch (err) {
           showToast(err.message, true);
           bBtn.disabled = false;
+        } finally {
+          setPtLoading(false);
         }
       }
     });
@@ -9071,6 +9103,7 @@
       if (sBtn && !sBtn.disabled) {
         e.stopPropagation();
         sBtn.disabled = true;
+        setPtLoading(true, "正在执行模拟卖出…", "正在校验 T+1 与跌停状态并结算佣金印花税");
         try {
           const res = await apiJson("/api/paper/sell", {
             method: "POST",
@@ -9082,6 +9115,8 @@
         } catch (err) {
           showToast(err.message, true);
           sBtn.disabled = false;
+        } finally {
+          setPtLoading(false);
         }
         return;
       }

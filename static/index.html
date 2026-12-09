@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=105" />
+  <link rel="stylesheet" href="/static/app.css?v=106" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=105" defer></script>
+  <script src="/static/app.js?v=106" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -1086,6 +1086,15 @@
           <div class="pt-empty">点击上方「精选今日好票」，系统将用多策略共振 + 画线支撑阻力 + 排雷为您挑出高分标的</div>
         </div>
       </section>
+    </div>
+    <div class="pt-loading-mask hidden" id="ptLoadingMask" role="status" aria-live="polite">
+      <div class="pt-loading-card">
+        <span class="mf-spinner pt-spinner" aria-hidden="true"></span>
+        <div class="pt-loading-text">
+          <div class="pt-loading-title" id="ptLoadingTitle">正在处理…</div>
+          <div class="pt-loading-sub" id="ptLoadingSub">请稍候，完成后自动刷新数据</div>
+        </div>
+      </div>
     </div>
   </main>
 

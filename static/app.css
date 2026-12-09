@@ -6190,12 +6190,69 @@ textarea:focus-visible {
 }
 
 /* ==================== PAPER TRADING & SMART SELECTOR ==================== */
+#view-paper {
+  position: relative;
+}
+
 .pt-wrap {
   max-width: 1520px;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding-bottom: 36px;
+  padding-bottom: 44px;
+}
+
+.pt-wrap > * {
+  flex-shrink: 0;
+}
+
+.pt-loading-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 80;
+  background: rgba(10, 13, 18, 0.56);
+  backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+[data-theme="light"] .pt-loading-mask {
+  background: rgba(241, 245, 249, 0.68);
+}
+
+.pt-loading-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 16px 22px;
+  border-radius: 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-pop);
+  min-width: 280px;
+  max-width: 440px;
+}
+
+.pt-spinner {
+  width: 22px;
+  height: 22px;
+  border-width: 2.5px;
+  flex-shrink: 0;
+}
+
+.pt-loading-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.pt-loading-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 3px;
 }
 
 .pt-command-bar {
