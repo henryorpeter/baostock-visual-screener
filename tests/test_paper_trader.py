@@ -80,14 +80,16 @@ def test_ashare_fees_t1_and_limit_guards(paper_db, monkeypatch):
     ok, msg = mgr.manual_buy("sz.002361", "神剑股份")
     assert not ok and "涨停" in msg
 
-    # 2. 正常买入：100 股整数手 + 精确扣款 + 佣金最低 5 元
+    # 2. 正常买入：100 股整数手 + 精确扣款 + 佣金最低 5 元；传入无效 stop_loss >= 现价自动回退兜底止损 + 落盘净值快照
     monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {
         "sz.002361": {"price": 10.0, "pctChg": 2.5, "date": "2026-12-08", "limit_up": 10.73, "limit_down": 8.78}
     })
-    ok, msg = mgr.manual_buy("sz.002361", "神剑股份", stop_loss=9.5)
+    ok, msg = mgr.manual_buy("sz.002361", "神剑股份", stop_loss=10.5)
     assert ok, msg
     positions = db.paper_positions_load()
     assert len(positions) == 1 and positions[0]["shares"] == 2000 and positions[0]["shares"] % 100 == 0
+    assert positions[0]["stop_loss"] == 9.5  # 10.5 >= exec_px(10.0) 自动回退到 5% 兜底止损
+    assert len(db.paper_equity_load()) == 1  # 手动买入同步写入净值快照
     expected_fee = pt.calc_buy_fee(20000.0, cfg)
     assert expected_fee == 5.20  # max(5.0, 20000*0.00025=5.0) + 20000*0.00001=0.20
     acct = db.paper_account_get()

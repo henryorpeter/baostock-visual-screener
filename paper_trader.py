@@ -569,11 +569,13 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
         final_score = int(round(max(1.0, min(99.0, score))))
         exec_px = price * (1.0 + float(c.get("slippage_bps", 5.0)) / 10000.0)
         sug_shares = int(per_budget // (exec_px * 100.0)) * 100 if exec_px > 0 and per_budget > 0 else 0
+        q_date = (snap.get("date") if live and snap and snap.get("date") else None) or newest
         picked.append({
             "code": code,
             "name": ent["name"],
             "price": round(price, 2),
             "pctChg": round(pct, 2),
+            "quote_date": q_date,
             "turn": round(ent["turn"], 2) if ent["turn"] is not None else None,
             "amount_yi": round(ent["amount_yi"], 2),
             "score": final_score,
@@ -768,6 +770,19 @@ class PaperTradingManager:
             self._last_picks = res
         return res
 
+    def _record_equity_snapshot(self, cash, pos_px_pairs, initial_cash, eq_day):
+        mv = round(sum(p["shares"] * px for p, px in pos_px_pairs), 2)
+        total_eq = round(cash + mv, 2)
+        ret_pct = ((total_eq / initial_cash) - 1.0) * 100.0 if initial_cash > 0 else 0.0
+        bench_px = None
+        try:
+            idx_q = sync.fetch_index_quote("sh.000001")
+            if idx_q and idx_q.get("price"):
+                bench_px = float(idx_q["price"])
+        except Exception:
+            bench_px = None
+        db.paper_equity_upsert(eq_day, cash, mv, total_eq, ret_pct, len(pos_px_pairs), bench_px)
+
     def manual_buy(self, code, name="", strategy="精选好票", reason="", stop_loss=None, take_profit=None, score=None, draw_note=""):
         """手动一键模拟买入指定标的（严格遵循 100 股整数手、涨停拦截、现金校验、真实佣金滑点）。"""
         with self._lock:
@@ -779,14 +794,15 @@ class PaperTradingManager:
             if len(positions) >= int(cfg["max_positions"]):
                 return False, f"已达最大持仓数上限（{cfg['max_positions']} 只）"
 
-            quotes = self._latest_prices_for([code], live=True)
+            need_codes = list(dict.fromkeys([code] + [p["code"] for p in positions]))
+            quotes = self._latest_prices_for(need_codes, live=True)
             q = quotes.get(code)
             if not q or q["price"] <= 0:
                 return False, f"未获取到 {code} 有效行情价"
             if is_limit_up(code, name, q["pctChg"], price=q["price"], limit_up_px=q.get("limit_up")):
                 return False, f"{name or code} 已封涨停，按实盘规则无法买入"
 
-            mv = sum(p["shares"] * p["cost_price"] for p in positions)
+            mv = sum(p["shares"] * (quotes.get(p["code"], {}).get("price") or p["cost_price"]) for p in positions)
             total_eq = acct["cash"] + mv
             budget = min(acct["cash"], total_eq * (float(cfg["max_pos_pct"]) / 100.0))
             exec_px = round(q["price"] * (1.0 + float(cfg["slippage_bps"]) / 10000.0), 3)
@@ -805,8 +821,12 @@ class PaperTradingManager:
             new_cash = round(acct["cash"] - amt - fee, 2)
             now_dt = _now_cn()
             trade_day = q["date"] or now_dt.strftime("%Y-%m-%d")
-            sl = float(stop_loss) if stop_loss and float(stop_loss) > 0 else round(exec_px * (1.0 - float(cfg["stop_loss_pct"]) / 100.0), 2)
-            tp = float(take_profit) if take_profit and float(take_profit) > exec_px else None
+            raw_sl = float(stop_loss) if stop_loss is not None else 0.0
+            if raw_sl <= 0 or raw_sl >= exec_px * 0.99:
+                sl = round(exec_px * (1.0 - float(cfg["stop_loss_pct"]) / 100.0), 2)
+            else:
+                sl = round(raw_sl, 2)
+            tp = round(float(take_profit), 2) if take_profit and float(take_profit) > exec_px * 1.01 else None
             pos_name = name or code
 
             pos = {
@@ -821,6 +841,8 @@ class PaperTradingManager:
                 "amount": amt, "fee": fee, "strategy": pos["buy_strategy"], "reason": pos["buy_reason"],
             }
             db.paper_execute_buy(pos, trade, new_cash)
+            pairs = [(p, quotes.get(p["code"], {}).get("price") or p["cost_price"]) for p in positions] + [(pos, q["price"])]
+            self._record_equity_snapshot(new_cash, pairs, acct["initial_cash"], trade_day)
             pos_pct = (amt / total_eq * 100.0) if total_eq > 0 else 0.0
             self._dispatch_notify_async(
                 f"【模拟买入】{pos_name} ({code})",
@@ -843,7 +865,7 @@ class PaperTradingManager:
             if not pos:
                 return False, "未找到该持仓"
 
-            quotes = self._latest_prices_for([code], live=True)
+            quotes = self._latest_prices_for([p["code"] for p in positions], live=True)
             q = quotes.get(code)
             now_dt = _now_cn()
             trade_day = (q["date"] if q else None) or now_dt.strftime("%Y-%m-%d")
@@ -869,6 +891,8 @@ class PaperTradingManager:
                 "strategy": pos["buy_strategy"], "reason": reason,
             }
             db.paper_execute_sell(code, trade, new_cash)
+            rem_pairs = [(p, quotes.get(p["code"], {}).get("price") or p["cost_price"]) for p in positions if p["code"] != code]
+            self._record_equity_snapshot(new_cash, rem_pairs, acct["initial_cash"], trade_day)
             sign = "+" if pnl >= 0 else ""
             self._dispatch_notify_async(
                 f"【模拟卖出】{pos['name']} ({code}) {sign}{pnl_pct:.2f}%",
@@ -990,13 +1014,17 @@ class PaperTradingManager:
                     amt = round(shares * exec_px, 2)
                     fee = calc_buy_fee(amt, cfg)
                     cash = round(cash - amt - fee, 2)
-                    trade_day = picks_res.get("date") or today_s
+                    # 使用实盘行情日期记 buy_date，确保盘中买入严格执行 T+1（不误用昨日缓存日期）
+                    trade_day = item.get("quote_date") or picks_res.get("date") or today_s
+                    raw_sl = float(item["stop_loss"]) if item.get("stop_loss") else 0.0
+                    sl = round(raw_sl, 2) if 0 < raw_sl < exec_px * 0.99 else round(exec_px * (1.0 - float(cfg["stop_loss_pct"]) / 100.0), 2)
+                    tp = round(float(item["take_profit"]), 2) if item.get("take_profit") and float(item["take_profit"]) > exec_px * 1.01 else None
                     pos = {
                         "code": item["code"], "name": item["name"], "shares": shares,
                         "cost_price": exec_px, "buy_fee": fee, "buy_date": trade_day,
                         "buy_strategy": item["strategy_main"],
                         "buy_reason": f"评分{item['score']} · {item['reason']}",
-                        "stop_loss": item["stop_loss"], "take_profit": item["take_profit"],
+                        "stop_loss": sl, "take_profit": tp,
                         "high_water": exec_px, "score": item["score"], "draw_note": item["draw_note"],
                     }
                     trade = {
@@ -1014,24 +1042,17 @@ class PaperTradingManager:
                         f"【自动精选买入】{item['name']} ({item['code']}) 评分{item['score']}",
                         f"- **买入价**：`{exec_px:.2f}` ｜ **股数**：{shares} 股（{amt:,.2f} 元）\n"
                         f"- **共振策略**：{'、'.join(item['strategies'][:3])}\n"
-                        f"- **画线风控**：止损 `{item['stop_loss']:.2f}`" + (f" ｜ 阻力 `{item['take_profit']:.2f}`" if item["take_profit"] else "") + "\n"
+                        f"- **画线风控**：止损 `{sl:.2f}`" + (f" ｜ 阻力 `{tp:.2f}`" if tp else "") + "\n"
                         f"- **依据**：{item['draw_note'] or item['reason']}",
                         cfg,
                     )
 
-            # 3. 记录当日收盘/实时净值
-            mv_end = round(sum(p["shares"] * px for p, px in remaining), 2)
-            total_eq_end = round(cash + mv_end, 2)
-            ret_pct = ((total_eq_end / acct["initial_cash"]) - 1.0) * 100.0 if acct["initial_cash"] > 0 else 0.0
-            bench_px = None
-            try:
-                idx_q = sync.fetch_index_quote("sh.000001")
-                if idx_q and idx_q.get("price"):
-                    bench_px = float(idx_q["price"])
-            except Exception:
-                bench_px = None
-            eq_day = (db.cache_status().get("newest") or today_s) if not manual else today_s
-            db.paper_equity_upsert(eq_day, cash, mv_end, total_eq_end, ret_pct, len(remaining), bench_px)
+            # 3. 记录当日真实交易日净值（优先用实盘行情日期，避免周末写入假日期或盘中覆盖昨日）
+            quote_dates = [q["date"] for q in quotes.values() if q.get("date")]
+            if remaining:
+                quote_dates.extend(p["buy_date"] for p, _ in remaining if p.get("buy_date"))
+            eq_day = max(quote_dates) if quote_dates else (db.cache_status().get("newest") or today_s)
+            self._record_equity_snapshot(cash, remaining, acct["initial_cash"], eq_day)
 
             self._last_run_at = now_dt.strftime("%H:%M:%S")
             self._last_run_msg = "；".join(actions) if actions else "已完成巡检，当前无新触发买卖信号"
@@ -1276,18 +1297,20 @@ def run_backtest(days=60, cfg=None):
             elif lo_px <= p["stop_loss"]:
                 sell_px, sell_reason = p["stop_loss"], f"触及止损位 {p['stop_loss']:.2f}"
             else:
-                p["high_water"] = max(p["high_water"], hi_px)
+                # 严格因果：仅用截至昨日与今日开盘的已确认最高价判断移动止盈，避免日线高低点先后顺序偷价
+                confirmed_hw = max(p["high_water"], op_px)
                 act_px = p["cost_price"] * (1.0 + trail_act)
-                trail_px = p["high_water"] * (1.0 - trail_drop)
-                if p["high_water"] >= act_px and lo_px <= trail_px:
+                trail_px = confirmed_hw * (1.0 - trail_drop)
+                if confirmed_hw >= act_px and lo_px <= trail_px:
                     sell_px = min(op_px, trail_px) if op_px <= trail_px else trail_px
-                    sell_reason = f"移动止盈（最高 {p['high_water']:.2f} 回撤 {c['trailing_drop_pct']:.1f}%）"
+                    sell_reason = f"移动止盈（最高 {confirmed_hw:.2f} 回撤 {c['trailing_drop_pct']:.1f}%）"
                 elif p["take_profit"] and hi_px >= p["take_profit"] and p["take_profit"] >= p["cost_price"] * 1.05:
                     sell_px = p["take_profit"]
                     sell_reason = f"触及画线目标阻力位 {p['take_profit']:.2f}"
                 elif max_hold > 0 and (day_i - p["buy_day_i"]) >= max_hold:
                     sell_px = cl_px
                     sell_reason = f"持仓满 {max_hold} 个交易日轮动"
+                p["high_water"] = max(p["high_water"], hi_px)
 
             if sell_px is not None:
                 # 若当日收盘跌停且以收盘价卖则卖不出
@@ -1394,6 +1417,8 @@ def run_backtest(days=60, cfg=None):
                 if di["note"]:
                     cand["reason"] = f"{cand['reason']}（{di['note']}）"
             filtered.append(cand)
+        min_sc = int(c.get("min_score", 55))
+        filtered = [x for x in filtered if x["score"] >= min_sc] if use_draw else filtered
         filtered.sort(key=lambda x: x["score"], reverse=True)
         pending_buys = filtered[: max(1, max_pos - len(positions))]
 

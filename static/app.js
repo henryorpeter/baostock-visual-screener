@@ -8880,6 +8880,13 @@
         });
         if (res.state) {
           state.paperState = res.state;
+          state.paperBtData = null;
+          state.paperCurveMode = "live";
+          state.paperLedgerTab = "positions";
+          const btTab = $("ptBtTabBtn");
+          if (btTab) btTab.disabled = true;
+          $("ptCurveModeSeg")?.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === "live"));
+          $("ptLedgerSeg")?.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === "positions"));
           renderPaperAll();
         } else if (state.paperState && res.config) {
           state.paperState.config = res.config;
@@ -9023,6 +9030,13 @@
         });
         if (res.state) {
           state.paperState = res.state;
+          state.paperBtData = null;
+          state.paperCurveMode = "live";
+          state.paperLedgerTab = "positions";
+          const btTab = $("ptBtTabBtn");
+          if (btTab) btTab.disabled = true;
+          $("ptCurveModeSeg")?.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === "live"));
+          $("ptLedgerSeg")?.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === "positions"));
           renderPaperAll();
         }
         showToast(`模拟盘已重置（初始资金 ${fmtYuan(initCash)}）`);
