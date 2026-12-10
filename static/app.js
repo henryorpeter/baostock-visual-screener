@@ -637,6 +637,14 @@
 
   function bindStaticEvents() {
     bindNavigation();
+    document.addEventListener("kr-review-stock", (e) => {
+      const { code, name } = e.detail || {};
+      if (!/^(sh|sz|bj)\.[0-9]{6}$/.test(code || "")) return;
+      const fromView = state.view === "terminal" ? state.openedFromView : state.view;
+      closeAllPopovers();
+      switchView("terminal");
+      openStock(code, String(name || ""), { fromView, useScanRange: false });
+    });
     $("brandLogo").addEventListener("click", () => switchView("terminal"));
     $("navStatusBtn").addEventListener("click", () => switchView("cache"));
     $("themeToggleBtn").addEventListener("click", () => {
@@ -1171,6 +1179,7 @@
 
     // Keyboard shortcuts: / search, Esc close popovers or return to source, Up/Down step stock
     document.addEventListener("keydown", (e) => {
+      if ($("reviewDialog")?.open) return;
       const tag = document.activeElement?.tagName;
       const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
       if (e.key === "/" && !inInput && !state.mfFullscreen && !e.ctrlKey && !e.metaKey && !e.altKey) {

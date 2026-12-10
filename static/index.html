@@ -4,9 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=113" />
+  <link rel="stylesheet" href="/static/app.css?v=116" />
+  <link rel="stylesheet" href="/static/review-toolbox.css?v=127" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=113" defer></script>
+  <script src="/static/app.js?v=116" defer></script>
+  <script src="/static/review-toolbox.js?v=127" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -1217,6 +1219,31 @@
     </div>
   </div>
 
+  <button class="review-launcher" id="reviewLauncher" type="button" aria-haspopup="dialog" aria-controls="reviewDialog" title="点击打开复盘工具箱；拖动调整位置；Alt + 方向键移动">
+    <span class="review-launcher-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M5 4v16m7-18v18m7-14v16" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><rect x="2.5" y="8" width="5" height="7" rx="1" fill="currentColor"/><rect x="9.5" y="5" width="5" height="9" rx="1" fill="currentColor"/><rect x="16.5" y="11" width="5" height="6" rx="1" fill="currentColor"/></svg></span>
+    <span>复盘工具箱<small aria-hidden="true">REVIEW DESK</small></span>
+    <svg class="review-launcher-arrow" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m9 6 6 6-6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  </button>
+  <dialog class="review-dialog" id="reviewDialog" aria-labelledby="reviewTitle">
+    <header class="review-header">
+      <div class="review-brand"><span class="review-brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M5 15V7m0 3v3m7 7V4m0 4v8m7 1V6m0 3v5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M3 10h4v3H3zm7-2h4v8h-4zm7 1h4v5h-4z" fill="currentColor"/></svg></span><div><span class="review-eyebrow">KLINERADAR <span>/ REVIEW DESK</span></span><h2 id="reviewTitle">复盘工具箱</h2></div></div>
+      <div class="review-header-actions"><button id="reviewResetPosition" type="button" title="将浮动按钮移回左下角">入口复位</button><button id="reviewClose" type="button" aria-label="关闭复盘工具箱">关闭 <kbd>Esc</kbd></button></div>
+    </header>
+    <nav class="review-tabs" aria-label="复盘功能">
+      <button type="button" data-review-tab="themes" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"/></svg>题材库<span>01</span></button>
+      <button type="button" data-review-tab="abnormal" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 7h8M8 11h1m3 0h1m3 0h.1M8 15h1m3 0h1m3 0h.1M8 18h1m3 0h1m3 0h.1"/></svg>异动计算器<span>02</span></button>
+      <button type="button" data-review-tab="live" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>大盘直播<span>03</span></button>
+      <button type="button" data-review-tab="dragon" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10m6 10V4m6 16v-7m5 7H2M3 6l7-3 6 6 5-5"/></svg>龙虎榜复盘<span>04</span></button>
+    </nav>
+    <div class="review-toolbar">
+      <label id="reviewDateWrap" class="hidden">交易日 <input id="reviewDate" type="date" aria-label="复盘交易日期" /></label>
+      <button id="reviewLatest" class="hidden" type="button">最新一期</button>
+      <span id="reviewSourceStatus" role="status" aria-live="polite">按需加载复盘数据</span>
+      <button id="reviewRefresh" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-1l2 3M4 15l2 3a7 7 0 0 0 12-1"/></svg>刷新数据</button>
+    </div>
+    <div class="review-content" id="reviewContent"></div>
+    <footer class="review-footer"><span>金额均标明单位 · 行情与榜单以各自交易日及快照时间为准</span><span class="review-footer-key"><kbd>Esc</kbd> 返回看盘</span></footer>
+  </dialog>
   <div class="toast-host" id="toastHost" role="status" aria-live="polite"></div>
 </body>
 </html>

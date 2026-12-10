@@ -33,6 +33,7 @@ import db
 import engine
 import paper_trader
 import patterns
+import review
 import sync
 
 
@@ -226,6 +227,10 @@ async def api_index(_request):
 async def api_health(_request):
     """只用于确认本地端口上的应用身份，不读取用户数据或启动后台任务。"""
     return JSONResponse({"app": "KLineRadar", "status": "ok"})
+
+
+async def api_capabilities(_request):
+    return JSONResponse({"review_toolbox": 3})
 
 
 async def api_bootstrap(_request):
@@ -1040,6 +1045,43 @@ async def api_stock_flow(request):
     return JSONResponse(data)
 
 
+async def api_review(request):
+    kind = request.path_params["kind"]
+    if kind not in (*review._LISTS, "theme", "dragon-detail", "abnormal", "abnormal-detail"):
+        return JSONResponse({"error": "未找到复盘功能"}, status_code=404)
+    params = {}
+    if kind == "theme":
+        value = request.query_params.get("id", "")
+        if not re.fullmatch(r"[0-9]{1,10}", value):
+            return JSONResponse({"error": "无效的数据编号"}, status_code=400)
+        params["id"] = value
+    if kind == "abnormal-detail":
+        code = request.query_params.get("code", "")
+        if not re.fullmatch(r"(?:(?:sh|sz|bj)[.]?)?[0-9]{6}", code):
+            return JSONResponse({"error": "请输入有效的沪深北 A 股代码"}, status_code=400)
+        params = {key: request.query_params[key] for key in ("code", "date", "normal_reset", "severe_reset", "index_change", "events") if key in request.query_params}
+        if len(params.get("events", "")) > 1024:
+            return JSONResponse({"error": "公告事件过长"}, status_code=400)
+    if kind in ("live", "dragon", "dragon-detail"):
+        day = request.query_params.get("date", "")
+        if (kind == "dragon-detail" or day) and (not _valid_date_str(day) or day > _today().isoformat()):
+            return JSONResponse({"error": "请选择有效的历史或当日日期"}, status_code=400)
+        if day:
+            params["date"] = day
+    if kind == "dragon-detail":
+        code = request.query_params.get("code", "")
+        if not re.fullmatch(r"[0-9]{6}", code):
+            return JSONResponse({"error": "无效的股票代码"}, status_code=400)
+        params["code"] = code
+    try:
+        result = await asyncio.to_thread(review.fetch, kind, **params)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except review.SourceError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=502)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
 async def api_hot(request):
     """获取同花顺 + 东方财富实时人气热榜与双榜共振龙头（30 秒缓存）。"""
     force = str(request.query_params.get("force") or "").strip().lower() in ("1", "true", "yes")
@@ -1456,6 +1498,7 @@ async def _handle_unexpected_error(_request, exc):
 routes = [
     Route("/", api_index),
     Route("/api/health", api_health),
+    Route("/api/capabilities", api_capabilities),
     Route("/api/bootstrap", api_bootstrap),
     Route("/api/search", api_search),
     Route("/api/screen", api_screen, methods=["POST"]),
@@ -1467,6 +1510,7 @@ routes = [
     Route("/api/profile/{code:path}", api_profile),
     Route("/api/diagnosis/{code:path}", api_diagnosis),
     Route("/api/hot", api_hot),
+    Route("/api/review/{kind}", api_review),
     Route("/api/auction", api_auction),
     Route("/api/auction/stats", api_auction_stats),
     Route("/api/leaders", api_leaders),

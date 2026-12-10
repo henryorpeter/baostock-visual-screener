@@ -59,6 +59,16 @@ def running_instance(port):
         return "other"
 
 
+def capabilities(port):
+    try:
+        opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
+        with opener.open(f"http://127.0.0.1:{port}/api/capabilities", timeout=2) as response:
+            value = json.loads(response.read(4096))
+            return value if response.status == 200 and isinstance(value, dict) else {}
+    except (HTTPError, URLError, OSError, ValueError):
+        return {}
+
+
 def main(argv=None):
     _ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="KLineRadar 安全启动器")
@@ -71,12 +81,17 @@ def main(argv=None):
     try:
         status = running_instance(args.port)
         if status == "other":
-            raise RuntimeError(f"端口 {args.port} 已被其他程序占用，请更换 --port；不会终止占用进程。")
+            raise RuntimeError(f"端口 {args.port} 已被其他程序占用，请先关闭该程序，再重新启动。")
         if status == "ours":
-            print(f"KLineRadar 已在 http://127.0.0.1:{args.port} 运行。")
-            if not args.no_browser:
-                webbrowser.open(f"http://127.0.0.1:{args.port}")
-            return 0
+            if capabilities(args.port).get("review_toolbox") == 3:
+                print(f"KLineRadar 已在 http://127.0.0.1:{args.port} 运行。")
+                if not args.no_browser:
+                    webbrowser.open(f"http://127.0.0.1:{args.port}")
+                return 0
+            raise RuntimeError(
+                f"端口 {args.port} 仍在运行旧版本。请先关闭原程序，"
+                "再双击桌面的 start.bat 快捷方式，新版将使用同一个端口。"
+            )
         if args.prepare:
             prepare_environment()
         from web_server import run_server
