@@ -474,6 +474,74 @@
   }
 
   // ==================== NAVIGATION & POPOVERS ====================
+  let backPending = false;
+
+  function rememberNavigation(push = false, view = state.view) {
+    const previous = window.history.state?.krNavigation;
+    const navigation = {
+      index: (previous?.index || 0) + (push ? 1 : 0),
+      previousView: push ? previous?.view : previous?.previousView,
+      view,
+      fromView: view === "terminal" ? state.openedFromView : null,
+      code: state.currentCode,
+      name: state.currentName,
+      interval: state.interval,
+      useScanRange: state.klineUseScanRange,
+      scrollTop: $(`view-${view}`)?.querySelector(".page-wrap")?.scrollTop || 0,
+    };
+    window.history[push ? "pushState" : "replaceState"]({ krNavigation: navigation }, "");
+  }
+
+  function syncBackButton() {
+    const labels = { auction: "竞价", leaders: "龙头", market: "盘面", paper: "模拟盘", hot: "热榜" };
+    const backBtn = $("btnBackHot");
+    if (!backBtn) return;
+    backBtn.classList.toggle("hidden", !labels[state.openedFromView]);
+    if (labels[state.openedFromView]) backBtn.textContent = `← ${labels[state.openedFromView]}`;
+  }
+
+  function backToSource() {
+    if (state.view !== "terminal" || !state.openedFromView) return false;
+    if (backPending) return true;
+    const navigation = window.history.state?.krNavigation;
+    if (navigation?.index > 0 && navigation.previousView === state.openedFromView) {
+      backPending = true;
+      window.history.back();
+    } else {
+      switchView(state.openedFromView);
+    }
+    return true;
+  }
+
+  function bindNavigation() {
+    rememberNavigation();
+    // 鼠标侧面的后退/前进键使用浏览器原生历史，避免再绑定 mouseup 导致一次退两层。
+    window.addEventListener("popstate", (e) => {
+      backPending = false;
+      const navigation = e.state?.krNavigation;
+      if (!navigation || !$(`view-${navigation.view}`)) return;
+      closeAllPopovers();
+      if (state.mfFullscreen) toggleMfFullscreen(false);
+      switchView(navigation.view, true);
+      if (navigation.view === "terminal") {
+        state.openedFromView = navigation.fromView || null;
+        syncBackButton();
+        if (navigation.code && (state.currentCode !== navigation.code || state.interval !== navigation.interval || state.klineUseScanRange !== navigation.useScanRange)) {
+          state.interval = navigation.interval;
+          $("intervalGroup").querySelectorAll(".tb-btn").forEach((b) => {
+            b.classList.toggle("active", b.dataset.interval === state.interval);
+          });
+          openStock(navigation.code, navigation.name, { fromView: navigation.fromView, useScanRange: navigation.useScanRange, restoreHistory: true });
+        }
+      }
+      requestAnimationFrame(() => {
+        if (state.view !== navigation.view) return;
+        const wrap = $(`view-${navigation.view}`)?.querySelector(".page-wrap");
+        if (wrap) wrap.scrollTop = navigation.scrollTop;
+      });
+    });
+  }
+
   function stopHotMiniObserver() {
     clearTimeout(state.miniIntraTimer);
     state.miniIntraVisible.clear();
@@ -483,7 +551,9 @@
     }
   }
 
-  function switchView(view) {
+  function switchView(view, restoreHistory = false) {
+    const changed = state.view !== view;
+    if (changed && !restoreHistory) rememberNavigation();
     if (state.view === "hot" && view !== "hot") {
       stopHotMiniObserver();
     }
@@ -491,6 +561,13 @@
       stopMarketFlowPolling();
     }
     state.view = view;
+    if (changed && !restoreHistory) {
+      if (view === "terminal") {
+        state.openedFromView = null;
+        syncBackButton();
+      }
+      rememberNavigation(true);
+    }
     document.querySelectorAll(".nav-tab").forEach((b) => {
       b.classList.toggle("active", b.dataset.view === view);
     });
@@ -559,6 +636,7 @@
   }
 
   function bindStaticEvents() {
+    bindNavigation();
     $("brandLogo").addEventListener("click", () => switchView("terminal"));
     $("navStatusBtn").addEventListener("click", () => switchView("cache"));
     $("themeToggleBtn").addEventListener("click", () => {
@@ -862,24 +940,7 @@
 
     // Watchlist star & back-to-source button in ticker strip
     $("btnToggleWatchlist").addEventListener("click", toggleCurrentWatchlist);
-    $("btnBackHot").addEventListener("click", () => {
-      const target = state.openedFromView === "auction"
-        ? "auction"
-        : state.openedFromView === "leaders"
-          ? "leaders"
-          : state.openedFromView === "market"
-            ? "market"
-            : state.openedFromView === "paper"
-              ? "paper"
-              : "hot";
-      switchView(target);
-      requestAnimationFrame(() => {
-        const wrap = $(`view-${target}`)?.querySelector(".page-wrap");
-        if (wrap && target !== "leaders" && target !== "market") {
-          wrap.scrollTop = target === "auction" ? (state.aucScrollTop || 0) : (state.hotScrollTop || 0);
-        }
-      });
-    });
+    $("btnBackHot").addEventListener("click", backToSource);
 
     // Step Prev / Next stock
     $("btnPrevStock").addEventListener("click", () => stepStock(-1));
@@ -1108,7 +1169,7 @@
       else renderCallAuction();
     });
 
-    // Keyboard shortcuts: / search, Esc close popovers, Up/Down step stock
+    // Keyboard shortcuts: / search, Esc close popovers or return to source, Up/Down step stock
     document.addEventListener("keydown", (e) => {
       const tag = document.activeElement?.tagName;
       const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
@@ -1117,11 +1178,15 @@
         $("globalSearchInput").focus();
         $("globalSearchInput").select();
       } else if (e.key === "Escape") {
+        if (e.defaultPrevented || e.repeat || e.isComposing) return;
         if (state.mfFullscreen) {
+          e.preventDefault();
           toggleMfFullscreen(false);
           return;
         }
+        const hasPopover = document.querySelector(".popover:not(.hidden), #globalSearchResults:not(.hidden)");
         closeAllPopovers();
+        if (hasPopover || (!inInput && !document.activeElement?.isContentEditable && backToSource())) e.preventDefault();
       } else if (!inInput && !state.mfFullscreen && state.view === "terminal" && !document.querySelector(".popover:not(.hidden)")) {
         const hasStepList =
           state.dockTab === "radar"
@@ -2799,6 +2864,13 @@
   }
 
   async function openStock(code, name, opts = {}) {
+    const fromView = opts.fromView || (opts.fromHot ? "hot" : state.openedFromView);
+    if (!opts.restoreHistory && fromView && window.history.state?.krNavigation?.previousView !== fromView) {
+      // 从右侧热榜直接看股时，也为可见的「返回热榜」补齐来源历史。
+      rememberNavigation();
+      rememberNavigation(true, fromView);
+      rememberNavigation(true);
+    }
     stopIntradayPolling();
     state.bookReqSeq++;
     state.bookInFlight = false;
@@ -2812,16 +2884,9 @@
     syncDiagSummaryBadges(null);
     renderProfileStrip(null);
     state.klineUseScanRange = Boolean(opts.useScanRange);
-    state.openedFromView = opts.fromView || (opts.fromHot ? "hot" : null);
-    const backBtn = $("btnBackHot");
-    if (backBtn) {
-      backBtn.classList.toggle("hidden", !state.openedFromView);
-      if (state.openedFromView === "auction") backBtn.textContent = "← 竞价";
-      else if (state.openedFromView === "leaders") backBtn.textContent = "← 龙头";
-      else if (state.openedFromView === "market") backBtn.textContent = "← 盘面";
-      else if (state.openedFromView === "paper") backBtn.textContent = "← 模拟盘";
-      else if (state.openedFromView === "hot") backBtn.textContent = "← 热榜";
-    }
+    state.openedFromView = fromView;
+    syncBackButton();
+    if (!opts.restoreHistory) rememberNavigation();
     $("emptyStage").classList.add("hidden");
     $("chartStage").classList.remove("hidden");
     if (state.tfOpen) {

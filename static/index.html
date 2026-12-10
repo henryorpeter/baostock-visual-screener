@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=112" />
+  <link rel="stylesheet" href="/static/app.css?v=113" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=112" defer></script>
+  <script src="/static/app.js?v=113" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -237,7 +237,7 @@
           <!-- Ticker Strip -->
           <div class="ticker-strip" id="tickerStrip">
             <div class="ticker-id">
-              <button class="btn-back-hot hidden" id="btnBackHot" type="button" title="返回来源榜单大页（保留上次滚动位置）">← 热榜</button>
+              <button class="btn-back-hot hidden" id="btnBackHot" type="button" aria-keyshortcuts="Escape" title="返回来源页面（Esc / 鼠标侧键，保留滚动位置）">← 热榜</button>
               <button class="btn-star" id="btnToggleWatchlist" type="button" title="加入 / 移出自选池">☆</button>
               <div class="ticker-title-wrap">
                 <span class="ticker-name" id="tickerName">--</span>
