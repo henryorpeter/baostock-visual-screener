@@ -236,6 +236,10 @@ def _cache_write(frame):
         data[col] = data[col].where(data[col].abs().lt(float("inf")))
     if data[["open", "high", "low", "close", "volume"]].isna().any().any() or data["volume"].lt(0).any():
         raise ValueError("日线包含无效价格或成交量，未写入缓存")
+    if (data[["open", "high", "low", "close"]].le(0).any().any()
+            or data["high"].lt(data[["open", "close", "low"]].max(axis=1)).any()
+            or data["low"].gt(data[["open", "close", "high"]].min(axis=1)).any()):
+        raise ValueError("日线价格非正或高低开收关系无效，未写入缓存")
     data["amount"] = data["amount"].where(data["amount"].ge(0))
     data["turn"] = data["turn"].where(data["turn"].ge(0))
     data["turn_source"] = data["turn_source"].where(data["turn_source"].map(lambda v: isinstance(v, str) and bool(v.strip())), None)
@@ -340,6 +344,7 @@ def cache_universe_save(stocks):
         conn.execute("DELETE FROM stock_names")
         conn.executemany("INSERT OR REPLACE INTO stock_names(code,name) VALUES (?,?)",
                          stocks[["code", "code_name"]].itertuples(index=False, name=None))
+        conn.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES ('cache_rev', ?)", (str(time.time_ns()),))
     _setting_set("stock_list_updated_date", datetime.now(_CHINA_TZ).date().strftime("%Y-%m-%d"))
     _invalidate_status_cache()
 
@@ -357,15 +362,13 @@ def _cache_version():
     with _STATUS_LOCK:
         cached_ver = _STATUS_CACHE["ver"]
         cached_key = _STATUS_CACHE.get("ver_key")
-        if cached_ver is not None and (now - _STATUS_CACHE["ver_ts"]) < 10.0:
-            return cached_ver
         snap_gen = _STATUS_CACHE["gen"]
     _init_cache()
     db_mtime_ns = CACHE_DB.stat().st_mtime_ns if CACHE_DB.exists() else 0
     with connect(timeout=30) as conn:
         rev_row = conn.execute("SELECT value FROM app_settings WHERE key='cache_rev'").fetchone()
         rev_val = rev_row[0] if rev_row else "0"
-        cur_key = (rev_val, db_mtime_ns)
+        cur_key = (str(CACHE_DB.resolve()), rev_val, db_mtime_ns)
         if cached_ver is not None and cached_key == cur_key:
             with _STATUS_LOCK:
                 if _STATUS_CACHE["gen"] == snap_gen:

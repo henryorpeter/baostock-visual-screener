@@ -337,7 +337,7 @@ def _fetch_stock_list(day):
 
 
 def _sanitize_ohlcv(frame):
-    """丢弃 OHLCV 含非有限数或负成交量的异常行，避免批量写库被单只异常数据整批拒绝。"""
+    """丢弃非有限、非正价格、负成交量及高低开收关系异常的行情。"""
     if frame is None or frame.empty:
         return frame
     req = [c for c in ("open", "high", "low", "close", "volume") if c in frame.columns]
@@ -347,6 +347,11 @@ def _sanitize_ohlcv(frame):
     mask = np.isfinite(arr).all(axis=1)
     if "volume" in req:
         mask &= arr[:, req.index("volume")] >= 0
+    prices = ("open", "high", "low", "close")
+    if all(col in frame for col in prices):
+        mask &= frame[list(prices)].gt(0).all(axis=1).to_numpy()
+        mask &= frame.high.ge(frame[["open", "close", "low"]].max(axis=1)).to_numpy()
+        mask &= frame.low.le(frame[["open", "close", "high"]].min(axis=1)).to_numpy()
     return frame.loc[mask] if not mask.all() else frame
 
 
@@ -479,7 +484,8 @@ def fetch_kline_history(code, interval="日线", end_str=None):
             if vol_mult != 1.0:
                 df["volume"] = df["volume"] * vol_mult
             df["date"] = pd.to_datetime(df["date"], errors="coerce")
-            df = df.dropna(subset=["date", "open", "high", "low", "close"]).sort_values("date").reset_index(drop=True)
+            df = _sanitize_ohlcv(df.dropna(subset=["date", "open", "high", "low", "close"]))
+            df = df.sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
             if df.empty:
                 return None
             base_df = df
@@ -1802,6 +1808,7 @@ def update_cache(codes, start, end, progress):
             if name_updates:
                 with db.connect(timeout=30) as conn:
                     conn.executemany("INSERT OR REPLACE INTO stock_names(code, name) VALUES (?, ?)", name_updates)
+                    conn.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES ('cache_rev', ?)", (str(time.time_ns()),))
         else:
             # 盘中时段快照已切换至今日，而 effective_end 为前一收盘日：转入快速并发历史回补最近几日
             recent_start = max(start, (pd.Timestamp(prev_trade_day) - pd.Timedelta(days=7)).strftime("%Y-%m-%d"))
@@ -1818,6 +1825,7 @@ def update_cache(codes, start, end, progress):
             skipped += len(delisted_codes)
             with db.connect(timeout=30) as conn:
                 conn.executemany("DELETE FROM stock_names WHERE code=?", ((c,) for c in delisted_codes))
+                conn.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES ('cache_rev', ?)", (str(time.time_ns()),))
             db._invalidate_status_cache()
 
     def _flush_frames(frames):
@@ -1853,7 +1861,7 @@ def update_cache(codes, start, end, progress):
                 skip_sn = sn_fail_streak[0] >= 12
             if not skip_em:
                 try:
-                    frame = _history_eastmoney(code, fetch_start, effective_end, name=name)
+                    frame = _history_eastmoney(code, fetch_start, effective_end, name=name, timeout=4, retries=1)
                     with em_lock:
                         em_fail_streak[0] = 0
                     return frame
@@ -3288,7 +3296,7 @@ def _fetch_qt_valuation(code, force=False):
     return val
 
 
-def fetch_stock_fundamentals(code, force=False):
+def fetch_stock_fundamentals(code, force=False, include_valuation=True):
     """获取个股基本面（东财 F10 财报 7 天缓存 + 腾讯实时估值 60 秒缓存，断网 30 秒冷却保护）。"""
     global _FUND_OFFLINE_UNTIL
     empty = {"available": False, "code": code, "valuation": None, "financial": None}
@@ -3318,7 +3326,7 @@ def fetch_stock_fundamentals(code, force=False):
     with _FUND_LOCK:
         fin_offline_until = _FUND_OFFLINE_UNTIL
     need_fin = financial is None and (force or now >= fin_offline_until)
-    val_fut = _LIVE_POOL.submit(_fetch_qt_valuation, code, force)
+    val_fut = _LIVE_POOL.submit(_fetch_qt_valuation, code, force) if include_valuation else None
 
     if need_fin:
         market, num = code.split(".", 1)

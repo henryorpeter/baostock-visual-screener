@@ -6,7 +6,7 @@ const vm = require("node:vm");
 const source = fs.readFileSync(path.join(__dirname, "../static/app.js"), "utf8");
 const elements = new Map();
 const element = id => {
-  if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "", classList: { add() {}, remove() {}, toggle() {} } });
+  if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "", style: {}, classList: { add() {}, remove() {}, toggle() {} } });
   return elements.get(id);
 };
 const timers = [];
@@ -15,6 +15,7 @@ const context = vm.createContext({
   document: { hidden: false, getElementById: element },
   localStorage: { getItem() { throw new Error("storage blocked"); } },
   setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; }, clearTimeout() {},
+  setInterval(fn, ms) { timers.push({ fn, ms }); return timers.length; }, clearInterval() {},
 });
 vm.runInContext(source.slice(source.indexOf("  const $ ="), source.indexOf("  const PREFS_KEY")) +
   "; this.state = state; this.fmtNum = fmtNum; this.fmtPct = fmtPct; this.finiteNumber = finiteNumber;", context);
@@ -31,6 +32,7 @@ load("  async function apiJson(", "  function chartPalette(");
 load("  async function loadKline(", "  function renderTickerStrip(");
 load("  function renderDiagnosisPopover(", "  async function loadDiagnosis(");
 load("  async function flushHotMiniQueue(", "  function observeHotMiniIntraday(");
+load("  let _ptProgTimer =", "  function renderPaperAll(");
 context.fmtLocalDate = () => "2026-12-08";
 context.marketToday = () => "2026-12-08";
 const cleared = [];
@@ -42,6 +44,12 @@ context.showToast = () => {};
 context.renderChart = data => rendered.push(data);
 context.loadDiagnosis = () => {};
 (async () => {
+  context.setPtLoading(true, "回放中", "正在计算历史结果");
+  assert.equal(element("ptProgPct").textContent, "已用 0 秒", "等待状态不能伪造百分比和处理阶段");
+  context.setPtLoading(false);
+  context.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  await context.apiJson("/api/paper/backtest", {}, 120000);
+  assert.equal(timers.at(-1).ms, 120000, "回测超时必须使用调用方指定的 120 秒");
   context.fetch = async () => ({ ok: true, status: 200, json: async () => { throw new Error("HTML returned"); } });
   await assert.rejects(context.apiJson("/api/test"), /格式错误/);
   context.fetch = async () => ({ ok: true, status: 200, json: async () => null });

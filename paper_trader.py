@@ -1,6 +1,7 @@
 """精选好票 + 全自动模拟测试盘 + 历史零未来函数回放 + 画线风控 + 微信买卖推送引擎。"""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import json
 import math
 import threading
@@ -19,6 +20,8 @@ import sync
 
 
 _CHINA_TZ = timezone(timedelta(hours=8))
+_PICK_IO_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="paper-io")
+_BACKTEST_LOCK = threading.Lock()
 
 DEFAULT_STRATEGIES = [
     "海龟突破策略",
@@ -70,7 +73,7 @@ def _clamp_float(val, default, lo, hi):
         if not math.isfinite(v):
             return default
         return max(lo, min(hi, v))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -80,7 +83,7 @@ def _clamp_int(val, default, lo, hi):
             return default
         v = int(val)
         return max(lo, min(hi, v))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -106,7 +109,7 @@ def _normalize_config(raw):
     cfg["stamp_duty_rate"] = _clamp_float(raw.get("stamp_duty_rate"), cfg["stamp_duty_rate"], 0.0, 0.005)
     cfg["slippage_bps"] = _clamp_float(raw.get("slippage_bps"), cfg["slippage_bps"], 0.0, 100.0)
     if isinstance(raw.get("strategies"), list):
-        valid = [s for s in raw["strategies"] if s in engine.STRATEGIES]
+        valid = list(dict.fromkeys(s for s in raw["strategies"] if isinstance(s, str) and s in engine.STRATEGIES))
         if valid:
             cfg["strategies"] = valid
     ch = str(raw.get("notify_channel") or cfg["notify_channel"]).strip().lower()
@@ -267,11 +270,15 @@ def _evaluate_drawing_context(df_cut, price, stop_loss_pct):
         "note": "",
     }
     if df_cut is None or len(df_cut) < 35 or price <= 0:
+        out.update(reject=True, reject_reason="画线所需行情不足，未通过风控")
         return out
     try:
-        kdf = charts._resample_kline(df_cut.tail(220), "日线", already_resampled=True)
-        ana = patterns.analyze_kline(kdf, interval="日线")
+        kdf = charts._resample_kline(df_cut.tail(220), "日线", already_resampled=True, for_drawing=True)
+        if len(kdf) < 35:
+            raise ValueError("画线所需有效行情不足")
+        ana = patterns.analyze_kline(kdf, interval="日线", for_drawing=True)
     except Exception:
+        out.update(reject=True, reject_reason="画线计算失败，未通过风控")
         return out
 
     # 1. 水平支撑与阻力
@@ -305,7 +312,11 @@ def _evaluate_drawing_context(df_cut, price, stop_loss_pct):
             out["tags"].append(f"上方空间+{up_room_pct:.0f}%")
 
     # 2. 近 5 根内顶背离拦截
-    for div in (ana.get("divergences") or []):
+    divergences = list(ana.get("divergences") or [])
+    volume_div = (ana.get("volume") or {}).get("divergence")
+    if volume_div:
+        divergences.append({"kind": volume_div, "i2": len(kdf) - 1})
+    for div in divergences:
         kind = str(div.get("kind") or "").lower()
         idx_end = div.get("i2")
         if "bear" in kind or "顶" in str(div.get("label") or ""):
@@ -390,8 +401,10 @@ def _evaluate_drawing_context(df_cut, price, stop_loss_pct):
 def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
     """4 层漏斗精选好票：多策略共振 -> 画线结构把关 -> 实时资金/主线加权 -> 基本面排雷。"""
     c = cfg or get_config()
-    st = db.cache_status()
-    newest = as_of_date or st.get("newest")
+    if as_of_date and as_of_date < _now_cn().date().isoformat():
+        live = False
+    db_rows, db_newest, db_rev = db._cache_version()
+    newest = as_of_date or db_newest
     if not newest:
         return {"date": "", "items": [], "rejected": [], "summary": "本地暂无日线缓存，请先同步行情"}
 
@@ -403,7 +416,6 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
     universe = db.cache_universe_load()
     if not universe:
         return {"date": newest, "items": [], "rejected": [], "summary": "本地暂无股票池缓存，请先同步行情"}
-    db_rows, db_newest, db_rev = db._cache_version()
     frames = engine.load_market_arrays(start_dt, newest, db_rows, db_newest, db_rev)
     if not frames:
         return {"date": newest, "items": [], "rejected": [], "summary": f"{newest} 区间暂无日线缓存"}
@@ -477,17 +489,21 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
     auction_map = {}
     market_context = None
 
+    data_warnings = []
+    fund_futures = {}
+    use_fund = bool(c.get("use_fundamental_filter", True)) and live
+
     def _load_auction_today():
         # 优先复用内存缓存与 SQLite auction_log，避免冷启动拖慢选股
         with sync._AUCTION_LOCK:
             for _, (_, cached_auc) in sync._AUCTION_CACHE.items():
-                if cached_auc and cached_auc.get("items"):
+                if cached_auc and cached_auc.get("trade_date") == _now_cn().date().isoformat() and cached_auc.get("items"):
                     return cached_auc.get("items") or []
         try:
             with db.connect(timeout=10) as conn:
                 rows = conn.execute(
                     "SELECT code, pattern, auc_score FROM auction_log WHERE day = ? ORDER BY auc_score DESC",
-                    (newest,),
+                    (_now_cn().date().isoformat(),),
                 ).fetchall()
             if rows:
                 return [{"code": r[0], "pattern": r[1] or "竞价强票", "auc_score": r[2]} for r in rows]
@@ -496,89 +512,108 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
         return []
 
     if live:
-        with ThreadPoolExecutor(max_workers=5, thread_name_prefix="paper-ctx") as pool:
-            f_snap = pool.submit(sync._fetch_tencent_snapshots, [x["code"] for x in shortlist], None)
-            f_hot = pool.submit(sync.fetch_hot_ranks, False)
-            f_ldr = pool.submit(sync.fetch_market_leaders, False, 5)
-            f_mflow_ind = pool.submit(sync.fetch_market_flow, "industry", "net", False)
-            f_mflow_stk = pool.submit(sync.fetch_market_flow, "stock", "net", False)
-            f_auc = pool.submit(_load_auction_today)
+        # One shared deadline includes all providers. Executor context exit used to wait for timed-out jobs.
+        deadline = time.monotonic() + 8.0
 
+        def _result(future, label):
             try:
-                live_snaps = f_snap.result(timeout=6.0) or {}
+                result = future.result(timeout=max(0.0, deadline - time.monotonic()))
+                if not result or isinstance(result, dict) and result.get("available") is False:
+                    data_warnings.append(f"{label}数据暂不可用")
+                return result or {}
             except Exception:
-                live_snaps = {}
-            try:
-                hot = f_hot.result(timeout=6.0) or {}
-                hot_dual = {x["code"] for x in (hot.get("dual") or []) if x.get("code")}
-                for k in ("ths", "em"):
-                    for x in (hot.get(k) or [])[:30]:
-                        if x.get("code"):
-                            hot_single_top.add(x["code"])
-            except Exception:
-                pass
-            try:
-                ldr = f_ldr.result(timeout=6.0) or {}
-                for lcode, info in (ldr.get("leader_map") or {}).items():
-                    if isinstance(info, dict):
-                        leader_map[lcode] = info.get("role") or "龙头"
-                leader_sectors = [
-                    str(s.get("name") or s.get("sector") or "").strip()
-                    for s in (ldr.get("sectors") or [])[:6]
-                    if (s.get("name") or s.get("sector"))
-                ]
-            except Exception:
-                pass
-            try:
-                mf_ind = f_mflow_ind.result(timeout=6.0) or {}
-                inflow_sectors = [str(x.get("name") or "").strip() for x in (mf_ind.get("inflow") or [])[:10] if x.get("name")]
-                outflow_sectors = {str(x.get("name") or "").strip() for x in (mf_ind.get("outflow") or [])[:5] if x.get("name")}
-                br = mf_ind.get("breadth") or {}
-                up_cnt = int(br.get("up") or 0)
-                down_cnt = int(br.get("down") or 0)
-                tot_br = up_cnt + down_cnt
-                up_ratio = (up_cnt / tot_br) if tot_br > 0 else 0.5
-                mf_latest = (mf_ind.get("market_flow") or {}).get("latest") or {}
-                main_flow_yi = float(mf_latest.get("main")) if mf_latest.get("main") is not None and math.isfinite(float(mf_latest.get("main"))) else None
-                if up_ratio >= 0.55 or (main_flow_yi is not None and main_flow_yi >= 50.0):
-                    regime, regime_tone, regime_delta = "偏强进攻", "up", 2.0
-                elif up_ratio < 0.35 and (main_flow_yi is None or main_flow_yi <= -120.0):
-                    regime, regime_tone, regime_delta = "偏弱防守", "down", -6.0
-                else:
-                    regime, regime_tone, regime_delta = "结构震荡", "flat", 0.0
-                market_context = {
-                    "regime": regime,
-                    "regime_tone": regime_tone,
-                    "regime_delta": regime_delta,
-                    "up_cnt": up_cnt,
-                    "down_cnt": down_cnt,
-                    "main_flow_yi": round(main_flow_yi, 1) if main_flow_yi is not None else None,
-                    "inflow_sectors": inflow_sectors[:3],
-                    "leader_sectors": leader_sectors[:3],
-                    "auction_cnt": 0,
-                    "hot_dual_cnt": len(hot_dual),
-                }
-            except Exception:
-                market_context = None
-            try:
-                mf_stk = f_mflow_stk.result(timeout=6.0) or {}
-                for x in (mf_stk.get("inflow") or [])[:80]:
-                    if x.get("code") and x.get("net_yi") is not None:
-                        stock_inflow_map[x["code"]] = float(x["net_yi"])
-                for x in (mf_stk.get("outflow") or [])[:50]:
+                future.cancel()
+                data_warnings.append(f"{label}数据缺失或超时")
+                return {}
+
+        pool = _PICK_IO_POOL
+        f_snap = pool.submit(sync._fetch_tencent_snapshots, [x["code"] for x in shortlist], None)
+        f_hot = pool.submit(sync.fetch_hot_ranks, False)
+        f_ldr = pool.submit(sync.fetch_market_leaders, False, 5)
+        f_mflow_ind = pool.submit(sync.fetch_market_flow, "industry", "net", False)
+        f_mflow_stk = pool.submit(sync.fetch_market_flow, "stock", "net", False)
+        f_auc = pool.submit(_load_auction_today)
+        if use_fund:
+            fund_futures = {
+                x["code"]: pool.submit(sync.fetch_stock_fundamentals, x["code"], include_valuation=False)
+                for x in shortlist
+            }
+
+        try:
+            live_snaps = _result(f_snap, "实时快照")
+        except Exception:
+            live_snaps = {}
+        try:
+            hot = _result(f_hot, "人气热榜")
+            hot_dual = {x["code"] for x in (hot.get("dual") or []) if x.get("code")}
+            for k in ("ths", "em"):
+                for x in (hot.get(k) or [])[:30]:
                     if x.get("code"):
-                        stock_outflow_set.add(x["code"])
-            except Exception:
-                pass
-            try:
-                auc_items = f_auc.result(timeout=3.0) or []
-                for x in auc_items:
-                    if x.get("code"):
-                        auction_map[x["code"]] = str(x.get("pattern") or "竞价强票")
-                if market_context is not None:
-                    market_context["auction_cnt"] = len(auction_map)
-            except Exception:
-                pass
+                        hot_single_top.add(x["code"])
+        except Exception:
+            pass
+        try:
+            ldr = _result(f_ldr, "主线龙头")
+            for lcode, info in (ldr.get("leader_map") or {}).items():
+                if isinstance(info, dict):
+                    leader_map[lcode] = info.get("role") or "龙头"
+            leader_sectors = [
+                str(s.get("name") or s.get("sector") or "").strip()
+                for s in (ldr.get("sectors") or [])[:6]
+                if (s.get("name") or s.get("sector"))
+            ]
+        except Exception:
+            pass
+        try:
+            mf_ind = _result(f_mflow_ind, "行业资金")
+            inflow_sectors = [str(x.get("name") or "").strip() for x in (mf_ind.get("inflow") or [])[:10] if x.get("name")]
+            outflow_sectors = {str(x.get("name") or "").strip() for x in (mf_ind.get("outflow") or [])[:5] if x.get("name")}
+            br = mf_ind.get("breadth") or {}
+            up_cnt = int(br.get("up") or 0)
+            down_cnt = int(br.get("down") or 0)
+            tot_br = up_cnt + down_cnt
+            up_ratio = (up_cnt / tot_br) if tot_br > 0 else 0.5
+            mf_latest = (mf_ind.get("market_flow") or {}).get("latest") or {}
+            main_flow_yi = float(mf_latest.get("main")) if mf_latest.get("main") is not None and math.isfinite(float(mf_latest.get("main"))) else None
+            if up_ratio >= 0.55 or (main_flow_yi is not None and main_flow_yi >= 50.0):
+                regime, regime_tone, regime_delta = "偏强进攻", "up", 2.0
+            elif up_ratio < 0.35 and (main_flow_yi is None or main_flow_yi <= -120.0):
+                regime, regime_tone, regime_delta = "偏弱防守", "down", -6.0
+            else:
+                regime, regime_tone, regime_delta = "结构震荡", "flat", 0.0
+            market_context = {
+                "regime": regime,
+                "regime_tone": regime_tone,
+                "regime_delta": regime_delta,
+                "up_cnt": up_cnt,
+                "down_cnt": down_cnt,
+                "main_flow_yi": round(main_flow_yi, 1) if main_flow_yi is not None else None,
+                "inflow_sectors": inflow_sectors[:3],
+                "leader_sectors": leader_sectors[:3],
+                "auction_cnt": 0,
+                "hot_dual_cnt": len(hot_dual),
+            }
+        except Exception:
+            market_context = None
+        try:
+            mf_stk = _result(f_mflow_stk, "个股资金")
+            for x in (mf_stk.get("inflow") or [])[:80]:
+                if x.get("code") and x.get("net_yi") is not None:
+                    stock_inflow_map[x["code"]] = float(x["net_yi"])
+            for x in (mf_stk.get("outflow") or [])[:50]:
+                if x.get("code"):
+                    stock_outflow_set.add(x["code"])
+        except Exception:
+            pass
+        try:
+            auc_items = _result(f_auc, "竞价") or []
+            for x in auc_items:
+                if x.get("code"):
+                    auction_map[x["code"]] = str(x.get("pattern") or "竞价强票")
+            if market_context is not None:
+                market_context["auction_cnt"] = len(auction_map)
+        except Exception:
+            pass
 
     leader_sec_set = set(leader_sectors)
     inflow_sec_set = set(inflow_sectors)
@@ -595,18 +630,27 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
     rejected = []
     stop_loss_pct = float(c.get("stop_loss_pct", 5.0))
     use_draw = bool(c.get("use_drawing_filter", True))
-    use_fund = bool(c.get("use_fundamental_filter", True)) and live
 
     for ent in shortlist:
         code = ent["code"]
+        signal_date = frames[code][0][-1]
+        if signal_date != newest:
+            rejected.append({"code": code, "name": ent["name"], "reason": f"行情仅更新至 {signal_date}，未通过时效检查"})
+            continue
         price = ent["close"]
         pct = ent["pctChg"]
         snap = live_snaps.get(code)
+        if snap and (not snap.get("date") or not newest <= snap["date"] <= _now_cn().date().isoformat()):
+            data_warnings.append(f"{code}实时快照日期不匹配，使用本地日线")
+            snap = None
+        if snap and not (all(isinstance(snap.get(k), (int, float)) and math.isfinite(snap[k]) for k in ("close", "pctChg")) and snap["close"] > 0):
+            data_warnings.append(f"{code}实时快照行情字段无效，使用本地日线")
+            snap = None
         if live and snap and snap.get("close", 0) > 0:
             if snap.get("is_delisted"):
                 continue
             price = float(snap["close"])
-            pct = float(snap.get("pctChg") or pct)
+            pct = float(snap["pctChg"])
             if is_limit_up(code, ent["name"], pct, price=price, limit_up_px=snap.get("limit_up")):
                 rejected.append({"code": code, "name": ent["name"], "reason": "盘中已涨停封板"})
                 continue
@@ -622,7 +666,9 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
         }
 
         if use_draw:
-            df_cut = db._cache_read(code, start_dt, newest)
+            dates, op, hi, lo, cl, vol, *_ = frames[code]
+            df_cut = pd.DataFrame({"date": dates[-220:], "open": op[-220:], "high": hi[-220:],
+                                   "low": lo[-220:], "close": cl[-220:], "volume": vol[-220:]})
             di = _evaluate_drawing_context(df_cut, price, stop_loss_pct)
             if di["reject"]:
                 rejected.append({"code": code, "name": ent["name"], "reason": di["reject_reason"]})
@@ -682,10 +728,22 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
                         tags.append(f"主买{abr * 100:.0f}%")
 
         # 第四层：基本面排雷（仅实时模式前排标的）
-        if use_fund and len(picked) < top_n + 4:
+        if use_fund:
             try:
-                fund = sync.fetch_stock_fundamentals(code, force=False) or {}
+                fund = _result(fund_futures[code], f"{code}财报")
                 fin = fund.get("financial") or {}
+                if not fin:
+                    rejected.append({"code": code, "name": ent["name"], "reason": "财报数据缺失或超时，未通过基本面排雷"})
+                    continue
+                risk_values = [q.get("profit_yi") for q in (fin.get("quarters") or [])[:2]]
+                risk_values.append(fin.get("loss_streak"))
+                if not fin.get("is_financial"):
+                    risk_values.append(fin.get("debt_ratio"))
+                if (len(fin.get("quarters") or []) < 2 or not fin.get("report_date")
+                        or fin["report_date"] > _now_cn().date().isoformat()
+                        or any(not isinstance(v, (int, float)) or not math.isfinite(v) for v in risk_values)):
+                    rejected.append({"code": code, "name": ent["name"], "reason": "财报关键字段不完整，未通过基本面排雷"})
+                    continue
                 if fin:
                     if (fin.get("loss_streak") or 0) >= 2:
                         rejected.append({"code": code, "name": ent["name"], "reason": f"基本面排雷：连续{fin['loss_streak']}期亏损"})
@@ -697,7 +755,8 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
                         score += 5.0
                         tags.append("业绩优良")
             except Exception:
-                pass
+                rejected.append({"code": code, "name": ent["name"], "reason": "财报数据无效，未通过基本面排雷"})
+                continue
 
         final_score = int(round(max(1.0, min(99.0, score))))
         exec_px = price * (1.0 + float(c.get("slippage_bps", 5.0)) / 10000.0)
@@ -709,6 +768,11 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
             "price": round(price, 2),
             "pctChg": round(pct, 2),
             "quote_date": q_date,
+            "signal_date": signal_date,
+            "quote_source": "腾讯行情" if snap and snap.get("date") == q_date else "本地日线",
+            "fundamental_status": "checked" if use_fund else "not_checked",
+            "financial_report_date": fin.get("report_date") if use_fund else None,
+            "financial_source": "东方财富 F10" if use_fund else None,
             "turn": round(ent["turn"], 2) if ent["turn"] is not None else None,
             "amount_yi": round(ent["amount_yi"], 2),
             "score": final_score,
@@ -726,13 +790,16 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
 
     picked.sort(key=lambda x: (x["score"], len(x["strategies"]), x["amount_yi"]), reverse=True)
     picked = picked[:top_n]
+    for future in fund_futures.values():
+        future.cancel()
     return {
         "date": newest,
         "updated_at": _now_cn().strftime("%H:%M:%S"),
         "market_context": market_context,
+        "data_warnings": list(dict.fromkeys(data_warnings)),
         "items": picked,
         "rejected": rejected[:10],
-        "summary": f"五维共振精选 {len(picked)} 只好票（已通过画线/排雷淘汰 {len(rejected)} 只）",
+        "summary": f"精选 {len(picked)} 只（画线/排雷剔除 {len(rejected)} 只）" + ("；部分外部数据未获取" if data_warnings else ""),
     }
 
 
@@ -758,7 +825,7 @@ def _compute_metrics(initial_cash, total_equity, equity_rows, trades):
     win_rate = round(100.0 * len(wins) / len(sells), 1) if sells else None
     avg_win = sum(float(t["pnl"]) for t in wins) / len(wins) if wins else 0.0
     avg_loss = abs(sum(float(t["pnl"]) for t in losses) / len(losses)) if losses else 0.0
-    profit_factor = round(avg_win / avg_loss, 2) if (wins and avg_loss > 0) else (9.99 if wins and not losses else None)
+    profit_factor = round(avg_win / avg_loss, 2) if wins and avg_loss > 0 else None
     realized_pnl = round(sum(float(t["pnl"]) for t in sells), 2)
     total_fees = round(sum(float(t.get("fee") or 0.0) for t in trades), 2)
 
@@ -819,6 +886,9 @@ class PaperTradingManager:
         self._last_run_at = ""
         self._last_run_msg = "就绪"
         self._last_buy_day = ""
+        self._picks_lock = threading.Lock()
+        self._picks_key = None
+        self._picks_at = 0.0
 
     def ensure_background(self):
         cfg = get_config()
@@ -959,11 +1029,20 @@ class PaperTradingManager:
         return "\n\n---\n\n".join(parts)
 
     def refresh_picks(self, live=True):
-        cfg = get_config()
-        res = select_good_stocks(cfg=cfg, live=live, top_n=12)
-        with self._lock:
-            self._last_picks = res
-        return res
+        with self._picks_lock:
+            cfg = get_config()
+            acct = db.paper_account_get(cfg["initial_cash"])
+            key = (str(db.CACHE_DB.resolve()), live, _now_cn().date().isoformat(), db._cache_version(), json.dumps(cfg, sort_keys=True), acct["cash"],
+                   tuple((p["code"], p["shares"], p["cost_price"]) for p in db.paper_positions_load()))
+            with self._lock:
+                if self._last_picks is not None and self._picks_key == key and time.monotonic() - self._picks_at < 30:
+                    return self._last_picks
+            res = select_good_stocks(cfg=cfg, live=live, top_n=12)
+            with self._lock:
+                self._last_picks = res
+                self._picks_key = key
+                self._picks_at = time.monotonic()
+            return res
 
     def _record_equity_snapshot(self, cash, pos_px_pairs, initial_cash, eq_day):
         mv = round(sum(p["shares"] * px for p, px in pos_px_pairs), 2)
@@ -1338,8 +1417,19 @@ def run_backtest(days=60, cfg=None):
     """严格零未来函数历史回放：T 日收盘出信号 -> T+1 日开盘含滑点买入（拦截一字涨停），T+1 后按真实止盈止损卖出。"""
     c = _normalize_config(cfg) if isinstance(cfg, dict) else get_config()
     days = _clamp_int(days, 60, 10, 250)
-    st = db.cache_status()
-    newest = st.get("newest")
+    # ponytail: serialize backtests to avoid duplicate cold work; per-key locks if distinct runs need concurrency.
+    with _BACKTEST_LOCK:
+        version = db._cache_version()
+        result = _run_backtest_cached(days, json.dumps(c, sort_keys=True), str(db.CACHE_DB.resolve()), version)
+        if db._cache_version() != version:
+            raise ValueError("回放期间行情或股票池已更新，请重新运行以使用一致的数据版本")
+        return result
+
+
+@lru_cache(maxsize=2)
+def _run_backtest_cached(days, config_json, db_path, version):
+    c = json.loads(config_json)
+    newest = version[1]
     if not newest:
         raise ValueError("本地暂无日线数据，请先同步行情后再运行历史回放")
 
@@ -1368,40 +1458,28 @@ def run_backtest(days=60, cfg=None):
         sim_days = trade_days[-days:]
         sim_start = sim_days[0]
 
-        # 一次性读取全市场日线并按代码分组（仅加载回放窗口 + 预热窗口）
-        df_all = pd.read_sql_query(
-            "SELECT code, date, open, high, low, close, volume, amount, turn, pctChg, isST "
-            "FROM daily WHERE date >= ? AND date <= ? ORDER BY code, date",
-            conn,
-            params=(warmup_start, newest),
-        )
-    if df_all.empty:
+        st_days = set(conn.execute(
+            "SELECT code,date FROM daily WHERE +date BETWEEN ? AND ? AND isST='1'",
+            (sim_start, newest),
+        ))
+    frames = engine.load_market_arrays(warmup_start, newest, *version)
+    if not frames:
         raise ValueError("所选回放区间无行情数据")
 
     # 预计算每只股票的因果指标（所有指标均严格依赖历史，无未来函数）
     stock_data = {}
     day_index_by_code = {}
-    for code, grp in df_all.groupby("code", sort=False):
+    for code, item in frames.items():
         if exclude_gem and (code.startswith("sz.30") or code.startswith("sh.68")):
             continue
         name = name_map.get(code, code)
-        if exclude_st and ("ST" in name.upper() or (grp["isST"] == "1").any()):
+        if len(item[0]) < 65:
             continue
-        if len(grp) < 65:
-            continue
-        dates = grp["date"].to_numpy()
-        o = grp["open"].to_numpy(dtype=float)
-        h = grp["high"].to_numpy(dtype=float)
-        l = grp["low"].to_numpy(dtype=float)
-        cl = grp["close"].to_numpy(dtype=float)
-        v = grp["volume"].to_numpy(dtype=float)
-        amt = grp["amount"].to_numpy(dtype=float)
-        turn = grp["turn"].to_numpy(dtype=float)
-        pct = grp["pctChg"].to_numpy(dtype=float)
-        feat = engine._fast_indicators_np(o, h, l, cl, v, amt, pct)
+        dates, o, h, l, cl, v, amt, turn, pct = item
+        feat = engine._cached_indicators(code, item, trim=False)
         if feat is None:
             continue
-        lim = engine._limit_pct_threshold(code, name)
+        lim = engine._limit_pct_threshold(code)
         dmap = {str(d): i for i, d in enumerate(dates)}
         stock_data[code] = (name, dates, o, h, l, cl, v, amt, turn, pct, feat, lim)
         day_index_by_code[code] = dmap
@@ -1438,10 +1516,13 @@ def run_backtest(days=60, cfg=None):
                 code = cand["code"]
                 if code in positions:
                     continue
+                if exclude_st and (code, day_s) in st_days:
+                    continue
                 idx = day_index_by_code.get(code, {}).get(day_s)
                 if idx is None or idx < 1:
                     continue
                 name, _, o, h, l, cl, v, _, _, pct, _, lim = stock_data[code]
+                lim = engine._limit_pct_threshold(code, "ST") if (code, day_s) in st_days else lim
                 op_px = float(o[idx])
                 prev_cl = float(cl[idx - 1])
                 if not (math.isfinite(op_px) and op_px > 0 and float(v[idx]) > 0):
@@ -1488,6 +1569,7 @@ def run_backtest(days=60, cfg=None):
             if idx is None:
                 continue
             name, _, o, h, l, cl, v, _, _, pct, _, lim = stock_data[code]
+            lim = engine._limit_pct_threshold(code, "ST") if (code, day_s) in st_days else lim
             op_px, hi_px, lo_px, cl_px = float(o[idx]), float(h[idx]), float(l[idx]), float(cl[idx])
             p["last_close"] = cl_px
             if p["buy_day_i"] >= day_i:
@@ -1560,12 +1642,13 @@ def run_backtest(days=60, cfg=None):
         day_hits = []
         rps_vals = {}
         for code, tup in stock_data.items():
-            if code in positions:
+            if code in positions or (exclude_st and (code, day_s) in st_days):
                 continue
             idx = day_index_by_code[code].get(day_s)
             if idx is None or idx < 60:
                 continue
             name, dates, o, h, l, cl, v, amt, turn, pct, feat, lim = tup
+            lim = engine._limit_pct_threshold(code, "ST") if (code, day_s) in st_days else lim
             if not (math.isfinite(amt[idx]) and amt[idx] >= min_amt_yuan):
                 continue
             if not (math.isfinite(pct[idx]) and pct[idx] >= 0.0 and pct[idx] < lim - 0.15):
@@ -1642,6 +1725,8 @@ def run_backtest(days=60, cfg=None):
         "metrics": metrics,
         "equity": equity_rows,
         "trades": list(reversed(trades))[:200],
+        "data_revision": version[2],
+        "data_warnings": ["回放使用本地历史行情和当前股票名称，未提供完整历史退市股票池及当时公布的财报；日线撮合为模拟结果"],
     }
 
 

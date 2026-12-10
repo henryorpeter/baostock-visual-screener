@@ -170,3 +170,34 @@ def test_stream_final_result_survives_progress_burst(monkeypatch):
         events = [json.loads(line) async for line in response.body_iterator]
         assert events[-1] == {"type": "result", "data": {"signals": [], "done": True}}
     asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+@pytest.mark.parametrize("path,handler", [("/api/paper/picks", web.api_paper_picks),
+                                          ("/api/paper/backtest", web.api_paper_backtest)])
+def test_cancelled_paper_task_keeps_slot_until_worker_finishes(monkeypatch, path, handler):
+    slots = threading.BoundedSemaphore(1)
+    started, release = threading.Event(), threading.Event()
+    def work(*args):
+        started.set()
+        assert release.wait(5)
+        return {"items": []}
+    monkeypatch.setattr(web, "_SCREEN_SEM", slots)
+    monkeypatch.setattr(web.paper_trader, "run_backtest", work)
+    class Manager:
+        refresh_picks = staticmethod(work)
+    monkeypatch.setattr(web.paper_trader, "get_manager", lambda: Manager())
+    async def run():
+        request, _ = _request(path=path)
+        task = asyncio.create_task(handler(request))
+        assert await asyncio.to_thread(started.wait, 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not slots.acquire(blocking=False)
+        release.set()
+        assert await asyncio.to_thread(slots.acquire, True, 3)
+        slots.release()
+    try:
+        asyncio.run(run())
+    finally:
+        release.set()

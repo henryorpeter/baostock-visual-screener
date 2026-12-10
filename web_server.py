@@ -41,6 +41,7 @@ _UNIVERSE_CACHE = {"ts": 0.0, "data": []}
 _UNIVERSE_LOCK = threading.Lock()
 _SCREEN_SEM = threading.BoundedSemaphore(2)
 _WATCHLIST_LOCK = threading.Lock()
+_KLINE_SOURCE_TIMEOUT = 3.0
 _CODE_RE = re.compile(r"^(?:sh|sz|bj)\.[0-9]{6}$")
 _DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -607,7 +608,7 @@ _ANALYSIS_CACHE_TTL = 120.0
 
 
 def _cache_analysis_put(code, interval, end_str, name, ticker, analysis):
-    key = (code, interval, end_str)
+    key = (str(db.CACHE_DB.resolve()), code, interval, end_str, db._cache_version())
     with _ANALYSIS_CACHE_LOCK:
         if len(_ANALYSIS_CACHE) >= 48:
             oldest_k = min(_ANALYSIS_CACHE.items(), key=lambda kv: kv[1][0])[0]
@@ -616,7 +617,7 @@ def _cache_analysis_put(code, interval, end_str, name, ticker, analysis):
 
 
 def _cache_analysis_get(code, interval, end_str):
-    key = (code, interval, end_str)
+    key = (str(db.CACHE_DB.resolve()), code, interval, end_str, db._cache_version())
     now = time.monotonic()
     with _ANALYSIS_CACHE_LOCK:
         item = _ANALYSIS_CACHE.get(key)
@@ -654,25 +655,59 @@ async def api_kline(request):
     if not _valid_date_str(end_str):
         return JSONResponse({"error": "截止日期格式无效，请使用 YYYY-MM-DD"}, status_code=400)
 
-    # 1. 本地日线与多年期前复权 K 线 / 当日盘中实时行情全走工作线程并发执行，不阻塞 asyncio 事件循环
+    data_warnings = []
+
+    async def _optional_source(fn, *args, default=None):
+        try:
+            result = await asyncio.wait_for(asyncio.to_thread(fn, *args), _KLINE_SOURCE_TIMEOUT)
+            if result is None or isinstance(result, pd.DataFrame) and result.empty:
+                data_warnings.append(f"{fn.__name__} 数据缺失，使用已取得的数据")
+            return result
+        except Exception as exc:
+            data_warnings.append(f"{fn.__name__} 获取失败（{type(exc).__name__}），仅展示已取得且标明来源的数据")
+            return default
+
+    # Optional network enrichment has a deadline; the local database remains available during outages.
     local_task = asyncio.to_thread(db._cache_read, code, "1990-01-01", end_str)
-    ext_task = asyncio.to_thread(sync.fetch_kline_history, code, interval, end_str)
+    ext_task = _optional_source(sync.fetch_kline_history, code, interval, end_str)
     if end_str >= today_str:
         local_frame, ext_frame, live_info = await asyncio.gather(
             local_task,
             ext_task,
-            asyncio.to_thread(sync.fetch_intraday_minute, code, False),
+            _optional_source(sync.fetch_intraday_minute, code, False),
         )
     else:
         local_frame, ext_frame = await asyncio.gather(local_task, ext_task)
         live_info = None
 
     use_ext = False
+    appended_local = False
     if ext_frame is not None and not ext_frame.empty:
         if interval in ("周线", "月线"):
             use_ext = True
         elif local_frame.empty or len(ext_frame) > len(local_frame):
             use_ext = True
+
+    if use_ext and not local_frame.empty:
+        # Append local daily bars only after confirming the two adjusted-price scales agree.
+        overlap = ext_frame.merge(local_frame, on="date", suffixes=("_ext", "_local")).tail(1)
+        price_cols = ("open", "high", "low", "close") if interval == "日线" else ("close",)
+        aligned = not overlap.empty and all(
+            np.isclose(overlap[f"{col}_ext"].iloc[0], overlap[f"{col}_local"].iloc[0], rtol=0, atol=.011)
+            for col in price_cols
+        )
+        if aligned:
+            tail = local_frame.loc[local_frame.date > ext_frame.date.iloc[-1], ext_frame.columns]
+            if not tail.empty:
+                if interval == "日线":
+                    ext_frame = pd.concat([ext_frame, tail], ignore_index=True)
+                else:
+                    for row in tail.to_dict("records"):
+                        ext_frame = _merge_live_bar_into_kline(ext_frame, row, interval, already_resampled=True)
+                appended_local = True
+        else:
+            use_ext = False
+            data_warnings.append("多年行情与本地行情的重叠价格口径不一致，当前使用本地日线")
 
     if not use_ext and local_frame.empty:
         return JSONResponse({"error": f"本地暂无 {code} 在该区间的行情数据"}, status_code=404)
@@ -738,7 +773,8 @@ async def api_kline(request):
 
     # 全套 14 项指标（不按 180 天截断，保留完整多年历史供左拖/缩放与长周期均线/布林带计算）
     base_kline = ext_frame if use_ext else local_frame
-    history_source = "extended" if use_ext else "local"
+    history_source = "extended+local" if appended_local else ("extended" if use_ext else "local")
+    history_source_label = "腾讯前复权历史 + 本地日线" if appended_local else ("腾讯前复权历史" if use_ext else "本地日线")
     local_turns = {
         row.date.strftime("%Y-%m-%d"): (float(row.turn), row.turn_source)
         for row in local_frame.itertuples(index=False)
@@ -752,7 +788,7 @@ async def api_kline(request):
     (bars, analysis), wl_rows, daily_stats = await asyncio.gather(
         asyncio.to_thread(_build_kline_bars, base_kline, interval, use_ext, use_live_ticker, live_info),
         asyncio.to_thread(db.watchlist_load),
-        asyncio.to_thread(sync.fetch_kline_daily_stats, code, turn_days, latest_vol),
+        _optional_source(sync.fetch_kline_daily_stats, code, turn_days, latest_vol, default={}),
     )
     provider_turns = {day: (turn, source) for day, (turn, source, _) in daily_stats.items()}
     amount_src = daily_stats.get(ticker_date)
@@ -780,6 +816,7 @@ async def api_kline(request):
     wl_codes = {r[0] for r in wl_rows}
     ticker_payload = {
         "date": ticker_date,
+        "quote_source": "腾讯行情" if use_live_ticker else ("腾讯前复权历史" if use_ext_ticker else "本地日线"),
         "open": _clean_num(t_open, 2),
         "high": _clean_num(t_high, 2),
         "low": _clean_num(t_low, 2),
@@ -804,6 +841,8 @@ async def api_kline(request):
         "name": name,
         "interval": interval,
         "history_source": history_source,
+        "history_source_label": history_source_label,
+        "data_warnings": data_warnings,
         "bar_count": len(bars),
         "in_watchlist": code in wl_codes,
         "ticker": ticker_payload,
@@ -1290,7 +1329,16 @@ async def api_paper_picks(request):
     live = body.get("live", True)
     if not isinstance(live, bool):
         return JSONResponse({"error": "live 参数必须为布尔值"}, status_code=400)
-    res = await asyncio.to_thread(paper_trader.get_manager().refresh_picks, live)
+    if not _SCREEN_SEM.acquire(blocking=False):
+        return JSONResponse({"error": "当前已有扫描或回放任务运行中，请稍候再试"}, status_code=429)
+    def _run():
+        try:
+            return paper_trader.get_manager().refresh_picks(live)
+        finally:
+            _SCREEN_SEM.release()
+    task = asyncio.create_task(asyncio.to_thread(_run))
+    task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+    res = await asyncio.shield(task)
     return JSONResponse(res)
 
 
@@ -1365,12 +1413,17 @@ async def api_paper_backtest(request):
         return JSONResponse({"error": d_err}, status_code=400)
     if not _SCREEN_SEM.acquire(blocking=False):
         return JSONResponse({"error": "当前已有扫描或回放任务运行中，请稍候再试"}, status_code=429)
+    def _run():
+        try:
+            return paper_trader.run_backtest(days)
+        finally:
+            _SCREEN_SEM.release()
     try:
-        res = await asyncio.to_thread(paper_trader.run_backtest, days)
+        task = asyncio.create_task(asyncio.to_thread(_run))
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        res = await asyncio.shield(task)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
-    finally:
-        _SCREEN_SEM.release()
     return JSONResponse({"ok": True, **res})
 
 

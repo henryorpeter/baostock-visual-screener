@@ -1,6 +1,9 @@
 """纯 NumPy 向量化技术指标、20 套选股策略引擎、历史胜率速验与外部软件导出工具。"""
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
+from itertools import groupby
+from operator import itemgetter
+import math
 import threading
 import time
 import requests
@@ -12,27 +15,51 @@ import db
 import charts
 
 _ARRAY_CACHE_LOCK = threading.Lock()
+_ARRAY_LOAD_LOCK = threading.Lock()
 _ARRAY_CACHE = OrderedDict()
-_FEAT_CACHE = {}
+_FEAT_CACHE = OrderedDict()
 _PULLBACK_STRATEGIES = frozenset(("上升趋势跌停反包", "涨停洗盘策略"))
 
 
 def load_market_arrays(start, end, db_rows, db_newest, db_rev="0"):
     """纯 Python 线程安全 LRU 缓存版全市场 NumPy 数组加载（不依赖 Streamlit 装饰器内部属性）。"""
-    key = (start, end, db_rows, db_newest, db_rev)
+    key = (str(db.CACHE_DB.resolve()), start, end, db_rows, db_newest, db_rev)
     with _ARRAY_CACHE_LOCK:
         cached = _ARRAY_CACHE.get(key)
         if cached is not None:
             _ARRAY_CACHE.move_to_end(key)
             return cached
-    data = _load_market_arrays_raw(start, end)
+    # ponytail: serialize cold loads to bound peak memory; split by key if cold-load contention matters.
+    with _ARRAY_LOAD_LOCK:
+        with _ARRAY_CACHE_LOCK:
+            cached = _ARRAY_CACHE.get(key)
+            if cached is not None:
+                _ARRAY_CACHE.move_to_end(key)
+                return cached
+        data = _load_market_arrays_raw(start, end)
+        with _ARRAY_CACHE_LOCK:
+            _ARRAY_CACHE[key] = data
+            _ARRAY_CACHE.move_to_end(key)
+            while len(_ARRAY_CACHE) > 3:
+                _ARRAY_CACHE.popitem(last=False)
+        return data
+
+
+def _cached_indicators(code, item, trim=True):
+    _, o, h, l, c, v, amt, _, pct = item
+    key = (code, id(c), trim)
     with _ARRAY_CACHE_LOCK:
-        _FEAT_CACHE.clear()
-        _ARRAY_CACHE[key] = data
-        _ARRAY_CACHE.move_to_end(key)
-        while len(_ARRAY_CACHE) > 3:
-            _ARRAY_CACHE.popitem(last=False)
-    return data
+        cached = _FEAT_CACHE.get(key)
+        if cached is not None and cached[0] is c:
+            _FEAT_CACHE.move_to_end(key)
+            return cached[1]
+    feat = _fast_indicators_np(o, h, l, c, v, amt, pct, trim=trim)
+    with _ARRAY_CACHE_LOCK:
+        _FEAT_CACHE[key] = (c, feat)
+        _FEAT_CACHE.move_to_end(key)
+        while len(_FEAT_CACHE) > 12000:
+            _FEAT_CACHE.popitem(last=False)
+    return feat
 
 
 STRATEGIES = {
@@ -128,38 +155,11 @@ def _load_market_arrays_raw(start, end):
             "CASE WHEN turn_source IS NOT NULL THEN turn END,pctChg "
             "FROM daily WHERE +date BETWEEN ? AND ? AND close IS NOT NULL ORDER BY code,date",
             (start, end),
-        ).fetchall()
-    if not rows:
-        return {}
-
-    market = {}
-    cur_code = None
-    d_buf, o_buf, h_buf, l_buf, c_buf, v_buf, a_buf, t_buf, p_buf = [], [], [], [], [], [], [], [], []
-
-    def _flush():
-        if not cur_code or not c_buf:
-            return
-        arrs = tuple(
-            _to_float64_arr(buf)
-            for buf in (o_buf, h_buf, l_buf, c_buf, v_buf, a_buf, t_buf, p_buf)
         )
-        market[cur_code] = (tuple(d_buf), *arrs)
-
-    for code, dt, op, hi, lo, cl, vol, amt, turn, pct in rows:
-        if code != cur_code:
-            _flush()
-            cur_code = code
-            d_buf, o_buf, h_buf, l_buf, c_buf, v_buf, a_buf, t_buf, p_buf = [], [], [], [], [], [], [], [], []
-        d_buf.append(dt)
-        o_buf.append(op)
-        h_buf.append(hi)
-        l_buf.append(lo)
-        c_buf.append(cl)
-        v_buf.append(vol)
-        a_buf.append(amt)
-        t_buf.append(turn)
-        p_buf.append(pct)
-    _flush()
+        market = {}
+        for code, group in groupby(rows, key=itemgetter(0)):
+            columns = tuple(zip(*group))
+            market[code] = (columns[1], *(_to_float64_arr(col) for col in columns[2:]))
     return market
 
 
@@ -209,7 +209,7 @@ def _ema_1d(arr, span):
     return out
 
 
-def _fast_indicators_np(o, h, l, c, v, amt, pct):
+def _fast_indicators_np(o, h, l, c, v, amt, pct, trim=True):
     """纯 NumPy 计算技术指标，结果与 Pandas indicators() 严格一致。"""
     n = len(c)
     if n < 27:
@@ -259,13 +259,18 @@ def _fast_indicators_np(o, h, l, c, v, amt, pct):
     d_arr = np.full(n, np.nan, dtype=np.float64)
     k_prev = d_prev = 50.0
     for idx, rsv in enumerate(k_arr):
-        if np.isfinite(rsv):
+        if math.isfinite(rsv):
             k_prev = (2.0 * k_prev + rsv) / 3.0
             d_prev = (2.0 * d_prev + k_prev) / 3.0
             k_arr[idx], d_arr[idx] = k_prev, d_prev
 
     vol_ma5 = _rolling_mean_1d(v, 5)
     vol_ma20 = _rolling_mean_1d(v, 20)
+
+    if not trim:
+        # Backtests use original bar indices. Trimming 24 warm-up rows here shifts signals into the future.
+        return (o, h, l, c, v, amt, pct, ma5, ma10, ma20, ma25, ma60,
+                rsi, macd, sig, k_arr, d_arr, vol_ma5, vol_ma20)
 
     valid = ~(np.isnan(ma25) | np.isnan(rsi) | np.isnan(macd) | np.isnan(sig) | np.isnan(k_arr) | np.isnan(d_arr))
     if not valid[-1]:
@@ -534,17 +539,7 @@ def screen(
                     amt_ok = (min_amt_yuan <= 0.0) or ((not np.isnan(last_amt)) and last_amt >= min_amt_yuan)
                     active_strats = (bull_strats if pct_ok else []) + (pullback_strats if pullback_pct_ok else [])
                     if active_strats and turn_ok and amt_ok:
-                        f_key = (code, id(c), n_bars, last_close)
-                        with _ARRAY_CACHE_LOCK:
-                            cached_entry = _FEAT_CACHE.get(f_key)
-                            has_cached_feat = cached_entry is not None and cached_entry[0] is c
-                            feat = cached_entry[1] if has_cached_feat else None
-                        if not has_cached_feat:
-                            feat = _fast_indicators_np(o, h, l, c, v, amt, pct)
-                            with _ARRAY_CACHE_LOCK:
-                                if len(_FEAT_CACHE) > 12000:
-                                    _FEAT_CACHE.clear()
-                                _FEAT_CACHE[f_key] = (c, feat)
+                        feat = _cached_indicators(code, item)
                         if feat is not None:
                             lim = _limit_pct_threshold(code, name)
                             for strategy, reason in _eval_strategies_np(feat, active_strats, limit_pct=lim):

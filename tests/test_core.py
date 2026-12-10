@@ -99,7 +99,7 @@ def test_db_cache_read_write_status_and_watchlist(isolated_db):
     assert rows == 30 and newest != "" and rev1 != "0"
     # 覆写同区间数据（模拟除权前复权回补，行数与最新日期不变）必须刷新 cache_rev 使内存选股缓存失效
     df_adj = df.copy()
-    df_adj["close"] = df_adj["close"] * 0.5
+    df_adj[["open", "high", "low", "close"]] *= 0.5
     db._cache_write(df_adj)
     rows2, newest2, rev2 = db._cache_version()
     assert rows2 == rows and newest2 == newest and rev2 != rev1
@@ -115,6 +115,15 @@ def test_db_cache_read_write_status_and_watchlist(isolated_db):
     uni = pd.DataFrame([{"code": "sh.600519", "code_name": "贵州茅台"}])
     db.cache_universe_save(uni)
     assert db.cache_universe_load() == [("sh.600519", "贵州茅台")]
+
+
+def test_invalid_price_relationships_cannot_enter_cache(isolated_db):
+    frame = _make_ohlcv(n=30)
+    frame.loc[0, "high"] = frame.loc[0, "low"] / 2
+    with pytest.raises(ValueError, match="高低开收"):
+        db._cache_write(frame)
+    assert db.cache_status(force=True)["rows"] == 0
+    assert len(sync._sanitize_ohlcv(frame)) == len(frame) - 1
 
 
 # ==================== 2. engine.py tests ====================
@@ -142,6 +151,72 @@ def test_numpy_indicators_match_pandas_exactly():
     ):
         np.testing.assert_allclose(arr, pd_feat[col].to_numpy(), rtol=1e-9, atol=1e-9, equal_nan=True)
     np.testing.assert_allclose(ma60, pd_feat["ma60"].to_numpy(), rtol=1e-9, atol=1e-9, equal_nan=True)
+
+
+def test_untrimmed_indicators_match_every_historical_prefix():
+    frame = _make_ohlcv(n=180, seed=71)
+    raw = [frame[col].to_numpy() for col in ("open", "high", "low", "close", "volume", "amount", "pctChg")]
+    full = engine._fast_indicators_np(*raw, trim=False)
+    assert len(full[3]) == len(frame)
+    for stop in (65, 80, 110, 150, 180):
+        prefix = engine._fast_indicators_np(*(a[:stop] for a in raw))
+        for actual, expected in zip(full, prefix):
+            np.testing.assert_allclose(actual[24:stop], expected, rtol=1e-12, atol=1e-12, equal_nan=True)
+        assert engine._eval_strategies_np(tuple(a[:stop] for a in full), list(engine.STRATEGIES)) == engine._eval_strategies_np(prefix, list(engine.STRATEGIES))
+
+
+def test_drawing_fast_path_preserves_all_consumed_analysis():
+    import patterns
+    frame = _make_ohlcv(n=180, seed=27)
+    full = charts._resample_kline(frame, "日线")
+    fast = charts._resample_kline(frame, "日线", for_drawing=True)
+    for col in ("atr14", "dif", "dea", "macd_hist", "vol_ma5", "vol_ma10", "obv", "obv_ma30"):
+        np.testing.assert_allclose(fast[col], full[col], rtol=1e-12, atol=1e-12, equal_nan=True)
+    full_analysis = patterns.analyze_kline(full)
+    fast_analysis = patterns.analyze_kline(fast, for_drawing=True)
+    for key in ("sr", "channel", "box", "chan", "volume"):
+        assert fast_analysis[key] == full_analysis[key]
+
+
+def test_market_ranges_keep_features_and_concurrent_loads_share_work(isolated_db, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    frame = _make_ohlcv(n=90, seed=27)
+    db._cache_write(frame)
+    engine._ARRAY_CACHE.clear()
+    engine._FEAT_CACHE.clear()
+    first, last = frame.date.iloc[0].strftime("%Y-%m-%d"), frame.date.iloc[-1].strftime("%Y-%m-%d")
+    version = db._cache_version()
+    calls = []
+    original = engine._load_market_arrays_raw
+    entered, release = threading.Event(), threading.Event()
+    def slow_load(start, end):
+        calls.append((start, end))
+        entered.set()
+        assert release.wait(3)
+        return original(start, end)
+    monkeypatch.setattr(engine, "_load_market_arrays_raw", slow_load)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a = pool.submit(engine.load_market_arrays, first, last, *version)
+        assert entered.wait(3)
+        b = pool.submit(engine.load_market_arrays, first, last, *version)
+        release.set()
+        market = a.result(3)
+        assert b.result(3) is market
+    assert calls == [(first, last)]
+    feat = engine._cached_indicators("sh.600000", market["sh.600000"])
+    engine.load_market_arrays("2025-01-01", last, *version)
+    assert engine._cached_indicators("sh.600000", market["sh.600000"]) is feat
+    assert not market["sh.600000"][4].flags.writeable
+    import web_server as web
+    web._cache_analysis_put("sh.600000", "日线", last, "测试", {}, {})
+    assert web._cache_analysis_get("sh.600000", "日线", last) is not None
+    with db.connect() as conn:
+        conn.execute("UPDATE app_settings SET value='external-writer' WHERE key='cache_rev'")
+    assert db._cache_version()[2] == "external-writer", "External updates must invalidate caches immediately"
+    assert web._cache_analysis_get("sh.600000", "日线", last) is None
+    db.cache_universe_save(pd.DataFrame([{"code": "sh.600000", "code_name": "新名称"}]))
+    assert db._cache_version()[2] != "external-writer", "Universe/name changes must invalidate result caches"
 
 
 def test_board_thresholds_and_export_formatters():
@@ -197,6 +272,9 @@ def test_compute_forward_returns_with_resonance(isolated_db):
     df_up["close"] = np.linspace(10.0, 14.0, 25)
     df_dn = _make_ohlcv(n=25, seed=2, trend=-0.01, code="sh.600101")
     df_dn["close"] = np.linspace(10.0, 8.0, 25)
+    for frame in (df_up, df_dn):
+        frame["high"] = frame[["open", "close"]].max(axis=1) * 1.01
+        frame["low"] = frame[["open", "close"]].min(axis=1) * .99
     db._cache_write(pd.concat([df_up, df_dn], ignore_index=True))
 
     sig_date = df_up["date"].iloc[5].strftime("%Y-%m-%d")
@@ -457,6 +535,7 @@ def test_extended_multi_year_kline_history_and_resample(isolated_db, monkeypatch
 
     from urllib.parse import urlencode
     cutoff = weekly_dates[99].strftime("%Y-%m-%d")
+    # This historical request predates the local fixture; no competing local prices exist.
     st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/kline/sh.600519", urlencode({"interval": "周线", "end": cutoff}))
     assert st == 200
     kl = json.loads(raw)
@@ -464,6 +543,50 @@ def test_extended_multi_year_kline_history_and_resample(isolated_db, monkeypatch
     assert kl["bar_count"] == 100 and len(kl["bars"]) == 100
     assert kl["bars"][-1]["volume"] == 500000  # 非科创板手转股 ×100
     assert kl["bars"][-1]["boll_up"] is not None and kl["bars"][-1]["ema60"] is not None
+
+
+def test_extended_daily_tail_requires_matching_adjustment_scale(isolated_db, monkeypatch):
+    import json
+    import web_server as web
+    frame = _make_ohlcv(n=130, code="sh.600519")
+    db._cache_write(frame.tail(30))
+    monkeypatch.setattr(sync, "fetch_intraday_minute", lambda *a: None)
+    extended = frame.iloc[:-1][["date", "open", "high", "low", "close", "volume"]].copy()
+    monkeypatch.setattr(sync, "fetch_kline_history", lambda *a: extended)
+    last = frame.date.iloc[-1].strftime("%Y-%m-%d")
+    status, _, raw = _asgi_call(web.web_app, "GET", "/api/kline/sh.600519", f"end={last}")
+    payload = json.loads(raw)
+    assert status == 200 and payload["bar_count"] == len(frame)
+    assert payload["history_source"] == "extended+local" and payload["ticker"]["quote_source"] == "本地日线"
+    assert payload["bars"][-1]["time"] == payload["ticker"]["date"] == last
+    assert payload["bars"][-1]["close"] == round(frame.close.iloc[-1], 3)
+    extended[["open", "high", "low", "close"]] *= .5
+    status, _, raw = _asgi_call(web.web_app, "GET", "/api/kline/sh.600519", f"end={last}")
+    payload = json.loads(raw)
+    assert status == 200 and payload["history_source"] == "local" and payload["bar_count"] == 30
+    assert any("价格口径不一致" in w for w in payload["data_warnings"])
+
+
+def test_extended_week_month_tail_preserves_period_ohlcv(isolated_db, monkeypatch):
+    import json
+    from urllib.parse import urlencode
+    import web_server as web
+    frame = _make_ohlcv(n=130, code="sh.600519")
+    db._cache_write(frame.tail(30))
+    monkeypatch.setattr(sync, "fetch_intraday_minute", lambda *a: None)
+    last = frame.date.iloc[-1].strftime("%Y-%m-%d")
+    for interval in ("周线", "月线"):
+        cols = ["date", "open", "high", "low", "close", "volume"]
+        extended = charts._resample_kline(frame.iloc[:-2], interval)[cols]
+        expected = charts._resample_kline(frame, interval)
+        monkeypatch.setattr(sync, "fetch_kline_history", lambda *a: extended)
+        status, _, raw = _asgi_call(web.web_app, "GET", "/api/kline/sh.600519", urlencode({"end": last, "interval": interval}))
+        payload = json.loads(raw)
+        assert status == 200 and payload["history_source"] == "extended+local"
+        for col in ("open", "high", "low", "close"):
+            assert payload["bars"][-1][col] == round(expected[col].iloc[-1], 3)
+        assert payload["bars"][-1]["volume"] == round(expected.volume.iloc[-1])
+        assert payload["bars"][-1]["time"] == last
 
 
 def test_web_server_security_hardening(isolated_db):
@@ -600,6 +723,39 @@ def test_intraday_minute_api_and_live_ticker_sync(isolated_db, monkeypatch):
     assert kl["ticker"]["close"] == 14.47 and kl["ticker"]["date"] == today_iso
     assert kl["bars"][-1]["time"] == today_iso and kl["bars"][-1]["close"] == 14.47
     assert kl["bars"][-1]["open"] == 13.0 and kl["bars"][-1]["high"] == 14.47 and kl["bars"][-1]["low"] == 12.88
+
+
+def test_kline_slow_optional_source_returns_verified_local_bars(isolated_db, monkeypatch):
+    import asyncio
+    import json
+    import threading
+    import time
+    from starlette.requests import Request
+    import web_server as web
+    frame = _make_ohlcv(n=90)
+    db._cache_write(frame)
+    release = threading.Event()
+    def blocked_source(*args):
+        release.wait(3)
+        return None
+    monkeypatch.setattr(web, "_KLINE_SOURCE_TIMEOUT", .02)
+    monkeypatch.setattr(web, "_get_universe_cached", lambda: [("sh.600000", "测试")])
+    monkeypatch.setattr(sync, "fetch_kline_history", blocked_source)
+    last = frame.date.iloc[-1].strftime("%Y-%m-%d")
+    async def run():
+        scope = {"type": "http", "path_params": {"code": "sh.600000"},
+                 "query_string": f"end={last}".encode(), "headers": []}
+        started = time.monotonic()
+        try:
+            response = await web.api_kline(Request(scope))
+            assert time.monotonic() - started < 1.5
+            payload = json.loads(response.body)
+            assert response.status_code == 200 and payload["history_source"] == "local"
+            assert payload["bars"][-1]["close"] == round(frame.close.iloc[-1], 3)
+            assert payload["data_warnings"] and "TimeoutError" in payload["data_warnings"][0]
+        finally:
+            release.set()
+    asyncio.run(run())
 
 
 def test_load_market_arrays_resilient_to_dirty_sqlite_and_zero_prices(isolated_db):
@@ -1464,7 +1620,8 @@ def test_update_cache_ex_div_full_range_and_sina_amount(isolated_db, monkeypatch
     # 1. 构造 2026-01-01 起历史本地日线（除权前 20 元），同步窗口仅看最近几日（start='2026-11-20'）
     df = _make_ohlcv(n=6, start="2026-01-05", code="sh.600111")
     df["date"] = pd.to_datetime(["2026-01-05", "2026-01-06", "2026-01-07", "2026-11-20", "2026-11-23", "2026-11-24"])
-    df["close"] = 20.0
+    df[["open", "close"]] = 20.0
+    df["high"], df["low"] = 20.2, 19.8
     db._cache_write(df)
 
     seen_starts = []
@@ -1473,7 +1630,7 @@ def test_update_cache_ex_div_full_range_and_sina_amount(isolated_db, monkeypatch
     monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, progress=None, progress_range=None: {
         "sh.600111": {"date": "2026-11-25", "code": "sh.600111", "name": "除权测试", "open": 10.1, "high": 10.3, "low": 10.0, "close": 10.2, "prev_close": 10.0, "volume": 1e6, "amount": 1.02e7, "turn": 1.0, "pctChg": 2.0, "isST": "0"}
     })
-    def _fake_em(code, f_start, f_end, name=""):
+    def _fake_em(code, f_start, f_end, name="", **kwargs):
         seen_starts.append(f_start)
         return _make_ohlcv(n=3, start="2026-01-05", code=code)
 

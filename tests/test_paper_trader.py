@@ -61,6 +61,7 @@ def _seed_synthetic_market(days=110):
             rows.append({
                 "date": d, "code": code, "open": op, "high": hi, "low": lo, "close": cl,
                 "volume": vol, "amount": round(vol * cl, 2), "turn": 4.2, "pctChg": pct, "isST": "0",
+                "turn_source": "测试数据",
             })
             px = cl
     db._cache_write(pd.DataFrame(rows))
@@ -149,14 +150,14 @@ def test_drawing_filter_blocks_overhead_resistance(monkeypatch):
         "date": dates, "open": np.full(60, 10.0), "high": np.full(60, 10.2),
         "low": np.full(60, 9.8), "close": np.full(60, 10.0), "volume": np.full(60, 1e6),
     })
-    monkeypatch.setattr(pt.patterns, "analyze_kline", lambda kdf, interval="日线": {
+    monkeypatch.setattr(pt.patterns, "analyze_kline", lambda kdf, interval="日线", **_: {
         "sr": [{"price": 10.15}, {"price": 9.65}],
         "divergences": [], "channel": None, "box": None, "chan": {"signals": []},
     })
     res = pt._evaluate_drawing_context(df, price=10.0, stop_loss_pct=5.0)
     assert res["reject"] is True and "阻力位" in res["reject_reason"]
 
-    monkeypatch.setattr(pt.patterns, "analyze_kline", lambda kdf, interval="日线": {
+    monkeypatch.setattr(pt.patterns, "analyze_kline", lambda kdf, interval="日线", **_: {
         "sr": [{"price": 11.50}, {"price": 9.70}],
         "divergences": [], "channel": {"kind": "up"}, "box": {"status": "向上突破", "low": 9.70, "target_up": 11.80},
         "chan": {"signals": []},
@@ -226,3 +227,108 @@ def test_backtest_zero_lookahead_and_paper_api(paper_db):
     assert code_pk == 200 and "items" in data_pk and "summary" in data_pk
     code_rst, data_rst = asyncio.run(_asgi("POST", "/api/paper/reset", {"initial_cash": 200000}))
     assert code_rst == 200 and data_rst["state"]["metrics"]["initial_cash"] == 200000.0
+
+
+def test_backtest_signal_price_is_previous_close_and_cache_invalidates(paper_db, monkeypatch):
+    dates = _seed_synthetic_market(days=110)
+    cfg = pt._normalize_config({"use_drawing_filter": False, "min_amount_yi": .1, "max_hold_days": 1,
+                                "strategies": ["2560战法"]})
+    def evaluate(feat, strategies, limit_pct=9.5):
+        return [("2560战法", f"signal_close={feat[3][-1]}")]
+    monkeypatch.setattr(pt.engine, "_eval_strategies_np", evaluate)
+    result = pt.run_backtest(30, cfg)
+    buys = [t for t in result["trades"] if t["action"] == "BUY"]
+    assert buys
+    with db.connect() as conn:
+        for trade in buys:
+            previous = conn.execute("SELECT close FROM daily WHERE code=? AND date<? ORDER BY date DESC LIMIT 1",
+                                    (trade["code"], trade["trade_date"])).fetchone()[0]
+            assert float(trade["reason"].split("signal_close=")[1]) == previous
+    assert pt.run_backtest(30, cfg) is result
+    cutoff = dates[-15]
+    with db.connect() as conn:
+        # Future candles, future ST flags and today's name cannot change earlier signals or fills.
+        conn.execute("UPDATE daily SET open=open*2,high=high*2,low=low*2,close=close*2,isST='1' WHERE date>?", (cutoff,))
+        conn.execute("UPDATE stock_names SET name='ST现在改名'")
+        conn.execute("UPDATE app_settings SET value='future-perturbed' WHERE key='cache_rev'")
+    changed_future = pt.run_backtest(30, cfg)
+    assert [t for t in result["trades"] if t["trade_date"] <= cutoff]
+    for key, date_key in (("trades", "trade_date"), ("equity", "day")):
+        before = [{k: v for k, v in r.items() if k != "name"} for r in result[key] if r[date_key] <= cutoff]
+        after = [{k: v for k, v in r.items() if k != "name"} for r in changed_future[key] if r[date_key] <= cutoff]
+        assert before == after
+    result = changed_future
+    altered = dict(cfg, stop_loss_pct=7.0)
+    assert pt.run_backtest(30, altered) is not result
+    with db.connect() as conn:
+        conn.execute("UPDATE app_settings SET value='changed-bars' WHERE key='cache_rev'")
+    assert pt.run_backtest(30, cfg) is not result
+
+
+def test_picks_missing_financials_are_rejected_and_historical_mode_is_offline(paper_db, monkeypatch):
+    dates = _seed_synthetic_market(days=110)
+    cfg = pt._normalize_config({"use_drawing_filter": False, "use_fundamental_filter": True, "min_amount_yi": .1})
+    row = {"代码": "sh.600519", "名称": "测试股", "收盘": 10., "涨跌幅%": 3., "换手率%": 4.,
+           "成交额(亿)": 3., "策略": "2560战法", "信号说明": "测试信号"}
+    monkeypatch.setattr(pt.engine, "screen", lambda *a, **kw: (pd.DataFrame([row]), {}))
+    monkeypatch.setattr(pt.sync, "_fetch_tencent_snapshots", lambda *a, **kw: {})
+    monkeypatch.setattr(pt.sync, "fetch_hot_ranks", lambda *a, **kw: {})
+    monkeypatch.setattr(pt.sync, "fetch_market_leaders", lambda *a, **kw: {})
+    monkeypatch.setattr(pt.sync, "fetch_market_flow", lambda *a, **kw: {})
+    monkeypatch.setattr(pt.sync, "fetch_stock_fundamentals", lambda *a, **kw: {})
+    result = pt.select_good_stocks(cfg=cfg, live=True)
+    assert result["items"] == []
+    assert any("财报数据缺失" in r["reason"] for r in result["rejected"])
+    assert result["data_warnings"]
+    def must_not_fetch(*a, **kw):
+        raise AssertionError("Historical selection must not request today's data")
+    monkeypatch.setattr(pt.sync, "_fetch_tencent_snapshots", must_not_fetch)
+    historical = pt.select_good_stocks(cfg=cfg, as_of_date=dates[-1], live=True)
+    assert historical["items"][0]["fundamental_status"] == "not_checked"
+    assert historical["items"][0]["quote_source"] == "本地日线"
+    monkeypatch.setattr(pt.sync, "_fetch_tencent_snapshots", lambda *a, **kw: {})
+    monkeypatch.setattr(pt.sync, "fetch_stock_fundamentals", lambda *a, **kw: {"financial": {"report_name": "空字段财报"}})
+    partial = pt.select_good_stocks(cfg=cfg, live=True)
+    assert not partial["items"] and any("财报关键字段不完整" in r["reason"] for r in partial["rejected"])
+    fin = {"report_date": "2026-09-30", "quarters": [{"profit_yi": 2.}, {"profit_yi": 1.}],
+           "loss_streak": 0, "debt_ratio": 20., "roe": 12., "profit_yoy": 5.}
+    monkeypatch.setattr(pt.sync, "fetch_stock_fundamentals", lambda *a, **kw: {"financial": fin})
+    monkeypatch.setattr(pt.sync, "_fetch_tencent_snapshots", lambda *a, **kw: {"sh.600519": {"date": "2099-01-01", "close": 99.}})
+    checked = pt.select_good_stocks(cfg=cfg, live=True)
+    assert checked["items"][0]["fundamental_status"] == "checked"
+    assert checked["items"][0]["quote_source"] == "本地日线" and checked["items"][0]["price"] == 10.
+    assert any("日期不匹配" in warning for warning in checked["data_warnings"])
+    monkeypatch.setattr(pt.sync, "_fetch_tencent_snapshots", lambda *a, **kw: {"sh.600519": {"date": dates[-1], "close": 10., "pctChg": 0.}})
+    flat = pt.select_good_stocks(cfg=cfg, live=True)["items"][0]
+    assert flat["pctChg"] == 0. and flat["quote_source"] == "腾讯行情"
+
+
+def test_picks_reuse_only_matching_config_account_and_revision(paper_db, monkeypatch):
+    calls = []
+    monkeypatch.setattr(pt, "select_good_stocks", lambda **kw: calls.append(kw) or {"items": [], "date": "2026-12-09"})
+    mgr = pt.get_manager()
+    first = mgr.refresh_picks(live=False)
+    assert mgr.refresh_picks(live=False) is first and len(calls) == 1
+    pt.save_config({"stop_loss_pct": 7.0})
+    mgr.refresh_picks(live=False)
+    assert len(calls) == 2
+    db.paper_account_reset(200000)
+    mgr.refresh_picks(live=False)
+    assert len(calls) == 3
+    assert pt._normalize_config({"strategies": [[], {}, "2560战法", "2560战法"], "max_positions": float("inf")})["strategies"] == ["2560战法"]
+
+
+def test_drawing_failure_and_reported_divergence_do_not_pass_risk_filter(monkeypatch):
+    frame = pd.DataFrame({"date": pd.bdate_range("2026-01-01", periods=60), "open": 10., "close": 10.,
+                          "high": 10.5, "low": 9.5, "volume": 1e6})
+    monkeypatch.setattr(pt.patterns, "analyze_kline", lambda *a, **kw: {"volume": {"divergence": "bearish"}})
+    assert pt._evaluate_drawing_context(frame, 10., 5.)["reject_reason"] == "近期出现顶背离"
+    def fail(*a, **kw):
+        raise ValueError("invalid series")
+    monkeypatch.setattr(pt.patterns, "analyze_kline", fail)
+    assert pt._evaluate_drawing_context(frame, 10., 5.)["reject"]
+
+
+def test_metrics_without_losses_does_not_invent_profit_ratio():
+    metrics = pt._compute_metrics(100., 110., [], [{"action": "SELL", "pnl": 10., "fee": 0.}])
+    assert metrics["win_rate"] == 100. and metrics["profit_factor"] is None

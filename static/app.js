@@ -274,9 +274,9 @@
     setTimeout(() => el.remove(), 2800);
   }
 
-  async function apiJson(url, opts = {}) {
+  async function apiJson(url, opts = {}, timeoutMs = 90000) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 90000);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(url, { ...opts, signal: opts.signal || controller.signal });
       let data;
@@ -4253,6 +4253,7 @@
       state.currentName = data.name || name || code;
       renderTickerStrip(data);
       renderChart(data);
+      if (data.data_warnings?.length) showToast("部分行情源未及时返回，当前展示已取得的数据；缺失项保留为空", true);
       loadDiagnosis(code, interval, false);
     } catch (err) {
       if (seq === state.klineReqSeq) {
@@ -4276,8 +4277,10 @@
         liveEl.textContent = hhmm ? `盘中 ${hhmm}` : "盘中实时";
         liveEl.classList.remove("hidden");
       } else {
-        liveEl.classList.add("hidden");
+        liveEl.textContent = t.date ? `收盘 ${t.date}` : "日期未提供";
+        liveEl.classList.remove("hidden");
       }
+      liveEl.title = t.quote_source || data.history_source_label || "行情来源未标注";
     }
 
     const pEl = $("tickerPrice");
@@ -8446,7 +8449,10 @@
         ctxEl.classList.add("hidden");
       }
     }
-    if (metaEl) metaEl.textContent = `${picks.date || ""} ${picks.updated_at || ""} · ${picks.summary || ""}`;
+    if (metaEl) {
+      metaEl.textContent = `${picks.date || ""} ${picks.updated_at || ""} · ${picks.summary || ""}`;
+      metaEl.title = (picks.data_warnings || []).join("；");
+    }
     const rawItems = picks.items || [];
     const heldSet = new Set((state.paperState?.positions || []).map((p) => p.code));
     const filtered = rawItems.map((it, origIdx) => ({ it, origIdx })).filter(({ it }) => {
@@ -8484,6 +8490,7 @@
               </div>
             </div>
             <div class="pt-pick-tags">${stratTags}${drawTags}</div>
+            <div class="pt-stock-code mono">行情 ${escHtml(it.quote_date || picks.date || "")} · ${escHtml(it.quote_source || "来源未标注")} · 信号 ${escHtml(it.signal_date || picks.date || "")} · ${it.fundamental_status === "checked" ? `已核查 ${escHtml(it.financial_report_date || "")} 财报（${escHtml(it.financial_source || "")}）` : "财报未核查"}</div>
             <div class="pt-pick-foot">
               <div class="pt-pick-levels mono">${escHtml(lvls || it.reason || "")}</div>
               <div class="pt-pick-btns">
@@ -8810,41 +8817,25 @@
   }
 
   let _ptProgTimer = null;
-  let _ptProgHideTimer = null;
-  let _ptProgVal = 0;
 
-  function setPtLoading(show, title = "正在处理…", sub = "请稍候，完成后自动刷新数据", stages = null) {
+  function setPtLoading(show, title = "正在处理…", sub = "请稍候，完成后自动刷新数据") {
     const mask = $("ptLoadingMask");
     const fill = $("ptProgFill");
     const pctEl = $("ptProgPct");
     if (!mask) return;
     clearInterval(_ptProgTimer);
-    clearTimeout(_ptProgHideTimer);
     if (show) {
-      _ptProgVal = 8;
+      const started = Date.now();
       if ($("ptLoadingTitle")) $("ptLoadingTitle").textContent = title;
       if ($("ptLoadingSub")) $("ptLoadingSub").textContent = sub;
-      if (fill) fill.style.width = "8%";
-      if (pctEl) pctEl.textContent = "8%";
+      if (fill) { fill.style.width = "100%"; fill.style.opacity = "0.3"; }
+      if (pctEl) pctEl.textContent = "已用 0 秒";
       mask.classList.remove("hidden");
-      const stepList = Array.isArray(stages) && stages.length ? stages : [[35, sub], [70, sub], [92, "正在汇总结果…"]];
       _ptProgTimer = setInterval(() => {
-        const inc = _ptProgVal < 55 ? 6 : (_ptProgVal < 82 ? 3 : 1);
-        _ptProgVal = Math.min(95, _ptProgVal + inc);
-        if (fill) fill.style.width = `${_ptProgVal}%`;
-        if (pctEl) pctEl.textContent = `${_ptProgVal}%`;
-        for (const [th, txt] of stepList) {
-          if (_ptProgVal >= th && $("ptLoadingSub")) $("ptLoadingSub").textContent = txt;
-        }
-      }, 280);
+        if (pctEl) pctEl.textContent = `已用 ${Math.floor((Date.now() - started) / 1000)} 秒`;
+      }, 1000);
     } else {
-      if (fill) fill.style.width = "100%";
-      if (pctEl) pctEl.textContent = "100%";
-      _ptProgHideTimer = setTimeout(() => {
-        mask.classList.add("hidden");
-        if (fill) fill.style.width = "0%";
-        if (pctEl) pctEl.textContent = "0%";
-      }, 160);
+      mask.classList.add("hidden");
     }
   }
 
@@ -8996,11 +8987,7 @@
     $("btnPtPicks")?.addEventListener("click", async () => {
       const btn = $("btnPtPicks");
       if (btn) { btn.disabled = true; btn.textContent = "精选中…"; }
-      setPtLoading(true, "正在精选今日好票…", "正在扫描全市场多策略共振…", [
-        [28, "正在并发拉取盘面资金、主线龙头、竞价与人气热榜…"],
-        [62, "正在执行画线支撑阻力把关与顶背离过滤…"],
-        [85, "正在执行基本面排雷与五维综合评分排序…"],
-      ]);
+      setPtLoading(true, "正在精选今日好票…", "正在扫描策略、核查画线与财报，并获取实时上下文…");
       try {
         const res = await apiJson("/api/paper/picks", {
           method: "POST",
@@ -9021,11 +9008,7 @@
     $("btnPtRunCycle")?.addEventListener("click", async () => {
       const btn = $("btnPtRunCycle");
       if (btn) { btn.disabled = true; btn.textContent = "执行中…"; }
-      setPtLoading(true, "正在执行一轮自动模拟…", "正在巡检当前持仓实时价格与止盈止损…", [
-        [35, "正在执行五维精选好票与画线把关…"],
-        [72, "正在按 100 股整数手与涨跌停规则撮合建仓…"],
-        [90, "正在落盘净值快照并合并微信通知…"],
-      ]);
+      setPtLoading(true, "正在执行一轮自动模拟…", "正在巡检持仓、筛选标的并执行模拟撮合…");
       try {
         const res = await apiJson("/api/paper/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }, 90000);
         if (res.state) {
@@ -9047,11 +9030,7 @@
       const btn = $("btnPtBacktest");
       const days = Number($("ptBtDays")?.value) || 60;
       if (btn) { btn.disabled = true; btn.textContent = "回放中…"; }
-      setPtLoading(true, `正在执行近 ${days} 日历史回放…`, "正在加载本地日线并预计算全市场因果指标…", [
-        [32, "正在逐日推演策略信号与 T+1 开盘撮合…"],
-        [68, "正在逐日运行画线支撑阻力与移动止盈风控…"],
-        [88, "正在统计收益率、最大回撤与分策略胜率…"],
-      ]);
+      setPtLoading(true, `正在执行近 ${days} 日历史回放…`, "正在计算历史指标、逐日撮合并统计结果…");
       try {
         const res = await apiJson("/api/paper/backtest", {
           method: "POST",
@@ -9068,7 +9047,8 @@
         $("ptLedgerSeg")?.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === "trades"));
         drawPaperEquityChart();
         renderPaperLedger();
-        showToast(`近 ${res.metrics?.days || days} 日零未来函数回放完成：收益 ${fmtPct(res.metrics?.total_return_pct)}`);
+        showToast(`近 ${res.metrics?.days || days} 日回放完成：收益 ${fmtPct(res.metrics?.total_return_pct)}`);
+        if ($("ptRuntimeMsg")) $("ptRuntimeMsg").textContent = (res.data_warnings || []).join("；");
       } catch (err) {
         showToast("历史回放失败：" + err.message, true);
       } finally {

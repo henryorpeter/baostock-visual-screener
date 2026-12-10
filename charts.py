@@ -84,7 +84,7 @@ def _rsi_series(close, window):
     return rsi
 
 
-def _resample_kline(frame, interval, already_resampled=False):
+def _resample_kline(frame, interval, already_resampled=False, for_drawing=False):
     d = frame.copy()
     d["date"] = pd.to_datetime(d["date"])
     d = d.sort_values("date").dropna(subset=["open", "high", "low", "close"])
@@ -102,6 +102,19 @@ def _resample_kline(frame, interval, already_resampled=False):
             date=("date", "last"), open=("open", "first"), high=("high", "max"),
             low=("low", "min"), close=("close", "last"), volume=("volume", "sum"),
         ).reset_index(drop=True)
+    if for_drawing:
+        # Only these causal indicators are consumed by support/channel/Chan and volume analysis.
+        d["dif"] = d.close.ewm(span=12, adjust=False).mean() - d.close.ewm(span=26, adjust=False).mean()
+        d["dea"] = d.dif.ewm(span=9, adjust=False).mean()
+        d["macd_hist"] = (d.dif - d.dea) * 2
+        prev_c = d.close.shift(1)
+        tr = pd.concat([(d.high - d.low), (d.high - prev_c).abs(), (d.low - prev_c).abs()], axis=1).max(axis=1)
+        d["atr14"] = tr.ewm(alpha=1.0 / 14.0, min_periods=14, adjust=False).mean()
+        d["vol_ma5"] = d.volume.rolling(5).mean()
+        d["vol_ma10"] = d.volume.rolling(10).mean()
+        d["obv"] = (np.sign(d.close.diff().fillna(0.0)) * d.volume).cumsum()
+        d["obv_ma30"] = d.obv.rolling(30).mean()
+        return d
     # 主图均线 MA / EMA / BOLL / BBI / SAR / KC
     for window in (3, 5, 6, 10, 12, 20, 24, 30):
         d[f"ma{window}"] = d.close.rolling(window).mean()

@@ -2377,7 +2377,7 @@ def diagnose_stock(analysis, fundamentals=None, profile=None, ticker=None, name=
     }
 
 
-def analyze_kline(kdf, interval="日线"):
+def analyze_kline(kdf, interval="日线", for_drawing=False):
     """对 charts._resample_kline 输出的日/周/月 K 线执行全套自动画线与形态/缠论/量能分析。"""
     empty = {
         "sr": [],
@@ -2434,10 +2434,12 @@ def analyze_kline(kdf, interval="日线"):
     sr = _detect_sr(high, low, close, atr_now, win_start, interval)
     trendlines, channel = _detect_trend_and_channel(high, low, close, atr_arr, atr_now, win_start, interval)
     box = _detect_box(high, low, close, atr_now, win_start, interval)
-    fib = _detect_fib(high, low, win_start)
-    triangle, flag = _detect_triangle_wedge_flag(high, low, close, atr_arr, atr_now, win_start, interval)
-    gaps = _detect_gaps(high, low, close, atr_arr, win_start)
-    abc, formations = _detect_patterns_and_abc(high, low, close, atr_arr, win_start)
+    fib, triangle, flag, abc, gaps, formations = None, None, None, None, [], []
+    if not for_drawing:
+        fib = _detect_fib(high, low, win_start)
+        triangle, flag = _detect_triangle_wedge_flag(high, low, close, atr_arr, atr_now, win_start, interval)
+        gaps = _detect_gaps(high, low, close, atr_arr, win_start)
+        abc, formations = _detect_patterns_and_abc(high, low, close, atr_arr, win_start)
     chan = _detect_chanlun(c_high, c_low, c_hist, c_dif, chan_start)
     volume_diag = _analyze_volume(close, high, low, vol_arr, vma5_arr, vma10_arr, obv_arr, obv_ma30_arr)
 
