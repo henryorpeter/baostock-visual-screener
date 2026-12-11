@@ -56,6 +56,8 @@ context.loadKline = async () => {};
 context.loadIntraday = async () => {};
 context.savePrefs = () => {};
 context.stopPaperPolling = () => {};
+context.stopLeadersPolling = () => {};
+context.startLeadersPolling = () => {};
 context.toggleMfFullscreen = next => { context.state.mfFullscreen = next; };
 const load = (start, end) => vm.runInContext(source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start))), context);
 load("  const $ =", "  const PREFS_KEY");

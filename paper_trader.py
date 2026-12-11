@@ -499,21 +499,21 @@ def calc_sell_fee(amount, cfg):
     return round(comm + transfer + stamp, 2)
 
 
-def is_limit_up(code, name, pct_chg, price=None, limit_up_px=None):
+def is_limit_up(code, name, pct_chg, price=None, limit_up_px=None, trade_date=None):
     if limit_up_px and price and limit_up_px > 0:
         return price >= limit_up_px - 0.005
     if pct_chg is None or not math.isfinite(float(pct_chg)):
         return False
-    lim = engine._limit_pct_threshold(code, name)
+    lim = engine._limit_pct_threshold(code, name, trade_date)
     return float(pct_chg) >= lim - 0.15
 
 
-def is_limit_down(code, name, pct_chg, price=None, limit_down_px=None):
+def is_limit_down(code, name, pct_chg, price=None, limit_down_px=None, trade_date=None):
     if limit_down_px and price and limit_down_px > 0:
         return price <= limit_down_px + 0.005
     if pct_chg is None or not math.isfinite(float(pct_chg)):
         return False
-    lim = engine._limit_pct_threshold(code, name)
+    lim = engine._limit_pct_threshold(code, name, trade_date)
     return float(pct_chg) <= -(lim - 0.15)
 
 
@@ -880,7 +880,7 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
     for ent in grouped.values():
         hit_cnt = len(ent["strategies"])
         # 剔除当日已封涨停买不进的票
-        if is_limit_up(ent["code"], ent["name"], ent["pctChg"]):
+        if is_limit_up(ent["code"], ent["name"], ent["pctChg"], trade_date=newest):
             continue
         components = [{"label": "策略基础", "value": 42.0},
                       {"label": f"{hit_cnt}项策略共振", "value": min(26.0, (hit_cnt - 1) * 11.0)}]
@@ -937,11 +937,15 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
         # One shared deadline includes all providers. Executor context exit used to wait for timed-out jobs.
         deadline = time.monotonic() + 8.0
 
-        def _result(future, label):
+        def _result(future, label, require_current=False):
             try:
                 result = future.result(timeout=max(0.0, deadline - time.monotonic()))
                 if not result or isinstance(result, dict) and result.get("available") is False:
                     data_warnings.append(f"{label}数据暂不可用")
+                    return {}
+                if require_current and (not isinstance(result, dict) or result.get("available") is not True
+                        or result.get("stale") is not False or result.get("trade_date") != newest):
+                    data_warnings.append(f"{label}日期或数据状态未经核验，未计入积分")
                     return {}
                 if isinstance(result, dict) and (result.get("stale") or
                         result.get("trade_date") and result["trade_date"] != newest):
@@ -962,27 +966,40 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
 
         try:
             hot = _result(f_hot, "人气热榜")
-            hot_dual = {x["code"] for x in (hot.get("dual") or []) if x.get("code")}
-            for k in ("ths", "em"):
-                for x in (hot.get(k) or [])[:30]:
-                    if x.get("code"):
-                        hot_single_top.add(x["code"])
+            current_hot = (hot.get("available") is True and hot.get("stale") is False
+                           and hot.get("trade_date") == newest)
+            if hot and not current_hot:
+                data_warnings.append("人气热榜日期或报价未经核验，本轮不计入人气加分")
+            if current_hot:
+                def verified_hot(row):
+                    return (isinstance(row, dict) and row.get("code")
+                            and row.get("quote_date") == newest
+                            and row.get("quote_status") in ("live", "snapshot"))
+
+                hot_dual = {x["code"] for x in (hot.get("dual") or []) if verified_hot(x)}
+                for k in ("ths", "em"):
+                    for x in (hot.get(k) or [])[:30]:
+                        if verified_hot(x):
+                            hot_single_top.add(x["code"])
         except Exception:
             pass
         try:
             ldr = _result(f_ldr, "主线龙头")
-            for lcode, info in (ldr.get("leader_map") or {}).items():
+            current_leaders = (ldr.get("complete") is True and ldr.get("trade_date") == _now_cn().date().isoformat())
+            if ldr and not current_leaders:
+                data_warnings.append("主线样本日期未对齐或不完整，本轮不计入主线加分")
+            for lcode, info in ((ldr.get("leader_map") or {}) if current_leaders else {}).items():
                 if isinstance(info, dict):
                     leader_map[lcode] = info.get("role") or "龙头"
             leader_sectors = [
                 str(s.get("name") or s.get("sector") or "").strip()
-                for s in (ldr.get("sectors") or [])[:6]
-                if (s.get("name") or s.get("sector"))
-            ]
+                for s in (ldr.get("sectors") or [])
+                if current_leaders and s.get("is_mainline") is True and s.get("quote_verified") is True and (s.get("name") or s.get("sector"))
+            ][:6]
         except Exception:
             pass
         try:
-            mf_ind = _result(f_mflow_ind, "行业资金")
+            mf_ind = _result(f_mflow_ind, "行业资金", require_current=True)
             if not mf_ind:
                 raise ValueError("缺少盘面数据，不生成情绪判断")
             inflow_sectors = [str(x.get("name") or "").strip() for x in (mf_ind.get("inflow") or [])[:10] if x.get("name")]
@@ -1015,7 +1032,7 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
         except Exception:
             market_context = None
         try:
-            mf_stk = _result(f_mflow_stk, "个股资金")
+            mf_stk = _result(f_mflow_stk, "个股资金", require_current=True)
             for x in (mf_stk.get("inflow") or [])[:80]:
                 if x.get("code") and x.get("net_yi") is not None:
                     stock_inflow_map[x["code"]] = float(x["net_yi"])
@@ -1057,7 +1074,7 @@ def select_good_stocks(cfg=None, as_of_date=None, live=True, top_n=12):
                 continue
             price = float(snap["close"])
             pct = float(snap["pctChg"])
-            if is_limit_up(code, ent["name"], pct, price=price, limit_up_px=snap.get("limit_up")):
+            if is_limit_up(code, ent["name"], pct, price=price, limit_up_px=snap.get("limit_up"), trade_date=snap.get("date")):
                 rejected.append({"code": code, "name": ent["name"], "reason": "盘中已涨停封板"})
                 continue
 
@@ -1280,6 +1297,7 @@ class PaperTradingManager:
         self._picks_lock = threading.Lock()
         self._picks_key = None
         self._picks_at = 0.0
+        self._configuration_revision = 0
         self._valuation_lock = threading.Lock()
         self._valuation_cache = ((), 0.0, {})
         self._trade_metrics_cache = (None, {})
@@ -1318,6 +1336,7 @@ class PaperTradingManager:
                 raise
             self._last_picks = self._picks_key = None
             self._last_tail_picks = None
+            self._configuration_revision += 1
             if (isinstance(patch, dict) and any(patch.get(key) is False for key in switches)
                     and not any(cfg.get(key) for key in switches)):
                 # Pause trading before attempting OS changes, even if the OS is unavailable.
@@ -1331,6 +1350,7 @@ class PaperTradingManager:
             db.paper_account_reset(capital)
             self._last_picks = self._picks_key = None
             self._last_tail_picks = None
+            self._configuration_revision += 1
 
     def _loop(self):
         while not self._stop.is_set():
@@ -1539,15 +1559,19 @@ class PaperTradingManager:
 
     def refresh_picks(self, live=True, force=False):
         with self._picks_lock:
-            cfg = get_config()
-            acct = db.paper_account_get(cfg["initial_cash"])
-            key = (str(db.CACHE_DB.resolve()), live, _now_cn().date().isoformat(), db._cache_version(), json.dumps(cfg, sort_keys=True), acct["cash"],
-                   tuple((p["code"], p["shares"], p["cost_price"]) for p in db.paper_positions_load()))
             with self._lock:
+                configuration_revision = self._configuration_revision
+                cfg = get_config()
+                acct = db.paper_account_get(cfg["initial_cash"])
+                key = (str(db.CACHE_DB.resolve()), live, _now_cn().date().isoformat(), db._cache_version(), json.dumps(cfg, sort_keys=True), acct["cash"],
+                       tuple((p["code"], p["shares"], p["cost_price"]) for p in db.paper_positions_load()))
                 if not force and self._last_picks is not None and self._picks_key == key and time.monotonic() - self._picks_at < 30:
                     return self._last_picks
             res = select_good_stocks(cfg=cfg, live=live, top_n=12)
             with self._lock:
+                if configuration_revision != self._configuration_revision:
+                    return dict(res, items=[], rejected=[], stale=True,
+                                summary="精选期间交易设置或账户已改变，请重新精选")
                 self._last_picks = res
                 self._picks_key = key
                 self._picks_at = time.monotonic()
@@ -1577,9 +1601,13 @@ class PaperTradingManager:
         error = _paper_session_error(_now_cn())
         if error:
             return False, error
+        with self._lock:
+            configuration_revision = self._configuration_revision
         picks = self.refresh_picks(live=True)
         item = next((it for it in picks.get("items", []) if it["code"] == code), None)
         with self._lock:
+            if configuration_revision != self._configuration_revision:
+                return False, "精选期间交易设置或账户已改变，请重新精选后买入"
             error = _paper_session_error(_now_cn())
             if error:
                 return False, error
@@ -1676,7 +1704,7 @@ class PaperTradingManager:
                 return False, f"A 股 T+1 规则限制：{pos['name']} 为 {pos['buy_date']} 买入，需次一交易日方可卖出"
 
             price = q["price"] if q and q["price"] > 0 else pos["cost_price"]
-            if q and is_limit_down(code, pos["name"], q["pctChg"], price=price, limit_down_px=q.get("limit_down")):
+            if q and is_limit_down(code, pos["name"], q["pctChg"], price=price, limit_down_px=q.get("limit_down"), trade_date=q.get("date")):
                 return False, f"{pos['name']} 报价触及跌停，无法核实可卖成交，暂不模拟卖出"
 
             exec_px = max(_slippage_price(price, -float(cfg["slippage_bps"])), q["limit_down"])
@@ -1803,7 +1831,7 @@ class PaperTradingManager:
                     elif int(cfg["max_hold_days"]) > 0 and _count_trade_days_between(p["buy_date"], trade_day, current_session=True) >= int(cfg["max_hold_days"]):
                         sell_reason = f"持仓满 {cfg['max_hold_days']} 个交易日轮动离场"
 
-                if sell_reason and q and is_limit_down(p["code"], p["name"], q["pctChg"], price=cur_px, limit_down_px=q.get("limit_down")):
+                if sell_reason and q and is_limit_down(p["code"], p["name"], q["pctChg"], price=cur_px, limit_down_px=q.get("limit_down"), trade_date=q.get("date")):
                     sell_reason = ""  # 跌停封死卖不出，次日再处理
 
                 if sell_reason:
@@ -2142,8 +2170,9 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
 
         st_days = set(conn.execute(
             "SELECT code,date FROM daily WHERE +date BETWEEN ? AND ? AND isST='1'",
-            (sim_start, newest),
+            (warmup_start, newest),
         ))
+    st_codes = {code for code, _ in st_days}
     frames = engine.load_market_arrays(warmup_start, newest, *version)
     if not frames:
         raise ValueError("所选回放区间无行情数据")
@@ -2195,14 +2224,15 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
                 if idx is None or idx < 1:
                     continue
                 name, _, o, h, l, cl, v, _, _, pct, _, lim = stock_data[code]
-                lim = engine._limit_pct_threshold(code, "ST") if (code, day_s) in st_days else lim
+                lim = engine._limit_pct_threshold(code, "ST" if (code, day_s) in st_days else "", day_s)
                 op_px = float(o[idx])
                 prev_cl = float(cl[idx - 1])
                 if not (math.isfinite(op_px) and op_px > 0 and float(v[idx]) > 0):
                     continue
                 # Paper fills use the opening quote; no future high/low is used to infer a queue result.
-                upper = round(prev_cl * (1 + sync._board_limit_ratio(code, "ST" if (code, day_s) in st_days else "")), 2)
-                lower = round(prev_cl * (1 - sync._board_limit_ratio(code, "ST" if (code, day_s) in st_days else "")), 2)
+                ratio = sync._board_limit_ratio(code, "ST" if (code, day_s) in st_days else "", day_s)
+                upper = sync._price_limit(prev_cl, ratio)
+                lower = sync._price_limit(prev_cl, -ratio)
                 if _board_entry_error(op_px, upper, lower):
                     rejections["涨跌停价格缺失或越界"] += 1
                     continue
@@ -2239,7 +2269,7 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
             if idx is None:
                 continue
             name, _, o, h, l, cl, v, _, _, pct, _, lim = stock_data[code]
-            lim = engine._limit_pct_threshold(code, "ST") if (code, day_s) in st_days else lim
+            lim = engine._limit_pct_threshold(code, "ST" if (code, day_s) in st_days else "", day_s)
             op_px, hi_px, lo_px, cl_px = float(o[idx]), float(h[idx]), float(l[idx]), float(cl[idx])
             p["last_close"] = cl_px
             if p["buy_day_i"] >= day_i:
@@ -2278,7 +2308,7 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
                 # 若当日收盘跌停且以收盘价卖则卖不出
                 if sell_px == cl_px and float(pct[idx]) <= -(lim - 0.15):
                     continue
-                lower = round(float(cl[idx - 1]) * (1 - sync._board_limit_ratio(code, "ST" if (code, day_s) in st_days else "")), 2)
+                lower = sync._price_limit(float(cl[idx - 1]), -sync._board_limit_ratio(code, "ST" if (code, day_s) in st_days else "", day_s))
                 to_sell.append((code, max(lo_px, min(hi_px, sell_px)), sell_reason, lower))
 
         for code, raw_px, s_reason, lower in to_sell:
@@ -2321,7 +2351,7 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
             name, dates, o, h, l, cl, v, amt, turn, pct, feat, lim = tup
             if need_rps and idx >= 120 and cl[idx - 120] > 0:
                 rps_vals[code] = cl[idx] / cl[idx - 120] - 1.0
-            lim = engine._limit_pct_threshold(code, "ST") if (code, day_s) in st_days else lim
+            lim = engine._limit_pct_threshold(code, "ST" if (code, day_s) in st_days else "", day_s)
             if not (math.isfinite(amt[idx]) and amt[idx] >= min_amt_yuan):
                 continue
             if not (math.isfinite(turn[idx]) and .5 <= turn[idx] <= 30):
@@ -2331,7 +2361,16 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
             if not eval_strats:
                 continue
             sliced = tuple(arr[: idx + 1] for arr in feat)
-            hits = engine._eval_strategies_np(sliced, eval_strats, limit_pct=lim)
+            if code in st_codes:
+                previous_day = str(dates[idx - 1])
+                previous_limit = engine._limit_pct_threshold(code, "ST" if (code, previous_day) in st_days else "", previous_day)
+                recent_limit = any(
+                    pct[j] >= engine._limit_pct_threshold(code, "ST" if (code, str(dates[j])) in st_days else "", str(dates[j]))
+                    for j in range(max(0, idx - 10), idx))
+                hits = engine._eval_strategies_np(sliced, eval_strats, limit_pct=lim,
+                                                 previous_limit_pct=previous_limit, recent_limit=recent_limit)
+            else:
+                hits = engine._eval_strategies_np(sliced, eval_strats, limit_pct=lim)
             if hits:
                 score = (42.0 + min(26.0, (len(hits) - 1) * 11.0)
                          + (6.0 if 1.5 <= pct[idx] <= 7.0 else -5.0 if pct[idx] > 8.5 else 0.0)

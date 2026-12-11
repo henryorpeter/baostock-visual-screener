@@ -62,5 +62,10 @@ const stale=()=>{
   assert.equal(get('btnAucScan').disabled,false);
   assert.match(get('aucTableBody').innerHTML,/&lt;网络失败&gt;/);
   for(const id of ['aucSummaryStrip','aucSectors','aucStatsWrap','aucNotice'])assert(get(id).classList.contains('hidden'));
+  context.state.aucData={items:[{code:'a',name:'A',open_pct:2,auc_amt_wan:1000},{code:'b',name:'B',open_pct:null,auc_amt_wan:null}]};
+  context.renderCallAuction();
+  assert.match(get('aucSummaryStrip').innerHTML,/平均高开 \(1\/2\).*\+2\.00%/s,'missing open returns must not dilute the average with zero');
+  assert.match(get('aucSummaryStrip').innerHTML,/合计竞价额.*未核验/s,'an incomplete amount sum must not be presented as a complete total');
+  assert.match(get('aucTableBody').innerHTML,/未核验/,'a missing auction amount must not show0万');
   console.log('Auction pending deduplication, request races, coverage, missing-source fallback and stale-state checks passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

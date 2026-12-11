@@ -119,6 +119,8 @@ def _validate(kind, data, params):
     if kind in ("live", "dragon", "dragon-detail", "abnormal"):
         try:
             actual_date = datetime.strptime(data["trade_date"], "%Y-%m-%d").date()
+            if actual_date.isoformat() != data["trade_date"]:
+                raise ValueError()
         except (KeyError, ValueError, TypeError):
             raise SourceError("上游未提供有效交易日期") from None
         if actual_date > datetime.now(sync._CHINA_TZ).date():
@@ -132,9 +134,11 @@ def _validate(kind, data, params):
             numeric(row, "open_price", "close_price", "high_price", "low_price", "ma5", "ma10", "ma20", "ma60")
             day = row.get("trade_date", "")
             try:
-                datetime.strptime(day, "%Y-%m-%d")
+                parsed_day = datetime.strptime(day, "%Y-%m-%d").date()
+                if parsed_day.isoformat() != day or parsed_day > datetime.now(sync._CHINA_TZ).date():
+                    raise ValueError()
             except (TypeError, ValueError):
-                raise SourceError("上游K线日期无效") from None
+                raise SourceError("上游K线日期无效或位于未来") from None
             if day <= previous_day:
                 raise SourceError("上游K线乱序或重复")
             previous_day = day
@@ -145,10 +149,14 @@ def _validate(kind, data, params):
                     raise SourceError("上游K线价格关系无效")
         for group in data["reason_groups"]:
             numeric(group, "buy_total", "sell_total", "net_buy_total")
+            if any(group.get(key) is not None and group[key] < 0 for key in ("buy_total", "sell_total")):
+                raise SourceError("上游龙虎榜买卖金额不能为负")
             if not isinstance(group.get("seats"), list):
                 raise SourceError("上游席位格式异常")
             for seat in group["seats"]:
                 numeric(seat, "buy_amount", "sell_amount", "net_buy_amount")
+                if any(seat.get(key) is not None and seat[key] < 0 for key in ("buy_amount", "sell_amount")):
+                    raise SourceError("上游龙虎榜买卖金额不能为负")
     if kind == "abnormal":
         for key in ("today_predictions", "next_day_predictions", "monitors", "many", "general_abnormal", "near_threshold"):
             if not isinstance(data.get(key), dict) or not isinstance(data[key].get("items"), list):

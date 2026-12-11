@@ -71,6 +71,22 @@ def test_incomplete_adjustment_refresh_preserves_the_entire_original_cache(cache
         assert conn.execute("SELECT COUNT(*) FROM sync_meta").fetchone()[0] == 0
 
 
+def test_empty_history_cannot_mark_a_stock_range_complete(cache_db, monkeypatch):
+    monkeypatch.setattr(sync, "_recent_trade_days", lambda *a: ("2026-12-11", "2026-12-10"))
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda *a, **kw: {})
+    monkeypatch.setattr(sync, "_history_eastmoney", lambda *a, **kw: bars([], 10.))
+
+    def offline(*a, **kw):
+        raise RuntimeError("provider unavailable")
+
+    monkeypatch.setattr(sync, "_history_http", offline)
+    monkeypatch.setattr(sync, "_history_sina", offline)
+    result = sync.update_cache([(CODE, "测试股")], "2026-12-01", "2026-12-11", None)
+    assert result["failed"] == 1 and result["updated"] == 0
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sync_meta").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("stamp", ["20261211145959", "", "20261211259999"])
 def test_unclosed_stock_snapshot_cannot_be_persisted_as_final(cache_db, clock, monkeypatch, stamp):
     first, last, end = "2026-12-01", "2026-12-10", "2026-12-11"

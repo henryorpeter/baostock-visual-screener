@@ -130,3 +130,26 @@ def test_daily_quote_replacement_then_period_resample_preserves_volume(interval)
     result = web.charts._resample_kline(history, interval)
     assert len(result) == 1 and result.iloc[0].volume == 3500.
     assert result.iloc[0].open == 10. and result.iloc[0].close == 10.5
+
+
+@pytest.mark.parametrize("day,upper,lower", [("2026-07-03", 1.21, 1.09), ("2026-07-06", 1.27, 1.04)])
+def test_historical_kline_st_limit_uses_session_rule_and_exchange_cent_rounding(monkeypatch, day, upper, lower):
+    history = pd.DataFrame({
+        "date": pd.bdate_range(end=day, periods=2), "open": [1.15, 1.15], "high": [1.15, 1.15],
+        "low": [1.15, 1.15], "close": [1.15, 1.15], "volume": [1000., 1000.],
+        "amount": [1150., 1150.], "turn": [1., 1.], "turn_source": ["测试", "测试"],
+    })
+    monkeypatch.setattr(web.db, "_cache_read", lambda *a: history.copy())
+    monkeypatch.setattr(web.db, "watchlist_load", lambda: [])
+    monkeypatch.setattr(web, "_get_universe_cached", lambda: [("sh.600001", "ST测试")])
+    monkeypatch.setattr(web.sync, "fetch_kline_history", lambda *a: None)
+    monkeypatch.setattr(web.sync, "fetch_kline_daily_stats", lambda *a: {})
+    monkeypatch.setattr(web.sync, "fetch_intraday_minute", lambda *a: pytest.fail("historical request fetched live quote"))
+    monkeypatch.setattr(web, "_ANALYSIS_CACHE", {})
+    request = Request({"type": "http", "headers": [], "path_params": {"code": "sh.600001"},
+                       "query_string": f"end={day}".encode()})
+    response = asyncio.run(web.api_kline(request))
+    assert response.status_code == 200
+    ticker = json.loads(response.body)["ticker"]
+    assert ticker["date"] == day and ticker["is_live"] is False
+    assert (ticker["limit_up"], ticker["limit_down"]) == (upper, lower)

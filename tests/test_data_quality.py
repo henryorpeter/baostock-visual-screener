@@ -18,6 +18,24 @@ import engine
 import sync
 
 
+def test_st_price_limits_and_strategy_context_follow_effective_dates():
+    assert sync._price_limit(1.15, .10) == 1.27
+    assert sync._price_limit(10.35, .10) == 11.39
+    assert sync._price_limit(1.15, -.10) == 1.04
+    for code in ("sh.600001", "sz.000001"):
+        assert sync._board_limit_ratio(code, "*ST测试", "2026-07-03") == .05
+        assert sync._board_limit_ratio(code, "*ST测试", "2026-07-06") == .10
+        assert sync._board_limit_ratio(code, "普通股", "2026-07-03") == .10
+        context = engine._strategy_limit_context(code, "*ST测试",
+            ("2026-07-02", "2026-07-03", "2026-07-06"), np.array([0., 5., 0.]))
+        assert context == {"limit_pct": 9.5, "previous_limit_pct": 4.5, "recent_limit": True}
+        context = engine._strategy_limit_context(code, "*ST测试",
+            ("2026-07-06", "2026-07-07", "2026-07-08"), np.array([0., 5., 0.]))
+        assert context["recent_limit"] is False
+    assert sync._board_limit_ratio("sz.300001", "*ST测试", "2026-07-03") == .20
+    assert sync._board_limit_ratio("bj.430001", "*ST测试", "2026-07-03") == .30
+
+
 @pytest.fixture
 def data_db(monkeypatch):
     tmp_path = Path(__file__).resolve().parents[1] / ".pytest_tmp" / uuid.uuid4().hex

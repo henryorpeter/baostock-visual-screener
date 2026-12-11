@@ -35,6 +35,9 @@ jobs:
       - run: node tests/test_auction_loading.cjs
       - run: node tests/test_resident_ui.cjs
       - run: node tests/test_tail_strategy_ui.cjs
+      - run: node tests/test_leaders_ui.cjs
+      - run: node tests/test_paper_config_ui.cjs
+      - run: node tests/test_market_data_ui.cjs
       - run: node --check static/board-desk.js
       - run: node --check static/review-toolbox.js
       - run: git diff --check 4b825dc642cb6eb9a060e54bf8d69288fbee4904 HEAD -- . ':(exclude)static/lightweight-charts.standalone.production.js' ':(exclude)README.md'

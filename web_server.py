@@ -467,7 +467,7 @@ def _run_screen_core(body, emit=None):
     if not result_df.empty:
         limit_up = int(sum(
             1 for c, nm, pct in zip(result_df["代码"], result_df["名称"], result_df["涨跌幅%"])
-            if pd.notna(pct) and float(pct) >= engine._limit_pct_threshold(str(c), str(nm))
+            if pd.notna(pct) and float(pct) >= engine._limit_pct_threshold(str(c), str(nm), frames[str(c)][0][-1])
         ))
     else:
         limit_up = 0
@@ -827,9 +827,9 @@ async def api_kline(request):
                 latest_amt = quote_amt
         t_limit_up, t_limit_down = None, None
         if is_daily_src and code != "sh.000001" and prior and float(prior) > 0:
-            ratio = sync._board_limit_ratio(code, name)
-            t_limit_up = round(float(prior) * (1.0 + ratio), 2)
-            t_limit_down = round(float(prior) * (1.0 - ratio), 2)
+            ratio = sync._board_limit_ratio(code, name, ticker_date)
+            t_limit_up = sync._price_limit(float(prior), ratio)
+            t_limit_down = sync._price_limit(float(prior), -ratio)
         if code == "sh.000001" and _clean_num(latest_amt) is None:
             idx_q = await asyncio.to_thread(sync.fetch_index_quote, code)
             if idx_q and idx_q.get("date") == ticker_date and idx_q.get("amount_yi") is not None:
@@ -1189,7 +1189,7 @@ async def api_auction_stats(request):
 
 
 async def api_leaders(request):
-    """全市场实时涨停天梯、多周期主线板块与真实龙头识别接口（days=5/10/1）。"""
+    """按独立交易日核验的涨停池、行业聚类与龙头候选证据（days=5/10/1）。"""
     days, err_msg = _parse_bounded_int(request.query_params.get("days"), 5, 1, 10, "days")
     if err_msg:
         return JSONResponse({"error": err_msg}, status_code=400)
@@ -1308,7 +1308,8 @@ async def api_radar_stats(request):
     if err_msg:
         return JSONResponse({"error": err_msg}, status_code=400)
     stats = await asyncio.to_thread(db.radar_log_stats, days)
-    return JSONResponse({"days": days, "stats": stats})
+    return JSONResponse({"days": days, "stats": stats,
+                         "unverified_samples": sum(row.get("unverified_samples", 0) for row in stats)})
 
 
 async def api_radar_config(request):

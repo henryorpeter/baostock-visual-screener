@@ -286,12 +286,54 @@ def test_backtest_zero_lookahead_and_paper_api(paper_db):
     assert data_rst["state"]["risk"]["broker_connected"] is False
 
 
+@pytest.mark.parametrize("day,old_rule", [("2026-07-03", True), ("2026-07-06", False)])
+def test_st_limit_detection_uses_quote_trade_date(day, old_rule):
+    assert pt.is_limit_up("sh.600001", "ST测试", 5., trade_date=day) is old_rule
+    assert pt.is_limit_down("sh.600001", "ST测试", -5., trade_date=day) is old_rule
+    assert pt.is_limit_up("sh.600001", "ST测试", 10., trade_date=day)
+    assert pt.is_limit_down("sh.600001", "ST测试", -10., trade_date=day)
+
+
+def test_backtest_uses_each_sessions_st_flag_and_rule_date_including_warmup(paper_db, monkeypatch):
+    dates = pd.bdate_range(end="2026-07-10", periods=100).strftime("%Y-%m-%d").tolist()
+    st_dates = {"2026-06-25", "2026-07-01", "2026-07-02", "2026-07-06"}
+    board_dates = {"2026-06-25", "2026-07-02"}
+    records, price_days = [], {}
+    previous = 10.
+    for day in dates:
+        pct = 5. if day in board_dates else .1
+        close = round(previous * (1 + pct / 100), 2)
+        price_days[close] = day
+        records.append(dict(code="sh.600001", date=day, open=previous, high=close + .01,
+                            low=previous - .01, close=close, volume=10e6, amount=close * 10e6,
+                            turn=4., pctChg=pct, isST="1" if day in st_dates else "0", turn_source="测试"))
+        previous = close
+    db._cache_write(pd.DataFrame(records))
+    db.cache_universe_save(pd.DataFrame([{"code": "sh.600001", "code_name": "ST未来名称"}]))
+    observed = {}
+    def evaluate(feat, strategies, **kwargs):
+        observed[price_days[round(float(feat[3][-1]), 2)]] = kwargs
+        return []
+    monkeypatch.setattr(pt.engine, "_eval_strategies_np", evaluate)
+    cfg = pt._normalize_config({"exclude_st": False, "use_drawing_filter": False,
+                                "min_amount_yi": .1, "strategies": ["2560战法"]})
+    pt.run_backtest(10, cfg)
+    assert observed["2026-06-29"]["recent_limit"] is True  # June 25 is before the replay start.
+    assert observed["2026-07-01"]["limit_pct"] == 4.5
+    assert "2026-07-02" not in observed  # Its old-rule limit-up close is excluded before signals.
+    assert observed["2026-07-03"]["limit_pct"] == 9.5  # Delabelled that day; no stale ST scalar.
+    assert observed["2026-07-03"]["previous_limit_pct"] == 4.5
+    assert observed["2026-07-06"]["limit_pct"] == 9.5
+    assert observed["2026-07-06"]["previous_limit_pct"] == 9.5
+    assert observed["2026-07-06"]["recent_limit"] is True  # July 2 remains a real old-rule board.
+
+
 @pytest.mark.parametrize("market", ["small", "weak"])
 def test_backtest_signal_price_is_previous_close_and_cache_invalidates(paper_db, monkeypatch, market):
     dates = _seed_policy_market(days=110, count=1 if market == "small" else 101, weak_background=market == "weak")
     cfg = pt._normalize_config({"use_drawing_filter": False, "min_amount_yi": .1, "max_hold_days": 1, "min_score": 0,
                                 "strategies": ["2560战法"]})
-    def evaluate(feat, strategies, limit_pct=9.5):
+    def evaluate(feat, strategies, limit_pct=9.5, **kwargs):
         return [("2560战法", f"signal_close={feat[3][-1]}")]
     monkeypatch.setattr(pt.engine, "_eval_strategies_np", evaluate)
     result = pt.run_backtest(30, cfg)
@@ -401,6 +443,22 @@ def test_picks_reuse_only_matching_config_account_and_revision(paper_db, monkeyp
     mgr.refresh_picks(live=False, force=True)
     assert len(calls) == 4
     assert pt._normalize_config({"strategies": [[], {}, "2560战法", "2560战法"], "max_positions": float("inf")})["strategies"] == ["2560战法"]
+
+
+@pytest.mark.parametrize("change", ["strategies", "reset"])
+def test_picks_does_not_publish_old_scan_after_configuration_change(paper_db, monkeypatch, change):
+    mgr = pt.get_manager()
+    def scan(**kw):
+        if change == "reset":
+            mgr.reset_account(100000.)
+        else:
+            mgr.configure({"strategies": ["RPS强势突破"]})
+        return {"date": "2026-12-11", "items": [{"code": "sz.000001"}]}
+    monkeypatch.setattr(pt, "select_good_stocks", scan)
+    result = mgr.refresh_picks(live=False)
+    assert not result["items"] and result["stale"]
+    assert "已改变" in result["summary"]
+    assert mgr._last_picks is None and mgr._picks_key is None
 
 
 def test_drawing_failure_and_reported_divergence_do_not_pass_risk_filter(monkeypatch):
@@ -873,6 +931,23 @@ def test_reset_and_configuration_wait_for_inflight_trades(paper_db):
                 assert db.paper_account_get() == before
             future.result(timeout=5)
     assert db.paper_account_get()["initial_cash"] == 300000.
+
+
+@pytest.mark.parametrize("change", ["strategies", "reset"])
+def test_manual_buy_rejects_candidate_if_settings_change_during_scan(paper_db, monkeypatch, change):
+    mgr = pt.get_manager()
+    monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 11, 10, tzinfo=pt._CHINA_TZ))
+    def picks(**kw):
+        if change == "reset":
+            mgr.reset_account(100000.)
+        else:
+            mgr.configure({"strategies": ["RPS强势突破"]})
+        return {"items": [{"code": "sz.000001"}]}
+    monkeypatch.setattr(mgr, "refresh_picks", picks)
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda *a, **kw: pytest.fail("old candidate reached execution"))
+    ok, message = mgr.manual_buy("sz.000001")
+    assert not ok and "已改变" in message
+    assert not db.paper_positions_load() and not db.paper_trades_load()
 
 
 def test_live_position_refresh_revalues_one_snapshot_without_writing(paper_db, monkeypatch):

@@ -76,6 +76,33 @@ def test_wrong_day_identity_nonfinite_and_chart_integrity():
     assert review._validate("abnormal-detail", restricted, {"id": "781"})["empty_reason"] == "unauthenticated"
 
 
+@pytest.mark.parametrize("amount_key,seat_level", [
+    ("buy_total", False), ("sell_total", False),
+    ("buy_amount", True), ("sell_amount", True),
+])
+def test_dragon_detail_rejects_negative_gross_amounts_but_preserves_negative_net(amount_key, seat_level):
+    day = (datetime.now(review.sync._CHINA_TZ).date() - timedelta(days=1)).isoformat()
+    group = {"buy_total": 1., "sell_total": 2., "net_buy_total": -1.,
+             "seats": [{"buy_amount": 1., "sell_amount": 2., "net_buy_amount": -1.}]}
+    detail = {"stock_code": "000555", "trade_date": day, "reason_groups": [group], "daily_k_lines": []}
+    assert review._validate("dragon-detail", detail, {"code": "000555", "date": day}) is detail
+    (group["seats"][0] if seat_level else group)[amount_key] = -1.
+    with pytest.raises(review.SourceError, match="买卖金额不能为负"):
+        review._validate("dragon-detail", detail, {"code": "000555", "date": day})
+
+
+@pytest.mark.parametrize("invalid_day", ["2099-01-01", "2026-1-01"])
+def test_dragon_detail_rejects_future_or_noncanonical_kline_dates(invalid_day):
+    day = (datetime.now(review.sync._CHINA_TZ).date() - timedelta(days=1)).isoformat()
+    detail = {"stock_code": "000555", "trade_date": day, "reason_groups": [],
+              "daily_k_lines": [{"trade_date": invalid_day, "open_price": 10., "close_price": 10.,
+                                 "high_price": 10., "low_price": 10.}]}
+    with pytest.raises(review.SourceError, match="K线日期"):
+        review._validate("dragon-detail", detail, {"code": "000555", "date": day})
+    with pytest.raises(review.SourceError, match="有效交易日期"):
+        review._validate("dragon", {"trade_date": "2026-1-01", "stocks": []}, {})
+
+
 def test_endpoint_only_accepts_fixed_readonly_queries(monkeypatch):
     calls = []
     def fetch(kind, **params):

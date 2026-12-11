@@ -159,6 +159,97 @@ def test_history_never_fetches_today_and_latest_never_falls_back(market, monkeyp
     assert latest["stats"]["newest"] is None and len(calls) == 1
 
 
+def test_historical_scan_limit_count_uses_each_stocks_actual_session(market, monkeypatch):
+    histories = {}
+    for code, day in ((CODE, "2026-07-03"), ("sh.600002", "2026-07-06")):
+        dates = tuple(pd.bdate_range(end=day, periods=90).strftime("%Y-%m-%d"))
+        arrays = tuple(a.copy() for a in frame()[1:])
+        arrays[1][-1], arrays[3][-1], arrays[7][-1] = 10.6, 10.5, 5.
+        arrays[4][-1], arrays[5][-1] = 30e6, 315e6
+        histories[code] = (dates, *arrays)
+    monkeypatch.setattr(web, "_get_universe_cached", lambda: [(code, "ST测试") for code in histories])
+    monkeypatch.setattr(engine, "load_market_arrays", lambda *a, **kw: histories)
+    monkeypatch.setattr(db, "_cache_version", lambda: (180, "2026-07-06", 0))
+    result, error = web._run_screen_core({"strategies": ["海龟突破策略"], "start": "2026-06-01",
+                                         "end": "2026-07-06", "live": False, "exclude_st": False})
+    assert error is None and len(result["aggregated"]) == 2
+    assert {row["signal_date"] for row in result["signals"]} == {"2026-07-03", "2026-07-06"}
+    # The older ST session had a 5% limit; the July 6 session has a 10% limit.
+    assert result["analysis"]["date"] == "2026-07-06"
+    assert result["stats"]["limit_up"] == 1
+
+
+@pytest.mark.parametrize("change,sector_change,expected", [
+    ({}, {}, 5.),
+    ({"trade_date": "2026-12-10"}, {}, 0.),
+    ({"complete": False}, {}, 0.),
+    ({"available": False}, {}, 0.),
+    ({}, {"is_mainline": False}, 0.),
+    ({}, {"quote_verified": False}, 0.),
+])
+def test_only_current_complete_verified_mainline_can_add_sector_score(
+        market, monkeypatch, change, sector_change, expected):
+    sector = dict({"sector": "测试行业", "is_mainline": True, "quote_verified": True}, **sector_change)
+    leaders = dict({"available": True, "complete": True, "trade_date": "2026-12-11",
+                    "leader_map": {}, "sectors": [sector]}, **change)
+    monkeypatch.setattr(sync, "fetch_market_leaders", lambda *a, **kw: leaders)
+    monkeypatch.setattr(db, "stock_profile_get", lambda *a, **kw: {"industries": ["测试行业"]})
+    cfg = dict(pt.DEFAULT_CONFIG, strategies=["海龟突破策略"], min_amount_yi=0, use_drawing_filter=False)
+    result = pt.select_good_stocks(cfg)
+    assert len(result["items"]) == 1
+    parts = result["items"][0]["score_components"]
+    assert sum(p["value"] for p in parts if p["label"].startswith("主线板块·")) == expected
+
+
+@pytest.mark.parametrize("rank_group,expected", [("dual", 6.), ("ths", 3.)])
+@pytest.mark.parametrize("change,row_change,valid", [
+    ({}, {}, True),
+    ({"trade_date": ""}, {}, False),
+    ({"trade_date": "2026-12-10"}, {}, False),
+    ({"available": False}, {}, False),
+    ({"stale": True}, {}, False),
+    ({}, {"quote_date": "2026-12-10"}, False),
+    ({}, {"quote_status": "unavailable"}, False),
+])
+def test_hot_rank_scoring_requires_current_metadata_and_verified_individual_quote(
+        market, monkeypatch, rank_group, expected, change, row_change, valid):
+    row = dict({"code": CODE, "quote_date": "2026-12-11", "quote_status": "live"}, **row_change)
+    hot = dict({"available": True, "stale": False, "trade_date": "2026-12-11",
+                "dual": [], "ths": [], "em": []}, **change)
+    hot[rank_group] = [row]
+    monkeypatch.setattr(sync, "fetch_hot_ranks", lambda *a, **kw: hot)
+    cfg = dict(pt.DEFAULT_CONFIG, strategies=["海龟突破策略"], min_amount_yi=0, use_drawing_filter=False)
+    result = pt.select_good_stocks(cfg)
+    assert len(result["items"]) == 1
+    parts = result["items"][0]["score_components"]
+    assert sum(p["value"] for p in parts if p["label"] in ("双榜人气", "单榜人气Top30")) == (expected if valid else 0.)
+
+
+@pytest.mark.parametrize("change,valid", [
+    ({}, True),
+    ({"trade_date": ""}, False),
+    ({"trade_date": "2026-12-10"}, False),
+    ({"available": False}, False),
+    ({"stale": True}, False),
+])
+def test_flow_without_verified_analysis_date_cannot_change_score(market, monkeypatch, change, valid):
+    base = dict({"available": True, "stale": False, "trade_date": "2026-12-11"}, **change)
+    def flow(board, *a, **kw):
+        if board == "stock":
+            return dict(base, inflow=[{"code": CODE, "net_yi": 10.}], outflow=[])
+        return dict(base, inflow=[{"name": "测试行业"}], outflow=[],
+                    breadth={"up": 60, "down": 40}, market_flow={"latest": {"main": 100.}})
+    monkeypatch.setattr(sync, "fetch_market_flow", flow)
+    monkeypatch.setattr(db, "stock_profile_get", lambda *a, **kw: {"industries": ["测试行业"]})
+    cfg = dict(pt.DEFAULT_CONFIG, strategies=["海龟突破策略"], min_amount_yi=0, use_drawing_filter=False)
+    result = pt.select_good_stocks(cfg)
+    assert len(result["items"]) == 1
+    parts = result["items"][0]["score_components"]
+    labels = {"盘面环境", "个股资金流入前排", "资金板块·测试行业"}
+    assert sum(p["value"] for p in parts if p["label"] in labels) == (15. if valid else 0.)
+    assert (result["market_context"] is not None) is valid
+
+
 def test_calendar_failure_does_not_trust_the_local_last_date(monkeypatch):
     monkeypatch.setattr(sync, "_ifzq_json", lambda *a, **kw: {})
     monkeypatch.setattr(sync, "_probe_snapshot_date", lambda: pytest.fail("No local fallback in strict mode"))

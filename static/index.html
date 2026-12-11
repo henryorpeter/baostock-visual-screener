@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=151" />
+  <link rel="stylesheet" href="/static/app.css?v=153" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=127" />
   <link rel="stylesheet" href="/static/board-desk.css?v=132" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=152" defer></script>
+  <script src="/static/app.js?v=153" defer></script>
   <script src="/static/board-desk.js?v=135" defer></script>
   <script src="/static/review-toolbox.js?v=128" defer></script>
 </head>
@@ -33,7 +33,7 @@
       <nav class="nav-tabs" id="navTabs">
         <button class="nav-tab active" data-view="terminal" type="button">行情终端</button>
         <button class="nav-tab" data-view="market" type="button" title="实时监听两市主力资金流向、涨跌家数与板块资金热力地图">盘面监控</button>
-        <button class="nav-tab" data-view="leaders" type="button" title="沪深 A 股实时涨停天梯、主线板块与真实龙头识别">主线龙头</button>
+        <button class="nav-tab" data-view="leaders" type="button" title="沪深 A 股涨停池、行业聚类与龙头候选依据">主线龙头</button>
         <button class="nav-tab" data-view="auction" type="button" title="09:25 集合竞价爆量抢筹与弱转强选股">竞价选股</button>
         <button class="nav-tab" data-view="paper" type="button" title="四层漏斗精选好票 + 画线风控全自动模拟测试盘 + 微信买卖推送">模拟交易</button>
         <button class="nav-tab" data-view="hot" type="button">人气热榜</button>
@@ -562,7 +562,7 @@
           </div>
           <div class="radar-status-row">
             <div class="radar-status-bar" id="radarStatusBar">已关闭 · 默认不占资源</div>
-            <button class="radar-sort-btn" id="btnRadarSort" type="button" title="切换按最新时间或按冲板指数强弱排序">最新 ⇅</button>
+            <button class="radar-sort-btn" id="btnRadarSort" type="button" title="切换最新时间或分组排序：窗口信号按冲板指数，来源异动按事件类型优先级（非强度评分）">最新 ⇅</button>
           </div>
           <div class="radar-list" id="radarAlertList"></div>
         </div>
@@ -575,22 +575,24 @@
     <div class="page-wrap">
       <div class="page-head">
         <div>
-          <h2 class="page-title">主线板块与龙头天梯</h2>
-          <p class="page-sub" id="leadersMeta">实时涨停池聚类主线板块（≥3涨停）· 严格区分空间总龙 / 板块龙头 / 换手龙头 / 中军龙 / 一字板</p>
+          <h2 class="page-title">主线观察与龙头候选</h2>
+          <p class="page-sub" id="leadersMeta">东方财富涨停池 · 行业涨停聚类（非题材归因）· 正在核对数据日期与候选依据</p>
         </div>
         <div class="hot-head-actions">
           <div class="seg-mini" id="leadersDaysSeg" role="group" aria-label="主线统计周期">
             <button class="seg-btn active" data-days="5" type="button">近5日主线</button>
             <button class="seg-btn" data-days="10" type="button">近10日主线</button>
-            <button class="seg-btn" data-days="1" type="button">今日涨停</button>
+            <button class="seg-btn" data-days="1" type="button">最新涨停池</button>
           </div>
-          <button class="btn-secondary" id="btnLeadersOnly" type="button" title="仅显示被认定为龙头的标的">仅看龙头</button>
-          <button class="btn-secondary" id="btnLeadersMulti" type="button" title="仅显示 2 连板及以上连板股">仅看连板</button>
+          <button class="btn-secondary" id="btnLeadersOnly" type="button" title="仅显示有明确规则依据的候选；不代表已确认题材龙头">仅看候选</button>
+          <button class="btn-secondary" id="btnLeadersMulti" type="button" title="仅显示样本内有 2 连板及以上记录的股票；不代表当前仍在连板">≥2板记录</button>
           <button class="btn-primary" id="btnLeadersRefresh" type="button">刷新</button>
         </div>
       </div>
 
+      <p class="page-sub" id="leadersNotice" role="status">正在核验样本完整性…</p>
       <div class="kpi-strip hidden" id="leadersKpi"></div>
+      <section id="leadersThemes" aria-label="题材观察与领涨候选"></section>
       <div class="auc-sectors hidden" id="leadersSectors"></div>
       <div class="leaders-grid hidden" id="leadersSpotlight"></div>
 
@@ -599,16 +601,16 @@
           <thead id="leadersTableHead">
             <tr>
               <th style="width:104px">高度 / 涨停</th>
-              <th>股票与龙头角色</th>
-              <th>所属板块</th>
-              <th class="num">今日实时</th>
+              <th>股票与候选依据</th>
+              <th>所属行业</th>
+              <th class="num">核验报价 / 日期</th>
               <th class="num">最近涨停</th>
-              <th class="num">峰值成交 / 封单</th>
+              <th class="num">样本峰值成交 / 封单</th>
               <th class="col-act">自选</th>
             </tr>
           </thead>
           <tbody id="leadersTableBody">
-            <tr><td colspan="7" class="hot-empty">正在加载沪深 A 股实时涨停天梯与主线龙头…</td></tr>
+            <tr><td colspan="7" class="hot-empty">正在核对沪深 A 股涨停池与候选依据…</td></tr>
           </tbody>
         </table>
       </div>

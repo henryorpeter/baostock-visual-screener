@@ -2,7 +2,7 @@
 
 运行：pytest -v
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 import shutil
 import sqlite3
@@ -1000,7 +1000,8 @@ def test_intraday_radar_active_flow_limit_filter_dedupe_and_ledger(isolated_db, 
     # 精确涨停价缺失时按板块比例兜底
     assert sync._calc_limit_up("sz.300750", "宁德", {"prev_close": 100.0}) == 120.0
     assert sync._calc_limit_up("sh.600519", "茅台", {"prev_close": 100.0}) == 110.0
-    assert sync._calc_limit_up("sh.600001", "*ST测试", {"prev_close": 100.0}) == 105.0
+    assert sync._calc_limit_up("sh.600001", "*ST测试", {"prev_close": 100.0, "date": "2026-07-03"}) == 105.0
+    assert sync._calc_limit_up("sh.600001", "*ST测试", {"prev_close": 100.0, "date": "2026-07-06"}) == 110.0
 
     now = datetime.now().replace(hour=10, minute=15, second=0, microsecond=0)
     day = now.strftime("%Y-%m-%d")
@@ -1010,7 +1011,8 @@ def test_intraday_radar_active_flow_limit_filter_dedupe_and_ledger(isolated_db, 
             "date": day, "code": code, "name": name, "close": px, "pctChg": pct,
             "amount": amt_wan * 1e4, "volume": amt_wan * 1e4 / vwap,
             "outer_vol": outer, "inner_vol": inner, "limit_up": limit_up,
-            "quote_ts": ts, "is_delisted": False,
+            "quote_ts": (now - timedelta(seconds=10 - int(ts[-1]))).strftime("%Y%m%d%H%M%S"),
+            "prev_close": px / (1 + pct / 100), "is_delisted": False,
         }}
 
     A = ("sz.002361", "神剑股份")
@@ -1087,7 +1089,8 @@ def test_intraday_radar_pre_ignition_accumulation_accuracy(isolated_db):
             "date": day, "code": code, "name": name, "close": px, "high": high, "pctChg": pct,
             "amount": amt_wan * 1e4, "volume": amt_wan * 1e4 / 9.95,
             "outer_vol": outer, "inner_vol": inner, "bid_vol": bid, "ask_vol": ask,
-            "limit_up": 11.0, "quote_ts": ts, "is_delisted": False,
+            "limit_up": 11.0, "quote_ts": (now - timedelta(seconds=10 - int(ts[-1]))).strftime("%Y%m%d%H%M%S"),
+            "prev_close": px / (1 + pct / 100), "is_delisted": False,
         }}
 
     # 1. 盯盘模式：4 帧累计 60 秒，涨幅仅 +0.4%（未到点火），主动买占 80% 净买 420万 + 逼近日高(0.1%) -> 触发「蓄势吸筹」
@@ -1210,7 +1213,8 @@ def test_radar_day_rollover_and_pclose_write_throttle(isolated_db, monkeypatch):
             "date": d_str, "code": "sz.002501", "name": "节流测试", "close": px, "high": px, "pctChg": pct,
             "amount": amt_wan * 1e4, "volume": amt_wan * 1e4 / 9.9,
             "outer_vol": outer, "inner_vol": inner, "limit_up": 11.0,
-            "quote_ts": ts, "is_delisted": False,
+            "quote_ts": ((day1 if d_str == "2026-12-01" else day2) - timedelta(seconds=10 - int(ts[-1]))).strftime("%Y%m%d%H%M%S"),
+            "prev_close": px / (1 + pct / 100), "is_delisted": False,
         }}
 
     # 尾盘 14:51 触发急速拉升
@@ -1235,6 +1239,15 @@ def test_radar_day_rollover_and_pclose_write_throttle(isolated_db, monkeypatch):
 def test_hot_ranks_dual_merge_and_api(isolated_db, monkeypatch):
     import json
     import web_server
+    from datetime import datetime
+
+    class HotClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 11, 16, 0, tzinfo=sync._CHINA_TZ)
+
+    monkeypatch.setattr(sync, "datetime", HotClock)
+    monkeypatch.setattr(sync, "_probe_snapshot_date", lambda: "2026-12-11")
 
     assert sync._norm_ashare_code("000158") == "sz.000158"
     assert sync._norm_ashare_code("SH600410") == "sh.600410"
@@ -1256,9 +1269,9 @@ def test_hot_ranks_dual_merge_and_api(isolated_db, monkeypatch):
          "hot_val": "", "concepts": [], "pop_tag": "", "reason": ""},
     ])
     monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, progress=None: {
-        "sz.000158": {"name": "常山北明", "close": 22.00, "prev_close": 20.00, "pctChg": 10.0, "turn": 15.2, "amount": 3.5e9, "limit_up": 22.00},
-        "sh.600410": {"name": "华胜天成", "close": 11.20, "prev_close": 10.46, "pctChg": 7.07, "turn": 12.1, "amount": 1.8e9, "limit_up": 11.51},
-        "sz.002261": {"name": "拓维信息", "close": 30.80, "prev_close": 28.00, "pctChg": 10.0, "turn": 18.0, "amount": 4.2e9, "limit_up": 30.80},
+        "sz.000158": {"name": "常山北明", "date": "2026-12-11", "quote_ts": "20261211150000", "close": 22.00, "prev_close": 20.00, "pctChg": 10.0, "turn": 15.2, "amount": 3.5e9, "limit_up": 22.00},
+        "sh.600410": {"name": "华胜天成", "date": "2026-12-11", "quote_ts": "20261211150000", "close": 11.20, "prev_close": 10.46, "pctChg": 7.07, "turn": 12.1, "amount": 1.8e9, "limit_up": 11.51},
+        "sz.002261": {"name": "拓维信息", "date": "2026-12-11", "quote_ts": "20261211150000", "close": 30.80, "prev_close": 28.00, "pctChg": 10.0, "turn": 18.0, "amount": 4.2e9, "limit_up": 30.80},
     })
 
     st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/hot", "force=1")
@@ -1309,6 +1322,10 @@ def test_radar_rush_score_accuracy_and_causal_hit_limit(isolated_db):
     assert 1 <= s_underwater < 50 and "距板0" in d_uw
     assert 85 <= s_strong <= 99 and "=" in d_st
     assert s_20cm > s_10cm_same_dist  # 同样距板 4.4%，20cm 股相对距离更近，分应更高
+    score_args = dict(tag="急速拉升", dist_limit=4.4, is_20cm=False,
+                      abr_pct=75, buy_net_wan=800, d_pct=2.4, min_delta_wan=1000, hit_count=2)
+    assert sync._calc_rush_score(**score_args, is_st=True, trade_date="2026-07-06")[0] == s_10cm_same_dist
+    assert sync._calc_rush_score(**score_args, is_st=True, trade_date="2026-07-03")[0] < s_10cm_same_dist
 
     # 2. 因果封板率准确性：触发前曾摸板(high==limit_up)不算；只有触发之后 price 真正触板才记 hit_limit=1
     radar = sync.IntradayRadar()
@@ -1320,7 +1337,8 @@ def test_radar_rush_score_accuracy_and_causal_hit_limit(isolated_db):
             "date": day, "code": "sz.002601", "name": "封板测试", "close": px, "high": high, "pctChg": pct,
             "amount": amt_wan * 1e4, "volume": amt_wan * 1e4 / 9.9,
             "outer_vol": outer, "inner_vol": inner, "limit_up": 11.0,
-            "quote_ts": ts, "is_delisted": False,
+            "quote_ts": (now - timedelta(seconds=10 - int(ts[-1]))).strftime("%Y%m%d%H%M%S"),
+            "prev_close": px / (1 + pct / 100), "is_delisted": False,
         }}
 
     radar._process_snapshots(_mk(10.00, 11.00, 0.0, 5000, 1_000_000, 1_000_000, "x1"), 100.0, now)
@@ -1489,6 +1507,15 @@ def test_market_leaders_and_mainline_sectors_accuracy(monkeypatch):
             ],
         }
     }
+    sample["rc"] = 0
+    sample["data"]["tc"] = len(sample["data"]["pool"])
+    monkeypatch.setattr(sync, "_leader_sessions", lambda *a, **kw: ["20261203"])
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda *a, **kw: {
+        f"{'sh' if row['m'] else 'sz'}.{row['c']}": {
+            "date": "2026-12-03", "quote_ts": "20261203150000", "close": row["p"] / 1000,
+            "pctChg": row["zdp"], "limit_up": row["p"] / 1000,
+        } for row in sample["data"]["pool"]
+    })
     monkeypatch.setattr(sync, "_urllib_json", lambda url, params, referer, timeout=5.0: sample)
     monkeypatch.setattr(sync, "fetch_hot_ranks", lambda force=False: {"dual": [{"code": "sz.000158"}], "ths": [], "em": []})
     st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/leaders", "days=1&force=1")
@@ -1496,16 +1523,21 @@ def test_market_leaders_and_mainline_sectors_accuracy(monkeypatch):
     res = json.loads(raw)
     lmap = res["leader_map"]
     assert res["trade_date"] == "2026-12-03" and res["total_zt"] == 7 and res["max_lbc"] == 6
-    assert lmap["sz.000158"]["role"] == "空间总龙" and lmap["sz.000158"]["sector"] == "IT服务"
+    rows = {row["code"]: row for row in res["items"]}
+    # Historical close evidence can produce candidates, but never today's actionable map.
+    assert lmap == {}
+    assert rows["sz.000158"]["role"] == "连板高度候选" and rows["sz.000158"]["sector"] == "IT服务"
     assert sync._normalize_hybk("计算机设") == "计算机设备" and sync._normalize_hybk("自动化设") == "自动化设备"
-    assert lmap["sz.000034"]["role"] == "中军龙"
-    assert lmap["sz.002226"]["role"] == "一字领涨"
-    assert lmap["sh.600500"]["role"] == "换手龙头"
-    assert lmap["sz.002407"]["role"] == "中军龙"
+    assert rows["sz.000034"]["role"] == ""  # The true maximum turnover already owns the height role.
+    assert rows["sz.000034"]["amt_yi"] == 45.16
+    assert rows["sz.002226"]["is_auction_sealed"] is True
+    assert rows["sz.002226"]["is_one_word"] is False
+    assert rows["sh.600500"]["role"] == ""
+    assert rows["sz.002407"]["role"] == "行业容量候选"
     assert "sz.000564" not in lmap  # 孤立首板绝不虚标龙头
 
 
-def test_radar_live_changes_stream_ingest_and_filters(isolated_db):
+def test_radar_live_changes_stream_ingest_and_filters(isolated_db, monkeypatch):
     from datetime import datetime
     radar = sync.IntradayRadar()
     radar._scope = "all"
@@ -1517,12 +1549,42 @@ def test_radar_live_changes_stream_ingest_and_filters(isolated_db):
         {"tm": 110334, "c": "300998", "m": 0, "n": "宁波方正", "t": 8193, "i": "145800,27.03,0.01,2000000.00"},  # <500万应过滤
         {"tm": 110330, "c": "000004", "m": 0, "n": "*ST国华", "t": 8201, "i": "0.04,10.0,0.03"},  # ST 应过滤
     ]
+    for row in rows:
+        row["date"] = "2026-12-03"
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda *a, **k: {
+        "sz.003007": {"date": "2026-12-03", "quote_ts": "20261203110400", "close": 40.7,
+                      "prev_close": 37., "pctChg": 10., "limit_up": 40.7},
+        "sh.688629": {"date": "2026-12-03", "quote_ts": "20261203110400", "close": 147.05,
+                      "prev_close": 147.05 / 1.032, "pctChg": 3.2},
+    })
     n1 = radar._ingest_live_changes(rows, 1000.0, datetime(2026, 12, 3, 11, 4, 0), set())
     assert n1 == 2
     tags = {a["code"]: (a["tag"], a["level"]) for a in radar._alerts}
     assert tags == {"sz.003007": ("冲板扫货", "high"), "sh.688629": ("放量点火", "low")}
     # 同批重复拉取应 100% 去重
     assert radar._ingest_live_changes(rows, 1002.5, datetime(2026, 12, 3, 11, 4, 3), set()) == 0
+
+
+def test_radar_unknown_limit_is_excluded_from_hit_rate_denominator(isolated_db):
+    from datetime import datetime
+    day = datetime.now(sync._CHINA_TZ).date().isoformat()
+    alerts = [{"uid": f"limit-{i}", "code": "sh.600001", "name": "测试股", "tag": "放量点火",
+               "price": 10., "hit_limit": hit, "evidence_version": 1} for i, hit in enumerate((None, 0, 1))]
+    db.radar_log_insert(day, alerts)
+    data = db.radar_log_stats()[0]
+    assert data["n"] == 3 and data["limit_samples"] == 2
+    assert data["limit_hits"] == 1 and data["limit_rate"] == 50.
+
+
+def test_radar_legacy_evidence_is_preserved_but_not_counted(isolated_db):
+    day = datetime.now(sync._CHINA_TZ).date().isoformat()
+    db.radar_log_insert(day, [{"uid": "legacy", "code": "sh.600001", "tag": "急速拉升",
+                              "price": 10., "hit_limit": 1, "abr": 75, "rush_score": 88}])
+    stats = db.radar_log_stats()[0]
+    assert stats["n"] == 0 and stats["unverified_samples"] == 1
+    assert stats["limit_rate"] is None and stats["p5"]["n"] == 0
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*),MAX(abr),MAX(evidence_version) FROM radar_log").fetchone() == (1, 75., 0)
 
 
 def test_intraday_orderbook_and_ticks_accuracy(monkeypatch):
@@ -1596,7 +1658,7 @@ def test_mini_intraday_overnight_expiry(monkeypatch):
     assert res["sz.002361"]["prev_close"] == 8.88 and res["sz.002361"]["prices"][-1] == 9.10
 
 
-def test_radar_focus_mode_and_cross_day_seen_reset(isolated_db):
+def test_radar_focus_mode_and_cross_day_seen_reset(isolated_db, monkeypatch):
     radar = sync.IntradayRadar()
     radar.configure(scope="focus", focus_codes=[])
     db.watchlist_add("sz.002361", "神剑股份")
@@ -1610,6 +1672,13 @@ def test_radar_focus_mode_and_cross_day_seen_reset(isolated_db):
         {"tm": 100501, "c": "002361", "m": 0, "n": "神剑股份", "t": 8201, "i": "0.03,8.50,0.025"},
     ]
     d1 = datetime(2026, 12, 4, 10, 5, 2)
+    current_day = ["2026-12-04"]
+    for row in rows:
+        row["date"] = current_day[0]
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda *a, **k: {
+        "sz.002361": {"date": current_day[0], "quote_ts": current_day[0].replace("-", "") + "100502",
+                      "close": 8.5, "prev_close": 8.5 / 1.03, "pctChg": 3., "limit_up": 9.08},
+    })
     n1 = radar._ingest_live_changes(rows, 100.0, d1, focus_set)
     assert n1 == 1 and len(radar._alerts) == 1 and radar._alerts[0]["code"] == "sz.002361"
     # 秒级异动流命中必须同步注册到 _tracking，确保 5/15/30m 复盘与封板率可追踪
@@ -1617,6 +1686,7 @@ def test_radar_focus_mode_and_cross_day_seen_reset(isolated_db):
 
     # 跨日唤醒后同 HHMMSS 时间戳不得被昨日 _seen_changes 误拦截，且昨日预警自动清空
     d2 = datetime(2026, 12, 7, 10, 5, 2)
+    current_day[0] = rows[1]["date"] = "2026-12-07"
     n2 = radar._ingest_live_changes([rows[1]], 200.0, d2, focus_set)
     assert n2 == 1 and len(radar._alerts) == 1
 
@@ -1714,29 +1784,34 @@ def test_multi_day_leaders_and_orderbook_live_resilience(monkeypatch):
         {"c": "600410", "m": 1, "n": "华胜天成", "p": 27500, "zdp": 10.0, "amount": 32e8, "ltsz": 280e8, "hs": 18.0, "lbc": 3, "fbt": 94500, "lbt": 95000, "fund": 4e8, "zbc": 0, "hybk": "IT服务Ⅱ"},
         {"c": "002261", "m": 0, "n": "拓维信息", "p": 32360, "zdp": 9.99, "amount": 25e8, "ltsz": 300e8, "hs": 12.0, "lbc": 2, "fbt": 100100, "lbt": 100100, "fund": 3e8, "zbc": 0, "hybk": "IT服务Ⅱ"},
     ]
+    sessions = ["20261211", "20261210", "20261209", "20261208", "20261207"]
+    monkeypatch.setattr(sync, "_leader_sessions", lambda *a, **kw: sessions)
     monkeypatch.setattr(
         sync, "_urllib_json",
-        lambda url, params, referer, timeout=5.0: {"data": {"qdate": params["date"], "pool": pool_rows}},
+        lambda url, params, referer, timeout=5.0: {"rc": 0, "data": {
+            "qdate": "20261211", "tc": len(pool_rows), "pool": pool_rows}},
     )
     monkeypatch.setattr(sync, "fetch_hot_ranks", lambda force=False: {"dual": [], "ths": [], "em": []})
-    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, progress=None: {
-        "sz.000158": {"close": 24.5, "pctChg": 8.2},
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda *a, **kw: {
+        "sz.000158": {"date": "2026-12-11", "quote_ts": "20261211150000", "close": 24.19,
+                      "pctChg": 10., "limit_up": 24.19},
     })
     res = sync.fetch_market_leaders(force=True, days=5)
     assert res["days"] == 5 and res["max_lbc"] == 4
-    assert res["leader_map"]["sz.000158"]["role"] == "周期总龙"
-    assert res["items"][0]["live_price"] == 24.5
+    assert res["leader_map"]["sz.000158"]["role"] == "连板高度候选"
+    assert res["items"][0]["live_price"] == 24.19
 
-    # 节假日/盘前返回相同 qdate 时必须自动去重，不得重复累加涨停天数
+    # 相同 qdate 是数据集日期，不能将五个不同的已核验交易日合并成一天。
     sync._LEADERS_CACHE.clear()
     sync._ZT_DAY_CACHE.clear()
     sync._ZT_QDATE_CACHE.clear()
     monkeypatch.setattr(
         sync, "_urllib_json",
-        lambda url, params, referer, timeout=5.0: {"data": {"qdate": "20261204", "pool": pool_rows}},
+        lambda url, params, referer, timeout=5.0: {"rc": 0, "data": {
+            "qdate": "20261211", "tc": len(pool_rows), "pool": pool_rows}},
     )
     res_dup = sync.fetch_market_leaders(force=True, days=5)
-    assert res_dup["days"] == 1 and res_dup["items"][0]["zt_days"] == 1
+    assert res_dup["days"] == 5 and res_dup["items"][0]["zt_days"] == 5
 
     # 2. 当逐笔成交接口超时/报错时，fetch_live_orderbook 仍须秒返回有效五档盘口
     sync._OB_CACHE.clear()
@@ -2310,15 +2385,16 @@ def test_audit_bug_regressions(isolated_db):
     feat = engine._fast_indicators_np(o, h, l, c, v, amt, pct)
     assert feat is not None and feat[3][-1] == 16.5
 
-    # 2. 主板 ST 股涨跌停阈值应为 4.5%
-    assert engine._limit_pct_threshold("sh.600001", "*ST测试") == 4.5
+    # 2. 主板 ST 规则按实际交易日切换，历史信号不套现行规则。
+    assert engine._limit_pct_threshold("sh.600001", "*ST测试", "2026-07-03") == 4.5
+    assert engine._limit_pct_threshold("sh.600001", "*ST测试", "2026-07-06") == 9.5
     assert engine._limit_pct_threshold("sz.300001", "*ST创业") == 19.5
 
     # 3. 东财 "-" 占位符不得引发 int() ValueError
     dash_rows = sync._parse_sector_rows([
         {"f12": "BK0428", "f14": "电力行业", "f3": 1.2, "f62": 5e8, "f184": 2.1, "f104": "-", "f105": "-", "f128": "长江电力", "f140": "600900", "f136": 1.5}
     ], "industry")
-    assert len(dash_rows) == 1 and dash_rows[0]["up_cnt"] == 0 and dash_rows[0]["down_cnt"] == 0
+    assert len(dash_rows) == 1 and dash_rows[0]["up_cnt"] is None and dash_rows[0]["down_cnt"] is None
 
     # 4. 前复权历史负价格与负 OBV 不得引发 ZeroDivisionError 或背离反转
     df_qfq = _make_ohlcv(n=120, seed=11, trend=0.005, code="sh.600519")

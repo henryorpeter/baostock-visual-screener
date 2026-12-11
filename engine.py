@@ -261,15 +261,19 @@ def _load_market_arrays_raw(start, end):
     return market
 
 
-def _limit_pct_threshold(code, name=""):
-    """按板块返回涨跌停幅度阈值：双创 20cm(19.5%)、北交所 30cm(29.5%)、主板 ST 5%(4.5%)、主板 10cm(9.5%)。"""
-    if code.startswith(("sh.688", "sh.689", "sz.300", "sz.301")):
-        return 19.5
-    if code.startswith("bj."):
-        return 29.5
-    if name and "ST" in str(name).upper():
-        return 4.5
-    return 9.5
+def _limit_pct_threshold(code, name="", trade_date=None):
+    """策略阈值比当日板块限制低0.5个百分点；不作为实际涨跌停价格。"""
+    from sync import _board_limit_ratio
+    return round(_board_limit_ratio(code, name, trade_date) * 100 - .5, 1)
+
+
+def _strategy_limit_context(code, name, dates, pct):
+    """Keep recent ST boards on their own side of the rule's effective date."""
+    if "ST" not in str(name).upper() or not len(dates):
+        return {"limit_pct": _limit_pct_threshold(code, name, dates[-1] if len(dates) else None)}
+    limits = np.array([_limit_pct_threshold(code, name, day) for day in dates[-11:]])
+    return {"limit_pct": limits[-1], "previous_limit_pct": limits[-2] if len(limits) > 1 else limits[-1],
+            "recent_limit": bool((np.asarray(pct[-11:-1]) >= limits[:-1]).any())}
 
 
 def _is_gem_or_star(code):
@@ -395,15 +399,14 @@ def _fast_indicators_np(o, h, l, c, v, amt, pct, trim=True):
     )
 
 
-def _eval_strategies_np(feat, strategies, limit_pct=9.5):
+def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None, recent_limit=None):
     """按需只计算用户勾选的策略（排除 RPS），避免无效分支开销。"""
     o, h, l, c, v, amt, pct, ma5, ma10, ma20, ma25, ma60, rsi, macd, sig, k_arr, d_arr, vol_ma5, vol_ma20 = feat
     matched = []
     cross_ma = None
     cross_macd = None
     cross_kdj = None
-    recent_limit = None
-    lim_up_ratio = 1.0 + limit_pct / 100.0
+    lim_up_ratio = 1.0 + (limit_pct if previous_limit_pct is None else previous_limit_pct) / 100.0
     lim_dn_ratio = 1.0 - limit_pct / 100.0
 
     for name in strategies:
@@ -609,8 +612,8 @@ def screen(
                         if active_strats and turn_ok and amt_ok:
                             feat = _fast_indicators_np(o, h, l, c, v, amt, pct)
                             if feat is not None:
-                                lim = _limit_pct_threshold(code, name)
-                                for strategy, reason in _eval_strategies_np(feat, active_strats, limit_pct=lim):
+                                limits = _strategy_limit_context(code, name, item["date"].to_numpy(), pct)
+                                for strategy, reason in _eval_strategies_np(feat, active_strats, **limits):
                                     _record_spark(code, c)
                                     _append_row(strategy, code, name, last_close, last_pct, last_turn, last_amt, reason)
             else:
@@ -640,8 +643,8 @@ def screen(
                     if active_strats and turn_ok and amt_ok:
                         feat = _cached_indicators(code, item)
                         if feat is not None:
-                            lim = _limit_pct_threshold(code, name)
-                            for strategy, reason in _eval_strategies_np(feat, active_strats, limit_pct=lim):
+                            limits = _strategy_limit_context(code, name, dates, pct)
+                            for strategy, reason in _eval_strategies_np(feat, active_strats, **limits):
                                 _record_spark(code, c)
                                 _append_row(strategy, code, name, last_close, last_pct, last_turn, last_amt, reason)
 

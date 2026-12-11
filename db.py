@@ -83,6 +83,8 @@ def _init_cache():
                 conn.execute("ALTER TABLE radar_log ADD COLUMN score REAL")
             if "hit_limit" not in radar_cols:
                 conn.execute("ALTER TABLE radar_log ADD COLUMN hit_limit INTEGER DEFAULT 0")
+            if "evidence_version" not in radar_cols:
+                conn.execute("ALTER TABLE radar_log ADD COLUMN evidence_version INTEGER NOT NULL DEFAULT 0")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_radar_day ON radar_log(day)")
             conn.execute("""CREATE TABLE IF NOT EXISTS stock_profile (
                 code TEXT PRIMARY KEY, industries_json TEXT, region TEXT,
@@ -409,15 +411,16 @@ def radar_log_insert(day, alerts):
         (
             a["uid"], day, a.get("time"), a["code"], a.get("name"), a["tag"],
             a.get("price"), a.get("pctChg"), a.get("d_pct"), a.get("d_amt_wan"),
-            a.get("buy_net_wan"), a.get("abr"), a.get("dist_limit"), a.get("rush_score"), 0,
+            a.get("buy_net_wan"), a.get("abr"), a.get("dist_limit"), a.get("rush_score"), a.get("hit_limit", 0),
+            int(a.get("evidence_version") or 0),
         )
         for a in alerts
     ]
     with connect(timeout=30) as conn:
         conn.executemany(
             "INSERT OR IGNORE INTO radar_log "
-            "(uid,day,time,code,name,tag,price,pct,d_pct,d_amt_wan,buy_net_wan,abr,dist_limit,score,hit_limit) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "(uid,day,time,code,name,tag,price,pct,d_pct,d_amt_wan,buy_net_wan,abr,dist_limit,score,hit_limit,evidence_version) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             rows,
         )
 
@@ -442,13 +445,18 @@ def radar_log_stats(days=30):
     cutoff = (datetime.now(_CHINA_TZ).date() - timedelta(days=int(days))).strftime("%Y-%m-%d")
     with connect(timeout=30) as conn:
         rows = conn.execute(
-            "SELECT tag, price, p5, p15, p30, pclose, hit_limit FROM radar_log WHERE day >= ? AND price > 0",
+            "SELECT tag, price, p5, p15, p30, pclose, hit_limit, evidence_version FROM radar_log WHERE day >= ? AND price > 0",
             (cutoff,),
         ).fetchall()
     agg = {}
-    for tag, price, p5, p15, p30, pclose, hit_limit in rows:
-        ent = agg.setdefault(tag, {"n": 0, "lim": 0, "h": {k: [] for k in _RADAR_LOG_FIELDS}})
+    for tag, price, p5, p15, p30, pclose, hit_limit, evidence_version in rows:
+        ent = agg.setdefault(tag, {"n": 0, "lim": 0, "lim_n": 0, "unverified": 0,
+                                   "h": {k: [] for k in _RADAR_LOG_FIELDS}})
+        if evidence_version != 1:
+            ent["unverified"] += 1
+            continue
         ent["n"] += 1
+        ent["lim_n"] += int(hit_limit is not None)
         if hit_limit:
             ent["lim"] += 1
         for key, val in zip(_RADAR_LOG_FIELDS, (p5, p15, p30, pclose)):
@@ -460,8 +468,10 @@ def radar_log_stats(days=30):
         item = {
             "tag": tag,
             "n": n_total,
+            "unverified_samples": agg[tag]["unverified"],
             "limit_hits": agg[tag]["lim"],
-            "limit_rate": round(100.0 * agg[tag]["lim"] / n_total, 1) if n_total else None,
+            "limit_samples": agg[tag]["lim_n"],
+            "limit_rate": round(100.0 * agg[tag]["lim"] / agg[tag]["lim_n"], 1) if agg[tag]["lim_n"] else None,
         }
         for key in _RADAR_LOG_FIELDS:
             arr = agg[tag]["h"][key]

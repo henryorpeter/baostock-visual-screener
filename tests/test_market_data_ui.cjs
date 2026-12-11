@@ -1,0 +1,116 @@
+// Run: node tests/test_market_data_ui.cjs; isolated DOM, no network or account writes.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const source = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
+const elements = new Map();
+const node = () => ({textContent:'',innerHTML:'',style:{},dataset:{},className:'',classList:{add(){},remove(){},toggle(){}},querySelectorAll:()=>[],matches:()=>false,getBoundingClientRect:()=>({left:0,top:0,width:800,height:400})});
+const element = id => { if(!elements.has(id)) elements.set(id,node()); return elements.get(id); };
+const context = vm.createContext({console, document:{hidden:false,getElementById:element},localStorage:{getItem:()=>null},CSS:{escape:String},window:{devicePixelRatio:1}});
+const load = (start,end) => vm.runInContext(source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start))),context);
+load('  const $ =','  const PREFS_KEY');
+load('  function escHtml(','  function safeHexColor(');
+load('  function fmtYi(','  // 复刻东方财富大盘星图');
+load('  function showMfTooltip(','  function getActiveFlowSeries(');
+load('  function renderMarketRankTable(','  function initMarketFlowEvents(');
+load('  function fmtBookVal(','  function updateIntradayInPlace(');
+load('  function hotQuoteLabel(','  function renderMiniIntradaySvg(');
+load('  function renderHotTable(','  function stopLeadersPolling(');
+load('  function starMapLayoutWeight(','  function renderStarMapCanvas(');
+load('  function updateStarMapPopover(','  function hitTestStarMap(');
+load('  const RADAR_SHORT_TAG','  // ==================== 09:25 CALL AUCTION');
+load('  function renderRadarStats(','  const RADAR_SHORT_TAG');
+vm.runInContext('this.state = state;',context);
+for(const value of [null,undefined,'',' ',true,{},Infinity]) {
+  assert.equal(context.fmtYi(value),'--');
+  assert.equal(context.fmtFlowVal(value),'--');
+}
+context.state.mfLimit=60;
+context.renderMarketTreemap({inflow:[{name:'missing',net_yi:null},{name:'good',net_yi:1,pct_chg:0}],outflow:[]});
+assert.doesNotMatch(element('mfTreemap').innerHTML,/missing/,'unknown net amount must not become an inflow tile');
+assert.match(element('mfTreemap').innerHTML,/good/);
+context.renderMarketTreemap({sort_by:'pct',heatmap:[{name:'missingPct',pct_chg:null},{name:'flat',pct_chg:0}]});
+assert.doesNotMatch(element('mfTreemap').innerHTML,/missingPct/,'unknown change must not become a flat/positive tile');
+assert.match(element('mfTreemap').innerHTML,/flat/,'a verified zero remains valid');
+context.showMfTooltip({name:'A',up_cnt:0,down_cnt:null,leader_pct:null},{clientX:10,clientY:20},false);
+assert.match(element('mfTooltip').innerHTML,/涨0 \/ 跌--/,'missing one side must not be fabricated as zero');
+context.state.mfRankSide='inflow';
+context.renderMarketRankTable({inflow:[{name:'A',up_cnt:0,down_cnt:null,net_yi:null}]});
+assert.match(element('mfRankBody').innerHTML,/width:0%/,'unknown net amount must not display a strength bar');
+assert.match(element('mfRankBody').innerHTML,/涨0 \/ 跌--/);
+context.syncMfChartHeader=()=>{};context.drawMarketFlowChart=()=>{};
+context.renderMarketFlow({market_flow:{latest:{main:2,super:1}},breadth:{up:10,down:5,flat:1}});
+assert.equal(element('mfMainNet').textContent,'+2.00亿');
+context.renderMarketFlow({market_flow:{},breadth:{up:null,down:5,flat:null}});
+assert.equal(element('mfMainNet').textContent,'--','missing refresh packet must clear prior headline values');
+assert.equal(element('mfOrderTiers').innerHTML,'');
+assert.equal(element('mfBreadthUp').textContent,'涨 --');
+
+// Partial/newly unavailable book must clear every old level and ratio.
+const rows=new Map();
+for(const side of ['买','卖'])for(let i=1;i<=5;i++){
+ const children=new Map(['.ob-depth','.ob-px','.ob-val'].map(s=>[s,node()]));
+ const row=node();row.querySelector=s=>children.get(s);rows.set(side+i,row);
+}
+const bookElements=new Map(['.ob-ticks-unit','.ob-weibi-val','.ob-weibi-sum','.ob-bar-bid','.ob-bar-ask','.ob-ticks-list'].map(s=>[s,node()]));
+const pane=node();pane.dataset.obInit='1';pane.querySelectorAll=()=>[];
+pane.querySelector=selector=>selector.startsWith('.ob-row')?rows.get(selector.match(/data-lbl="([^"]+)"/)[1]):bookElements.get(selector);
+const bookCtx={bookPaneEl:pane,prevClose:10};context.state.bookUnit='amt';
+context.renderOrderbookPane(bookCtx,{orderbook:{asks:[{label:'卖1',price:11,lots:100,amt_wan:11}],bids:[{label:'买1',price:10,lots:200,amt_wan:20}],bid_total_wan:20,ask_total_wan:11,weibi:33.3}});
+assert.equal(rows.get('买1').querySelector('.ob-px').textContent,'10.00');
+context.renderOrderbookPane(bookCtx,{orderbook:{asks:[{label:'卖1',price:null,lots:null,amt_wan:null}],bids:[],weibi:null}});
+assert.equal(rows.get('买1').querySelector('.ob-px').textContent,'--');
+assert.equal(rows.get('买1').querySelector('.ob-depth').style.width,'0%');
+assert.equal(bookElements.get('.ob-weibi-val').textContent,'--','missing ratio must not be shown as +0%');
+assert.equal(bookElements.get('.ob-bar-ask').style.width,'0%');
+context.renderOrderbookPane(bookCtx,{});
+assert.equal(rows.get('卖1').querySelector('.ob-px').textContent,'--');
+
+// Invalid hot quotes remain visibly unverified even if an older server sends a number.
+context.syncHotBoardButtons=()=>{};context.stopHotMiniObserver=()=>{};context.observeHotMiniIntraday=()=>{};
+context.renderMiniIntradaySvg=()=>'';context.state.hotBoard='ths';
+context.state.hotData={ths:[{code:'sz.000001',name:'old',price:99,pctChg:9.99,quote_status:'date_mismatch',quote_asof:'2026-12-10 15:00:00',is_limit_up:true}]};
+context.renderHotDock();context.renderHotTable();
+for(const id of ['hotDockList','hotTableBody']){
+ assert.doesNotMatch(element(id).innerHTML,/>99\.00<|涨停/);
+ assert.match(element(id).innerHTML,/报价日期不符/);
+ assert.match(element(id).innerHTML,/2026-12-10/);
+}
+context.state.hotData.ths[0].quote_status='snapshot';context.renderHotDock();
+assert.match(element('hotDockList').innerHTML,/>99\.00</);
+assert.equal(context.starMapLayoutWeight({cap:null,weight:1},'cap'),1);
+context.state.smArea='cap';
+context.updateStarMapPopover({sec:{name:'A',stocks:[]},stock:{n:'missing',cap:null,net:null,amt:null,p:null,pct:null}},{clientX:10,clientY:20});
+assert.match(element('smPopover').innerHTML,/流通市值 -- · 成交额 -- · 主力净额 --/);
+assert.match(element('smPopover').innerHTML,/面积数据缺失，使用布局权重/);
+
+// A source event cannot masquerade as a measured window signal, including old-server values.
+const event={id:10,code:'sz.000001',name:'来源异动',tag:'急速拉升',detail:'来源拉升 <img src=x>',live_stream:true,event_priority:3,event_amount_wan:2000,
+ quote_asof:'2026-12-11 14:32:17',quote_date:'2026-12-11',time:'14:32:17',rush_score:99,abr:null,buy_net_wan:null,d_pct:null};
+assert.equal(context.formatRadarCompact(event),event.detail);
+assert.equal(context.formatRadarCompact({d_pct:null,buy_net_wan:null}),'测量数据未核验');
+assert.equal(context.formatRadarCompact({d_pct:1.2,buy_net_wan:20,abr:70,dist_limit:2}),'+1.2% · 估净20万(70%) · 距板2.0%');
+context.state.radar={enabled:true,alerts:[event]};context.state.radarView='alerts';context.state.radarTagFilter='ALL';context.state.radarSort='score';
+context.renderRadarPanel(true);
+const radar=element('radarAlertList').innerHTML;
+assert.match(radar,/事件P3/);
+assert.match(radar,/仅表示来源异动类型的排序，不是冲板强度评分/);
+assert.match(radar,/来源事件时间：2026-12-11 14:32:17/);
+assert.doesNotMatch(radar,/冲板指数|冲板99|净0万|0\/99|<img|外内盘增量按当前价估算/);
+assert.match(radar,/来源拉升 &lt;img/);
+const ordered=context.sortRadarAlerts([{id:10,live_stream:true,event_priority:1,rush_score:99},{id:1,rush_score:0},{id:2,rush_score:80},{id:9,live_stream:true,event_priority:3,rush_score:0}]);
+assert.deepEqual(Array.from(ordered,x=>x.id),[2,1,9,10],'measured scores and event priorities must sort within separate groups');
+context.state.radar.alerts=[{id:1,code:'sz.000002',name:'窗口信号',tag:'急速拉升',rush_score:80,d_pct:1.2,buy_net_wan:20,abr:70,dist_limit:2}];
+context.renderRadarPanel(true);
+assert.match(element('radarAlertList').innerHTML,/(?=.*冲板指数 80\/99)(?=.*外内盘增量按当前价估算，非逐笔成交净额)/s,'window radar retains its score and explicitly labels the net amount estimate');
+assert.doesNotMatch(element('radarAlertList').innerHTML,/事件P/);
+context.state.radarStats=[{tag:'急速拉升',n:10,p5:{n:4,avg:1,win:75},limit_rate:33.33,limit_hits:1,limit_samples:3}];
+context.renderRadarStats(element('radarStatsProof'));
+assert.match(element('radarStatsProof').innerHTML,/<small>1\/3<\/small>/,'touch rate denominator must include only samples with a verified limit price');
+assert.match(element('radarStatsProof').innerHTML,/上涨占比.*报价后续表现/s);
+assert.doesNotMatch(element('radarStatsProof').innerHTML,/胜率|<small>1\/10<\/small>/,'quote changes are not actual trade win rate');
+context.state.radarStats=[];context.state.radarStatsUnverified=27804;
+context.renderRadarStats(element('radarStatsProof'));
+assert.match(element('radarStatsProof').innerHTML,/历史未核验27804条，不计入统计/,'empty verified results must explain why retained legacy records are excluded');
+console.log('Market UI missing values, partial books, hot quotes, honest layout weights and source-event radar passed');
