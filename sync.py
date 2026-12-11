@@ -5354,6 +5354,8 @@ _ZT_POOL_URL = "https://push2ex.eastmoney.com/getTopicZTPool"
 def _fmt_hhmmss_int(val):
     try:
         iv = int(val or 0)
+        if isinstance(val, bool) or iv != float(val or 0):
+            return ""
     except (TypeError, ValueError, OverflowError):
         return ""
     if iv <= 0:
@@ -5464,8 +5466,8 @@ def _parse_zt_row(row, hot_dual_codes, hot_rank_map):
     name = str(row.get("n") or "").strip()
     if not name or "ST" in name.upper() or "退" in name:
         return None
-    price = _num_or_none(row.get("p"), 4)
-    pct = _num_or_none(row.get("zdp"), 4)
+    price = None if isinstance(row.get("p"), bool) else _num_or_none(row.get("p"), 4)
+    pct = None if isinstance(row.get("zdp"), bool) else _num_or_none(row.get("zdp"), 4)
     try:
         lbc = int(row["lbc"])
         if isinstance(row["lbc"], bool) or lbc < 1 or lbc != float(row["lbc"]) or price is None or price <= 0 or pct is None or pct <= 0:
@@ -5473,12 +5475,15 @@ def _parse_zt_row(row, hot_dual_codes, hot_rank_map):
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
     def positive(key, divisor=1):
-        value = _num_or_none(row.get(key), 4)
+        value = None if isinstance(row.get(key), bool) else _num_or_none(row.get(key), 4)
         return round(value / divisor, 4) if value is not None and value >= 0 else None
     fbt, lbt = _fmt_hhmmss_int(row.get("fbt")), _fmt_hhmmss_int(row.get("lbt"))
     valid_time = lambda value: bool(value and ("09:25:00" <= value <= "11:30:00" or "13:00:00" <= value <= "15:00:00"))
     fbt = fbt if valid_time(fbt) else ""
     lbt = lbt if valid_time(lbt) else ""
+    time_conflict = bool(fbt and lbt and lbt < fbt)
+    if time_conflict:
+        fbt = lbt = ""
     opens = positive("zbc")
     if opens is not None and not opens.is_integer():
         opens = None
@@ -5488,6 +5493,7 @@ def _parse_zt_row(row, hot_dual_codes, hot_rank_map):
         "price": round(price / 1000, 2), "pctChg": round(pct, 2), "lbc": lbc,
         "board_label": f"{lbc}连板" if lbc >= 2 else "首板", "multi_tag": "",
         "first_seal": fbt, "last_seal": lbt,
+        "seal_time_status": "conflict" if time_conflict else "available" if fbt else "unavailable",
         "fbt_int": int(fbt.replace(":", "")) if fbt else 999999,
         "open_times": int(opens) if opens is not None else None,
         "seal_yi": positive("fund", 1e8), "amt_yi": positive("amount", 1e8),
@@ -5538,6 +5544,9 @@ def _fetch_leader_themes(day_s, today_s, force=False):
                     return None
                 stamp = datetime.fromtimestamp(int(raw_stamp), _CHINA_TZ)
                 if not code or code in records or stamp.strftime("%Y%m%d") != day_s or stamp > datetime.now(_CHINA_TZ):
+                    return None
+                clock = stamp.strftime("%H:%M:%S")
+                if not ("09:25:00" <= clock <= "11:30:00" or "13:00:00" <= clock <= "15:00:00"):
                     return None
                 if reason is not None and not isinstance(reason, str):
                     return None
@@ -5591,6 +5600,7 @@ def _attach_leader_themes(result, pools, sessions, today_s, force):
             if ds == latest and code in rows:
                 rows[code]["theme_reason"] = info["reason"]
                 rows[code]["theme_tags"] = info["themes"]
+                rows[code]["board_type"] = info.get("board_type", "")
                 rows[code]["theme_source_date"] = f"{ds[:4]}-{ds[4:6]}-{ds[6:8]}"
             for theme in info["themes"]:
                 grouped.setdefault(theme, {}).setdefault(ds, set()).add(code)
@@ -5602,7 +5612,8 @@ def _attach_leader_themes(result, pools, sessions, today_s, force):
         mainline = (result["theme_complete"] and len(verified) == len(current) and len(current) >= 3
                     and active_days >= min(2, len(sessions)))
         themes.append({"theme": name, "count": len(current), "active_days": active_days,
-                       "sample_days": len(reasons), "verified_count": len(verified), "is_mainline": mainline})
+                       "sample_days": len(reasons), "verified_count": len(verified), "is_mainline": mainline,
+                       "member_codes": sorted(row["code"] for row in current)})
         if not mainline:
             continue
         height = max((row["current_lbc"] for row in current), default=0)
@@ -5611,9 +5622,20 @@ def _attach_leader_themes(result, pools, sessions, today_s, force):
                 continue
             followers = [r for r in verified if r["code"] != row["code"] and row["first_seal"]
                          and r["first_seal"] and r["first_seal"] > row["first_seal"]]
+            followers.sort(key=lambda r: (r["first_seal"], r["code"]))
+            follow_records = [{"code": r["code"], "name": r["name"], "first_seal": r["first_seal"],
+                               "lag_seconds": int((datetime.strptime(r["first_seal"], "%H:%M:%S")
+                                                   - datetime.strptime(row["first_seal"], "%H:%M:%S")).total_seconds()),
+                               "current_lbc": r["current_lbc"], "quote_asof": r["quote_asof"]}
+                              for r in followers]
             leaders.append({"code": row["code"], "name": row["name"], "theme": name,
+                            "sector": row["sector"],
                             "role": "题材领涨候选", "current_lbc": row["current_lbc"],
                             "same_theme_sealed": len(current), "later_sealed_count": len(followers),
+                            "followers": follow_records, "timing_known_count": sum(bool(r["first_seal"]) for r in verified),
+                            "timing_total": len(current),
+                            "follow_status": ("首封时间缺失，带动观察未核验" if not row["first_seal"] else
+                                              "观察到同题材后续封板" if followers else "暂无同题材后续封板证据"),
                             "active_days": active_days, "first_seal": row["first_seal"],
                             "quote_asof": row["quote_asof"], "reason": row.get("theme_reason", ""),
                             "notice": "后续封板是时间先后证据，不等同于因果带动；题材原因是来源观点。"})
@@ -5624,6 +5646,90 @@ def _attach_leader_themes(result, pools, sessions, today_s, force):
         result["theme_notice"] = (f"题材样本未完全核验（{len(reasons)}/{len(sessions)}日，{mismatches}处池成分差异），暂停题材龙头认定。")
     elif not leaders:
         result["theme_notice"] = "目前没有同时满足共同题材、活跃持续性和当前连板身位的题材领涨候选。"
+
+
+def _attach_leader_roles(result):
+    """Display independent roles without changing the primary role used by trading."""
+    scopes = {
+        "height": "最新样本日全市场涨停池",
+        "exchange": "活跃题材当日涨停样本内，按实际板型比较",
+        "capacity": "活跃题材当日涨停子样本；不覆盖未涨停题材成员",
+        "cycle": f"选定的{result['requested_days']}个交易日观察窗口；未确认完整情绪周期",
+    }
+    criteria = {
+        "height": "当前连板最高且至少2板；同高度并列，报价必须通过核验。",
+        "exchange": "同花顺板型为换手板或T字板、换手率大于0、当前仍封板；每个活跃题材内比较合格股票的连板高度，至少2板，同高度并列。",
+        "capacity": "题材当日涨停样本成交额第一且至少15亿元，流通市值不低于该样本中位数；全部成员金额与市值齐全后才比较，同额并列。15亿元为工具观察阈值。",
+        "cycle": "区间核心观察要求至少5个完整样本日、当前及历史区间双最高、区间至少2次涨停；固定窗口未核验周期起止，不能确认为周期总龙。",
+    }
+    groups = {key: {"key": key, "title": title, "scope": scopes[key], "criteria": criteria[key],
+                    "status": "insufficient", "notice": "暂无满足全部条件的已核验候选。", "candidates": []}
+              for key, title in (("height", "空间龙"), ("exchange", "换手龙"), ("capacity", "中军龙"), ("cycle", "周期总龙"))}
+    result["role_groups"] = list(groups.values())
+    rows = {row["code"]: row for row in result["items"]}
+    for row in rows.values():
+        row["role_tags"] = []
+    if not result["complete"]:
+        for group in groups.values():
+            group.update(status="paused", notice="交易日或涨停池样本不完整，暂停角色认定。")
+        return result
+
+    def add(key, row, role, evidence, theme=""):
+        view = {field: row.get(field) for field in ("code", "name", "sector", "current_lbc", "turn", "amt_yi", "cap_yi", "quote_asof", "first_seal")}
+        view.update(role=role, theme=theme, evidence=evidence)
+        groups[key]["candidates"].append(view)
+        if role not in row["role_tags"]:
+            row["role_tags"].append(role)
+
+    active = [row for row in rows.values() if row["latest_zt"]]
+    height = max((row["current_lbc"] for row in active), default=0)
+    for row in active:
+        if height >= 2 and row["current_lbc"] == height and row["quote_status"] in ("live", "snapshot"):
+            add("height", row, "空间龙候选", [f"最新样本日当前{height}连板，市场最高身位（同高度并列）",
+                                         f"报价核验时间 {row['quote_asof']}"])
+            if result["days"] >= 5 and row["max_lbc"] == result["max_lbc"] and row["zt_days"] >= 2:
+                add("cycle", row, "周期核心观察", [f"所选{result['days']}个样本日内{row['zt_days']}次涨停，区间最高{row['max_lbc']}板",
+                                                "仅为区间高度观察；未核验完整周期起止、退潮与跨题材影响，不授予总龙结论。"])
+    groups["cycle"]["notice"] = "周期尚未确认：1/5/10日窗口不等于完整情绪周期，以下如有股票仅为区间核心观察。"
+    if not result.get("theme_complete"):
+        for key in ("exchange", "capacity"):
+            groups[key].update(status="paused", notice="题材原因或样本未完整核验，暂停该角色认定。")
+    else:
+        capacity_missing = []
+        for theme in result.get("themes", []):
+            if not theme["is_mainline"]:
+                continue
+            current = [rows[code] for code in theme["member_codes"]]
+            eligible = [row for row in current if row.get("board_type") in ("换手板", "T字板")
+                        and row["turn"] is not None and row["turn"] > 0 and row["current_lbc"] >= 2]
+            top_height = max((row["current_lbc"] for row in eligible), default=0)
+            for row in eligible:
+                if row["current_lbc"] == top_height:
+                    add("exchange", row, "换手龙候选", [f"同花顺原始板型：{row['board_type']}；换手率{row['turn']:.2f}%",
+                                                    f"{theme['theme']}合格换手样本最高{top_height}板（同高度并列）"], theme["theme"])
+            if any(row[field] is None or row[field] <= 0 for row in current for field in ("amt_yi", "cap_yi")):
+                capacity_missing.append(theme["theme"])
+                continue
+            amounts = [row["amt_yi"] for row in current]
+            caps = sorted(row["cap_yi"] for row in current)
+            median = (caps[(len(caps) - 1) // 2] + caps[len(caps) // 2]) / 2
+            top_amount, total_amount = max(amounts), sum(amounts)
+            for row in current:
+                if row["amt_yi"] == top_amount and top_amount >= 15 and row["cap_yi"] >= median:
+                    add("capacity", row, "中军龙观察", [f"{theme['theme']}当日涨停样本{len(current)}只，成交额并列第1（同额并列）",
+                                                    f"涨停池成交额{top_amount:.2f}亿元，占该子样本{100 * top_amount / total_amount:.1f}%",
+                                                    f"流通市值{row['cap_yi']:.2f}亿元，样本中位数{median:.2f}亿元；未覆盖未涨停成员"], theme["theme"])
+        groups["exchange"]["notice"] = "仅识别来源明确记录的换手板/T字板；换手率不代表承接质量，一字板或板型缺失不推断为换手龙。"
+        groups["capacity"]["notice"] = "比较范围仅限当日同题材涨停子样本，未取得完整题材成分，不能确认全题材中军。"
+        if capacity_missing:
+            groups["capacity"]["notice"] += "以下题材金额或市值缺失，未作比较：" + "、".join(sorted(capacity_missing)) + "。"
+    for key, group in groups.items():
+        group["candidates"].sort(key=lambda row: (-row["current_lbc"], row["code"], row["theme"]))
+        if key != "cycle" and group["candidates"]:
+            group["status"] = "observing"
+            if key == "height":
+                group["notice"] = "仅表示最新样本日的连板身位；可以与换手或中军观察身份同时显示。"
+    return result
 
 
 def _leader_sessions(days, now):
@@ -5673,10 +5779,10 @@ def _build_market_leaders(days, force):
         sessions = _leader_sessions(days, now)
     except Exception:
         result["notice"] = "无法核验最新交易日，暂停龙头识别；请稍后刷新。"
-        return result
+        return _attach_leader_roles(result)
     if not sessions:
         result["notice"] = "独立交易日数据为空，暂停龙头识别。"
-        return result
+        return _attach_leader_roles(result)
     latest = sessions[0]
     result["trade_date"] = fmt(latest)
     pools, missing = {}, []
@@ -5738,26 +5844,19 @@ def _build_market_leaders(days, force):
     except Exception:
         snaps = {}
     conflicts, verified = 0, 0
-    trading = (latest == today_s and ("09:30" <= now.strftime("%H:%M") <= "11:30" or "13:00" <= now.strftime("%H:%M") < "15:00"))
     for it in items:
         it["multi_tag"] = f"{len(pools)}个可用样本日内{it['zt_days']}次涨停"
         sn = snaps.get(it["code"]) or {}
-        stamp = _quote_stamp(sn.get("quote_ts"))
         price, pct = _num_or_none(sn.get("close"), 4), _num_or_none(sn.get("pctChg"), 4)
-        if not stamp or stamp > now or stamp.date().isoformat() != sn.get("date"):
+        meta = _snapshot_quote_metadata(sn, fmt(latest), now=now)
+        it.update({key: meta[key] for key in ("quote_date", "quote_asof", "quote_status")})
+        if meta["quote_status"] not in ("live", "snapshot"):
             continue
-        it["quote_date"], it["quote_asof"] = sn["date"], stamp.strftime("%Y-%m-%d %H:%M:%S")
-        if stamp.date().strftime("%Y%m%d") != latest or price is None or price <= 0 or pct is None or sn.get("is_delisted"):
-            it["quote_status"] = "date_mismatch"
-            continue
-        hm = stamp.strftime("%H:%M")
-        fresh = ((0 <= (now - stamp).total_seconds() <= 90) if trading else
-                 hm >= ("15:00" if latest < today_s or now.strftime("%H:%M") >= "15:00" else "11:29"))
-        if not fresh or hm < "09:30":
-            it["quote_status"] = "stale"
-            continue
+        if any(it[field] and f"{it['last_zt_date']} {it[field]}" > meta["quote_asof"]
+               for field in ("first_seal", "last_seal")):
+            it.update(first_seal="", last_seal="", fbt_int=999999, is_auction_sealed=False,
+                      seal_time_status="conflict")
         it["live_price"], it["live_pct"] = round(price, 2), round(pct, 2)
-        it["quote_status"] = "live" if trading else "snapshot"
         verified += 1
         if it["latest_zt"]:
             limit = _num_or_none(sn.get("limit_up"), 4)
@@ -5819,6 +5918,9 @@ def _build_market_leaders(days, force):
         notice.append(f"{conflicts}只涨停池与同日报价不一致，已撤销其当前涨停标记及候选资格")
     if verified < len(items):
         notice.append(f"{len(items)-verified}只缺少有效的同日最新报价，不参与候选认定")
+    time_conflicts = sum(it["seal_time_status"] == "conflict" for it in items)
+    if time_conflicts:
+        notice.append(f"{time_conflicts}只封板时间前后冲突或晚于报价，已剔除其时间证据")
     if latest != today_s:
         notice.append(f"展示最近已核验交易日 {fmt(latest)}，不是今日行情")
     result.update({"available": latest in pools, "data_status": "ok" if result["complete"] and not conflicts and verified == len(items) else "degraded",
@@ -5830,7 +5932,7 @@ def _build_market_leaders(days, force):
                        "lbc": it["current_lbc"], "board_label": it["board_label"], "reason": it["leader_reason"],
                        "quote_asof": it["quote_asof"]} for it in core if it["today_zt"]}})
     _attach_leader_themes(result, pools, sessions, today_s, force)
-    return result
+    return _attach_leader_roles(result)
 
 
 def fetch_market_leaders(force=False, days=5):

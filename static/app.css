@@ -4385,6 +4385,53 @@ textarea:focus-visible {
   background: linear-gradient(180deg, rgba(224, 82, 99, 0.08), var(--bg-panel) 65%);
 }
 
+.leader-role-group {
+  min-width: 0;
+  padding: 15px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-panel);
+  align-self: start;
+}
+
+.leader-role-group h3 { margin: 0; font-size: 16px; line-height: 1.5; }
+.leader-role-status { color: var(--text-secondary); font-size: 12px; }
+.leader-role-status.is-observing { color: var(--accent); }
+.leader-role-scope, .leader-role-empty { margin: 8px 0; color: var(--text-secondary); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.leader-role-candidate { padding: 9px 0; border-top: 1px solid var(--border); }
+.leader-evidence-card { cursor: default; }
+.leader-evidence-card:hover { transform: none; }
+.leader-stock-open {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 5px 0;
+  border: 0;
+  border-radius: 4px;
+  color: var(--text-primary);
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.leader-stock-open:hover { color: var(--accent); }
+.leader-stock-open strong { min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
+.leader-stock-open:focus-visible, .leader-evidence-details summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.leader-evidence-details { color: var(--text-secondary); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.leader-evidence-details summary { min-height: 44px; padding: 10px 0; box-sizing: border-box; cursor: pointer; }
+.leader-evidence-details p { margin: 0 0 8px; }
+.leader-evidence-list { margin: 6px 0; padding-left: 18px; color: var(--text-secondary); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.leader-evidence-list li + li { margin-top: 5px; }
+.leader-follow-state { color: var(--text-primary); font-size: 12px; line-height: 1.7; }
+.leader-follow-stock { justify-content: flex-start; flex-wrap: wrap; }
+.leader-follow-stock span { color: var(--text-secondary); font-size: 12px; }
+.leader-evidence-card .leader-card-meta { flex-wrap: wrap; }
+.leader-evidence-card .leader-card-reason { white-space: normal; overflow-wrap: anywhere; }
+
 .leader-card-top {
   display: flex;
   flex-wrap: wrap;

@@ -6373,6 +6373,14 @@
     openStock(code, name || code, { useScanRange: false, fromView: "leaders" });
   }
 
+  function renderLeaderEvidence(host, html) {
+    const opened = new Set(Array.from(host.querySelectorAll?.("details[data-leader-key][open]") || []).map(el => el.dataset.leaderKey));
+    const focusKey = host.contains?.(document.activeElement) ? document.activeElement?.dataset?.leaderFocus : null;
+    host.innerHTML = html;
+    for (const detail of host.querySelectorAll?.("details[data-leader-key]") || []) detail.open = opened.has(detail.dataset.leaderKey);
+    if (focusKey) Array.from(host.querySelectorAll?.("[data-leader-focus]") || []).find(el => el.dataset.leaderFocus === focusKey)?.focus({ preventScroll: true });
+  }
+
   function renderLeaders() {
     const data = state.leadersData;
     const kpi = $("leadersKpi");
@@ -6395,39 +6403,51 @@
     const itemsAll = data.items || [];
     const secs = data.sectors || [];
     const topSec = secs.find(x => x.is_mainline);
-    const heightCandidates = (data.core_leaders || []).filter(x => x.role === "连板高度候选");
+    const rolesVerified = data.complete === true && !state.leadersError;
+    const themesVerified = rolesVerified && data.theme_complete === true;
+    const visibleRoleTags = row => {
+      if (!rolesVerified) return [];
+      const tags = (Array.isArray(row.role_tags) ? row.role_tags : []).filter(tag => themesVerified || tag === "空间龙候选" || tag === "周期核心观察");
+      const legacyRole = row.role === "连板高度候选" && tags.includes("空间龙候选") ? "" : row.role;
+      return [...new Set([legacyRole, ...tags].filter(Boolean))];
+    };
+    const heightCandidates = rolesVerified ? (data.core_leaders || []).filter(x => x.role === "连板高度候选") : [];
     const candidateSummary = heightCandidates.slice(0, 2).map(x => `${x.name} ${x.current_lbc}板`).join(" · ") + (heightCandidates.length > 2 ? ` 等${heightCandidates.length}只并列` : "");
     const quoteStatusLabels = {live:"盘中有效报价",snapshot:"收盘/休市快照",stale:"报价已过期",date_mismatch:"报价日期不符",conflict:"与涨停池冲突",unavailable:"报价未核验"};
     const boardHeight = x => Number((isMulti ? x.max_lbc : x.current_lbc) ?? x.lbc) || 0;
 
     const themesWrap = $("leadersThemes");
     if (themesWrap) {
-      const themeComplete = data.theme_complete === true && data.complete === true && !state.leadersError;
+      const themeComplete = themesVerified;
       const currentThemes = (data.themes || []).filter(x => finiteNumber(x.count) > 0).slice(0, 8);
       const themeLeaders = themeComplete ? (data.theme_leaders || []).filter(x => (!state.leadersMulti || finiteNumber(x.current_lbc) >= 2)) : [];
-      themesWrap.innerHTML = `
+      renderLeaderEvidence(themesWrap, `
         <p class="page-sub">题材观察 · ${escHtml(data.theme_source || "题材来源未核验")} · ${themeComplete ? "样本已核验" : state.leadersError ? "刷新未通过，暂停题材候选" : "样本不完整，暂停题材候选"}${data.theme_notice ? ` · ${escHtml(data.theme_notice)}` : ""} · 涨停原因是来源观点；封板时间先后不等于因果带动。</p>
         <div class="auc-sectors">
           <span class="auc-sec-label">${themeComplete ? "活跃题材：" : "已取得题材记录："}</span>
           ${currentThemes.length ? currentThemes.map(t => `<span class="profile-chip">${escHtml(t.theme)} · 最新日${fmtNum(t.count, 0)}只 · 已核验${fmtNum(t.verified_count, 0)}只 · 活跃${fmtNum(t.active_days, 0)}/${fmtNum(t.sample_days, 0)}日${themeComplete && t.is_mainline ? " · 主线观察" : ""}</span>`).join("") : `<span class="page-sub">暂无符合规则的活跃题材</span>`}
         </div>
         ${themeLeaders.length ? `<div class="leaders-grid">${themeLeaders.map(r => `
-          <div class="leader-card" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}" tabindex="0" role="button">
-            <div class="leader-card-top"><div class="leader-card-name"><strong>${escHtml(r.name)}</strong><span class="leader-role-pill role-sector">${escHtml(r.role || "题材领涨候选")}</span></div><span class="leader-lbc-pill">${fmtNum(r.current_lbc, 0)}板</span></div>
-            <div class="leader-card-meta"><span class="profile-chip">${escHtml(r.theme)}</span><span>首封 ${escHtml(r.first_seal || "--")}</span></div>
+          <article class="leader-card leader-evidence-card">
+            <button class="leader-stock-open" type="button" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}" data-leader-focus="${escHtml(`theme:${r.theme}:${r.code}`)}"><span class="leader-card-name"><strong>${escHtml(r.name)}</strong><span class="leader-role-pill role-sector">${escHtml(r.role || "题材领涨候选")}</span></span><span class="leader-lbc-pill">${fmtNum(r.current_lbc, 0)}板</span></button>
+            <div class="leader-card-meta"><span class="profile-chip">${escHtml(r.theme)}</span><span>${escHtml(r.sector || "行业未提供")} · 首封 ${escHtml(r.first_seal || "--")}</span></div>
             <div class="leader-card-meta"><span>同题材封板 ${fmtNum(r.same_theme_sealed, 0)}只</span><span>此后封板 ${fmtNum(r.later_sealed_count, 0)}只</span></div>
+            <div class="leader-follow-state">带动观察 · ${escHtml(r.follow_status || "联动证据待核验")}</div>
+            <details class="leader-evidence-details" data-leader-key="${escHtml(`follow:${r.theme}:${r.code}`)}">
+              <summary data-leader-focus="${escHtml(`follow:${r.theme}:${r.code}`)}">查看同题材后续封板明细（${fmtNum(Array.isArray(r.followers) ? r.followers.length : null, 0)}只）</summary>
+              <p>首封时间已核验 ${fmtNum(r.timing_known_count, 0)} / ${fmtNum(r.timing_total, 0)}只；仅比较同日首封先后。</p>
+              ${(r.followers || []).length ? `<ul class="leader-evidence-list">${r.followers.map(f => `<li><button class="leader-stock-open leader-follow-stock" type="button" data-code="${escHtml(f.code)}" data-name="${escHtml(f.name)}" data-leader-focus="${escHtml(`follower:${r.theme}:${r.code}:${f.code}`)}"><strong>${escHtml(f.name)}</strong><span>${escHtml(shortCode(f.code))}</span></button><span>首封 ${escHtml(f.first_seal || "--")} · 晚 ${finiteNumber(f.lag_seconds) === null ? "--" : fmtNum(f.lag_seconds / 60, 1)}分钟 · ${fmtNum(f.current_lbc, 0)}板</span></li>`).join("")}</ul>` : `<p>${Array.isArray(r.followers) ? "尚无已核验的后封板股票；不据此推断板块带动。" : "来源未提供后续封板明细，名单尚未核验。"}</p>`}
+            </details>
             <div class="leader-card-reason" title="${escHtml(r.reason || "")}">${escHtml(r.reason || "原因未提供")}</div>
             <div class="hot-stock-sub">核验报价 ${escHtml(r.quote_asof || "时间未确认")}</div>
             <div class="leader-card-reason" title="${escHtml(r.notice || "时间先后不等于因果带动")}">${escHtml(r.notice || "时间先后不等于因果带动")}</div>
-          </div>`).join("")}</div>` : ""}`;
+          </article>`).join("")}</div>` : ""}`);
       const openThemeCard = e => {
-        const card = e.target.closest(".leader-card");
+        const card = e.target.closest(".leader-stock-open");
         if (card) openLeaderStock(card.dataset.code, card.dataset.name);
       };
       themesWrap.onclick = openThemeCard;
-      themesWrap.onkeydown = e => {
-        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openThemeCard(e); }
-      };
+      themesWrap.onkeydown = null;
     }
 
     if (kpi && itemsAll.length) {
@@ -6472,10 +6492,35 @@
       secWrap.classList.add("hidden");
     }
 
-    const coreList = (data.core_leaders || []).filter(
+    const coreList = (rolesVerified ? data.core_leaders || [] : []).filter(
       (x) => (!state.leadersSector || x.sector === state.leadersSector) && (!state.leadersMulti || boardHeight(x) >= 2)
     );
-    if (spot && coreList.length) {
+    if (spot && Array.isArray(data.role_groups)) {
+      spot.classList.remove("hidden");
+      renderLeaderEvidence(spot, data.role_groups.map(group => {
+        const needsThemes = group.key === "exchange" || group.key === "capacity";
+        const paused = !rolesVerified || needsThemes && !themesVerified || group.status === "paused";
+        const candidates = !paused ? (group.candidates || []).filter(r => (!state.leadersSector || r.sector === state.leadersSector) && (!state.leadersMulti || finiteNumber(r.current_lbc) >= 2)) : [];
+        const status = paused ? "暂停认定" : group.key === "cycle" ? "周期未确认" : group.status === "observing" && candidates.length ? "观察候选" : "证据不足";
+        const noticeText = !rolesVerified ? "本轮数据核验未通过，暂停角色候选；请重新刷新。" : paused ? group.notice || "题材样本未完整核验，暂停此类角色候选。" : group.notice || "当前证据不足，暂不列入候选。";
+        return `<section class="leader-role-group" data-leader-role="${escHtml(group.key)}">
+          <div class="leader-card-top"><h3>${escHtml(group.title)}</h3><span class="leader-role-status${status === "观察候选" ? " is-observing" : ""}">${status}</span></div>
+          <p class="leader-role-scope">${escHtml(group.scope || "比较范围未提供")}</p>
+          <details class="leader-evidence-details" data-leader-key="${escHtml(`rule:${group.key}`)}"><summary data-leader-focus="${escHtml(`rule:${group.key}`)}">判断口径与证据范围</summary><p>${escHtml(group.criteria || "规则未提供，不能确认角色")}</p><p>${escHtml(noticeText)}</p></details>
+          ${candidates.length ? candidates.map(r => `<article class="leader-role-candidate">
+            <button class="leader-stock-open" type="button" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}" data-leader-focus="${escHtml(`role:${group.key}:${r.theme || ""}:${r.code}`)}"><strong>${escHtml(r.name)}</strong><span class="leader-lbc-pill">${fmtNum(r.current_lbc, 0)}板</span></button>
+            <div class="leader-card-meta"><span>${escHtml(group.key === "cycle" ? "区间核心观察" : r.role || `${group.title}候选`)}</span><span>${escHtml(r.theme || r.sector || "归因未核验")}</span></div>
+            ${group.key === "capacity" ? `<div class="leader-card-meta"><span>成交 ${fmtNum(r.amt_yi, 2)}亿</span><span>流通市值 ${fmtNum(r.cap_yi, 2)}亿</span></div>` : group.key === "exchange" ? `<div class="leader-card-meta"><span>换手 ${fmtNum(r.turn, 2)}%</span><span>成交 ${fmtNum(r.amt_yi, 2)}亿</span></div>` : ""}
+            <ul class="leader-evidence-list">${(r.evidence || []).map(item => `<li>${escHtml(item)}</li>`).join("")}</ul>
+            <div class="hot-stock-sub">核验报价 ${escHtml(r.quote_asof || "时间未确认")}</div>
+          </article>`).join("") : `<p class="leader-role-empty">${escHtml(!paused && (group.candidates || []).length ? "当前筛选下没有候选。" : noticeText)}</p>`}
+        </section>`;
+      }).join(""));
+      spot.onclick = e => {
+        const button = e.target.closest(".leader-stock-open");
+        if (button) openLeaderStock(button.dataset.code, button.dataset.name);
+      };
+    } else if (spot && coreList.length) {
       spot.classList.remove("hidden");
       spot.innerHTML = coreList
         .map((r) => {
@@ -6513,6 +6558,8 @@
       };
     } else if (spot) {
       spot.classList.add("hidden");
+      spot.innerHTML = "";
+      spot.onclick = null;
     }
 
     if (thead) {
@@ -6539,7 +6586,7 @@
 
     let rows = itemsAll;
     if (state.leadersSector) rows = rows.filter((x) => x.sector === state.leadersSector);
-    if (state.leadersOnly) rows = rows.filter((x) => Boolean(x.role));
+    if (state.leadersOnly) rows = rows.filter((x) => visibleRoleTags(x).length);
     if (state.leadersMulti) rows = rows.filter((x) => boardHeight(x) >= 2);
 
     if (!rows.length) {
@@ -6550,11 +6597,10 @@
     tbody.innerHTML = rows
       .map((r) => {
         const lbcCls = boardHeight(r) >= 3 ? "lbc-high" : boardHeight(r) >= 2 ? "lbc-mid" : "";
-        const roleBadge = r.role
-          ? `<span class="leader-role-pill ${escHtml(r.role_cls)}" title="${escHtml(r.leader_reason)}">${escHtml(r.role)}</span>`
-          : "";
+        const roleTags = visibleRoleTags(r);
+        const roleBadge = roleTags.map(role => `<span class="leader-role-pill ${escHtml(r.role_cls || "role-sector")}" title="${escHtml(role === r.role ? r.leader_reason : "展示角色；具体口径见上方角色卡片")}">${escHtml(role)}</span>`).join("");
         const oneWordBadge =
-          r.is_auction_sealed && !r.role ? `<span class="leader-role-pill role-oneword">竞价封板（待核验）</span>` : "";
+          rolesVerified && r.is_auction_sealed && !r.role ? `<span class="leader-role-pill role-oneword">竞价封板（待核验）</span>` : "";
         const todayZtBadge = isMulti && r.today_zt ? `<span class="limit-pill limit-up">今日池内涨停</span>` : "";
         const dualBadge = r.hot_dual ? `<span class="hot-dual-pill">双榜</span>` : "";
         const starred = state.watchlistCodes.has(r.code);
@@ -6579,7 +6625,7 @@
                   </div>
                   <div class="hot-stock-sub">
                     <span>${escHtml(shortCode(r.code))}</span>
-                    ${r.leader_reason ? `<span>· ${escHtml(r.leader_reason)}</span>` : ""}
+                    ${rolesVerified && r.leader_reason ? `<span>· ${escHtml(r.leader_reason)}</span>` : ""}
                   </div>
                   ${themeReasonHtml}
                 </div>
@@ -6621,7 +6667,7 @@
                 <div class="hot-stock-sub">
                   <span>${escHtml(shortCode(r.code))}</span>
                   <span class="up">池内价 ${fmtNum(r.price, 2)} (${fmtPct(r.pctChg)})</span>
-                  ${r.leader_reason ? `<span>· ${escHtml(r.leader_reason)}</span>` : ""}
+                  ${rolesVerified && r.leader_reason ? `<span>· ${escHtml(r.leader_reason)}</span>` : ""}
                 </div>
                 ${themeReasonHtml}
               </div>

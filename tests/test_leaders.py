@@ -53,13 +53,14 @@ def test_theme_source_pagination_and_exact_historical_reasons(monkeypatch):
         calls.append(params.copy())
         page = params["page"]
         return {"status_code": 0, "data": {"date": params["date"], "page": {"total": 2}, "info": [{
-            "code": "000721" if page == 1 else "000888", "reason_type": "机器人+回购+机器人",
+            "code": "000721" if page == 1 else "000888", "reason_type": "机器人+回购+机器人", "limit_up_type": "换手板",
             "last_limit_up_time": int(datetime(2026, 12, 10, 10, 0, tzinfo=sync._CHINA_TZ).timestamp())}]}}
     monkeypatch.setattr(sync, "_https_json", provider)
     result = FETCH_THEMES("20261210", "20261211", True)
     assert len(result) == 2 and len(calls) == 2
     assert result["sz.000721"]["themes"] == ["机器人", "回购"]
     assert result["sz.000721"]["source_date"] == "20261210"
+    assert result["sz.000721"]["board_type"] == "换手板"
     assert all(call["date"] == "20261210" for call in calls)
     assert FETCH_THEMES("20261210", "20261211") is result and len(calls) == 2
 
@@ -248,7 +249,7 @@ def test_missing_quote_for_highest_board_does_not_promote_a_lower_board(monkeypa
     assert not any(row["role"] == "连板高度候选" for row in result["core_leaders"])
 
 
-@pytest.mark.parametrize("invalid", [96699, 136099, 240000, float("inf")])
+@pytest.mark.parametrize("invalid", [96699, 136099, 240000, float("inf"), 93500.5, True])
 def test_invalid_provider_clock_is_not_treated_as_an_early_seal(invalid):
     row = sync._parse_zt_row(pool_row(fbt=invalid, lbt=invalid), set(), {})
     assert row["first_seal"] == row["last_seal"] == ""
@@ -257,7 +258,7 @@ def test_invalid_provider_clock_is_not_treated_as_an_early_seal(invalid):
 
 @pytest.mark.parametrize("change", [{"date": "2026-12-10", "quote_ts": "20261210150000"},
                                     {"quote_ts": "20261211145900"}, {"pctChg": None},
-                                    {"quote_ts": "broken"}])
+                                    {"quote_ts": "broken"}, {"prev_close": None}, {"prev_close": 20.}])
 def test_unverified_quotes_are_not_shown_as_current_or_eligible(monkeypatch, change):
     market(monkeypatch, {"20261211": [pool_row()]}, {"sz.000721": quote(**change)})
     result = sync.fetch_market_leaders(force=True, days=1)
@@ -330,3 +331,127 @@ def test_sessions_fail_closed_when_calendar_source_is_unavailable(monkeypatch):
     monkeypatch.setattr(sync, "_probe_snapshot_date", lambda: "")
     with pytest.raises(ValueError):
         sync._leader_sessions(5, NOW)
+
+
+def themed_market(monkeypatch, rows, board_type="换手板"):
+    market(monkeypatch, {"20261211": rows},
+           {"sz." + row["c"]: quote(row["c"]) for row in rows})
+    monkeypatch.setattr(sync, "_fetch_leader_themes", lambda ds, *a: {
+        "sz." + row["c"]: {"reason": "机器人", "themes": ["机器人"],
+                             "board_type": board_type, "source_date": ds}
+        for row in rows})
+
+
+@pytest.mark.parametrize("board_type", ["换手板", "T字板"])
+def test_role_groups_keep_multiple_identities_without_changing_trade_role(monkeypatch, board_type):
+    rows = [pool_row("000721", lbc=4, amount=30e8, ltsz=120e8),
+            pool_row("000888", lbc=2, amount=20e8, ltsz=80e8),
+            pool_row("000999", lbc=1, amount=16e8, ltsz=60e8)]
+    themed_market(monkeypatch, rows, board_type)
+    result = sync.fetch_market_leaders(force=True, days=1)
+    groups = {group["key"]: group for group in result["role_groups"]}
+    assert {key: group["title"] for key, group in groups.items()} == {
+        "height": "空间龙", "exchange": "换手龙", "capacity": "中军龙", "cycle": "周期总龙"}
+    assert all(group["scope"] and group["criteria"] and group["notice"] for group in groups.values())
+    for key in ("height", "exchange", "capacity"):
+        assert {row["code"] for row in groups[key]["candidates"]} == {"sz.000721"}
+    row = next(row for row in result["items"] if row["code"] == "sz.000721")
+    assert any("换手" in tag for tag in row["role_tags"])
+    assert any("中军" in tag for tag in row["role_tags"])
+    assert row["role"] == result["leader_map"][row["code"]]["role"] == "连板高度候选"
+    assert groups["cycle"]["status"] == "insufficient"
+    assert all(row["role"] == "周期核心观察" for row in groups["cycle"]["candidates"])
+
+
+@pytest.mark.parametrize("board_type,turn", [("", 8.), ("一字板", 8.), ("换手板", None), ("换手板", 0.), ("换手板", True)])
+def test_exchange_role_requires_original_board_type_and_nonzero_turnover(monkeypatch, board_type, turn):
+    rows = [pool_row(symbol, hs=turn) for symbol in ("000721", "000888", "000999")]
+    themed_market(monkeypatch, rows, board_type)
+    result = sync.fetch_market_leaders(force=True, days=1)
+    exchange = next(group for group in result["role_groups"] if group["key"] == "exchange")
+    assert exchange["candidates"] == []
+    assert not any("换手龙" in tag for row in result["items"] for tag in row["role_tags"])
+
+
+def test_capacity_role_retains_ties_and_discloses_its_limit_up_sample_scope(monkeypatch):
+    rows = [pool_row("000721", amount=30e8, ltsz=120e8),
+            pool_row("000888", amount=30e8, ltsz=100e8),
+            pool_row("000999", amount=16e8, ltsz=60e8)]
+    themed_market(monkeypatch, rows)
+    result = sync.fetch_market_leaders(force=True, days=1)
+    capacity = next(group for group in result["role_groups"] if group["key"] == "capacity")
+    assert {row["code"] for row in capacity["candidates"]} == {"sz.000721", "sz.000888"}
+    assert all(row["amt_yi"] == 30 and row["cap_yi"] >= 100 for row in capacity["candidates"])
+    assert "涨停" in capacity["scope"] and "未涨停" in capacity["scope"] + capacity["notice"]
+    assert "不能确认全题材中军" in capacity["notice"]
+
+
+@pytest.mark.parametrize("missing,value", [("amount", None), ("ltsz", None), ("amount", 0), ("ltsz", 0)])
+def test_capacity_role_does_not_promote_a_known_runner_up_when_one_member_is_missing(monkeypatch, missing, value):
+    rows = [pool_row("000721", amount=30e8, ltsz=120e8),
+            pool_row("000888", amount=20e8, ltsz=100e8),
+            pool_row("000999", amount=16e8, ltsz=60e8)]
+    rows[0][missing] = value
+    themed_market(monkeypatch, rows)
+    result = sync.fetch_market_leaders(force=True, days=1)
+    capacity = next(group for group in result["role_groups"] if group["key"] == "capacity")
+    assert capacity["candidates"] == []
+
+
+def test_theme_followers_only_include_strictly_later_verified_seals_in_time_order(monkeypatch):
+    rows = [pool_row("000721", lbc=4, fbt=93500),
+            pool_row("001333", lbc=1, fbt=93800, lbt=93800),
+            pool_row("000888", lbc=1, fbt=93500),
+            pool_row("001111", lbc=1, fbt=93400),
+            pool_row("001222", lbc=1, fbt=0),
+            pool_row("000999", lbc=1, fbt=93600, lbt=93600)]
+    themed_market(monkeypatch, rows)
+    result = sync.fetch_market_leaders(force=True, days=1)
+    leader, = result["theme_leaders"]
+    assert [(row["code"], row["first_seal"], row["lag_seconds"]) for row in leader["followers"]] == [
+        ("sz.000999", "09:36:00", 60), ("sz.001333", "09:38:00", 180)]
+    assert leader["later_sealed_count"] == 2
+    assert leader["timing_known_count"] == 5 and leader["timing_total"] == 6
+    assert leader["follow_status"]
+    assert all(row["quote_asof"] == "2026-12-11 15:00:00" for row in leader["followers"])
+    assert "不等同于因果" in leader["notice"]
+
+
+@pytest.mark.parametrize("first,last", [(140000, 140000), (93600, 140000), (93700, 93600)])
+def test_conflicting_seal_times_never_enter_followers_or_timing_coverage(monkeypatch, first, last):
+    monkeypatch.setitem(globals(), "NOW", NOW.replace(hour=10))
+    rows = [pool_row("000721", lbc=4), pool_row("000888", lbc=1, fbt=first, lbt=last),
+            pool_row("000999", lbc=1, fbt=94000, lbt=94000)]
+    themed_market(monkeypatch, rows)
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda *a, **kw: {
+        "sz." + row["c"]: quote(row["c"], quote_ts="20261211100000") for row in rows})
+    result = sync.fetch_market_leaders(force=True, days=1)
+    leader, = result["theme_leaders"]
+    assert [row["code"] for row in leader["followers"]] == ["sz.000999"]
+    assert leader["timing_known_count"] == 2 and leader["timing_total"] == 3
+    invalid = next(row for row in result["items"] if row["code"] == "sz.000888")
+    assert invalid["first_seal"] == invalid["last_seal"] == ""
+    assert invalid["seal_time_status"] == "conflict"
+    assert "已剔除其时间证据" in result["notice"]
+
+
+@pytest.mark.parametrize("hour", [4, 12, 18])
+def test_theme_source_rejects_nontrading_seal_times(monkeypatch, hour):
+    monkeypatch.setitem(globals(), "NOW", NOW.replace(hour=20))
+    monkeypatch.setattr(sync, "_https_json", lambda *a, **kw: {
+        "status_code": 0, "data": {"date": "20261211", "page": {"total": 1}, "info": [{
+            "code": "000721", "reason_type": "机器人", "last_limit_up_time": int(NOW.replace(hour=hour).timestamp())}]}})
+    assert FETCH_THEMES("20261211", "20261211", True) is None
+    assert not sync._LEADER_THEME_CACHE
+
+
+def test_incomplete_role_evidence_never_publishes_display_candidates(monkeypatch):
+    rows = [pool_row(symbol, amount=30e8) for symbol in ("000721", "000888", "000999")]
+    themed_market(monkeypatch, rows)
+    market(monkeypatch, {"20261211": rows, "20261210": None},
+           {"sz." + row["c"]: quote(row["c"]) for row in rows}, ["20261211", "20261210"])
+    result = sync._build_market_leaders(2, True)
+    assert {group["key"] for group in result["role_groups"]} == {"height", "exchange", "capacity", "cycle"}
+    assert all(not group["candidates"] for group in result["role_groups"])
+    assert all(group["status"] in ("paused", "insufficient") for group in result["role_groups"])
+    assert not result["leader_map"]

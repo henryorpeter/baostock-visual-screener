@@ -1514,6 +1514,7 @@ def test_market_leaders_and_mainline_sectors_accuracy(monkeypatch):
         f"{'sh' if row['m'] else 'sz'}.{row['c']}": {
             "date": "2026-12-03", "quote_ts": "20261203150000", "close": row["p"] / 1000,
             "pctChg": row["zdp"], "limit_up": row["p"] / 1000,
+            "prev_close": row["p"] / 1000 / (1 + row["zdp"] / 100),
         } for row in sample["data"]["pool"]
     })
     monkeypatch.setattr(sync, "_urllib_json", lambda url, params, referer, timeout=5.0: sample)
@@ -1794,7 +1795,7 @@ def test_multi_day_leaders_and_orderbook_live_resilience(monkeypatch):
     monkeypatch.setattr(sync, "fetch_hot_ranks", lambda force=False: {"dual": [], "ths": [], "em": []})
     monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda *a, **kw: {
         "sz.000158": {"date": "2026-12-11", "quote_ts": "20261211150000", "close": 24.19,
-                      "pctChg": 10., "limit_up": 24.19},
+                      "pctChg": 10., "limit_up": 24.19, "prev_close": 24.19 / 1.1},
     })
     res = sync.fetch_market_leaders(force=True, days=5)
     assert res["days"] == 5 and res["max_lbc"] == 4
