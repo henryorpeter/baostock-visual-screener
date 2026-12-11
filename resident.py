@@ -247,7 +247,7 @@ def _auto_enabled():
     with closing(sqlite3.connect((ROOT / "stock_cache.sqlite3").as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
         row = conn.execute("SELECT value FROM app_settings WHERE key='paper_config'").fetchone()
     value = json.loads(row[0]) if row else {}
-    return isinstance(value, dict) and value.get("enabled") is True
+    return isinstance(value, dict) and any(value.get(key) is True for key in ("enabled", "tail_nextday_enabled"))
 
 
 def _logging_config():

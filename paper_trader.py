@@ -46,6 +46,7 @@ DEFAULT_STRATEGIES = [
 DEFAULT_CONFIG = {
     "enabled": False,
     "tail_nextday_enabled": False,
+    "tail_strategies": list(DEFAULT_STRATEGIES),
     "tail_buy_start": "14:45",
     "tail_buy_end": "14:55",
     "tail_profit_activate_pct": 2.0,
@@ -304,6 +305,11 @@ def _clamp_int(val, default, lo, hi):
 def _tail_config_error(cfg):
     if type(cfg.get("tail_nextday_enabled", False)) is not bool:
         return "尾盘隔日策略开关必须为布尔值"
+    strategies = cfg.get("tail_strategies", DEFAULT_CONFIG["tail_strategies"])
+    if (not isinstance(strategies, list) or not strategies
+            or any(not isinstance(s, str) or s not in engine.STRATEGIES for s in strategies)
+            or len(set(strategies)) != len(strategies)):
+        return "麻雀战法需至少选择一项有效选股策略"
     times = {key: cfg.get(key, DEFAULT_CONFIG[key]) for key in ("tail_buy_start", "tail_buy_end", "tail_exit_time")}
     if any(not isinstance(value, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value) for value in times.values()):
         return "策略时间必须是有效的 HH:MM 北京时间"
@@ -406,10 +412,10 @@ def _normalize_config(raw):
         cfg["enabled"] = raw["enabled"]
     if isinstance(raw.get("tail_nextday_enabled"), bool):
         cfg["tail_nextday_enabled"] = raw["tail_nextday_enabled"]
-    if not _tail_config_error({**cfg, **{k: raw[k] for k in raw if k.startswith("tail_")}}):
-        for key in cfg:
-            if key.startswith("tail_") and key in raw:
-                cfg[key] = raw[key]
+    # Keep invalid persisted values visible to execution validation; never silently change a strategy.
+    for key in cfg:
+        if key.startswith("tail_") and key in raw:
+            cfg[key] = raw[key]
     cfg["initial_cash"] = _clamp_float(raw.get("initial_cash"), cfg["initial_cash"], 10000.0, 1e8)
     cfg["max_positions"] = _clamp_int(raw.get("max_positions"), cfg["max_positions"], 1, 20)
     cfg["max_pos_pct"] = _clamp_float(raw.get("max_pos_pct"), cfg["max_pos_pct"], 5.0, 100.0)
@@ -1257,6 +1263,7 @@ class PaperTradingManager:
     """管理实时模拟账户、持仓盯盘止盈止损、自动精选建仓与微信推送。"""
 
     def __init__(self):
+        # ponytail: serialize the shared account; separate locks only with separate cash ledgers.
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -1267,6 +1274,9 @@ class PaperTradingManager:
         self._last_run_msg = "就绪"
         self._last_buy_day = ""
         self._last_tail_scan_at = -math.inf
+        self._last_ordinary_cycle_at = -math.inf
+        self._tail_runtime = {"last_run_at": "", "last_run_msg": "就绪"}
+        self._last_tail_picks = None
         self._picks_lock = threading.Lock()
         self._picks_key = None
         self._picks_at = 0.0
@@ -1277,7 +1287,7 @@ class PaperTradingManager:
     def ensure_background(self):
         with self._background_lock:
             cfg = get_config()
-            if cfg.get("enabled") and (self._thread is None or not self._thread.is_alive()):
+            if (cfg.get("enabled") or cfg.get("tail_nextday_enabled")) and (self._thread is None or not self._thread.is_alive()):
                 self._stop.clear()
                 self._thread = threading.Thread(target=self._loop, name="paper-trader", daemon=True)
                 self._thread.start()
@@ -1288,8 +1298,12 @@ class PaperTradingManager:
 
     def configure(self, patch):
         with self._lock:
-            enabling = isinstance(patch, dict) and patch.get("enabled") is True
             previous = get_config()
+            switches = ("enabled", "tail_nextday_enabled")
+            enabling = isinstance(patch, dict) and any(patch.get(key) is True for key in switches)
+            error = _tail_config_error({**previous, **patch}) if isinstance(patch, dict) else ""
+            if error:
+                raise ValueError(error)
             if enabling:
                 # Do not report automatic persistence until the OS has accepted it.
                 resident.set_enabled(True)
@@ -1298,12 +1312,14 @@ class PaperTradingManager:
             except Exception:
                 if enabling:
                     try:
-                        resident.set_enabled(previous["enabled"])
+                        resident.set_enabled(any(previous.get(key) for key in switches))
                     except RuntimeError:
                         logging.exception("恢复后台常驻设置失败")
                 raise
             self._last_picks = self._picks_key = None
-            if isinstance(patch, dict) and patch.get("enabled") is False:
+            self._last_tail_picks = None
+            if (isinstance(patch, dict) and any(patch.get(key) is False for key in switches)
+                    and not any(cfg.get(key) for key in switches)):
                 # Pause trading before attempting OS changes, even if the OS is unavailable.
                 resident.set_enabled(False)
             return cfg
@@ -1314,34 +1330,44 @@ class PaperTradingManager:
             save_config({"initial_cash": capital})
             db.paper_account_reset(capital)
             self._last_picks = self._picks_key = None
+            self._last_tail_picks = None
 
     def _loop(self):
         while not self._stop.is_set():
             interval = 60.
             try:
                 cfg = get_config()
-                if not cfg.get("enabled"):
+                if not (cfg.get("enabled") or cfg.get("tail_nextday_enabled")):
                     interval = 30.
                 else:
                     now_dt = _now_cn()
                     hm = now_dt.strftime("%H:%M")
-                    tagged = any(p.get("exit_plan") for p in db.paper_positions_load())
-                    fast_watch = cfg.get("tail_nextday_enabled") or tagged
+                    fast_watch = cfg.get("tail_nextday_enabled")
                     in_session = not _paper_session_error(now_dt) and (fast_watch or hm >= "09:35")
                     if in_session:
                         interval = 5. if fast_watch else 60.
-                        if cfg.get("tail_nextday_enabled"):
-                            allow_buy = not _tail_buy_error(cfg, now_dt) and time.monotonic() - self._last_tail_scan_at >= 60
-                            if allow_buy:
-                                # Even a failed/empty full-market scan consumes this minute's attempt.
-                                self._last_tail_scan_at = time.monotonic()
-                        else:
-                            allow_buy = hm >= "14:35" or (hm >= "09:40" and self._last_buy_day != now_dt.strftime("%Y-%m-%d"))
-                            if tagged and allow_buy:
-                                allow_buy = time.monotonic() - self._last_tail_scan_at >= 60
+                        for mode in ("tail", "ordinary"):
+                            if mode == "tail":
+                                if not cfg.get("tail_nextday_enabled"):
+                                    continue
+                                allow_buy = not _tail_config_error(cfg) and not _tail_buy_error(cfg, now_dt) and time.monotonic() - self._last_tail_scan_at >= 60
                                 if allow_buy:
+                                    # A failed/empty scan also consumes this minute's attempt.
                                     self._last_tail_scan_at = time.monotonic()
-                        self.run_cycle(manual=False, allow_buy=allow_buy)
+                            else:
+                                if not cfg.get("enabled") or hm < "09:35" or time.monotonic() - self._last_ordinary_cycle_at < 60:
+                                    continue
+                                self._last_ordinary_cycle_at = time.monotonic()
+                                allow_buy = hm >= "14:35" or (hm >= "09:40" and self._last_buy_day != now_dt.strftime("%Y-%m-%d"))
+                            try:
+                                self.run_cycle(manual=False, allow_buy=allow_buy, mode=mode)
+                            except Exception as exc:
+                                with self._lock:
+                                    if mode == "tail":
+                                        self._tail_runtime = {"last_run_at": _now_cn().strftime("%H:%M:%S"), "last_run_msg": f"麻雀巡检异常：{exc}"}
+                                    else:
+                                        self._last_run_msg = f"普通巡检异常：{exc}"
+                                logging.exception("%s 自动轮询失败，将在下一轮重试", mode)
             except Exception as exc:
                 with self._lock:
                     self._last_run_msg = f"自动轮询异常：{exc}"
@@ -1687,18 +1713,30 @@ class PaperTradingManager:
             )
             return True, f"已模拟卖出 {pos['name']} @ {exec_px:.2f}（净盈亏 {sign}{pnl:.2f} 元）"
 
-    def run_cycle(self, manual=False, allow_buy=True):
-        """执行一轮完整自动模拟盘：盯持仓止盈止损 -> 精选好票自动建仓 -> 落盘当日净值。"""
+    def run_cycle(self, manual=False, allow_buy=True, *, mode="ordinary"):
+        """Each mode manages its own holdings, with one lock and a shared cash/position budget."""
+        if mode not in ("ordinary", "tail"):
+            raise ValueError("无效执行模式")
         with self._lock:
             cfg = get_config()
-            if not manual and not cfg.get("enabled"):
-                return {"actions": [], "message": "自动运行已暂停", "updated_at": self._last_run_at}
+            tail = mode == "tail"
+            label = "麻雀战法" if tail else "普通策略"
+            runtime = self._tail_runtime if tail else {"last_run_at": self._last_run_at, "last_run_msg": self._last_run_msg}
+            if not manual and not cfg.get("tail_nextday_enabled" if tail else "enabled"):
+                return {"actions": [], "message": f"{label}自动运行已暂停", "updated_at": runtime["last_run_at"]}
+            if tail:
+                error = _tail_config_error(cfg)
+                if error:
+                    raise ValueError(error)
+            cfg = {**cfg, "tail_nextday_enabled": tail,
+                   "strategies": list(cfg["tail_strategies"] if tail else cfg["strategies"])}
             now_dt = _now_cn()
             error = _paper_session_error(now_dt)
             if error:
-                self._last_run_at = now_dt.strftime("%H:%M:%S")
-                self._last_run_msg = error
-                return {"actions": [], "message": error, "updated_at": self._last_run_at}
+                runtime.update(last_run_at=now_dt.strftime("%H:%M:%S"), last_run_msg=error)
+                if not tail:
+                    self._last_run_at, self._last_run_msg = runtime["last_run_at"], error
+                return {"actions": [], "message": error, "updated_at": runtime["last_run_at"]}
             acct = db.paper_account_get(cfg["initial_cash"])
             positions = db.paper_positions_load()
             now_dt = _now_cn()
@@ -1717,6 +1755,10 @@ class PaperTradingManager:
             for p in positions:
                 q = quotes.get(p["code"])
                 cur_px = q["price"] if q and q["price"] > 0 else p["cost_price"]
+                if bool(p.get("exit_plan")) != tail:
+                    # Other mode holdings still consume shared cash and account position limits.
+                    remaining.append((p, cur_px))
+                    continue
                 trade_day = (q["date"] if q else None) or today_s
                 error = _execution_quote_error(q, _now_cn())
                 if not error:
@@ -1813,8 +1855,11 @@ class PaperTradingManager:
                 allow_buy = False
             if allow_buy and slots_free > 0:
                 picks_res = select_good_stocks(cfg=cfg, live=True, top_n=12)
-                self._last_picks = picks_res
-                self._last_buy_day = today_s
+                if tail:
+                    self._last_tail_picks = picks_res
+                else:
+                    self._last_picks = picks_res
+                    self._last_buy_day = today_s
                 items = sorted(picks_res.get("items") or [], key=_pick_sort_key)
                 buy_quotes = self._latest_prices_for(list(held_codes) + [item["code"] for item in items], live=True)
                 valuation_quotes = buy_quotes
@@ -1872,7 +1917,7 @@ class PaperTradingManager:
                         "exit_plan": _new_tail_exit_plan(cfg) if cfg.get("tail_nextday_enabled") else "",
                     }
                     if pos["exit_plan"]:
-                        pos["buy_strategy"] += " · 尾盘隔日"
+                        pos["buy_strategy"] += " · 麻雀战法"
                         pos["buy_reason"] += (f" · 尾盘隔日计划：{cfg['tail_buy_start']}–{cfg['tail_buy_end']}前买入；"
                             f"下一可卖交易日观察浮盈{cfg['tail_profit_activate_pct']:g}%后峰值回落"
                             f"{cfg['tail_profit_drawdown_pct']:g}%退出，最晚{cfg['tail_exit_time']}按有效报价退出；"
@@ -1919,16 +1964,18 @@ class PaperTradingManager:
                     title_bits.append(f"买{len(bought_events)}只({names_b})")
                 if sold_events:
                     title_bits.append(f"卖{len(sold_events)}只")
-                title = f"【KLineRadar】{' · '.join(title_bits)}"
+                title = f"【KLineRadar · {label}】{' · '.join(title_bits)}"
                 body = self._format_cycle_wechat_md(
                     bought_events, sold_events, tot_end, ret_end, cash, pos_ratio_end, cfg,
                     now_dt.strftime("%Y-%m-%d %H:%M"),
                 )
                 self._dispatch_notify_async(title, body, cfg)
 
-            self._last_run_at = now_dt.strftime("%H:%M:%S")
-            self._last_run_msg = "；".join(actions) if actions else "已完成巡检，当前无新触发买卖信号"
-            return {"actions": actions, "message": self._last_run_msg, "updated_at": self._last_run_at}
+            runtime.update(last_run_at=_now_cn().strftime("%H:%M:%S"),
+                           last_run_msg="；".join(actions) if actions else "已完成巡检，当前无新触发买卖信号")
+            if not tail:
+                self._last_run_at, self._last_run_msg = runtime["last_run_at"], runtime["last_run_msg"]
+            return {"actions": actions, "message": runtime["last_run_msg"], "updated_at": runtime["last_run_at"]}
 
     def get_state(self, with_live_quotes=True):
         cfg = get_config()
@@ -2039,6 +2086,8 @@ class PaperTradingManager:
                 "service": resident.status(),
                 "last_run_at": self._last_run_at,
                 "last_run_msg": self._last_run_msg,
+                "tail": {**self._tail_runtime,
+                         "running": bool(cfg.get("tail_nextday_enabled") and self._thread and self._thread.is_alive())},
             },
         }
 
@@ -2048,8 +2097,8 @@ class PaperTradingManager:
 def run_backtest(days=60, cfg=None):
     """Causal paper replay: close signals, next-session opening fills and configured exits."""
     c = _normalize_config(cfg) if isinstance(cfg, dict) else get_config()
-    if c.get("tail_nextday_enabled"):
-        raise ValueError("尾盘隔日策略需要尾盘及次日分时数据，当前日线回放无法验证；请关闭该策略后回放普通策略")
+    # The existing daily replay validates ordinary strategies only.
+    c["tail_nextday_enabled"] = False
     days = _clamp_int(days, 60, 10, 250)
     # ponytail: serialize backtests to avoid duplicate cold work; per-key locks if distinct runs need concurrency.
     with _BACKTEST_LOCK:

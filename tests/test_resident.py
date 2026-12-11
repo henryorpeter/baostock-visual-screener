@@ -194,6 +194,43 @@ def test_occupied_port_never_starts_a_second_trader(monkeypatch):
             web.run_server(port=occupied.getsockname()[1])
 
 
+@pytest.mark.parametrize("other_switch", ["enabled", "tail_nextday_enabled"])
+def test_pausing_one_mode_preserves_the_other_native_job(monkeypatch, other_switch):
+    cfg = {"enabled": True, "tail_nextday_enabled": True}
+    calls = []
+    monkeypatch.setattr(pt, "get_config", lambda: dict(cfg))
+    def save(patch):
+        cfg.update(patch)
+        return dict(cfg)
+    monkeypatch.setattr(pt, "save_config", save)
+    monkeypatch.setattr(resident, "set_enabled", lambda enabled: calls.append(enabled))
+    manager = pt.PaperTradingManager()
+    switch = "tail_nextday_enabled" if other_switch == "enabled" else "enabled"
+    manager.configure({switch: False})
+    assert cfg[other_switch] is True and calls == []
+    manager.configure({other_switch: False})
+    assert calls == [False]
+    manager.configure({switch: True})
+    assert cfg[switch] is True and calls == [False, True]
+
+
+def test_tail_alone_starts_background_worker(monkeypatch):
+    monkeypatch.setattr(pt, "get_config", lambda: {"enabled": False, "tail_nextday_enabled": True})
+    started = []
+    class Thread:
+        def __init__(self, **kw):
+            started.append(kw)
+        def start(self):
+            pass
+        def is_alive(self):
+            return True
+    monkeypatch.setattr(pt.threading, "Thread", Thread)
+    manager = pt.PaperTradingManager()
+    REAL_ENSURE_BACKGROUND(manager)
+    REAL_ENSURE_BACKGROUND(manager)
+    assert len(started) == 1
+
+
 def test_resident_probe_does_not_boot_disabled_or_duplicate_backend(tmp_path, monkeypatch):
     root = tmp_path / "independent path"
     root.mkdir()
@@ -215,3 +252,14 @@ def test_resident_probe_does_not_boot_disabled_or_duplicate_backend(tmp_path, mo
     assert resident.main() == 0
     monkeypatch.setattr(launcher, "running_instance", lambda port: "other")
     assert resident.main() == 1
+
+
+@pytest.mark.parametrize("ordinary,tail,expected", [(False, False, False), (True, False, True),
+                         (False, True, True), (True, True, True), ("true", 1, False)])
+def test_native_recovery_checks_both_persisted_switches(tmp_path, monkeypatch, ordinary, tail, expected):
+    monkeypatch.setattr(resident, "ROOT", tmp_path)
+    with closing(sqlite3.connect(tmp_path / "stock_cache.sqlite3")) as conn, conn:
+        conn.execute("CREATE TABLE app_settings(key TEXT PRIMARY KEY,value TEXT)")
+        conn.execute("INSERT INTO app_settings VALUES ('paper_config',?)",
+                     (json.dumps({"enabled": ordinary, "tail_nextday_enabled": tail}),))
+    assert resident._auto_enabled() is expected

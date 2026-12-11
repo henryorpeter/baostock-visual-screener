@@ -6706,6 +6706,10 @@ textarea:focus-visible {
 .pt-sparrow-section-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:16px; }
 .pt-sparrow-section-head h3 { margin:0; font-size:14px; font-weight:600; }
 .pt-sparrow-section-head > span { color:var(--text-secondary); font-size:11px; }
+.pt-tail-strategies { max-height:180px; overflow-y:auto; margin-bottom:24px; padding:2px; scrollbar-width:thin; }
+.pt-tail-strategies .pt-strat-chip { min-height:36px; padding:7px 11px; border-radius:8px; }
+.pt-tail-strategies .pt-strat-chip.active { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 12%, var(--bg-panel)); color:var(--accent); }
+.pt-tail-strategies .pt-strat-chip:disabled { opacity:.5; cursor:wait; }
 .pt-form-grid.pt-tail-form-grid { grid-template-columns:repeat(6, minmax(0, 1fr)); gap:16px; }
 .pt-tail-form-grid > .pt-field { grid-column:span 2; }
 .pt-tail-form-grid > .pt-field:nth-child(n+4) { grid-column:span 3; }

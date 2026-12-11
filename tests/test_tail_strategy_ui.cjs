@@ -8,21 +8,22 @@ const html = fs.readFileSync(path.join(__dirname, "../static/index.html"), "utf8
 const elements = new Map(), requests = [], renders = [];
 function element(id) {
   if (!elements.has(id)) elements.set(id, {textContent:"", value:"", disabled:false, attrs:{}, dataset:{}, error:"",
-    classList:{toggle(){}}, setAttribute(k,v){this.attrs[k]=v;}, addEventListener(type,fn){this[type]=fn;},
+    classList:{toggle(){},add(){},remove(){}}, setAttribute(k,v){this.attrs[k]=v;}, addEventListener(type,fn){this[type]=fn;},
     hasAttribute(name){return name==="data-market-time" && id==="ptTailExitTime";},
     setCustomValidity(error){this.error=error;}, reportValidity(){return !this.error && this.value!=="" && (this.type!=="number" || (Number(this.value)>=.1 && Number(this.value)<=this.max));},
     focus(){}, showModal(){this.open=true;}, close(){this.open=false;}});
   return elements.get(id);
 }
 const defaults={enabled:false, tail_nextday_enabled:false, tail_buy_start:"14:45", tail_buy_end:"14:55",
-  tail_exit_time:"14:50", tail_profit_activate_pct:2, tail_profit_drawdown_pct:.7};
+  tail_exit_time:"14:50", tail_profit_activate_pct:2, tail_profit_drawdown_pct:.7, tail_strategies:["海龟突破策略"]};
 for(const [id,min,max] of [["ptTailBuyStart","14:30","14:55"],["ptTailBuyEnd","14:31","14:56"],["ptTailExitTime","09:30","14:56"]]) {
   element(id).dataset={wheelTime:"",min,max};
 }
 for(const [id,max] of [["ptTailProfitActivate",30],["ptTailProfitDrawdown",10]]) Object.assign(element(id),{type:"number",max});
 const state = {view:"paper", paperActionBusy:false, paperTailError:"", paperTailSaving:false,
-  paperState:{config:{...defaults}, runtime:{}}};
+  paperTailSelectedStrats:new Set(), paperSelectedStrats:new Set(["普通策略"]), paperState:{config:{...defaults}, runtime:{}}};
 const context = vm.createContext({state, $:element, document:{hidden:false}, window:{},
+  renderPaperStrategyChips(list,tail){assert.equal(tail,true);state.paperTailSelectedStrats=new Set(list);},
   stopPaperPolling(){}, loadPaperState(){}, showToast(){},
   renderPaperAll(options){renders.push(options);context.renderPaperTailStrategy(state.paperState.config);},
   apiJson(url,opts){
@@ -37,7 +38,7 @@ const timeInput={dataset:{min:"09:30",max:"14:56"},hasAttribute(){return true;}}
 for(const value of ["9:30","24:00","14:60","09:29","14:57","11:30","12:59",""]) assert(context.timeError(value,timeInput));
 for(const value of ["09:30","11:29","13:00","14:56"]) assert.equal(context.timeError(value,timeInput),"");
 vm.runInContext(source.slice(source.indexOf("  function renderPaperTailStrategy("),source.indexOf("  function renderPaperKpis(")),context);
-vm.runInContext(source.slice(source.indexOf('    $("btnPtTailSettings")?.addEventListener('),source.indexOf('    $("ptStrategyChips")?.addEventListener(')),context);
+vm.runInContext(source.slice(source.indexOf('    $("btnPtTailSettings")?.addEventListener('),source.indexOf('    for (const [id, key] of [["ptStrategyChips"')),context);
 const feedback=element("ptTailFeedback"), replay=element("btnPtBacktest");
 function resolve(index) {
   const cfg={...state.paperState.config,...requests[index].payload};
@@ -51,7 +52,7 @@ function resolve(index) {
   assert.match(element("ptTailSummary").textContent,/14:45.*14:55.*未扣费浮盈达到 2%.*回落 0.7%.*14:50/);
   assert.match(html,/麻雀战法/);
   assert.match(html,/无法预知次日最高价/);
-  assert.match(html,/已有策略持仓仍按建仓时的退出计划/);
+  assert.match(html,/两个开关分别控制各自的自动买卖/);
   assert.doesNotMatch(html,/id="ptTailNextday"|type="time" id="ptTail/);
   element("btnPtTailSettings").click();
   assert.equal(element("ptTailDialog").open,true);
@@ -61,18 +62,19 @@ function resolve(index) {
   const enable=element("btnPtTailEnable").click();
   await element("btnPtTailEnable").click();
   assert.equal(requests.length,1,"重复点击不得并发写入配置");
-  assert.deepEqual(requests[0].payload,{tail_buy_start:"14:35",tail_buy_end:"14:55",tail_exit_time:"14:50",
+  assert.deepEqual(requests[0].payload,{tail_strategies:["海龟突破策略"],tail_buy_start:"14:35",tail_buy_end:"14:55",tail_exit_time:"14:50",
     tail_profit_activate_pct:2,tail_profit_drawdown_pct:.7,tail_nextday_enabled:true});
   assert.equal(element("btnPtTailEnable").disabled,true);
   assert.equal(element("ptTailBuyStart").disabled,true,"保存中禁止继续修改被提交的参数");
   assert.equal(element("btnPtTailSettings").disabled,true);
   resolve(0); await enable;
   assert.equal(element("ptTailBuyStart").disabled,false);
-  assert.equal(state.paperState.config.enabled,false,"开启战法不得启用后台自动运行");
+  assert.equal(state.paperState.config.enabled,false,"开启战法不得改变普通策略开关");
   assert.equal(state.paperState.config.tail_nextday_enabled,true);
   assert.equal(element("btnPtTailDisable").disabled,false);
-  assert.equal(replay.disabled,true,"日线回放不能冒充盘中策略回放");
-  assert.match(feedback.textContent,/自动运行已暂停/);
+  assert.equal(replay.disabled,false,"普通策略回放不受麻雀开关影响");
+  assert.match(feedback.textContent,/已独立开启.*无需开启普通策略/);
+  assert.deepEqual([...state.paperSelectedStrats],["普通策略"]);
   assert.equal(element("ptInitialCash").value,"123456");
   assert.equal(renders[0].syncConfig,false);
   element("ptTailBuyStart").value="invalid";
@@ -93,6 +95,7 @@ function resolve(index) {
   const save=element("btnPtTailSave").click();
   assert.equal(Object.hasOwn(requests[2].payload,"tail_nextday_enabled"),false);
   assert.equal(Object.hasOwn(requests[2].payload,"strategies"),false);
+  assert.deepEqual(requests[2].payload.tail_strategies,["海龟突破策略"]);
   resolve(2); await save;
   assert.equal(state.paperState.config.tail_nextday_enabled,false,"保存参数不得改变开关");
   assert.equal(state.paperState.config.tail_profit_drawdown_pct,.9);
@@ -105,5 +108,21 @@ function resolve(index) {
   requests[4].resolve({config:{...state.paperState.config,tail_nextday_enabled:true,tail_profit_drawdown_pct:1}});
   await unsupported;
   assert.match(feedback.textContent,/配置未生效/);
+  vm.runInContext(source.slice(source.indexOf('    for (const [id, key] of [["ptStrategyChips"'),source.indexOf('    $("btnPtSaveCfg")?.addEventListener(')),context);
+  const chip=element("tailChip");chip.dataset.strat="阻力位突破策略";
+  element("ptTailStrategyChips").click({target:{closest(){return chip;}}});
+  assert.equal(state.paperTailSelectedStrats.has(chip.dataset.strat),true);
+  assert.deepEqual([...state.paperSelectedStrats],["普通策略"],"战法选股草稿不得污染普通策略");
+  assert.equal(chip.attrs["aria-pressed"],"true");
+  chip.disabled=true;
+  element("ptTailStrategyChips").click({target:{closest(){return chip;}}});
+  assert.equal(state.paperTailSelectedStrats.has(chip.dataset.strat),true,"保存期间禁止修改策略草稿");
+  chip.disabled=false;
+  element("ptTailStrategyChips").click({target:{closest(){return chip;}}});
+  assert.equal(state.paperTailSelectedStrats.has(chip.dataset.strat),false);
+  const savedSelection=state.paperTailSelectedStrats;
+  state.paperTailSelectedStrats=new Set();
+  assert.equal(context.paperTailParameters(),null,"空选股列表不能保存或运行");
+  state.paperTailSelectedStrats=savedSelection;
   console.log("sparrow strategy UI: explicit actions, atomic parameters, races, drafts, validation and errors passed");
 })().catch(error=>{console.error(error);process.exitCode=1;});

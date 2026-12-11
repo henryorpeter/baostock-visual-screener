@@ -191,6 +191,7 @@
     paperPicksFilter: "all",
     paperShowRejected: false,
     paperSelectedStrats: new Set(),
+    paperTailSelectedStrats: new Set(),
     radar: {
       enabled: false,
       scope: "focus",
@@ -8500,8 +8501,9 @@
     return `${sign}${abs.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   }
 
-  function renderPaperStrategyChips(selectedList) {
-    const host = $("ptStrategyChips");
+  function renderPaperStrategyChips(selectedList, tail = false) {
+    const host = $(tail ? "ptTailStrategyChips" : "ptStrategyChips");
+    const key = tail ? "paperTailSelectedStrats" : "paperSelectedStrats";
     if (!host) return;
     const allStrats = [];
     const groups = state.bootstrap?.strategy_groups || {};
@@ -8511,10 +8513,10 @@
       });
     });
     if (Array.isArray(selectedList)) {
-      state.paperSelectedStrats = new Set(selectedList);
+      state[key] = new Set(selectedList);
     }
     host.innerHTML = allStrats
-      .map((s) => `<button class="pt-strat-chip${state.paperSelectedStrats.has(s) ? " active" : ""}" data-strat="${escHtml(s)}" type="button">${escHtml(s)}</button>`)
+      .map((s) => `<button class="pt-strat-chip${state[key].has(s) ? " active" : ""}" data-strat="${escHtml(s)}" aria-pressed="${state[key].has(s)}" type="button">${escHtml(s)}</button>`)
       .join("");
   }
 
@@ -8550,11 +8552,11 @@
     const autoBtn = $("btnPtToggleAuto");
     if (pill) {
       const running = state.paperState?.runtime?.running;
-      pill.textContent = cfg.enabled ? (running ? "自动巡检中" : "自动任务待恢复") : "手动模式";
+      pill.textContent = cfg.enabled ? (running ? "普通策略巡检中" : "普通任务待恢复") : "普通策略已暂停";
       pill.classList.toggle("is-live", Boolean(cfg.enabled));
     }
     if (autoBtn) {
-      autoBtn.textContent = cfg.enabled ? "暂停自动运行" : "开启自动运行";
+      autoBtn.textContent = cfg.enabled ? "暂停普通策略" : "开启普通策略";
       autoBtn.classList.toggle("active", Boolean(cfg.enabled));
       autoBtn.setAttribute("aria-pressed", String(Boolean(cfg.enabled)));
     }
@@ -8562,11 +8564,12 @@
     const host = $("ptServiceStatus");
     if (host) {
       const error = state.paperServiceError || service?.error;
-      const mismatch = cfg.enabled && !service?.enabled;
-      host.textContent = error || (cfg.enabled ? (service?.enabled
+      const enabled = cfg.enabled || cfg.tail_nextday_enabled;
+      const mismatch = enabled && !service?.enabled;
+      host.textContent = error || (enabled ? (service?.enabled
         ? "后台常驻已开启 · 关闭网页仍运行 · 登录后自动启动 · 退出后自动恢复"
-        : "常驻尚未启用，请重新开启自动运行；关闭程序后无法自动恢复")
-        : "自动运行已暂停 · 开启后可在后台持续运行");
+        : "常驻尚未启用，请重新开启对应策略；关闭程序后无法自动恢复")
+        : "两套策略均已暂停 · 开启任一策略后可在后台持续运行");
       host.classList.toggle("is-error", Boolean(error || mismatch));
       host.setAttribute("role", error || mismatch ? "alert" : "status");
     }
@@ -8576,6 +8579,7 @@
   function renderPaperTailStrategy(cfg) {
     if (!cfg) return;
     const enabled = Boolean(cfg.tail_nextday_enabled);
+    for (const chip of $("ptTailStrategyChips")?.querySelectorAll?.("button") || []) chip.disabled = Boolean(state.paperTailSaving);
     for (const id of ["ptTailBuyStart", "ptTailBuyEnd", "ptTailExitTime", "ptTailProfitActivate", "ptTailProfitDrawdown", "btnPtTailSettings"]) {
       if ($(id)) $(id).disabled = Boolean(state.paperTailSaving);
     }
@@ -8595,28 +8599,24 @@
     const summary = $("ptTailSummary");
     if (summary) {
       const pct = value => Number(value).toLocaleString("zh-CN", { maximumFractionDigits: 2 });
-      summary.textContent = `${cfg.tail_buy_start ?? "14:45"} 起至 ${cfg.tail_buy_end ?? "14:55"} 前按已选策略买入；下一交易日未扣费浮盈达到 ${pct(cfg.tail_profit_activate_pct ?? 2)}% 后跟踪已观察高点，回落 ${pct(cfg.tail_profit_drawdown_pct ?? 1)}% 卖出，${cfg.tail_exit_time ?? "14:50"} 起尝试退出。`;
+      summary.textContent = `${cfg.tail_buy_start ?? "14:45"} 起至 ${cfg.tail_buy_end ?? "14:55"} 前按战法专属策略买入；下一交易日未扣费浮盈达到 ${pct(cfg.tail_profit_activate_pct ?? 2)}% 后跟踪已观察高点，回落 ${pct(cfg.tail_profit_drawdown_pct ?? 1)}% 卖出，${cfg.tail_exit_time ?? "14:50"} 起尝试退出。`;
     }
     for (const id of ["ptTailFeedback", "ptTailCardFeedback"]) {
       const feedback = $(id);
       if (!feedback) continue;
       feedback.textContent = state.paperTailError || (state.paperTailSaving ? "正在保存策略开关…"
-        : enabled ? (cfg.enabled ? "已启用 · 后台按此规则管理新建自动持仓" : "已启用 · 自动运行已暂停；手动“模拟一轮”仍按此规则执行")
-          : "策略未开启 · 使用原有买卖规则");
+        : enabled ? "已独立开启 · 无需开启普通策略 · 共用账户资金"
+          : "已关闭 · 本战法自动买卖暂停，持仓与退出计划保留");
       feedback.classList.toggle("is-error", Boolean(state.paperTailError));
       feedback.setAttribute("role", state.paperTailError ? "alert" : "status");
     }
-    const backtest = $("btnPtBacktest");
-    if (backtest) {
-      backtest.disabled = enabled;
-      backtest.title = enabled ? "日线数据无法还原尾盘买入与次日冲高回落路径；关闭本策略后可运行原有日线回放"
-        : "T 日收盘信号、T+1 开盘模拟撮合；基于本地样本，历史股票池与财报并不完整";
-    }
-    const days = $("ptBtDays");
-    if (days) days.disabled = enabled;
+    const runtime = state.paperState?.runtime?.tail || {};
+    const status = $("ptTailRuntime");
+    if (status) status.textContent = runtime.last_run_at ? `${runtime.last_run_at} · ${runtime.last_run_msg}` : "尚未巡检 · 开启后在交易时段独立执行";
   }
 
   function syncPaperTailForm(cfg) {
+    renderPaperStrategyChips(cfg.tail_strategies || [], true);
     const fields = { ptTailBuyStart: cfg.tail_buy_start ?? "14:45", ptTailBuyEnd: cfg.tail_buy_end ?? "14:55",
       ptTailExitTime: cfg.tail_exit_time ?? "14:50", ptTailProfitActivate: cfg.tail_profit_activate_pct ?? 2,
       ptTailProfitDrawdown: cfg.tail_profit_drawdown_pct ?? 1 };
@@ -8641,7 +8641,8 @@
       $("ptTailBuyEnd").reportValidity();
       return null;
     }
-    return { tail_buy_start: $("ptTailBuyStart").value, tail_buy_end: $("ptTailBuyEnd").value,
+    if (!state.paperTailSelectedStrats.size) { showToast("麻雀战法至少选择一套策略", true); return null; }
+    return { tail_strategies: Array.from(state.paperTailSelectedStrats), tail_buy_start: $("ptTailBuyStart").value, tail_buy_end: $("ptTailBuyEnd").value,
       tail_exit_time: $("ptTailExitTime").value, tail_profit_activate_pct: Number($("ptTailProfitActivate").value),
       tail_profit_drawdown_pct: Number($("ptTailProfitDrawdown").value) };
   }
@@ -8661,14 +8662,14 @@
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
       });
       const saved = res.config || res.state?.config;
-      if (!saved || Object.entries(payload).some(([key, value]) => saved[key] !== value)) {
+      if (!saved || Object.entries(payload).some(([key, value]) => JSON.stringify(saved[key]) !== JSON.stringify(value))) {
         throw new Error("战法配置未生效，请刷新页面核对后重试");
       }
       if (res.state) state.paperState = res.state;
       state.paperState.config = saved;
       renderPaperAll({ syncConfig: false, refreshPicks: false, redrawCurve: false });
-      showToast(enabled === true ? "麻雀战法已开启，参数已保存；自动运行状态保持不变"
-        : enabled === false ? "麻雀战法已关闭，既有持仓沿用原退出计划" : "麻雀战法参数已保存，新建策略持仓使用新参数");
+      showToast(enabled === true ? "麻雀战法已独立开启，选股与参数已保存"
+        : enabled === false ? "麻雀战法自动买卖已暂停，持仓与退出计划保留" : "麻雀战法选股与参数已保存，新建策略持仓使用新参数");
     } catch (err) {
       state.paperTailError = err.message;
     } finally {
@@ -8876,7 +8877,7 @@
             <tr class="hot-row" data-code="${escHtml(p.code)}" data-name="${escHtml(p.name)}">
               <td>
                 <div class="pt-stock-main">${escHtml(p.name)} <span class="pt-stock-code mono">${escHtml(shortCode(p.code))}</span></div>
-                <div class="pt-cell-sub">${escHtml(p.buy_strategy || "精选好票")} · ${escHtml(p.buy_date)}</div>
+                <div class="pt-cell-sub"><span class="pt-tag">${p.exit_plan ? "麻雀战法" : "普通交易"}</span> ${escHtml(p.buy_strategy || "精选好票")} · ${escHtml(p.buy_date)}</div>
               </td>
               <td class="num mono">
                 <div><strong>${p.shares}股</strong></div>
@@ -9304,21 +9305,22 @@
     $("btnPtTailDisable")?.addEventListener("click", () => savePaperTailStrategy(false));
     $("btnPtTailSave")?.addEventListener("click", () => savePaperTailStrategy());
 
-    $("ptStrategyChips")?.addEventListener("click", (e) => {
+    for (const [id, key] of [["ptStrategyChips", "paperSelectedStrats"], ["ptTailStrategyChips", "paperTailSelectedStrats"]]) $(id)?.addEventListener("click", (e) => {
       const btn = e.target.closest(".pt-strat-chip");
-      if (!btn) return;
+      if (!btn || btn.disabled) return;
       const s = btn.dataset.strat;
-      if (state.paperSelectedStrats.has(s)) {
-        if (state.paperSelectedStrats.size <= 1) {
+      if (state[key].has(s)) {
+        if (state[key].size <= 1) {
           showToast("至少保留 1 套选股策略", true);
           return;
         }
-        state.paperSelectedStrats.delete(s);
+        state[key].delete(s);
         btn.classList.remove("active");
       } else {
-        state.paperSelectedStrats.add(s);
+        state[key].add(s);
         btn.classList.add("active");
       }
+      btn.setAttribute("aria-pressed", String(state[key].has(s)));
     });
 
     $("btnPtSaveCfg")?.addEventListener("click", async () => {
@@ -9414,7 +9416,8 @@
         if (res.state) state.paperState = res.state;
         if (state.paperState && res.config) state.paperState.config = res.config;
         syncPaperConfigForm(res.config);
-        showToast(next ? "后台常驻已开启，关闭网页后仍会运行" : "已暂停自动运行，并取消自启动");
+        showToast(next ? "普通策略已开启，关闭网页后仍会运行" : (state.paperState?.config?.tail_nextday_enabled
+          ? "普通策略已暂停，麻雀战法继续独立运行" : "普通策略已暂停，并取消自启动"));
       } catch (err) {
         state.paperServiceError = err.message;
         renderPaperExecutionStatus(state.paperState?.config);

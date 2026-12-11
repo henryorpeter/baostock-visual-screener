@@ -73,6 +73,8 @@ def test_auto_switch_native_failure_is_reported_without_starting_a_worker(monkey
     {"tail_buy_start": "15:00"}, {"tail_buy_start": "14:55", "tail_buy_end": "14:45"},
     {"tail_exit_time": "12:00"}, {"tail_profit_activate_pct": True},
     {"tail_profit_drawdown_pct": 0}, {"tail_profit_activate_pct": "NaN"},
+    {"tail_strategies": []}, {"tail_strategies": "海龟突破策略"},
+    {"tail_strategies": ["不存在"]}, {"tail_strategies": [True]},
 ])
 def test_tail_strategy_api_rejects_bad_config_without_saving_or_waking(monkeypatch, payload):
     monkeypatch.setattr(web.paper_trader, "get_config", lambda: dict(web.paper_trader.DEFAULT_CONFIG))
