@@ -309,7 +309,7 @@ def _tail_config_error(cfg):
     if (not isinstance(strategies, list) or not strategies
             or any(not isinstance(s, str) or s not in engine.STRATEGIES for s in strategies)
             or len(set(strategies)) != len(strategies)):
-        return "麻雀战法需至少选择一项有效选股策略"
+        return "爱坤战法需至少选择一项有效选股策略"
     times = {key: cfg.get(key, DEFAULT_CONFIG[key]) for key in ("tail_buy_start", "tail_buy_end", "tail_exit_time")}
     if any(not isinstance(value, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value) for value in times.values()):
         return "策略时间必须是有效的 HH:MM 北京时间"
@@ -1364,7 +1364,7 @@ class PaperTradingManager:
                             except Exception as exc:
                                 with self._lock:
                                     if mode == "tail":
-                                        self._tail_runtime = {"last_run_at": _now_cn().strftime("%H:%M:%S"), "last_run_msg": f"麻雀巡检异常：{exc}"}
+                                        self._tail_runtime = {"last_run_at": _now_cn().strftime("%H:%M:%S"), "last_run_msg": f"爱坤巡检异常：{exc}"}
                                     else:
                                         self._last_run_msg = f"普通巡检异常：{exc}"
                                 logging.exception("%s 自动轮询失败，将在下一轮重试", mode)
@@ -1720,7 +1720,7 @@ class PaperTradingManager:
         with self._lock:
             cfg = get_config()
             tail = mode == "tail"
-            label = "麻雀战法" if tail else "普通策略"
+            label = "爱坤战法" if tail else "普通策略"
             runtime = self._tail_runtime if tail else {"last_run_at": self._last_run_at, "last_run_msg": self._last_run_msg}
             if not manual and not cfg.get("tail_nextday_enabled" if tail else "enabled"):
                 return {"actions": [], "message": f"{label}自动运行已暂停", "updated_at": runtime["last_run_at"]}
@@ -1917,7 +1917,7 @@ class PaperTradingManager:
                         "exit_plan": _new_tail_exit_plan(cfg) if cfg.get("tail_nextday_enabled") else "",
                     }
                     if pos["exit_plan"]:
-                        pos["buy_strategy"] += " · 麻雀战法"
+                        pos["buy_strategy"] += " · 爱坤战法"
                         pos["buy_reason"] += (f" · 尾盘隔日计划：{cfg['tail_buy_start']}–{cfg['tail_buy_end']}前买入；"
                             f"下一可卖交易日观察浮盈{cfg['tail_profit_activate_pct']:g}%后峰值回落"
                             f"{cfg['tail_profit_drawdown_pct']:g}%退出，最晚{cfg['tail_exit_time']}按有效报价退出；"

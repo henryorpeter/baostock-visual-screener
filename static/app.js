@@ -8646,7 +8646,7 @@
       $("ptTailBuyEnd").reportValidity();
       return null;
     }
-    if (!state.paperTailSelectedStrats.size) { showToast("麻雀战法至少选择一套策略", true); return null; }
+    if (!state.paperTailSelectedStrats.size) { showToast("爱坤战法至少选择一套策略", true); return null; }
     return { tail_strategies: Array.from(state.paperTailSelectedStrats), tail_buy_start: $("ptTailBuyStart").value, tail_buy_end: $("ptTailBuyEnd").value,
       tail_exit_time: $("ptTailExitTime").value, tail_profit_activate_pct: Number($("ptTailProfitActivate").value),
       tail_profit_drawdown_pct: Number($("ptTailProfitDrawdown").value) };
@@ -8676,8 +8676,8 @@
       state.paperState.config = saved;
       renderPaperAll({ syncConfig: false, refreshPicks: false, redrawCurve: false });
       closeOnSuccess = enabled === true;
-      showToast(enabled === true ? "麻雀战法已独立开启，选股与参数已保存"
-        : enabled === false ? "麻雀战法自动买卖已暂停，持仓与退出计划保留" : "麻雀战法选股与参数已保存，新建策略持仓使用新参数");
+      showToast(enabled === true ? "爱坤战法已独立开启，选股与参数已保存"
+        : enabled === false ? "爱坤战法自动买卖已暂停，持仓与退出计划保留" : "爱坤战法选股与参数已保存，新建策略持仓使用新参数");
     } catch (err) {
       state.paperTailError = err.message;
     } finally {
@@ -8886,7 +8886,7 @@
             <tr class="hot-row" data-code="${escHtml(p.code)}" data-name="${escHtml(p.name)}">
               <td>
                 <div class="pt-stock-main">${escHtml(p.name)} <span class="pt-stock-code mono">${escHtml(shortCode(p.code))}</span></div>
-                <div class="pt-cell-sub"><span class="pt-tag">${p.exit_plan ? "麻雀战法" : "普通交易"}</span> ${escHtml(p.buy_strategy || "精选好票")} · ${escHtml(p.buy_date)}</div>
+                <div class="pt-cell-sub"><span class="pt-tag">${p.exit_plan ? "爱坤战法" : "普通交易"}</span> ${escHtml(p.buy_strategy || "精选好票")} · ${escHtml(p.buy_date)}</div>
               </td>
               <td class="num mono">
                 <div><strong>${p.shares}股</strong></div>
@@ -9430,7 +9430,7 @@
         if (state.paperState && res.config) state.paperState.config = res.config;
         syncPaperConfigForm(res.config);
         showToast(next ? "普通策略已开启，关闭网页后仍会运行" : (state.paperState?.config?.tail_nextday_enabled
-          ? "普通策略已暂停，麻雀战法继续独立运行" : "普通策略已暂停，并取消自启动"));
+          ? "普通策略已暂停，爱坤战法继续独立运行" : "普通策略已暂停，并取消自启动"));
       } catch (err) {
         state.paperServiceError = err.message;
         renderPaperExecutionStatus(state.paperState?.config);

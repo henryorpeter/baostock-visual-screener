@@ -43,7 +43,7 @@ const button = element("btnPtToggleAuto"), hint = element("ptServiceStatus");
   state.paperState.runtime.service.enabled=true;
   context.renderPaperExecutionStatus(state.paperState.config);
   assert.match(hint.textContent,/后台常驻已开启/);
-  assert.equal(button.attrs["aria-pressed"],"false","普通策略开关不得跟随麻雀开关");
+  assert.equal(button.attrs["aria-pressed"],"false","普通策略开关不得跟随爱坤开关");
   const fail = button.click();
   requests[2].reject(new Error("系统拒绝创建常驻任务"));
   await fail;

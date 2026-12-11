@@ -50,7 +50,7 @@ function resolve(index) {
   assert.equal(element("btnPtTailDisable").disabled,true);
   assert.equal(element("btnPtTailEnable").disabled,false);
   assert.match(element("ptTailSummary").textContent,/14:45.*14:55.*未扣费浮盈达到 2%.*回落 0.7%.*14:50/);
-  assert.match(html,/麻雀战法/);
+  assert.match(html,/爱坤战法/);
   assert.match(html,/无法预知次日最高价/);
   assert.match(html,/两个开关分别控制各自的自动买卖/);
   assert.doesNotMatch(html,/id="ptTailNextday"|type="time" id="ptTail/);
@@ -89,7 +89,7 @@ function resolve(index) {
   assert.equal(state.paperState.config.enabled,false,"开启战法不得改变普通策略开关");
   assert.equal(state.paperState.config.tail_nextday_enabled,true);
   assert.equal(element("btnPtTailDisable").disabled,false);
-  assert.equal(replay.disabled,false,"普通策略回放不受麻雀开关影响");
+  assert.equal(replay.disabled,false,"普通策略回放不受爱坤开关影响");
   assert.match(feedback.textContent,/已独立开启.*无需开启普通策略/);
   assert.deepEqual([...state.paperSelectedStrats],["普通策略"]);
   assert.equal(element("ptInitialCash").value,"123456");
