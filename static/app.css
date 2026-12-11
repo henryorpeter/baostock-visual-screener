@@ -6728,10 +6728,15 @@ textarea:focus-visible {
 .pt-sparrow-notes p { margin:7px 0 0; font-size:12px; color:var(--text-secondary); line-height:1.8; }
 .pt-sparrow-footer { padding:16px 24px 20px; border-top:1px solid var(--border); background:var(--bg-panel); }
 .pt-sparrow-actions { display:flex; justify-content:flex-end; gap:10px; margin-top:14px; }
-.pt-sparrow-actions button { min-height:44px; padding:0 18px; border-radius:9px; }
+.pt-sparrow-actions button { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-width:112px; min-height:44px; padding:0 18px; border-radius:9px; transition:transform .12s ease, background-color .12s ease; }
+.pt-sparrow-actions button:not(:disabled):active { transform:translateY(1px); }
 .pt-sparrow-actions .btn-primary, .pt-time-wheel-actions .btn-primary { background:var(--accent); border-color:var(--accent); color:var(--bg-base); font-weight:600; }
 [data-theme="light"] .pt-sparrow-actions .btn-primary, [data-theme="light"] .pt-time-wheel-actions .btn-primary { background:color-mix(in srgb, var(--accent) 82%, black); border-color:transparent; color:var(--bg-panel); }
 .pt-sparrow-actions button:disabled { opacity:.4; cursor:not-allowed; }
+.pt-sparrow-actions button.is-loading { opacity:1; cursor:wait; }
+.pt-sparrow-actions button.is-loading::before { content:""; flex:none; width:12px; height:12px; border:1.5px solid currentColor; border-right-color:transparent; border-radius:50%; animation:spin .7s linear infinite; }
+.pt-sparrow-close:disabled { opacity:.4; cursor:wait; }
+@media (prefers-reduced-motion: reduce) { .pt-sparrow-actions button { transition:none; } .pt-sparrow-actions button.is-loading::before { animation:none; } }
 
 /* Picker.js supplies the wheel interaction; scope its appearance to this popover. */
 .pt-time-wheel { width:min(300px, calc(100vw - 24px)); max-height:calc(100dvh - 24px); margin:0; padding:16px; border:1px solid var(--border-strong); border-radius:16px; background:var(--bg-elevated); color:var(--text-primary); box-shadow:var(--shadow-pop); overflow-y:auto; overscroll-behavior:contain; }
@@ -6771,7 +6776,7 @@ textarea:focus-visible {
   .pt-tail-form-grid > .pt-field, .pt-tail-form-grid > .pt-field:nth-child(n+4) { grid-column:span 1; }
   .pt-tail-form-grid > .pt-field:nth-child(3) { grid-column:span 2; }
   .pt-sparrow-footer { padding:14px 16px 16px; }
-  .pt-sparrow-actions button { flex:1; padding:0 10px; }
+  .pt-sparrow-actions button { flex:1; min-width:0; padding:0 10px; }
   .pt-sparrow-mark { width:46px; height:46px; border-radius:12px; }
   .pt-sparrow-entry { gap:12px; }
   .pt-sparrow-title { font-size:20px; }

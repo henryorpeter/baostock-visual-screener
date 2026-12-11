@@ -8580,14 +8580,18 @@
     if (!cfg) return;
     const enabled = Boolean(cfg.tail_nextday_enabled);
     for (const chip of $("ptTailStrategyChips")?.querySelectorAll?.("button") || []) chip.disabled = Boolean(state.paperTailSaving);
-    for (const id of ["ptTailBuyStart", "ptTailBuyEnd", "ptTailExitTime", "ptTailProfitActivate", "ptTailProfitDrawdown", "btnPtTailSettings"]) {
+    for (const id of ["ptTailBuyStart", "ptTailBuyEnd", "ptTailExitTime", "ptTailProfitActivate", "ptTailProfitDrawdown", "btnPtTailSettings", "btnPtTailClose"]) {
       if ($(id)) $(id).disabled = Boolean(state.paperTailSaving);
     }
-    for (const [id, inactive] of [["btnPtTailEnable", enabled], ["btnPtTailDisable", !enabled], ["btnPtTailSave", false]]) {
+    for (const [id, inactive, label, pending] of [["btnPtTailEnable", enabled, enabled ? "已开启" : "开启战法", "开启中…"],
+      ["btnPtTailDisable", !enabled, "关闭战法", "关闭中…"], ["btnPtTailSave", false, "保存参数", "保存中…"]]) {
       const button = $(id);
       if (!button) continue;
+      const busy = state.paperTailSaving === id;
       button.disabled = inactive || Boolean(state.paperTailSaving) || !state.paperState?.config;
-      button.setAttribute("aria-busy", String(Boolean(state.paperTailSaving)));
+      button.textContent = busy ? pending : label;
+      button.classList.toggle("is-loading", busy);
+      button.setAttribute("aria-busy", String(busy));
     }
     for (const id of ["ptTailState", "ptTailDialogState"]) {
       const label = $(id);
@@ -8604,7 +8608,8 @@
     for (const id of ["ptTailFeedback", "ptTailCardFeedback"]) {
       const feedback = $(id);
       if (!feedback) continue;
-      feedback.textContent = state.paperTailError || (state.paperTailSaving ? "正在保存策略开关…"
+      feedback.textContent = state.paperTailError || (state.paperTailSaving ? (state.paperTailSaving === "btnPtTailEnable"
+        ? "正在开启战法，成功后将自动返回交易台…" : state.paperTailSaving === "btnPtTailDisable" ? "正在关闭战法…" : "正在保存选股与参数…")
         : enabled ? "已独立开启 · 无需开启普通策略 · 共用账户资金"
           : "已关闭 · 本战法自动买卖暂停，持仓与退出计划保留");
       feedback.classList.toggle("is-error", Boolean(state.paperTailError));
@@ -8653,10 +8658,12 @@
     const payload = enabled === false ? { tail_nextday_enabled: false } : paperTailParameters();
     if (!payload) return;
     if (enabled === true) payload.tail_nextday_enabled = true;
-    state.paperActionBusy = state.paperTailSaving = true;
+    state.paperActionBusy = true;
+    state.paperTailSaving = enabled === true ? "btnPtTailEnable" : enabled === false ? "btnPtTailDisable" : "btnPtTailSave";
     state.paperTailError = "";
     stopPaperPolling();
     renderPaperTailStrategy(cfg);
+    let closeOnSuccess = false;
     try {
       const res = await apiJson("/api/paper/config", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
@@ -8668,6 +8675,7 @@
       if (res.state) state.paperState = res.state;
       state.paperState.config = saved;
       renderPaperAll({ syncConfig: false, refreshPicks: false, redrawCurve: false });
+      closeOnSuccess = enabled === true;
       showToast(enabled === true ? "麻雀战法已独立开启，选股与参数已保存"
         : enabled === false ? "麻雀战法自动买卖已暂停，持仓与退出计划保留" : "麻雀战法选股与参数已保存，新建策略持仓使用新参数");
     } catch (err) {
@@ -8675,6 +8683,7 @@
     } finally {
       state.paperActionBusy = state.paperTailSaving = false;
       renderPaperTailStrategy(state.paperState?.config);
+      if (closeOnSuccess) $("ptTailDialog")?.close();
       if (state.view === "paper" && !document.hidden) loadPaperState(true);
     }
   }
@@ -9291,12 +9300,16 @@
 
     $("btnPtTailSettings")?.addEventListener("click", () => {
       const cfg = state.paperState?.config;
-      if (!cfg) return;
+      if (!cfg || state.paperTailSaving) return;
+      state.paperTailError = "";
       syncPaperTailForm(cfg);
       renderPaperTailStrategy(cfg);
       $("ptTailDialog")?.showModal();
     });
     $("btnPtTailClose")?.addEventListener("click", () => $("ptTailDialog")?.close());
+    $("ptTailDialog")?.addEventListener("cancel", event => {
+      if (state.paperTailSaving) event.preventDefault();
+    });
     $("ptTailDialog")?.addEventListener("close", () => {
       window.KrTimeWheel?.close();
       $("btnPtTailSettings")?.focus();

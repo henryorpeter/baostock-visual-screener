@@ -8,10 +8,10 @@ const html = fs.readFileSync(path.join(__dirname, "../static/index.html"), "utf8
 const elements = new Map(), requests = [], renders = [];
 function element(id) {
   if (!elements.has(id)) elements.set(id, {textContent:"", value:"", disabled:false, attrs:{}, dataset:{}, error:"",
-    classList:{toggle(){},add(){},remove(){}}, setAttribute(k,v){this.attrs[k]=v;}, addEventListener(type,fn){this[type]=fn;},
+    classList:{toggle(){},add(){},remove(){}}, setAttribute(k,v){this.attrs[k]=v;}, addEventListener(type,fn){if(type==="close")this.onclose=fn;else this[type]=fn;},
     hasAttribute(name){return name==="data-market-time" && id==="ptTailExitTime";},
     setCustomValidity(error){this.error=error;}, reportValidity(){return !this.error && this.value!=="" && (this.type!=="number" || (Number(this.value)>=.1 && Number(this.value)<=this.max));},
-    focus(){}, showModal(){this.open=true;}, close(){this.open=false;}});
+    focus(){assert.equal(this.disabled,false,"必须先恢复入口按钮再归还焦点");this.focused=true;}, showModal(){this.open=true;}, close(){this.open=false;this.onclose?.();}});
   return elements.get(id);
 }
 const defaults={enabled:false, tail_nextday_enabled:false, tail_buy_start:"14:45", tail_buy_end:"14:55",
@@ -33,7 +33,7 @@ const context = vm.createContext({state, $:element, document:{hidden:false}, win
 });
 const wheel = fs.readFileSync(path.join(__dirname,"../static/time-wheel.js"),"utf8");
 vm.runInContext(wheel.slice(wheel.indexOf("  function timeError("),wheel.indexOf("  function update(")),context);
-context.window.KrTimeWheel={timeError:context.timeError};
+context.window.KrTimeWheel={timeError:context.timeError,close(){}};
 const timeInput={dataset:{min:"09:30",max:"14:56"},hasAttribute(){return true;}};
 for(const value of ["9:30","24:00","14:60","09:29","14:57","11:30","12:59",""]) assert(context.timeError(value,timeInput));
 for(const value of ["09:30","11:29","13:00","14:56"]) assert.equal(context.timeError(value,timeInput),"");
@@ -65,9 +65,26 @@ function resolve(index) {
   assert.deepEqual(requests[0].payload,{tail_strategies:["海龟突破策略"],tail_buy_start:"14:35",tail_buy_end:"14:55",tail_exit_time:"14:50",
     tail_profit_activate_pct:2,tail_profit_drawdown_pct:.7,tail_nextday_enabled:true});
   assert.equal(element("btnPtTailEnable").disabled,true);
+  assert.equal(element("btnPtTailEnable").textContent,"开启中…");
+  assert.equal(element("btnPtTailEnable").attrs["aria-busy"],"true");
+  assert.equal(element("btnPtTailSave").attrs["aria-busy"],"false");
+  assert.equal(element("btnPtTailDisable").attrs["aria-busy"],"false");
+  assert.equal(element("btnPtTailClose").disabled,true);
+  let prevented=false;
+  element("ptTailDialog").cancel({preventDefault(){prevented=true;}});
+  assert.equal(prevented,true,"请求完成前 Esc 不应让结果反馈消失");
+  assert.equal(element("ptTailDialog").open,true,"收到成功响应前不可关闭");
   assert.equal(element("ptTailBuyStart").disabled,true,"保存中禁止继续修改被提交的参数");
   assert.equal(element("btnPtTailSettings").disabled,true);
   resolve(0); await enable;
+  assert.equal(element("ptTailDialog").open,false,"开启成功且配置核对通过后自动关闭弹窗");
+  assert.equal(element("btnPtTailSettings").focused,true);
+  assert.equal(element("btnPtTailEnable").textContent,"已开启");
+  assert.equal(element("btnPtTailEnable").attrs["aria-busy"],"false");
+  assert.equal(element("btnPtTailClose").disabled,false);
+  prevented=false;
+  element("ptTailDialog").cancel({preventDefault(){prevented=true;}});
+  assert.equal(prevented,false,"请求完成后恢复 Esc");
   assert.equal(element("ptTailBuyStart").disabled,false);
   assert.equal(state.paperState.config.enabled,false,"开启战法不得改变普通策略开关");
   assert.equal(state.paperState.config.tail_nextday_enabled,true);
@@ -77,10 +94,13 @@ function resolve(index) {
   assert.deepEqual([...state.paperSelectedStrats],["普通策略"]);
   assert.equal(element("ptInitialCash").value,"123456");
   assert.equal(renders[0].syncConfig,false);
+  element("btnPtTailSettings").click();
   element("ptTailBuyStart").value="invalid";
   const disable=element("btnPtTailDisable").click();
+  assert.equal(element("btnPtTailDisable").textContent,"关闭中…");
   assert.deepEqual(requests[1].payload,{tail_nextday_enabled:false},"关闭战法不受未保存草稿限制");
   resolve(1); await disable;
+  assert.equal(element("ptTailDialog").open,true,"关闭战法后保留弹窗，便于继续调整");
   assert.equal(replay.disabled,false);
   await element("btnPtTailEnable").click();
   assert.equal(requests.length,2,"无效时间禁止开启或保存");
@@ -93,20 +113,27 @@ function resolve(index) {
   context.syncPaperTailForm(state.paperState.config);
   element("ptTailProfitDrawdown").value="0.9";
   const save=element("btnPtTailSave").click();
+  assert.equal(element("btnPtTailSave").textContent,"保存中…");
   assert.equal(Object.hasOwn(requests[2].payload,"tail_nextday_enabled"),false);
   assert.equal(Object.hasOwn(requests[2].payload,"strategies"),false);
   assert.deepEqual(requests[2].payload.tail_strategies,["海龟突破策略"]);
   resolve(2); await save;
+  assert.equal(element("ptTailDialog").open,true,"单独保存参数不应关闭弹窗");
   assert.equal(state.paperState.config.tail_nextday_enabled,false,"保存参数不得改变开关");
   assert.equal(state.paperState.config.tail_profit_drawdown_pct,.9);
   const failed=element("btnPtTailEnable").click();
   requests[3].reject(new Error("保存失败")); await failed;
+  assert.equal(element("ptTailDialog").open,true,"保存失败时保留弹窗和参数");
+  assert.equal(element("ptTailProfitDrawdown").value,"0.9");
+  assert.equal(element("btnPtTailEnable").textContent,"开启战法");
+  assert.equal(element("btnPtTailClose").disabled,false);
   assert.equal(state.paperState.config.tail_nextday_enabled,false);
   assert.equal(feedback.textContent,"保存失败");
   assert.equal(feedback.attrs.role,"alert");
   const unsupported=element("btnPtTailEnable").click();
   requests[4].resolve({config:{...state.paperState.config,tail_nextday_enabled:true,tail_profit_drawdown_pct:1}});
   await unsupported;
+  assert.equal(element("ptTailDialog").open,true,"响应配置不匹配时不能当成功关闭");
   assert.match(feedback.textContent,/配置未生效/);
   vm.runInContext(source.slice(source.indexOf('    for (const [id, key] of [["ptStrategyChips"'),source.indexOf('    $("btnPtSaveCfg")?.addEventListener(')),context);
   const chip=element("tailChip");chip.dataset.strat="阻力位突破策略";
