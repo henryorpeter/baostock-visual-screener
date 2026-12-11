@@ -156,11 +156,14 @@
     openedFromView: null, // "hot" | "auction" | "leaders" | null
     aucData: null,
     aucStats: null,
+    aucStatsNotice: "",
     aucShowStats: false,
     aucSector: "",
     aucExcludeGem: false,
     aucLoading: false,
     aucReqSeq: 0,
+    aucController: null,
+    aucQuery: "",
     aucScrollTop: 0,
     leadersData: null,
     leadersLoading: false,
@@ -177,6 +180,10 @@
     paperLedgerTab: "positions", // "positions" | "trades"
     paperHoverIdx: null,
     paperReqSeq: 0,
+    paperPollTimer: null,
+    paperQuoteController: null,
+    paperActionBusy: false,
+    paperQuoteError: "",
     paperSettingsOpen: false,
     paperPicksFilter: "all",
     paperShowRejected: false,
@@ -211,6 +218,30 @@
   const pctClass = (v) => (finiteNumber(v) === null ? "" : Number(v) >= 0 ? "up" : "down");
   const shortCode = (c) => (c && c.includes(".") ? c.split(".").pop() : (c || ""));
   const shortStrat = (s) => String(s || "").replace(/策略$/, "");
+
+  function fmtQuoteTime(value) {
+    const match = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/.exec(String(value || ""));
+    return match ? `${match[1]}-${match[2]}-${match[3]} ${match[4]}:${match[5]}:${match[6]}` : "--";
+  }
+
+  function analysisStatus(analysis) {
+    if (!analysis) return "旧版结果，请按最新行情重新分析";
+    if (analysis.available === false) return "最新行情不可用，本次未生成信号";
+    const mode = analysis.mode === "intraday" ? "盘中未收盘" : analysis.mode === "latest_close" ? "最新收盘快照" : "收盘日线";
+    const end = fmtQuoteTime(analysis.as_of_end);
+    const start = fmtQuoteTime(analysis.as_of_start);
+    const time = end !== "--" ? (start !== end && start !== "--" ? `${start}～${end}` : end) : (analysis.date || "--");
+    return `${mode} · 行情与信号截至 ${time}${analysis.generated_at ? ` · 生成 ${analysis.generated_at}` : ""}（北京时间）`;
+  }
+
+  function renderScreenAnalysis(analysis) {
+    const el = $("screenDataStatus");
+    if (!el) return;
+    const skipped = Object.entries(analysis?.skipped || {}).map(([reason, count]) => `${reason} ${count}只`);
+    el.textContent = analysisStatus(analysis) + (skipped.length ? ` · 已跳过：${skipped.join("；")}` : "");
+    el.title = analysis?.notice || "";
+    el.classList.toggle("is-unavailable", analysis?.available === false);
+  }
 
   const PREFS_KEY = "kr_prefs_v1";
   function loadSavedPrefs() {
@@ -276,9 +307,12 @@
 
   async function apiJson(url, opts = {}, timeoutMs = 90000) {
     const controller = new AbortController();
+    const abort = () => controller.abort();
+    opts.signal?.addEventListener("abort", abort, { once: true });
+    if (opts.signal?.aborted) controller.abort();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetch(url, { ...opts, signal: opts.signal || controller.signal });
+      const res = await fetch(url, { ...opts, signal: controller.signal });
       let data;
       try { data = await res.json(); } catch (_) { throw new Error(`服务返回格式错误 (${res.status})`); }
       if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
@@ -287,7 +321,10 @@
     } catch (err) {
       if (err.name === "AbortError") throw new Error("请求超时，请稍后重试");
       throw err;
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", abort);
+    }
   }
 
   function chartPalette() {
@@ -392,6 +429,7 @@
 
   // ==================== BOOTSTRAP ====================
   async function init() {
+    const navigation = window.history.state?.krNavigation;
     applyTheme(state.theme);
     bindStaticEvents();
 
@@ -470,6 +508,8 @@
       loadLeaders(false, true);
     } catch (err) {
       showToast("初始化失败：" + err.message, true);
+    } finally {
+      if (JSON.stringify(window.history.state?.krNavigation) === JSON.stringify(navigation)) restoreNavigation(navigation);
     }
   }
 
@@ -489,7 +529,7 @@
       useScanRange: state.klineUseScanRange,
       scrollTop: $(`view-${view}`)?.querySelector(".page-wrap")?.scrollTop || 0,
     };
-    window.history[push ? "pushState" : "replaceState"]({ krNavigation: navigation }, "");
+    window.history[push ? "pushState" : "replaceState"]({ ...window.history.state, krNavigation: navigation }, "");
   }
 
   function syncBackButton() {
@@ -513,12 +553,7 @@
     return true;
   }
 
-  function bindNavigation() {
-    rememberNavigation();
-    // 鼠标侧面的后退/前进键使用浏览器原生历史，避免再绑定 mouseup 导致一次退两层。
-    window.addEventListener("popstate", (e) => {
-      backPending = false;
-      const navigation = e.state?.krNavigation;
+  function restoreNavigation(navigation) {
       if (!navigation || !$(`view-${navigation.view}`)) return;
       closeAllPopovers();
       if (state.mfFullscreen) toggleMfFullscreen(false);
@@ -531,7 +566,9 @@
           $("intervalGroup").querySelectorAll(".tb-btn").forEach((b) => {
             b.classList.toggle("active", b.dataset.interval === state.interval);
           });
-          openStock(navigation.code, navigation.name, { fromView: navigation.fromView, useScanRange: navigation.useScanRange, restoreHistory: true });
+          if (/^(sh|sz|bj)\.[0-9]{6}$/.test(navigation.code) && ["分时", "日线", "周线", "月线"].includes(navigation.interval)) {
+            openStock(navigation.code, navigation.name, { fromView: navigation.fromView, useScanRange: navigation.useScanRange, restoreHistory: true });
+          }
         }
       }
       requestAnimationFrame(() => {
@@ -539,6 +576,15 @@
         const wrap = $(`view-${navigation.view}`)?.querySelector(".page-wrap");
         if (wrap) wrap.scrollTop = navigation.scrollTop;
       });
+  }
+
+  function bindNavigation() {
+    if (!window.history.state?.krNavigation) rememberNavigation();
+    window.addEventListener("pagehide", () => rememberNavigation());
+    // 鼠标侧面的后退/前进键使用浏览器原生历史，避免再绑定 mouseup 导致一次退两层。
+    window.addEventListener("popstate", (e) => {
+      backPending = false;
+      restoreNavigation(e.state?.krNavigation);
     });
   }
 
@@ -560,6 +606,7 @@
     if (state.view === "market" && view !== "market") {
       stopMarketFlowPolling();
     }
+    if (state.view === "paper" && view !== "paper") stopPaperPolling();
     state.view = view;
     if (changed && !restoreHistory) {
       if (view === "terminal") {
@@ -602,6 +649,7 @@
     if (view === "paper") {
       loadPaperState(true);
     }
+    window.BoardDesk?.onView(view);
     if (view === "terminal" && state.dockTab === "radar" && state.radar.enabled) {
       renderRadarPanel();
     }
@@ -627,6 +675,7 @@
   function closeAllPopovers() {
     clearTimeout(state.searchTimer);
     state.searchSeq++;
+    state.searchPending = false;
     $("stratPickerPopover").classList.add("hidden");
     $("moreFilterPopover").classList.add("hidden");
     $("exportDropdown").classList.add("hidden");
@@ -663,10 +712,16 @@
 
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) refreshShIndex();
+      if (document.hidden) stopPaperPolling();
+      else if (state.view === "paper") loadPaperState(true);
     });
 
     // Global Search
     const searchInput = $("globalSearchInput");
+    window.addEventListener("pageshow", () => {
+      closeAllPopovers();
+      if (document.activeElement === searchInput) searchInput.blur();
+    });
     searchInput.addEventListener("input", () => {
       clearTimeout(state.searchTimer);
       state.searchSeq++;
@@ -830,6 +885,7 @@
       state.diagData = null;
       syncDiagSummaryBadges(null);
       savePrefs();
+      rememberNavigation();
       $("intervalGroup").querySelectorAll(".tb-btn").forEach((b) => {
         b.classList.toggle("active", b === btn);
       });
@@ -1400,6 +1456,12 @@
   // ==================== GLOBAL SEARCH ====================
   async function fetchGlobalSearch(q) {
     const seq = ++state.searchSeq;
+    q = String(q || "").trim();
+    if (!q) {
+      $("globalSearchResults").classList.add("hidden");
+      $("globalSearchResults").innerHTML = "";
+      return;
+    }
     try {
       const data = await apiJson(`/api/search?q=${encodeURIComponent(q)}`);
       if (seq !== state.searchSeq || document.activeElement !== $("globalSearchInput")) return;
@@ -1483,6 +1545,7 @@
         max_stocks: Number($("inputMaxStocks").value) || 6000,
         exclude_st: state.excludeSt,
         exclude_gem_star: state.excludeGem,
+        live: $("screenDataMode")?.value !== "daily",
       };
       const ctrl = new AbortController();
       const timeoutId = setTimeout(() => ctrl.abort(), 180000);
@@ -1565,6 +1628,7 @@
       state.forwardReturns = data.forward_returns || [];
       state.scanStats = data.stats || null;
       state.scanRange = data.range || null;
+      renderScreenAnalysis(data.analysis);
       state.dockTab = "signals";
       state.dockStrategy = "";
       state.dockQuery = "";
@@ -2744,6 +2808,12 @@
     }
   }
 
+  function matchingIntradayQuote(data, quote = state.lastLiveOb) {
+    return data?.is_live && quote?.code === data.code && quote.date === data.date &&
+      finiteNumber(quote.price) !== null && quote.price > 0 &&
+      /^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(quote.quote_time || "") ? quote : null;
+  }
+
   async function pollLiveOrderbook() {
     const ctx = state.intradayCtx;
     const code = state.currentCode;
@@ -2769,6 +2839,9 @@
       if (
         !res ||
         !res.available ||
+        !matchingIntradayQuote(state.intradayData, res) ||
+        res.quote_time < (state.intradayData.quote_time || "") ||
+        res.quote_time < (matchingIntradayQuote(state.intradayData)?.quote_time || "") ||
         reqSeq !== state.bookReqSeq ||
         state.interval !== "分时" ||
         code !== state.currentCode ||
@@ -2820,7 +2893,7 @@
         const slotTs = INTRADAY_SLOTS.byHHMM.get(hhmm);
         const lastPts = state.intradayData?.points;
         const lastKnownTs = lastPts?.length ? INTRADAY_SLOTS.byHHMM.get(lastPts[lastPts.length - 1].hhmm) : undefined;
-        let targetTs = slotTs !== undefined && (lastKnownTs === undefined || slotTs >= lastKnownTs) ? slotTs : lastKnownTs;
+        let targetTs = slotTs !== undefined && (lastKnownTs === undefined || slotTs >= lastKnownTs) ? slotTs : undefined;
         if (targetTs !== undefined) {
           if (curCtx.lastSeriesTs !== undefined && targetTs < curCtx.lastSeriesTs) {
             targetTs = curCtx.lastSeriesTs;
@@ -2831,7 +2904,7 @@
           if (yExpanded && curCtx.hasAuc) drawAuctionCanvas(curCtx);
           curCtx.priceSeries.update({ time: targetTs, value: res.price });
           curCtx.lastSeriesTs = targetTs;
-          const existing = curCtx.ptByTs.get(targetTs) || curCtx.latestPt || { avg: res.price, vol: 0 };
+          const existing = curCtx.ptByTs.get(targetTs) || { avg: null, vol: null };
           const updatedPt = {
             ...existing,
             hhmm: INTRADAY_SLOTS.byTs.get(targetTs) || hhmm || existing.hhmm,
@@ -3298,7 +3371,7 @@
       state.intradayData = data;
       state.currentName = data.name || name || code;
       // 若 1 秒盘口已有更新时间戳的实时报价，同步兜底顶栏数据防止每 4 秒闪退回旧价
-      const lob = state.lastLiveOb;
+      const lob = matchingIntradayQuote(data);
       if (
         silent &&
         lob &&
@@ -3377,7 +3450,6 @@
     const prevClose = Number(data.prev_close) || (pts[0]?.price ?? aucPts[0]?.price ?? 0);
     const ptByTs = new Map();
 
-    const hasAucVol = hasAuc && aucPts.some((p) => Number(p.vol || 0) > 0);
     pts.forEach((pt, idx) => {
       const ts = INTRADAY_SLOTS.byHHMM.get(pt.hhmm);
       if (ts !== undefined) {
@@ -3432,17 +3504,35 @@
       const pt = ptByTs.get(ts);
       if (pt) {
         priceData.push({ time: ts, value: pt.price });
-        avgData.push({ time: ts, value: pt.avg });
-        // 左侧独立竞价子图已展示 09:25 精确撮合量，右侧 09:30 不重复画同一笔竞价柱
-        const barVol = hasAucVol && hhmm === "09:30" ? 0 : (pt.vol || 0);
-        volData.push({
+        const avg = finiteNumber(pt.avg);
+        avgData.push(avg === null ? { time: ts } : { time: ts, value: avg });
+        // Preserve the provider's first-minute volume; it can include continuous trades after 09:25.
+        const barVol = finiteNumber(pt.vol);
+        volData.push(barVol === null ? { time: ts } : {
           time: ts,
           value: barVol,
           color: pt.price >= pt.prevPrice ? palette.upAlpha : palette.downAlpha,
         });
       }
     }
-    const latestPt = pts.length ? pts[pts.length - 1] : (aucPts.length ? aucPts[aucPts.length - 1] : null);
+    let latestPt = pts.length ? pts[pts.length - 1] : (aucPts.length ? aucPts[aucPts.length - 1] : null);
+    const lob = matchingIntradayQuote(data);
+    const ticker = matchingIntradayQuote(data, { code: data.code, date: data.ticker?.date,
+      quote_time: data.ticker?.quote_time, price: data.ticker?.close, pctChg: data.ticker?.pctChg });
+    const quote = lob && lob.quote_time > (data.quote_time || "") ? lob : ticker;
+    const liveTs = quote ? INTRADAY_SLOTS.byHHMM.get(quote.quote_time.slice(0, 5)) : undefined;
+    if (liveTs !== undefined &&
+        (!priceData.length || liveTs >= priceData[priceData.length - 1].time)) {
+      const existing = ptByTs.get(liveTs) || { avg: null, vol: null };
+      latestPt = { ...existing, hhmm: quote.quote_time.slice(0, 5), price: quote.price,
+        pct: quote.pctChg ?? existing.pct, isAuction: false };
+      ptByTs.set(liveTs, latestPt);
+      const last = priceData[priceData.length - 1];
+      if (last?.time === liveTs) last.value = quote.price;
+      else priceData.push({ time: liveTs, value: quote.price });
+      yMin = Math.min(yMin, quote.price * .997);
+      yMax = Math.max(yMax, quote.price * 1.003);
+    }
     return { prevClose, limitUp, limitDown, hasAuc, aucPts, ptByTs, yMin, yMax, priceData, avgData, volData, anchorData, latestPt };
   }
 
@@ -3950,15 +4040,7 @@
     if (built.prevClose > 0) {
       ctx.priceSeries.applyOptions({ baseValue: { type: "price", price: built.prevClose } });
     }
-    // 防止 ifzq 4秒分时包比 1秒 qt 盘口略旧导致分时线末端回跳：若盘口时间戳更新，保留最新实时价
-    const lob = state.lastLiveOb;
-    if (lob && lob.code === data.code && lob.price > 0 && lob.quote_time && data.quote_time && lob.quote_time > data.quote_time && built.priceData.length) {
-      const lastBar = built.priceData[built.priceData.length - 1];
-      lastBar.value = lob.price;
-      if (ctx.latestPt && !ctx.latestPt.isAuction) {
-        ctx.latestPt = { ...ctx.latestPt, price: lob.price, pct: lob.pctChg ?? ctx.latestPt.pct };
-      }
-    }
+    const lob = matchingIntradayQuote(data);
     ctx.priceSeries.setData(built.priceData);
     ctx.avgSeries.setData(built.avgData);
     ctx.volSeries.setData(built.volData);
@@ -5402,33 +5484,44 @@
 
   // ==================== 09:25 CALL AUCTION SCREENER VIEW ====================
   async function loadCallAuction(force = false) {
+    const qs = new URLSearchParams({
+      min_amt: $("aucMinAmt")?.value || "1500",
+      min_ratio: $("aucMinRatio")?.value || "5",
+      exclude_st: state.excludeSt ? "1" : "0",
+      exclude_gem: state.aucExcludeGem ? "1" : "0",
+    });
+    const query = qs.toString();
+    if (state.aucLoading && state.aucQuery === query && !force) return;
+    state.aucController?.abort();
+    const controller = new AbortController();
+    state.aucController = controller;
+    state.aucQuery = query;
     const seq = ++state.aucReqSeq;
     state.aucLoading = true;
+    state.aucData = null;
     state.aucShowStats = false;
     $("btnAucStats")?.classList.remove("active");
+    ["aucSummaryStrip", "aucSectors", "aucStatsWrap", "aucNotice"].forEach(id => $(id)?.classList.add("hidden"));
+    $("aucTableWrap")?.classList.remove("hidden");
     const btn = $("btnAucScan");
     if (btn) {
       btn.disabled = true;
       btn.textContent = "扫描中…";
     }
-    if (!state.aucData || force) {
-      $("aucTableBody").innerHTML = `<tr><td colspan="8" class="hot-empty">正在扫描沪深 A 股 09:25 真实竞价数据与昨日量能对比…</td></tr>`;
-    }
+    $("aucTableBody").innerHTML = `<tr><td colspan="8" class="hot-empty">正在扫描沪深 A 股 09:25 真实竞价数据与昨日量能对比…</td></tr>`;
     try {
-      const qs = new URLSearchParams({
-        min_amt: $("aucMinAmt")?.value || "1500",
-        min_ratio: $("aucMinRatio")?.value || "5",
-        exclude_st: state.excludeSt ? "1" : "0",
-        exclude_gem: state.aucExcludeGem ? "1" : "0",
-        force: force ? "1" : "0",
-      });
-      const data = await apiJson(`/api/auction?${qs.toString()}`);
+      qs.set("force", force ? "1" : "0");
+      const data = await apiJson(`/api/auction?${qs.toString()}`, { signal: controller.signal });
       if (seq !== state.aucReqSeq) return;
       state.aucData = data;
       state.aucSector = "";
       if ($("aucNotice")) {
-        $("aucNotice").textContent = data.notice || "";
-        $("aucNotice").classList.toggle("hidden", !data.notice);
+        const total = finiteNumber(data.auction_candidates), verified = finiteNumber(data.auction_verified), missing = finiteNumber(data.auction_missing);
+        const coverage = total !== null && verified !== null
+          ? `竞价数据覆盖 ${fmtNum(verified, 0)}/${fmtNum(total, 0)} 只${missing > 0 ? `（缺失 ${fmtNum(missing, 0)} 只）` : ""}` : "";
+        const notice = data.notice || (data.source_missing ? "部分候选竞价数据暂不可用，当前结果不完整，请稍后重试。" : "");
+        $("aucNotice").textContent = [notice, coverage].filter(Boolean).join(" · ");
+        $("aucNotice").classList.toggle("hidden", !$("aucNotice").textContent);
       }
       renderCallAuction();
     } catch (err) {
@@ -5438,6 +5531,7 @@
     } finally {
       if (seq === state.aucReqSeq) {
         state.aucLoading = false;
+        state.aucController = null;
         if (btn) {
           btn.disabled = false;
           btn.textContent = "立即扫描";
@@ -5450,9 +5544,11 @@
     try {
       const res = await apiJson("/api/auction/stats?days=30");
       state.aucStats = res.stats || [];
+      state.aucStatsNotice = res.notice || "";
     } catch (err) {
       showToast(err.message, true);
       state.aucStats = [];
+      state.aucStatsNotice = "统计加载失败，请稍后重试。";
     }
     renderCallAuction();
   }
@@ -5469,8 +5565,9 @@
       secWrap.classList.add("hidden");
       kpiStrip?.classList.add("hidden");
       const rows = state.aucStats || [];
+      const notice = `<p class="auc-desc">${escHtml(state.aucStatsNotice)}</p>`;
       if (!rows.length) {
-        statsWrap.innerHTML = `<div class="hot-empty">暂无竞价复盘记录<br/>在 09:25 竞价时段或盘后扫描命中标的，系统会自动记录并统计近 30 日开盘买至收盘胜率与封板率</div>`;
+        statsWrap.innerHTML = notice + `<div class="hot-empty">暂无已核验的竞价复盘记录<br/>扫描会核验竞价快照或补取带日期的原始竞价成交额，数据缺失时保留缺失。</div>`;
       } else {
         const body = rows
           .map((r) => {
@@ -5489,7 +5586,7 @@
           </tr>`;
           })
           .join("");
-        statsWrap.innerHTML = `
+        statsWrap.innerHTML = notice + `
           <table class="hot-table">
             <thead>
               <tr><th>竞价形态</th><th class="num">样本数</th><th class="num">开盘至收盘均收益</th><th class="num">较开盘胜率</th><th class="num">全日平均涨幅</th><th class="num">当日封板率</th></tr>
@@ -5535,8 +5632,8 @@
     if (!items.length) {
       kpiStrip?.classList.add("hidden");
       const msg =
-        data.mode === "pre_match" || data.mode === "no_history" || data.mode === "empty" || data.mode === "error"
-          ? data.notice
+        data.source_missing || data.mode === "pre_match" || data.mode === "no_history" || data.mode === "empty" || data.mode === "error"
+          ? data.notice || "当前暂无可用的竞价数据，请稍后重试；缺失数据不会参与选股。"
           : "当前筛选门槛下暂无符合条件的竞价强票，可适当放宽「竞价额」或「昨额占比」后重新扫描";
       tbody.innerHTML = `<tr><td colspan="8" class="hot-empty">${escHtml(msg)}</td></tr>`;
       return;
@@ -6056,7 +6153,8 @@
     if (status) {
       if (state.bootstrap) state.bootstrap.status = status;
       const shortDate = status.newest ? status.newest.slice(5) : "--";
-      $("navStatusText").textContent = `${(status.stocks || 0).toLocaleString()} 只 · ${shortDate}`;
+      $("navStatusText").textContent = `${(status.stocks || 0).toLocaleString()} 只 · 日线 ${shortDate}`;
+      $("navStatusText").title = `本地历史日线截止 ${status.newest || "--"}；最新分析会另取快照并显示时间`;
       $("kpiStocks").textContent = (status.stocks || 0).toLocaleString();
       $("kpiRows").textContent = (status.rows || 0).toLocaleString();
       $("kpiNewest").textContent = status.newest || "--";
@@ -8428,10 +8526,8 @@
     setVal("ptTrailAct", cfg.trailing_activate_pct);
     setVal("ptTrailDrop", cfg.trailing_drop_pct);
     setVal("ptMaxHold", cfg.max_hold_days);
-    setVal("ptMinScore", cfg.min_score);
     setVal("ptMinAmt", cfg.min_amount_yi);
     setChk("ptUseDrawing", cfg.use_drawing_filter);
-    setChk("ptUseFund", cfg.use_fundamental_filter);
     setChk("ptExcludeSt", cfg.exclude_st);
     setChk("ptExcludeGem", cfg.exclude_gem_star);
     setChk("ptNotifyEnabled", cfg.notify_enabled);
@@ -8442,7 +8538,11 @@
       tokEl.placeholder = cfg.has_notify_token ? `已保存 (${cfg.notify_token_masked})，留空保持不变` : "填写 PushPlus Token / Server酱 SendKey / 企微 Webhook";
     }
     renderPaperStrategyChips(cfg.strategies || []);
+    renderPaperExecutionStatus(cfg);
+  }
 
+  function renderPaperExecutionStatus(cfg) {
+    if (!cfg) return;
     const pill = $("ptStatusPill");
     const autoBtn = $("btnPtToggleAuto");
     if (pill) {
@@ -8498,8 +8598,8 @@
     const ctxEl = $("ptContextStrip");
     if (!listEl) return;
     if (!picks) {
-      if (metaEl) metaEl.textContent = "点击「精选今日好票」生成";
-      listEl.innerHTML = `<div class="pt-empty">点击上方「精选今日好票」，系统将综合盘面监控 + 主线龙头 + 竞价选股 + 人气热榜 + 策略矩阵 + 画线排雷为您挑出高分标的</div>`;
+      if (metaEl) metaEl.textContent = "点击「按最新行情精选」生成";
+      listEl.innerHTML = `<div class="pt-empty">点击上方「按最新行情精选」，使用最新有效快照重算策略与画线结构；盘中信号未收盘</div>`;
       ctxEl?.classList.add("hidden");
       rejEl?.classList.add("hidden");
       rejBtn?.classList.add("hidden");
@@ -8524,8 +8624,14 @@
       }
     }
     if (metaEl) {
-      metaEl.textContent = `${picks.date || ""} ${picks.updated_at || ""} · ${picks.summary || ""}`;
+      metaEl.textContent = `${analysisStatus(picks.analysis)} · ${picks.summary || ""}`;
       metaEl.title = (picks.data_warnings || []).join("；");
+      if (picks.data_warnings?.length) {
+        const details = document.createElement("details");
+        details.className = "pt-data-warnings";
+        details.innerHTML = `<summary>数据核验与来源提示（${picks.data_warnings.length}项）</summary><div>${picks.data_warnings.map(escHtml).join("<br>")}</div>`;
+        metaEl.appendChild(details);
+      }
     }
     const rawItems = picks.items || [];
     const heldSet = new Set((state.paperState?.positions || []).map((p) => p.code));
@@ -8541,8 +8647,17 @@
         const sc = finiteNumber(it.score) ?? 0;
         const scCls = sc >= 85 ? "sc-high" : sc >= 65 ? "sc-mid" : "";
         const held = heldSet.has(it.code);
+        const canRequestBuy = paperExecutionReady(state.paperState?.risk);
         const stratTags = (it.strategies || []).slice(0, 2).map((s) => `<span class="pt-tag">${escHtml(s)}</span>`).join("");
         const drawTags = (it.tags || []).slice(0, 5).map((t) => `<span class="pt-tag is-draw">${escHtml(t)}</span>`).join("");
+        const audit = picks.score_version === "paper-rules-v2" ? `
+            <details class="pt-pick-audit">
+              <summary>候选 #${escHtml(it.rank)} · ${(it.strategies || []).length} 项策略 · 查看积分依据</summary>
+              <div>${(it.score_components || []).map(p => `<span>${escHtml(p.label)} <b class="mono">${finiteNumber(p.value) > 0 ? "+" : ""}${fmtNum(p.value, 0)}</b></span>`).join("")}</div>
+              <p>${escHtml(picks.ranking_rule || "")}。分析时点实际累计成交额 ${fmtNum(it.amount_yi, 4)} 亿。</p>
+              <p>价格源按上方标注；实时模式的人气因子来自同花顺 / 东方财富热榜，分别获取。</p>
+              <p>按规则积分及同分排序依据排列，积分不代表胜率。自动买入使用设置的最低积分，数量按单股仓位和可用现金计算，成交前核验最新报价与费用。</p>
+            </details>` : `<div class="pt-stock-code">旧版评分结果，请重新精选以查看原始积分及排序依据。</div>`;
         const lvls = [
           it.stop_loss ? `止损 ${fmtNum(it.stop_loss, 2)}` : "",
           it.take_profit ? `目标阻 ${fmtNum(it.take_profit, 2)}` : "",
@@ -8552,7 +8667,7 @@
           <div class="pt-pick-card" data-pick-idx="${origIdx}">
             <div class="pt-pick-head">
               <div class="pt-pick-left">
-                <div class="pt-score-badge mono ${scCls}">${fmtNum(sc, 0)}<small>分</small></div>
+                <div class="pt-score-badge mono ${scCls}">${fmtNum(sc, 0)}<small>${picks.score_version === "paper-rules-v2" ? "积分" : "旧分"}</small></div>
                 <div>
                   <div class="pt-pick-name">${escHtml(it.name)}</div>
                   <div class="pt-stock-code mono">${escHtml(shortCode(it.code))}</div>
@@ -8564,12 +8679,14 @@
               </div>
             </div>
             <div class="pt-pick-tags">${stratTags}${drawTags}</div>
-            <div class="pt-stock-code mono">行情 ${escHtml(it.quote_date || picks.date || "")} · ${escHtml(it.quote_source || "来源未标注")} · 信号 ${escHtml(it.signal_date || picks.date || "")} · ${it.fundamental_status === "checked" ? `已核查 ${escHtml(it.financial_report_date || "")} 财报（${escHtml(it.financial_source || "")}）` : "财报未核查"}</div>
+            <div class="pt-pick-source">${it.signal_ts && it.signal_date === it.quote_date ? `行情与信号截至 ${escHtml(fmtQuoteTime(it.signal_ts))} · ${it.analysis_mode === "intraday" ? "盘中未收盘" : "收盘快照"}` : `价格 ${escHtml(it.quote_date || picks.date || "")} · 信号 ${escHtml(it.signal_date || picks.date || "")}`} · ${escHtml(it.quote_source || "来源未标注")}</div>
+            ${canRequestBuy ? "" : '<div class="pt-pick-source" role="status">交易服务待更新，请重新启动本地程序。</div>'}
+            ${audit}
             <div class="pt-pick-foot">
               <div class="pt-pick-levels mono">${escHtml(lvls || it.reason || "")}</div>
               <div class="pt-pick-btns">
                 <button class="mf-row-kline" data-pt-kcode="${escHtml(it.code)}" data-pt-kname="${escHtml(it.name)}" type="button">看K线</button>
-                <button class="pt-btn-buy" data-pt-buy-idx="${origIdx}" type="button" ${held ? "disabled" : ""}>${held ? "已持仓" : "模拟买"}</button>
+                <button class="pt-btn-buy" data-pt-buy-idx="${origIdx}" type="button" ${held || !canRequestBuy ? "disabled" : ""}>${held ? "已持仓" : !canRequestBuy ? "服务待更新" : "申请模拟买入"}</button>
               </div>
             </div>
           </div>`;
@@ -8587,7 +8704,7 @@
     if (rejEl) {
       if (rej.length && state.paperShowRejected) {
         rejEl.classList.remove("hidden");
-        rejEl.textContent = `画线阻力/顶背离/基本面排雷已自动剔除：` + rej.map((r) => `${r.name}(${r.reason})`).join("、");
+        rejEl.textContent = `技术形态已自动剔除：` + rej.map((r) => `${r.name}(${r.reason})`).join("、");
       } else {
         rejEl.classList.add("hidden");
       }
@@ -8606,16 +8723,24 @@
     $("ptTradesWrap")?.classList.toggle("hidden", state.paperLedgerTab !== "trades");
 
     const posBody = $("ptPositionsBody");
+    const focused = document.activeElement;
+    const focusKey = focused?.dataset?.ptSellCode ? "ptSellCode" : "ptKcode";
+    const focusCode = posBody?.contains(focused) ? focused?.dataset?.[focusKey] : null;
     if (posBody) {
       if (!positions.length) {
-        posBody.innerHTML = `<tr><td colspan="7" class="pt-empty">当前空仓 · 点击「精选今日好票」或「立即模拟一轮」自动建仓</td></tr>`;
+        updatePaperRows(posBody, `<tr><td colspan="7" class="pt-empty">当前空仓 · 可按最新行情精选候选，或运行模拟一轮</td></tr>`);
       } else {
-        posBody.innerHTML = positions.map((p) => {
+        updatePaperRows(posBody, positions.map((p) => {
           const uCls = pctClass(p.unrealized_pnl);
           const dCls = pctClass(p.day_pct);
           const sl = finiteNumber(p.stop_loss);
           const tp = finiteNumber(p.take_profit) ?? (p.cost_price ? Math.round(p.cost_price * 110) / 100 : null);
           const cur = finiteNumber(p.current_price) ?? p.cost_price;
+          const quoteBad = Boolean(state.paperQuoteError) || ["delayed", "daily", "cost", "invalid"].includes(p.quote_status);
+          const quoteTime = p.quote_time || "";
+          const displayTime = quoteTime.startsWith(marketToday() + " ") ? quoteTime.slice(11) : quoteTime;
+          const quoteLabel = state.paperQuoteError ? "更新失败" : (p.quote_label || "等待报价");
+          const quoteTitle = `${p.quote_source || "暂无有效行情"} · ${quoteTime} · ${quoteLabel}`;
           let rrPct = 50;
           if (sl !== null && tp !== null && tp > sl) {
             rrPct = Math.max(4, Math.min(96, ((cur - sl) / (tp - sl)) * 100));
@@ -8637,6 +8762,7 @@
               <td class="num mono ${dCls}">
                 <div><strong>${fmtNum(p.current_price, 2)}</strong></div>
                 <div class="pt-cell-sub ${dCls}">${fmtPct(p.day_pct)}</div>
+                <div class="pt-quote-meta${quoteBad ? " is-stale" : ""}" title="${escHtml(quoteTitle)}">${escHtml(quoteLabel)}${quoteTime ? `<br><time datetime="${escHtml(quoteTime.includes(" ") ? quoteTime.replace(" ", "T") + "+08:00" : quoteTime)}">${escHtml(displayTime)}</time>` : ""}</div>
               </td>
               <td class="num mono ${uCls}">
                 <div><strong>${fmtYuan(p.unrealized_pnl, true)}</strong></div>
@@ -8661,16 +8787,19 @@
                 <button class="pt-btn-sell" data-pt-sell-code="${escHtml(p.code)}" type="button" ${p.sellable ? "" : "disabled"} title="${p.sellable ? "立即模拟卖出" : "A股 T+1 限制：次一交易日可卖"}">卖出</button>
               </td>
             </tr>`;
-        }).join("");
+        }).join(""));
       }
+    }
+    if (focusCode) {
+      Array.from(posBody.querySelectorAll("button")).find((btn) => btn.dataset[focusKey] === focusCode)?.focus({ preventScroll: true });
     }
 
     const trBody = $("ptTradesBody");
     if (trBody) {
       if (!trades.length) {
-        trBody.innerHTML = `<tr><td colspan="7" class="pt-empty">暂无模拟交割记录</td></tr>`;
+        updatePaperRows(trBody, `<tr><td colspan="7" class="pt-empty">暂无模拟交割记录</td></tr>`);
       } else {
-        trBody.innerHTML = trades.map((t) => {
+        updatePaperRows(trBody, trades.map((t) => {
           const isBuy = t.action === "BUY";
           const pnlHtml = isBuy
             ? `<span class="muted">--</span>`
@@ -8686,9 +8815,26 @@
               <td class="num mono">${pnlHtml}</td>
               <td><div style="font-size:12px">${escHtml(t.strategy || "")}</div><div class="hot-stock-sub">${escHtml(t.reason || "")}</div></td>
             </tr>`;
-        }).join("");
+        }).join(""));
       }
     }
+  }
+
+  function updatePaperRows(body, html) {
+    const next = document.createElement("tbody");
+    next.innerHTML = html;
+    if (body.rows.length !== next.rows.length || Array.from(body.rows).some((row, i) =>
+      row.dataset.code !== next.rows[i].dataset.code || row.cells.length !== next.rows[i].cells.length)) {
+      body.replaceChildren(...next.childNodes);
+      return;
+    }
+    Array.from(body.rows).forEach((row, i) => {
+      const replacements = Array.from(next.rows[i].cells);
+      Array.from(row.cells).forEach((cell, j) => {
+        const replacement = replacements[j];
+        if (!cell.isEqualNode(replacement)) cell.replaceWith(replacement);
+      });
+    });
   }
 
   function getActivePaperSeries() {
@@ -8893,6 +9039,9 @@
   let _ptProgTimer = null;
 
   function setPtLoading(show, title = "正在处理…", sub = "请稍候，完成后自动刷新数据") {
+    state.paperActionBusy = show;
+    if (show) stopPaperPolling();
+    else if (state.view === "paper" && !document.hidden) loadPaperState(true);
     const mask = $("ptLoadingMask");
     const fill = $("ptProgFill");
     const pctEl = $("ptProgPct");
@@ -8913,33 +9062,103 @@
     }
   }
 
-  function renderPaperAll() {
+  function renderPaperAll({ syncConfig = true, refreshPicks = true, redrawCurve = true } = {}) {
     const st = state.paperState;
     if (!st) return;
-    syncPaperConfigForm(st.config);
+    if (syncConfig) syncPaperConfigForm(st.config);
+    else renderPaperExecutionStatus(st.config);
     renderPaperKpis(st.metrics, st.config);
-    renderPaperPicks(st.picks);
+    if (refreshPicks) renderPaperPicks(st.picks);
     renderPaperLedger();
+    renderPaperQuoteStatus();
     if ($("ptRuntimeMsg")) {
       const rt = st.runtime || {};
       $("ptRuntimeMsg").textContent = rt.last_run_at ? `${rt.last_run_at} · ${rt.last_run_msg}` : (rt.last_run_msg || "就绪");
     }
-    requestAnimationFrame(drawPaperEquityChart);
+    if (redrawCurve) requestAnimationFrame(drawPaperEquityChart);
+  }
+
+  function paperExecutionReady(risk) {
+    return Boolean(risk?.version === "strategy-score-v1" && risk.execution_mode === "paper"
+      && risk.algorithm_enabled === false && risk.analysis_version === "snapshot-analysis-v1");
   }
 
   async function loadPaperState(live = true) {
+    if (state.view !== "paper" || document.hidden || state.paperActionBusy || state.paperQuoteController) return;
+    clearTimeout(state.paperPollTimer);
+    state.paperPollTimer = null;
+    const controller = new AbortController();
+    state.paperQuoteController = controller;
     const seq = ++state.paperReqSeq;
+    const started = Date.now();
+    renderPaperQuoteStatus();
     try {
-      const data = await apiJson(`/api/paper/state?live=${live ? 1 : 0}`);
+      const data = await apiJson(`/api/paper/state?live=${live ? 1 : 0}`, { signal: controller.signal }, 10000);
       if (seq !== state.paperReqSeq) return;
+      if (!data.quotes || data.positions?.some((p) => !p.quote_status)) throw new Error("行情服务需更新，请重新启动本地程序");
+      const previous = state.paperState;
+      const picksKey = (st) => JSON.stringify([st?.picks, st?.positions?.map((p) => p.code), paperExecutionReady(st?.risk)]);
       state.paperState = data;
-      renderPaperAll();
+      state.paperQuoteError = "";
+      renderPaperAll({ syncConfig: !previous, refreshPicks: picksKey(previous) !== picksKey(data),
+        redrawCurve: JSON.stringify([previous?.metrics, previous?.equity]) !== JSON.stringify([data.metrics, data.equity]) });
     } catch (err) {
-      if (seq === state.paperReqSeq) showToast("模拟盘加载失败：" + err.message, true);
+      if (seq === state.paperReqSeq) {
+        state.paperQuoteError = err.message;
+        renderPaperLedger();
+      }
+    } finally {
+      if (seq === state.paperReqSeq) {
+        state.paperQuoteController = null;
+        renderPaperQuoteStatus();
+        if (state.view === "paper" && !document.hidden && !state.paperActionBusy) {
+          state.paperPollTimer = setTimeout(() => loadPaperState(true), state.paperQuoteError ? 1000 : Math.max(0, 1000 - (Date.now() - started)));
+        }
+      }
     }
   }
 
+  function stopPaperPolling() {
+    clearTimeout(state.paperPollTimer);
+    state.paperPollTimer = null;
+    ++state.paperReqSeq;
+    state.paperQuoteController?.abort();
+    state.paperQuoteController = null;
+  }
+
+  function renderPaperQuoteStatus() {
+    const host = $("ptQuoteStatus");
+    const button = $("btnPtRefreshQuotes");
+    if (button) {
+      button.disabled = Boolean(state.paperQuoteController) || state.paperActionBusy;
+      button.setAttribute("aria-busy", String(Boolean(state.paperQuoteController)));
+    }
+    if (!host) return;
+    const quotes = state.paperState?.quotes;
+    const count = state.paperState?.positions?.length || 0;
+    const bad = Boolean(state.paperQuoteError) || Boolean(quotes?.estimated_count || quotes?.delayed_count);
+    let text;
+    if (state.paperQuoteError) text = `${count ? "更新失败，保留上次估值" : "行情加载失败"} · 1 秒后重试`;
+    else if (!quotes) text = "正在获取持仓行情…";
+    else {
+      const label = !count ? "当前空仓" : quotes.estimated_count ? `${quotes.estimated_count} 只使用估值，请核对` :
+        quotes.delayed_count ? `${quotes.delayed_count} 只报价待更新` : quotes.live_count === count ? "行情跟踪中" : "已获取时段外报价";
+      text = `${label} · 每秒刷新 · 检查 ${quotes.updated_at}`;
+    }
+    if (host.textContent !== text) host.textContent = text;
+    host.classList.toggle("is-stale", bad);
+    host.title = state.paperQuoteError || "现价、浮盈和账户资产使用同一轮估值；各股票的报价时间见现价列";
+  }
+
   function bindPaperEvents() {
+    $("btnPtRefreshQuotes")?.addEventListener("click", () => loadPaperState(true));
+    window.addEventListener("board-open-stock", (event) => {
+      const { code, name } = event.detail || {};
+      if (/^(?:sh\.60[0-9]{4}|sz\.00[0-9]{4})$/.test(code || "")) {
+        switchView("terminal");
+        openStock(code, name || code, { useScanRange: false, fromView: "paper" });
+      }
+    });
     $("btnPtSettings")?.addEventListener("click", () => {
       state.paperSettingsOpen = !state.paperSettingsOpen;
       $("ptSettingsPanel")?.classList.toggle("hidden", !state.paperSettingsOpen);
@@ -8972,10 +9191,8 @@
         trailing_activate_pct: Number($("ptTrailAct")?.value) || 8,
         trailing_drop_pct: Number($("ptTrailDrop")?.value) || 2.5,
         max_hold_days: Number($("ptMaxHold")?.value) || 15,
-        min_score: Number($("ptMinScore")?.value) || 55,
         min_amount_yi: Number($("ptMinAmt")?.value) || 1,
         use_drawing_filter: Boolean($("ptUseDrawing")?.checked),
-        use_fundamental_filter: Boolean($("ptUseFund")?.checked),
         exclude_st: Boolean($("ptExcludeSt")?.checked),
         exclude_gem_star: Boolean($("ptExcludeGem")?.checked),
         strategies: Array.from(state.paperSelectedStrats),
@@ -9061,7 +9278,7 @@
     $("btnPtPicks")?.addEventListener("click", async () => {
       const btn = $("btnPtPicks");
       if (btn) { btn.disabled = true; btn.textContent = "精选中…"; }
-      setPtLoading(true, "正在精选今日好票…", "正在扫描策略、核查画线与财报，并获取实时上下文…");
+      setPtLoading(true, "正在按最新行情精选…", "正在获取全市场有效快照，重算当日策略与画线结构…");
       try {
         const res = await apiJson("/api/paper/picks", {
           method: "POST",
@@ -9074,7 +9291,7 @@
       } catch (err) {
         showToast("精选失败：" + err.message, true);
       } finally {
-        if (btn) { btn.disabled = false; btn.textContent = "精选今日好票"; }
+        if (btn) { btn.disabled = false; btn.textContent = "按最新行情精选"; }
         setPtLoading(false);
       }
     });
@@ -9203,22 +9420,18 @@
         const it = (state.paperState?.picks?.items || [])[Number(bBtn.dataset.ptBuyIdx)];
         if (!it) return;
         bBtn.disabled = true;
-        setPtLoading(true, `正在模拟买入 ${it.name}…`, "正在校验涨跌停、100 股整数手与可用现金");
+        setPtLoading(true, `正在核验 ${it.name}…`, "正在核验实时行情、可用资金与单股仓位设置");
         try {
           const res = await apiJson("/api/paper/buy", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              code: it.code, name: it.name, strategy: it.strategy_main,
-              reason: `评分${it.score} · ${it.reason}`, stop_loss: it.stop_loss,
-              take_profit: it.take_profit, score: it.score, draw_note: it.draw_note,
-            }),
+            body: JSON.stringify({ code: it.code }),
           });
           if (res.state) { state.paperState = res.state; renderPaperAll(); }
           showToast(res.message || "模拟买入成功");
         } catch (err) {
           showToast(err.message, true);
-          bBtn.disabled = false;
+          renderPaperPicks(state.paperState?.picks);
         } finally {
           setPtLoading(false);
         }

@@ -53,14 +53,20 @@ const context = vm.createContext({
 });
 for (const name of ["refreshSyncStatus", "stopMarketFlowPolling", "loadMarketFlow", "startMarketFlowPolling", "renderHotTable", "loadHotRanks", "loadLeaders", "renderLeaders", "loadCallAuction", "loadPaperState", "runScreen", "toggleCurrentWatchlist", "triggerSync", "saveSyncConfig", "stopIntradayPolling", "syncDiagSummaryBadges", "renderProfileStrip", "syncToolbarModeUI", "updateWatchlistStarUI", "loadStockProfile", "loadDiagnosis"]) context[name] = () => {};
 context.loadKline = async () => {};
+context.loadIntraday = async () => {};
+context.savePrefs = () => {};
+context.stopPaperPolling = () => {};
 context.toggleMfFullscreen = next => { context.state.mfFullscreen = next; };
 const load = (start, end) => vm.runInContext(source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start))), context);
 load("  const $ =", "  const PREFS_KEY");
 load("  // ==================== NAVIGATION & POPOVERS", "  // ==================== STRATEGY UI");
 load("  async function openStock(", "  function positionPopoverInViewport(");
+load("  async function fetchGlobalSearch(", "  // ==================== SCREENING");
+load("  function bindPaperEvents(", '  document.addEventListener("DOMContentLoaded", init);');
 vm.runInContext("this.state = state;", context);
 context.state.tfOpen = false;
 context.bindStaticEvents();
+context.bindPaperEvents();
 const flush = () => { while (queue.length) queue.shift()(); };
 function escape(target = { tagName: "BODY" }, extra = {}) {
   document.activeElement = target;
@@ -79,6 +85,13 @@ async function detail(origin, code = "sh.600519") {
 }
 (async () => {
   assert.equal(escape().defaultPrevented, false, "没有返回目标时 Esc 不退出当前网站");
+  context.switchView("paper");
+  window.fire("board-open-stock", {detail:{code:"sh.600519", name:"打板观察股票"}});
+  assert.equal(context.state.view, "terminal", "打板工作台行情按钮必须实际进入行情终端");
+  assert.equal(context.state.currentCode, "sh.600519");
+  assert.equal(context.state.openedFromView, "paper");
+  escape(); flush();
+  assert.equal(context.state.view, "paper", "打板详情返回交易台");
   for (const origin of ["paper", "leaders", "auction", "hot", "market"]) {
     await detail(origin);
     assert.equal(get("btnBackHot").classList.contains("hidden"), false);
@@ -142,5 +155,42 @@ async function detail(origin, code = "sh.600519") {
   assert.equal(context.state.interval, "周线");
   assert.equal(context.state.openedFromView, "paper");
   assert.match(html, /id="btnBackHot"[^>]*aria-keyshortcuts="Escape"/);
+  const searchInput=get("globalSearchInput"),searchResults=get("globalSearchResults");
+  let searches=0,finishSearch;
+  context.apiJson=()=>{searches++;return new Promise(resolve=>{finishSearch=resolve;});};
+  document.activeElement=searchInput;
+  await context.fetchGlobalSearch("   ");
+  assert.equal(searches,0,"空搜索不能请求或弹出下拉");
+  assert.equal(searchResults.classList.contains("hidden"),true);
+  const obsolete=context.fetchGlobalSearch("600519");
+  await context.fetchGlobalSearch("");
+  finishSearch({items:[]});await obsolete;
+  assert.equal(searchResults.classList.contains("hidden"),true,"清空后旧响应不能重新弹出搜索框");
+  searchResults.classList.remove("hidden");
+  window.fire("pageshow",{});
+  assert.notEqual(document.activeElement,searchInput,"刷新展示时不恢复搜索框焦点");
+  assert.equal(searchResults.classList.contains("hidden"),true);
+  for (const view of ["paper","leaders","auction","hot","market","cache","strategies"]) {
+    context.switchView(view);
+    const saved=structuredClone(window.history.state.krNavigation);
+    context.state.view="terminal";
+    context.bindNavigation();
+    assert.equal(window.history.state.krNavigation.view,view,"刷新初始化不能先覆盖原页面记录");
+    context.restoreNavigation(saved);
+    assert.equal(context.state.view,view,"刷新恢复当前页面");
+  }
+  assert.match(fs.readFileSync(path.join(__dirname,"../static/app.css"),"utf8"),/#globalSearchInput:focus-visible\s*\{\s*outline: none;/);
+  assert.match(fs.readFileSync(path.join(__dirname,"../static/app.css"),"utf8"),/\.search-box:has\(input:focus-visible\)/,"去掉白色内框后保留主题键盘焦点提示");
+  context.switchView("terminal");
+  context.state.interval="日线";
+  await context.openStock("sh.600519","刷新周期检查",{restoreHistory:false});
+  get("intervalGroup").fire("click",{target:{closest:()=>({dataset:{interval:"分时"}})}});
+  assert.equal(window.history.state.krNavigation.interval,"分时","周期切换必须立即写入当前历史，不能等pagehide");
+  const savedIntraday=structuredClone(window.history.state.krNavigation);
+  context.state.currentCode=null;
+  context.state.interval="日线";
+  context.restoreNavigation(savedIntraday);
+  assert.equal(context.state.currentCode,"sh.600519");
+  assert.equal(context.state.interval,"分时","刷新必须恢复切换后的周期");
   console.log("Navigation Esc, source button, native back/forward, scrolling and editing-priority checks passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });

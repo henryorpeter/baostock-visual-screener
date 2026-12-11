@@ -1,0 +1,66 @@
+// Run: node tests/test_auction_loading.cjs
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const path=require('node:path');
+const vm=require('node:vm');
+const source=fs.readFileSync(path.join(__dirname,'../static/app.js'),'utf8');
+const elements=new Map();
+const get=id=>{
+  if(!elements.has(id)) {
+    const classes=new Set();
+    elements.set(id,{value:'',textContent:'',innerHTML:'',disabled:false,classList:{
+      add(name){classes.add(name);},remove(name){classes.delete(name);},contains(name){return classes.has(name);},
+      toggle(name,force=!classes.has(name)){force?classes.add(name):classes.delete(name);}
+    }});
+  }
+  return elements.get(id);
+};
+const context=vm.createContext({console,URLSearchParams,AbortController,document:{getElementById:get},localStorage:{getItem(){return null;}}});
+const load=(start,end)=>vm.runInContext(source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start))),context);
+load('  const $ =','  const PREFS_KEY');
+load('  function escHtml(','  function safeHexColor(');
+load('  async function loadCallAuction(','  // ==================== HOT STOCK RANKINGS VIEW');
+vm.runInContext('this.state=state;',context);
+context.showToast=()=>{};
+const requests=[];
+context.apiJson=(url,options)=>new Promise((resolve,reject)=>requests.push({url,options,resolve,reject}));
+const stale=()=>{
+  context.state.aucData={items:[{code:'old'}]};
+  for(const id of ['aucSummaryStrip','aucSectors','aucStatsWrap','aucNotice'])get(id).classList.remove('hidden');
+  get('aucNotice').textContent='旧榜说明';
+};
+(async()=>{
+  stale();
+  const first=context.loadCallAuction(true);
+  assert.equal(requests.length,1);
+  assert.equal(get('btnAucScan').disabled,true);
+  assert.match(get('aucTableBody').innerHTML,/正在扫描/);
+  assert.equal(context.state.aucData,null,'新扫描不能保留旧榜作为当前数据');
+  for(const id of ['aucSummaryStrip','aucSectors','aucStatsWrap','aucNotice'])assert(get(id).classList.contains('hidden'),`${id}不能冒充本次扫描`);
+  await context.loadCallAuction(false);
+  assert.equal(requests.length,1,'离页重进时相同筛选复用未完成的扫描');
+  get('aucMinAmt').value='500';
+  const second=context.loadCallAuction(false);
+  assert.equal(requests.length,2);
+  assert.equal(requests[0].options.signal.aborted,true,'筛选改变必须中止旧传输');
+  requests[0].resolve({notice:'过期响应',items:[]});
+  await first;
+  assert.equal(context.state.aucData,null,'即使已中止请求仍返回，旧响应也不能覆盖新筛选');
+  assert.equal(get('btnAucScan').disabled,true,'旧请求结束不能解锁新扫描按钮');
+  requests[1].resolve({source_missing:true,auction_candidates:10,auction_verified:7,auction_missing:3,notice:'',items:[]});
+  await second;
+  assert.equal(get('btnAucScan').disabled,false);
+  assert.equal(context.state.aucController,null);
+  assert.match(get('aucNotice').textContent,/7\/10.*缺失 3/,'展示后端核验覆盖及缺失数量');
+  assert.match(get('aucNotice').textContent,/结果不完整/);
+  assert.match(get('aucTableBody').innerHTML,/暂无可用的竞价数据/,'source_missing无notice时不能空白');
+  stale();
+  const failure=context.loadCallAuction(true);
+  requests[2].reject(new Error('<网络失败>'));
+  await failure;
+  assert.equal(context.state.aucData,null);
+  assert.equal(get('btnAucScan').disabled,false);
+  assert.match(get('aucTableBody').innerHTML,/&lt;网络失败&gt;/);
+  for(const id of ['aucSummaryStrip','aucSectors','aucStatsWrap','aucNotice'])assert(get(id).classList.contains('hidden'));
+  console.log('Auction pending deduplication, request races, coverage, missing-source fallback and stale-state checks passed');
+})().catch(error=>{console.error(error);process.exitCode=1;});

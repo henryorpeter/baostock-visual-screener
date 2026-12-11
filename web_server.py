@@ -29,15 +29,18 @@ from starlette.staticfiles import StaticFiles
 import uvicorn
 
 import charts
+import board_desk
 import db
 import engine
 import paper_trader
 import patterns
 import review
 import sync
+from launcher import source_revision
 
 
 STATIC_DIR = Path(__file__).with_name("static")
+_BUILD_REVISION = source_revision()
 _UNIVERSE_CACHE = {"ts": 0.0, "data": []}
 _UNIVERSE_LOCK = threading.Lock()
 _SCREEN_SEM = threading.BoundedSemaphore(2)
@@ -159,6 +162,10 @@ def _clean_num(val, ndigits=None):
     return round(f, ndigits) if ndigits is not None else f
 
 
+def _clean_text(value, limit):
+    return _CTRL_RE.sub("", value).strip()[:limit] if isinstance(value, str) else ""
+
+
 def _get_universe_cached(force=False):
     now = time.monotonic()
     with _UNIVERSE_LOCK:
@@ -230,7 +237,13 @@ async def api_health(_request):
 
 
 async def api_capabilities(_request):
-    return JSONResponse({"review_toolbox": 3})
+    return JSONResponse({"build_revision": _BUILD_REVISION,
+                         "review_toolbox": 3, "paper_execution": paper_trader.EXECUTION_VERSION,
+                         "paper_algorithm": False, "paper_account_lock": False,
+                         "paper_market_filter": False, "paper_fundamental_filter": False,
+                         "paper_near_limit_filter": False,
+                         "live_analysis": engine.LIVE_ANALYSIS_VERSION,
+                         "board_desk": board_desk.VERSION})
 
 
 async def api_bootstrap(_request):
@@ -317,7 +330,8 @@ def _run_screen_core(body, emit=None):
         return None, (err_msg, 400)
     exclude_st = body.get("exclude_st", True)
     exclude_gem_star = body.get("exclude_gem_star", False)
-    if not isinstance(exclude_st, bool) or not isinstance(exclude_gem_star, bool):
+    live = body.get("live", True)
+    if not isinstance(exclude_st, bool) or not isinstance(exclude_gem_star, bool) or not isinstance(live, bool):
         return None, ("排除选项必须为布尔值", 400)
 
     if not (_valid_date_str(start_str) and _valid_date_str(end_str)):
@@ -337,6 +351,12 @@ def _run_screen_core(body, emit=None):
     if start_dt >= end_dt:
         return None, ("开始日期必须早于结束日期", 400)
 
+    if not live and end_dt >= today_dt:
+        completed = paper_trader._completed_market_day()
+        if not completed:
+            return None, ("本地暂无已收盘日线，请先同步行情", 400)
+        end_str = min(end_str, completed)
+
     _report(10, f"正在加载本地行情缓存（{len(selected):,} 只股票）…", 0, len(selected), 0)
     lookback_start = min(start_dt, end_dt - timedelta(days=210))
     db_rows, db_newest, db_rev = db._cache_version()
@@ -345,6 +365,22 @@ def _run_screen_core(body, emit=None):
     )
     if not frames:
         return None, ("本地没有所选日期区间的行情缓存，请先同步行情", 400)
+
+    snapshots = {}
+    analysis = {"mode": "historical", "date": max(str(f[0][-1]) for f in frames.values() if len(f[0])),
+                "source": "本地日线", "available": True, "used": len(frames), "skipped": {},
+                "generated_at": paper_trader._now_cn().strftime("%Y-%m-%d %H:%M:%S"), "notice": "已收盘日线分析"}
+    if live and end_str >= today_dt.isoformat():
+        _report(18, f"正在获取 {len(selected):,} 只股票的最新快照并核验时间、量额和复权口径…", 0, len(selected), 0)
+        try:
+            raw_snapshots = sync._fetch_tencent_snapshots(selected)
+        except Exception:
+            raw_snapshots = {}
+        history_day = sync._live_history_day(raw_snapshots, paper_trader._now_cn())
+        frames, snapshots, analysis = engine.merge_live_market(
+            {code: frames[code] for code, _ in selected if code in frames}, raw_snapshots, paper_trader._now_cn(),
+            history_date=history_day)
+        selected = [(code, snapshots.get(code, {}).get("name") or name) for code, name in selected]
 
     _report(22, f"缓存加载完成，开始扫描 {len(selected):,} 只股票（{len(strategies)} 套策略）…", 0, len(selected), 0)
 
@@ -377,7 +413,10 @@ def _run_screen_core(body, emit=None):
             turn_v = _clean_num(r.get("换手率%"), 2)
             amt_v = _clean_num(r.get("成交额(亿)"), 2)
             sp = sparks.get(code, [])
+            provenance = {"signal_date": str(frames[code][0][-1]), "quote_ts": snapshots.get(code, {}).get("quote_ts"),
+                          "quote_source": analysis["source"], "analysis_mode": analysis["mode"]}
             signals.append({
+                **provenance,
                 "strategy": strat,
                 "group": engine.STRATEGY_TO_GROUP.get(strat, ""),
                 "code": code,
@@ -392,6 +431,7 @@ def _run_screen_core(body, emit=None):
             entry = agg_map.get(code)
             if entry is None:
                 agg_map[code] = {
+                    **provenance,
                     "code": code,
                     "name": r["名称"],
                     "count": 1,
@@ -431,12 +471,14 @@ def _run_screen_core(body, emit=None):
     else:
         limit_up = 0
 
+    analysis["generated_at"] = paper_trader._now_cn().strftime("%Y-%m-%d %H:%M:%S")
     return {
         "signals": signals,
         "aggregated": aggregated,
         "hit_strategies": hit_strategies,
         "forward_returns": forward_returns,
         "range": {"start": start_str, "end": end_str},
+        "analysis": analysis,
         "stats": {
             **scan_stats,
             "elapsed": elapsed,
@@ -444,7 +486,9 @@ def _run_screen_core(body, emit=None):
             "unique_count": len(aggregated),
             "avg_chg": avg_chg,
             "limit_up": limit_up,
-            "newest": db_newest,
+            "newest": analysis["date"] if analysis["available"] else None,
+            "history_newest": db_newest,
+            "analysis": analysis,
         },
     }, None
 
@@ -540,6 +584,9 @@ def _merge_live_bar_into_kline(frame, quote, interval, already_resampled):
     """将当日最新实时盘口合成到 K 线 DataFrame 最后一根，避免顶部现价与 K 线收盘价脱节。"""
     if frame is None or frame.empty or not quote:
         return frame
+    # A daily total cannot reveal its contribution to an already aggregated period.
+    if already_resampled and interval in ("周线", "月线"):
+        return frame
     try:
         op = float(quote["open"])
         hi = float(quote["high"])
@@ -551,7 +598,7 @@ def _merge_live_bar_into_kline(frame, quote, interval, already_resampled):
         return frame
     if pd.isna(q_ts) or not (math.isfinite(op) and math.isfinite(hi) and math.isfinite(lo) and math.isfinite(cl)):
         return frame
-    if not (op > 0 and hi > 0 and lo > 0 and cl > 0):
+    if not (0 < lo <= min(op, cl) <= max(op, cl) <= hi):
         return frame
     if not math.isfinite(vol) or vol < 0:
         vol = 0.0
@@ -563,21 +610,7 @@ def _merge_live_bar_into_kline(frame, quote, interval, already_resampled):
     if q_ts < last_ts:
         return d
 
-    if already_resampled and interval in ("周线", "月线"):
-        freq = "W-FRI" if interval == "周线" else "M"
-        if q_ts.to_period(freq) == last_ts.to_period(freq):
-            d.at[last_idx, "high"] = max(float(d.at[last_idx, "high"]), hi)
-            d.at[last_idx, "low"] = min(float(d.at[last_idx, "low"]), lo)
-            d.at[last_idx, "close"] = cl
-            raw_pv = d.at[last_idx, "volume"]
-            prev_vol = float(raw_pv) if (raw_pv is not None and math.isfinite(float(raw_pv))) else 0.0
-            if q_ts > last_ts:
-                d.at[last_idx, "date"] = q_ts
-                d.at[last_idx, "volume"] = prev_vol + vol
-            else:
-                d.at[last_idx, "volume"] = max(prev_vol, vol)
-            return d
-    elif q_ts == last_ts:
+    if q_ts == last_ts:
         d.at[last_idx, "open"] = op
         d.at[last_idx, "high"] = hi
         d.at[last_idx, "low"] = lo
@@ -590,6 +623,26 @@ def _merge_live_bar_into_kline(frame, quote, interval, already_resampled):
         [{"date": q_ts, "open": op, "high": hi, "low": lo, "close": cl, "volume": max(0.0, vol)}]
     )
     return pd.concat([d, new_row], ignore_index=True)
+
+
+def _live_kline_error(local_frame, extended_frame, interval, live_info):
+    """A raw quote may join adjusted history only when its previous close agrees."""
+    quote = live_info.get("quote") or {}
+    day = quote.get("date", "")
+    prices = [_clean_num(quote.get(key)) for key in ("open", "high", "low", "close")]
+    if not _valid_date_str(day) or any(value is None for value in prices):
+        return "实时行情日期或价格无效，当前展示历史行情"
+    op, hi, lo, close = prices
+    if not 0 < lo <= min(op, close) <= max(op, close) <= hi:
+        return "实时行情高低价不一致，当前展示历史行情"
+    previous = _clean_num(live_info.get("prev_close"))
+    daily = local_frame if not local_frame.empty else (extended_frame if interval == "日线" else None)
+    if daily is None or daily.empty or previous is None or previous <= 0:
+        return "无法核验实时行情与历史复权口径，当前展示历史行情"
+    prior = daily.loc[daily.date < pd.Timestamp(day)]
+    if prior.empty or not np.isclose(prior.iloc[-1].close, previous, rtol=0, atol=.011):
+        return "实时昨收与历史复权口径不一致，当前展示历史行情，请同步行情"
+    return ""
 
 
 _KLINE_EXPORT_COLS = [
@@ -701,16 +754,12 @@ async def api_kline(request):
             np.isclose(overlap[f"{col}_ext"].iloc[0], overlap[f"{col}_local"].iloc[0], rtol=0, atol=.011)
             for col in price_cols
         )
-        if aligned:
+        if aligned and interval == "日线":
             tail = local_frame.loc[local_frame.date > ext_frame.date.iloc[-1], ext_frame.columns]
             if not tail.empty:
-                if interval == "日线":
-                    ext_frame = pd.concat([ext_frame, tail], ignore_index=True)
-                else:
-                    for row in tail.to_dict("records"):
-                        ext_frame = _merge_live_bar_into_kline(ext_frame, row, interval, already_resampled=True)
+                ext_frame = pd.concat([ext_frame, tail], ignore_index=True)
                 appended_local = True
-        else:
+        elif not aligned:
             use_ext = False
             data_warnings.append("多年行情与本地行情的重叠价格口径不一致，当前使用本地日线")
 
@@ -732,6 +781,14 @@ async def api_kline(request):
         and live_info.get("date", "") >= max_hist_date
         and (live_info.get("is_live") or live_info.get("date", "") > local_last_date)
     )
+    if use_ext and interval in ("周线", "月线"):
+        use_live_ticker = False
+        data_warnings.append(f"{interval}采用已取得的周期快照，未混入单日行情；实时价格及日成交量请查看日线或分时。")
+    if use_live_ticker:
+        scale_error = _live_kline_error(local_frame, ext_frame, interval, live_info)
+        if scale_error:
+            data_warnings.append(scale_error)
+            use_live_ticker = False
 
     if use_live_ticker:
         q = live_info["quote"]
@@ -746,7 +803,7 @@ async def api_kline(request):
             name = live_info["name"]
     else:
         # 若分时接口超时但多年历史接口拿到了比本地库更新的交易日，顶部行情条同步采用 ext_frame 避免上下价格打架
-        use_ext_ticker = use_ext and (local_frame.empty or ext_last_date > local_last_date)
+        use_ext_ticker = use_ext and (local_frame.empty or interval == "日线" and ext_last_date > local_last_date)
         ticker_src = ext_frame if use_ext_ticker else local_frame
         latest = ticker_src.iloc[-1]
         prior = ticker_src.iloc[-2].close if len(ticker_src) > 1 else latest.close
@@ -756,6 +813,10 @@ async def api_kline(request):
         amp = ((float(latest.high) - float(latest.low)) / float(prior) * 100.0) if prior else 0.0
         latest_amt = getattr(latest, "amount", None)
         latest_vol = latest.volume
+        is_daily_src = (not use_ext_ticker) or interval == "日线"
+        if not is_daily_src:
+            # Only the period's final close is also a known daily value.
+            t_open = t_high = t_low = change = amp = latest_amt = latest_vol = None
         quote = (live_info or {}).get("quote")
         if quote and quote.get("date") == ticker_date:
             quote_vol = _clean_num(quote.get("volume"))
@@ -764,7 +825,6 @@ async def api_kline(request):
             if quote_vol and quote_amt is not None and latest_vol_num is not None and abs(quote_vol - latest_vol_num) <= 100:
                 latest_amt = quote_amt
         t_limit_up, t_limit_down = None, None
-        is_daily_src = (not use_ext_ticker) or interval == "日线"
         if is_daily_src and code != "sh.000001" and prior and float(prior) > 0:
             ratio = sync._board_limit_ratio(code, name)
             t_limit_up = round(float(prior) * (1.0 + ratio), 2)
@@ -821,7 +881,7 @@ async def api_kline(request):
     wl_codes = {r[0] for r in wl_rows}
     ticker_payload = {
         "date": ticker_date,
-        "quote_source": "腾讯行情" if use_live_ticker else ("腾讯前复权历史" if use_ext_ticker else "本地日线"),
+        "quote_source": "腾讯行情" if use_live_ticker else (f"腾讯前复权{interval}快照" if use_ext_ticker and interval != "日线" else ("腾讯前复权历史" if use_ext_ticker else "本地日线")),
         "open": _clean_num(t_open, 2),
         "high": _clean_num(t_high, 2),
         "low": _clean_num(t_low, 2),
@@ -949,6 +1009,7 @@ async def api_intraday(request):
         "name": name,
         "date": live["date"],
         "quote_time": live["quote_time"],
+        "quote_ts": live.get("quote_ts"),
         "is_live": bool(live["is_live"]),
         "prev_close": _clean_num(live["prev_close"], 2),
         "limit_up": _clean_num(live.get("limit_up"), 2),
@@ -973,6 +1034,7 @@ async def api_intraday(request):
             "macd_trend": f"昨收 {_clean_num(live['prev_close'], 2)}",
             "is_live": bool(live["is_live"]),
             "quote_time": live["quote_time"],
+            "quote_ts": live.get("quote_ts"),
         },
         "points": live["points"],
         "auction_points": live.get("auction_points") or [],
@@ -1090,7 +1152,7 @@ async def api_hot(request):
 
 
 async def api_auction(request):
-    """09:25 集合竞价选股接口（09:25~09:29 实时全扫；09:30 后精确还原 09:30 首帧真实竞价额复盘）。"""
+    """09:25 集合竞价选股，盘后可补取带日期的竞价原始成交额。"""
     min_amt, err1 = _parse_bounded_int(request.query_params.get("min_amt"), 1500, 100, 50000, "min_amt")
     if err1:
         return JSONResponse({"error": err1}, status_code=400)
@@ -1119,7 +1181,10 @@ async def api_auction_stats(request):
     if err_msg:
         return JSONResponse({"error": err_msg}, status_code=400)
     stats = await asyncio.to_thread(db.auction_log_stats, days)
-    return JSONResponse({"days": days, "stats": stats})
+    unverified = await asyncio.to_thread(db.auction_log_unverified_count, days)
+    notice = (f"{unverified} 条旧记录的竞价来源未核验，已保留但不计入统计。" if unverified else "")
+    return JSONResponse({"days": days, "stats": stats, "unverified_count": unverified,
+                         "notice": notice + "仅统计已核验日期与来源的真实竞价记录；盘后扫描的评分使用扫描时人气，不代表09:25当时评分。"})
 
 
 async def api_leaders(request):
@@ -1351,14 +1416,69 @@ async def api_paper_state(request):
     return JSONResponse(data)
 
 
+async def api_board_state(_request):
+    return JSONResponse(await asyncio.to_thread(board_desk.get_desk().state))
+
+
+async def api_board_scan(request):
+    body, err = await _read_json_dict(request, max_bytes=1024)
+    if err:
+        return JSONResponse({"error": err[0]}, status_code=err[1])
+    if body:
+        return JSONResponse({"error": "扫描不接受客户端行情或参数"}, status_code=400)
+    try:
+        result = await asyncio.to_thread(board_desk.get_desk().scan)
+        return JSONResponse(result)
+    except RuntimeError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=429)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+async def api_board_watch(request):
+    body, err = await _read_json_dict(request, max_bytes=2048)
+    if err:
+        return JSONResponse({"error": err[0]}, status_code=err[1])
+    if set(body) - {"code", "remove"} or not isinstance(body.get("remove", False), bool):
+        return JSONResponse({"error": "关注参数无效"}, status_code=400)
+    try:
+        result = await asyncio.to_thread(board_desk.get_desk().watch, body.get("code"), body.get("remove", False))
+        return JSONResponse(result)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+async def api_board_request(request):
+    body, err = await _read_json_dict(request, max_bytes=2048)
+    if err:
+        return JSONResponse({"error": err[0]}, status_code=err[1])
+    if (set(body) != {"code", "mode", "request_id"}
+            or not all(isinstance(body[k], str) for k in body)):
+        return JSONResponse({"error": "只接受代码、模式和申请编号；行情、风控及成交由服务端核验"}, status_code=400)
+    try:
+        result = await asyncio.to_thread(board_desk.get_desk().request, body["code"], body["mode"], body["request_id"])
+        return JSONResponse({"ok": False, "request": result}, status_code=409)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+async def api_board_replay(request):
+    try:
+        result = await asyncio.to_thread(board_desk.get_desk().replay, request.query_params.get("code"), request.query_params.get("day"))
+        headers = {"Content-Disposition": 'attachment; filename="board-observation.json"'} if request.query_params.get("download") == "1" else {}
+        return JSONResponse(result, headers=headers)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
 async def api_paper_config(request):
     body, err = await _read_json_dict(request, max_bytes=32_768)
     if err:
         return JSONResponse({"error": err[0]}, status_code=err[1])
-    for bkey in ("enabled", "use_drawing_filter", "use_fundamental_filter", "exclude_st", "exclude_gem_star", "notify_enabled", "clear_token"):
+    for bkey in ("enabled", "use_drawing_filter", "exclude_st", "exclude_gem_star", "notify_enabled", "clear_token"):
         if bkey in body and not isinstance(body[bkey], bool):
             return JSONResponse({"error": f"{bkey} 参数必须为布尔值"}, status_code=400)
-    cfg = await asyncio.to_thread(paper_trader.save_config, body)
+    cfg = await asyncio.to_thread(paper_trader.get_manager().configure, body)
     paper_trader.get_manager().wake()
     state = await asyncio.to_thread(paper_trader.get_manager().get_state, False)
     return JSONResponse({"ok": True, "config": paper_trader.public_config(cfg), "state": state})
@@ -1375,7 +1495,7 @@ async def api_paper_picks(request):
         return JSONResponse({"error": "当前已有扫描或回放任务运行中，请稍候再试"}, status_code=429)
     def _run():
         try:
-            return paper_trader.get_manager().refresh_picks(live)
+            return paper_trader.get_manager().refresh_picks(live, force=True)
         finally:
             _SCREEN_SEM.release()
     task = asyncio.create_task(asyncio.to_thread(_run))
@@ -1433,15 +1553,13 @@ async def api_paper_reset(request):
     body, err = await _read_json_dict(request, max_bytes=8_192)
     if err:
         return JSONResponse({"error": err[0]}, status_code=err[1])
-    cfg = paper_trader.get_config()
-    init_cash = cfg["initial_cash"]
+    init_cash = None
     if "initial_cash" in body and body["initial_cash"] is not None:
         v = _clean_num(body["initial_cash"])
         if v is None or v < 10000 or v > 1e8:
             return JSONResponse({"error": "初始资金需在 1 万至 1 亿之间"}, status_code=400)
         init_cash = v
-        paper_trader.save_config({"initial_cash": init_cash})
-    await asyncio.to_thread(db.paper_account_reset, init_cash)
+    await asyncio.to_thread(paper_trader.get_manager().reset_account, init_cash)
     state = await asyncio.to_thread(paper_trader.get_manager().get_state, False)
     return JSONResponse({"ok": True, "state": state})
 
@@ -1478,11 +1596,11 @@ async def api_paper_notify_test(request):
         cfg["notify_channel"] = str(body["notify_channel"]).strip().lower()
     if isinstance(body.get("notify_token"), str) and body["notify_token"].strip() and not body["notify_token"].strip().startswith("••••"):
         cfg["notify_token"] = body["notify_token"].strip()
-    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_s = datetime.now(sync._CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
     ok, msg = await asyncio.to_thread(
         paper_trader.send_wechat_notify,
-        "【KLineRadar 模拟盘】微信推送连通测试",
-        f"- **状态**：连接正常\n- **时间**：{now_s}\n- **说明**：开启实时模拟盘后，买卖触发将自动推送到此微信通道。",
+        "【KLineRadar】微信推送连通测试",
+        paper_trader.format_notify_test(cfg, now_s),
         cfg,
     )
     if not ok:
@@ -1529,6 +1647,11 @@ routes = [
     Route("/api/radar/config", api_radar_config, methods=["POST"]),
     Route("/api/radar/clear", api_radar_clear, methods=["POST"]),
     Route("/api/paper/state", api_paper_state, methods=["GET"]),
+    Route("/api/paper/board/state", api_board_state, methods=["GET"]),
+    Route("/api/paper/board/scan", api_board_scan, methods=["POST"]),
+    Route("/api/paper/board/watch", api_board_watch, methods=["POST"]),
+    Route("/api/paper/board/request", api_board_request, methods=["POST"]),
+    Route("/api/paper/board/replay", api_board_replay, methods=["GET"]),
     Route("/api/paper/config", api_paper_config, methods=["POST"]),
     Route("/api/paper/picks", api_paper_picks, methods=["POST"]),
     Route("/api/paper/run", api_paper_run, methods=["POST"]),

@@ -567,26 +567,53 @@ def test_extended_daily_tail_requires_matching_adjustment_scale(isolated_db, mon
     assert any("价格口径不一致" in w for w in payload["data_warnings"])
 
 
-def test_extended_week_month_tail_preserves_period_ohlcv(isolated_db, monkeypatch):
+def test_extended_week_month_snapshot_never_adds_daily_tail(isolated_db, monkeypatch):
     import json
     from urllib.parse import urlencode
     import web_server as web
     frame = _make_ohlcv(n=130, code="sh.600519")
     db._cache_write(frame.tail(30))
-    monkeypatch.setattr(sync, "fetch_intraday_minute", lambda *a: None)
     last = frame.date.iloc[-1].strftime("%Y-%m-%d")
+    monkeypatch.setattr(web, "_today", lambda: frame.date.iloc[-1])
+    quote = frame.iloc[-1].to_dict() | {"date": last, "volume": float(frame.volume.iloc[-1]) * 1.5,
+        "is_live": True, "quote_time": "14:30:00", "amp": 2.}
+    monkeypatch.setattr(sync, "fetch_intraday_minute", lambda *a: {
+        "date": last, "quote": quote, "is_live": True, "prev_close": float(frame.close.iloc[-2])})
     for interval in ("周线", "月线"):
         cols = ["date", "open", "high", "low", "close", "volume"]
         extended = charts._resample_kline(frame.iloc[:-2], interval)[cols]
-        expected = charts._resample_kline(frame, interval)
         monkeypatch.setattr(sync, "fetch_kline_history", lambda *a: extended)
         status, _, raw = _asgi_call(web.web_app, "GET", "/api/kline/sh.600519", urlencode({"end": last, "interval": interval}))
         payload = json.loads(raw)
-        assert status == 200 and payload["history_source"] == "extended+local"
+        assert status == 200 and payload["history_source"] == "extended"
         for col in ("open", "high", "low", "close"):
-            assert payload["bars"][-1][col] == round(expected[col].iloc[-1], 3)
-        assert payload["bars"][-1]["volume"] == round(expected.volume.iloc[-1])
-        assert payload["bars"][-1]["time"] == last
+            assert payload["bars"][-1][col] == round(extended[col].iloc[-1], 3)
+        assert payload["bars"][-1]["volume"] == round(extended.volume.iloc[-1])
+        assert payload["bars"][-1]["time"] == extended.date.iloc[-1].strftime("%Y-%m-%d")
+        assert any("周期快照" in warning for warning in payload["data_warnings"])
+        assert payload["ticker"]["quote_source"] == "本地日线"
+        assert payload["ticker"]["volume_str"] == charts._fmt_volume(frame.volume.iloc[-1])
+        assert not payload["ticker"]["is_live"]
+
+
+@pytest.mark.parametrize("interval", ["周线", "月线"])
+def test_period_only_history_never_reports_period_totals_as_daily_ticker(isolated_db, monkeypatch, interval):
+    import json
+    from urllib.parse import urlencode
+    import web_server as web
+    extended = pd.DataFrame([{"date": pd.Timestamp("2026-12-10"), "open": 10., "high": 12.,
+        "low": 9., "close": 11., "volume": 10000.}])
+    monkeypatch.setattr(sync, "fetch_kline_history", lambda *a: extended)
+    monkeypatch.setattr(sync, "fetch_intraday_minute", lambda *a: None)
+    monkeypatch.setattr(web, "_get_universe_cached", lambda: [])
+    status, _, raw = _asgi_call(web.web_app, "GET", "/api/kline/sh.600519", urlencode({"end": "2026-12-10", "interval": interval}))
+    payload = json.loads(raw)
+    assert status == 200 and payload["history_source"] == "extended"
+    assert payload["bars"][-1]["volume"] == 10000
+    ticker = payload["ticker"]
+    assert ticker["close"] == 11. and ticker["volume_str"] == "—" and ticker["amount"] is None
+    assert all(ticker[key] is None for key in ("open", "high", "low", "pctChg", "amp", "limit_up", "limit_down"))
+    assert "快照" in ticker["quote_source"] and not ticker["is_live"]
 
 
 def test_web_server_security_hardening(isolated_db):
@@ -663,6 +690,8 @@ def test_intraday_minute_api_and_live_ticker_sync(isolated_db, monkeypatch):
 
     # 模拟本地库只存到前一天，而今日盘中腾讯分时已返回新价格 14.47
     df_local = _make_ohlcv(n=40, seed=5, start="2026-09-01", code="sh.600722")
+    df_local["date"] = pd.bdate_range(end=pd.Timestamp(datetime.now(sync._CHINA_TZ).date()) - pd.Timedelta(days=1), periods=40)
+    df_local.loc[df_local.index[-1], ["open", "high", "low", "close"]] = [13.0, 13.3, 12.9, 13.15]
     db._cache_write(df_local)
     db.cache_universe_save(pd.DataFrame([{"code": "sh.600722", "code_name": "金牛化工"}]))
     web_server._get_universe_cached(force=True)
@@ -1341,6 +1370,12 @@ def test_radar_auto_all_persistence_and_autostart(isolated_db, monkeypatch):
 def test_call_auction_screener_accuracy_and_modes(isolated_db, monkeypatch):
     import json
     import web_server
+    monkeypatch.setattr(sync, "_live_history_day", lambda *a: "2026-12-01")
+    class AuctionClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 2, 9, 27, tzinfo=sync._CHINA_TZ)
+    monkeypatch.setattr(sync, "datetime", AuctionClock)
 
     # 准备两日历史日线（2026-12-01 为昨日，2026-12-02 模拟当日已同步但 prev_day_summary 必须严格取 < 2026-12-02 的昨日！）
     df_rows = [
@@ -1369,9 +1404,9 @@ def test_call_auction_screener_accuracy_and_modes(isolated_db, monkeypatch):
 
     # 2. 09:26 实时竞价锁定：拓维信息(高开+5.70%、竞价2.1亿占昨额15%、昨日收阴 -> 弱转强)命中；一字板(11.0==涨停)和缩量高开(占比1%)严格排除
     monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, progress=None: {
-        "sz.002261": {"date": "2026-12-02", "name": "拓维信息", "open": 29.5, "close": 29.5, "prev_close": 27.91, "pctChg": 5.7, "amount": 2.1e8, "limit_up": 30.7, "quote_ts": "20261202092600", "is_delisted": False},
-        "sh.600111": {"date": "2026-12-02", "name": "一字封板股", "open": 11.0, "close": 11.0, "prev_close": 10.0, "pctChg": 10.0, "amount": 5.0e7, "limit_up": 11.0, "quote_ts": "20261202092600", "is_delisted": False},
-        "sz.002222": {"date": "2026-12-02", "name": "缩量高开股", "open": 20.6, "close": 20.6, "prev_close": 20.0, "pctChg": 3.0, "amount": 2.0e6, "limit_up": 22.0, "quote_ts": "20261202092600", "is_delisted": False},
+        "sz.002261": {"date": "2026-12-02", "name": "拓维信息", "open": 29.5, "high": 29.5, "low": 29.5, "close": 29.5, "prev_close": 27.91, "pctChg": 5.7, "amount": 2.1e8, "limit_up": 30.7, "quote_ts": "20261202092600", "is_delisted": False},
+        "sh.600111": {"date": "2026-12-02", "name": "一字封板股", "open": 11.0, "high": 11.0, "low": 11.0, "close": 11.0, "prev_close": 10.0, "pctChg": 10.0, "amount": 5.0e7, "limit_up": 11.0, "quote_ts": "20261202092600", "is_delisted": False},
+        "sz.002222": {"date": "2026-12-02", "name": "缩量高开股", "open": 20.6, "high": 20.6, "low": 20.6, "close": 20.6, "prev_close": 20.0, "pctChg": 3.0, "amount": 2.0e6, "limit_up": 22.0, "quote_ts": "20261202092600", "is_delisted": False},
     })
     st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/auction", "min_amt=1500&min_ratio=5&force=1")
     assert st == 200
@@ -1388,6 +1423,11 @@ def test_call_auction_screener_accuracy_and_modes(isolated_db, monkeypatch):
 
 
 def test_intraday_auction_curve_0915_to_0925_accuracy(monkeypatch):
+    class AuctionClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 2, 10, 0, tzinfo=sync._CHINA_TZ)
+    monkeypatch.setattr(sync, "datetime", AuctionClock)
     sync._CCA_CACHE.clear()
     sync._CCA_OFFLINE_UNTIL = 0.0
     sample = {
@@ -1409,19 +1449,21 @@ def test_intraday_auction_curve_0915_to_0925_accuracy(monkeypatch):
     assert pts[-1]["price"] == 29.5 and pts[-1]["vol"] == 7436700.0 and pts[-1]["amt"] == 219382650.0
     assert sync.fetch_intraday_auction_curve("sh.000001") == []
 
-    # 若逐笔竞价源临时断流，fetch_intraday_minute 自动精准回退 09:30 首帧作为真实 09:25 竞价点，不伪造中间价
+    # 逐笔竞价源断流时保留缺失，09:30首分钟不能冒充09:25撮合。
     sync._INTRADAY_CACHE.clear()
     sync._INTRADAY_OFFLINE_UNTIL = 0.0
     monkeypatch.setattr(sync, "fetch_intraday_auction_curve", lambda code, trade_date=None: [])
+    qt = [""] * 50
+    qt[3], qt[4], qt[5], qt[30] = "29.42", "27.91", "29.50", "20261202100000"
     monkeypatch.setattr(sync, "_ifzq_json", lambda path, params, timeout=4, retries=1: {
         "data": {"sz002261": {
             "data": {"date": "20261202", "data": ["0930 29.50 74367 219382650.00", "0931 29.42 370038 1087131700.89"]},
-            "qt": {"sz002261": [""] * 4 + ["27.91", "29.50"] + [""] * 44},
+            "qt": {"sz002261": qt},
         }}
     })
     intra = sync.fetch_intraday_minute("sz.002261", include_auction=True)
-    assert len(intra["auction_points"]) == 1 and intra["auction_points"][0]["hhmm"] == "09:25"
-    assert intra["auction_points"][0]["price"] == 29.5 and intra["auction_points"][0]["vol"] == 7436700.0
+    assert intra["auction_points"] == []
+    assert intra["points"][0]["hhmm"] == "09:30" and intra["points"][0]["vol"] == 7436700.0
 
 
 def test_market_leaders_and_mainline_sectors_accuracy(monkeypatch):
@@ -1580,6 +1622,7 @@ def test_radar_focus_mode_and_cross_day_seen_reset(isolated_db):
 
 
 def test_call_auction_flat_zero_pct_and_post_open_backfill(isolated_db, monkeypatch):
+    monkeypatch.setattr(sync, "_live_history_day", lambda *a: "2026-12-03")
     # 构造昨日收盘 10.0、成交 2 亿；今日高开 10.40（+4%）竞价抢筹 2000万（10%）
     df_prev = pd.DataFrame([
         {"date": "2026-12-03", "code": "sz.002361", "open": 9.8, "high": 10.1, "low": 9.7, "close": 10.0, "volume": 2e7, "amount": 2.0e8, "turn": 5.0, "pctChg": -1.0, "isST": "0"},
@@ -1591,12 +1634,16 @@ def test_call_auction_flat_zero_pct_and_post_open_backfill(isolated_db, monkeypa
         {"code": "sz.002362", "code_name": "早盘掉队股"},
     ]))
     db.stock_profile_save("sz.002361", {"industries": ["化工", "塑料"], "region": "安徽", "concepts": [], "themes": []})
-    # 预先写入一条 09:25 已入库、但盘后未进前 65 的股票，验证盘后仍能回填其收盘表现
+    # 只有来源可核验的09:25台账可用于盘后复盘；掉队股也必须回填其收盘表现。
     db.auction_log_save("2026-12-04", [{
+        "code": "sz.002361", "name": "高开平收股", "open": 10.4, "prev_close": 10., "open_pct": 4.,
+        "auc_amt_wan": 2000., "prev_amt_yi": 2., "auc_ratio": 10.,
+        "pattern": "弱转强", "sector": "", "auc_score": 66, "close": 10.4, "pctChg": 4., "is_limit_up": False,
+    }, {
         "code": "sz.002362", "name": "早盘掉队股", "open": 20.8, "prev_close": 20.0, "open_pct": 4.0,
         "auc_amt_wan": 2000.0, "prev_amt_yi": 2.0, "auc_ratio": 10.0,
         "pattern": "高开强攻", "sector": "", "auc_score": 66, "close": 20.8, "pctChg": 4.0, "is_limit_up": False,
-    }])
+    }], source="snapshot_0925")
 
     sync._AUCTION_CACHE.clear()
     monkeypatch.setattr(sync, "fetch_hot_ranks", lambda force=False: {"dual": [], "ths": [], "em": []})
@@ -1605,9 +1652,7 @@ def test_call_auction_flat_zero_pct_and_post_open_backfill(isolated_db, monkeypa
         # 掉队股在全市场快照里跌到了 -2%，但开盘涨幅不足不会出现在候选 top_items 中
         "sz.002362": {"date": "2026-12-04", "name": "早盘掉队股", "open": 19.60, "close": 19.60, "prev_close": 20.00, "pctChg": -2.0, "amount": 5.0e7, "limit_up": 22.00, "quote_ts": "20261204150000", "is_delisted": False},
     })
-    monkeypatch.setattr(sync, "fetch_intraday_minute", lambda code, include_auction=False: {
-        "date": "2026-12-04", "points": [{"hhmm": "09:30", "price": 10.40, "vol": 2000000.0}],
-    })
+    monkeypatch.setattr(sync, "fetch_intraday_minute", lambda *a, **k: pytest.fail("09:30 minute data cannot restore auction amount"))
     res = sync.scan_call_auction(min_amt_wan=1500, min_ratio_pct=5.0, force=True)
     assert len(res["items"]) == 1
     assert res["items"][0]["pctChg"] == 0.0  # 不可把 0.0% 错算成早盘 +4.0%
@@ -1628,7 +1673,7 @@ def test_update_cache_ex_div_full_range_and_sina_amount(isolated_db, monkeypatch
     monkeypatch.setattr(sync, "_recent_trade_days", lambda end_str, now=None: ("2026-11-25", "2026-11-24"))
     monkeypatch.setattr(sync, "_probe_snapshot_date", lambda: "2026-11-25")
     monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, progress=None, progress_range=None: {
-        "sh.600111": {"date": "2026-11-25", "code": "sh.600111", "name": "除权测试", "open": 10.1, "high": 10.3, "low": 10.0, "close": 10.2, "prev_close": 10.0, "volume": 1e6, "amount": 1.02e7, "turn": 1.0, "pctChg": 2.0, "isST": "0"}
+        "sh.600111": {"date": "2026-11-25", "quote_ts": "20261125150000", "code": "sh.600111", "name": "除权测试", "open": 10.1, "high": 10.3, "low": 10.0, "close": 10.2, "prev_close": 10.0, "volume": 1e6, "amount": 1.02e7, "turn": 1.0, "pctChg": 2.0, "isST": "0"}
     })
     def _fake_em(code, f_start, f_end, name="", **kwargs):
         seen_starts.append(f_start)
@@ -2176,8 +2221,8 @@ def test_sync_backfills_turnover_for_matching_session_only(isolated_db, monkeypa
     db._cache_write(rows.assign(volume=10000, turn=np.nan, turn_source=None))
     monkeypatch.setattr(sync, "_recent_trade_days", lambda *a: (last, first))
     monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda *a, **k: {
-        matched: {"date": last, "turn": 0.32, "volume": 10000, "amount": 95000},
-        mismatched: {"date": last, "turn": 0.22, "volume": 9000, "amount": 90000},
+        matched: {"date": last, "quote_ts": "20261208150000", "turn": 0.32, "volume": 10000, "amount": 95000},
+        mismatched: {"date": last, "quote_ts": "20261208150000", "turn": 0.22, "volume": 9000, "amount": 90000},
     })
 
     result = sync.update_cache([(matched, ""), (mismatched, "")], first, last, None)

@@ -109,6 +109,9 @@
     $("reviewSourceStatus").textContent = [state.tab === "abnormal" ? "本地异动计算" : "复盘数据", d.trade_date ? `数据日 ${d.trade_date}` : "", snapshot ? `源快照 ${clock(snapshot)}` : "源快照时间未提供", `获取 ${clock(result.fetched_at)}`, result.cached ? "短缓存" : state.tab === "abnormal" ? "收盘行情交叉核验" : "已更新"].filter(Boolean).join(" · ");
   }
   async function loadTab() {
+    window.history.replaceState({ ...window.history.state, krReview: {
+      open: $("reviewDialog").open, tab: state.tab, date: state.date,
+    } }, "");
     state.controller?.abort();
     const controller = new AbortController(); state.controller = controller;
     const request = ++state.request;
@@ -456,7 +459,10 @@
     bindLauncher();
     const dialog = $("reviewDialog");
     $("reviewClose").addEventListener("click", close);
-    dialog.addEventListener("close", () => { state.controller?.abort(); state.request++; state.detail++; removeChart(); $("reviewLauncher").focus({ preventScroll: true }); });
+    dialog.addEventListener("close", () => {
+      window.history.replaceState({ ...window.history.state, krReview: { open:false, tab:state.tab, date:state.date } }, "");
+      state.controller?.abort(); state.request++; state.detail++; removeChart(); $("reviewLauncher").focus({ preventScroll: true });
+    });
     dialog.addEventListener("click", e => {
       if (e.target !== dialog) return;
       const rect = dialog.getBoundingClientRect();
@@ -491,6 +497,12 @@
         document.dispatchEvent(new CustomEvent("kr-review-stock", { detail: { code, name: stock.dataset.stockName } }));
       }
     });
+    const saved = window.history.state?.krReview;
+    if (["themes", "abnormal", "live", "dragon"].includes(saved?.tab)) {
+      state.tab = saved.tab;
+      state.date = /^\d{4}-\d{2}-\d{2}$/.test(saved.date || "") ? saved.date : "";
+      if (saved.open) { dialog.showModal(); loadTab(); }
+    }
   }
   document.addEventListener("DOMContentLoaded", init);
 })();

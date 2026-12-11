@@ -1,7 +1,8 @@
 """SQLite 持久化存储层：日线缓存、股票池字典、自选观察池与应用配置。"""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 import json
+import math
 from pathlib import Path
 import sqlite3
 import threading
@@ -95,7 +96,13 @@ def _init_cache():
                 pattern TEXT, sector TEXT, auc_score REAL,
                 close_px REAL, day_pct REAL, hit_limit INTEGER DEFAULT 0,
                 PRIMARY KEY (day, code))""")
+            if "source" not in {row[1] for row in conn.execute("PRAGMA table_info(auction_log)")}:
+                conn.execute("ALTER TABLE auction_log ADD COLUMN source TEXT NOT NULL DEFAULT ''")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_auction_day ON auction_log(day)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS auction_observations (
+                day TEXT NOT NULL, code TEXT NOT NULL, open_px REAL NOT NULL,
+                prev_close REAL NOT NULL, amount REAL NOT NULL, quote_ts TEXT NOT NULL,
+                PRIMARY KEY (day, code))""")
             conn.execute("""CREATE TABLE IF NOT EXISTS paper_account (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 initial_cash REAL NOT NULL,
@@ -626,8 +633,43 @@ def prev_day_summary(before_date):
     return prev_date, data
 
 
-def auction_log_save(day, items):
+def auction_observations_save(day, items):
+    """Keep the first validated pre-open observation independently of scan filters."""
+    date_value = datetime.strptime(day, "%Y-%m-%d").date()
+    now = datetime.now(_CHINA_TZ)
+    rows = []
+    for item in items:
+        code, stamp = item["code"], item["quote_ts"]
+        if (not isinstance(code, str) or len(code) != 9 or code[:3] not in ("sh.", "sz.")
+                or not code[3:].isascii() or not code[3:].isdigit()
+                or not isinstance(stamp, str) or len(stamp) != 14 or not stamp.isascii() or not stamp.isdigit()):
+            raise ValueError("竞价原始记录代码或时间无效")
+        observed = datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=_CHINA_TZ)
+        values = [item["open"], item["prev_close"], item["amount"]]
+        if (observed.date() != date_value or observed > now or not "0925" <= stamp[8:12] < "0930"
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0 for v in values)):
+            raise ValueError("竞价原始记录日期、价格或金额无效")
+        rows.append((day, code, *values, stamp))
+    if rows:
+        _init_cache()
+        with connect() as conn:
+            conn.executemany("INSERT OR IGNORE INTO auction_observations "
+                             "(day,code,open_px,prev_close,amount,quote_ts) VALUES (?,?,?,?,?,?)", rows)
+
+
+def auction_observations_load(day):
+    _init_cache()
+    with connect() as conn:
+        rows = conn.execute("SELECT code,open_px,prev_close,amount,quote_ts "
+                            "FROM auction_observations WHERE day=?", (day,)).fetchall()
+    return {code: {"open": opening, "prev_close": previous, "amount": amount, "quote_ts": stamp}
+            for code, opening, previous, amount, stamp in rows}
+
+
+def auction_log_save(day, items, *, source=""):
     """持久化 09:25 真实竞价选股记录，供当日盘后追踪与 30 日复盘统计。"""
+    if source not in ("", "snapshot_0925", "trends_0925", "trades_0925"):
+        raise ValueError("竞价记录来源无效")
     if not items:
         return
     _init_cache()
@@ -636,16 +678,23 @@ def auction_log_save(day, items):
             day, r["code"], r.get("name"), r.get("open"), r.get("prev_close"), r.get("open_pct"),
             r.get("auc_amt_wan"), r.get("prev_amt_yi"), r.get("auc_ratio"),
             r.get("pattern"), r.get("sector"), r.get("auc_score"),
-            r.get("close"), r.get("pctChg"), 1 if r.get("is_limit_up") else 0,
+            r.get("close"), r.get("pctChg"), 1 if r.get("is_limit_up") else 0, source,
         )
         for r in items
     ]
     with connect(timeout=30) as conn:
         conn.executemany(
-            "INSERT OR IGNORE INTO auction_log "
+            "INSERT INTO auction_log "
             "(day,code,name,open_px,prev_close,open_pct,auc_amt_wan,prev_amt_yi,auc_ratio,"
-            "pattern,sector,auc_score,close_px,day_pct,hit_limit) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "pattern,sector,auc_score,close_px,day_pct,hit_limit,source) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(day,code) DO UPDATE SET "
+            "name=excluded.name,open_px=excluded.open_px,prev_close=excluded.prev_close,open_pct=excluded.open_pct,"
+            "auc_amt_wan=excluded.auc_amt_wan,prev_amt_yi=excluded.prev_amt_yi,auc_ratio=excluded.auc_ratio,"
+            "pattern=excluded.pattern,sector=excluded.sector,auc_score=excluded.auc_score,"
+            "close_px=excluded.close_px,day_pct=excluded.day_pct,hit_limit=excluded.hit_limit,source=excluded.source "
+            "WHERE auction_log.source NOT IN ('snapshot_0925','trends_0925','trades_0925') "
+            "AND excluded.source IN ('snapshot_0925','trends_0925','trades_0925')",
             rows,
         )
 
@@ -654,6 +703,38 @@ def auction_log_day_codes(day):
     _init_cache()
     with connect(timeout=30) as conn:
         return [r[0] for r in conn.execute("SELECT code FROM auction_log WHERE day=?", (day,)).fetchall()]
+
+
+def auction_log_verified_amounts(day, *, snapshots=None):
+    """Reuse dated pre-open observations; legacy provenance is unknown."""
+    _init_cache()
+    with connect() as conn:
+        rows = conn.execute("SELECT code,auc_amt_wan,open_px,prev_close FROM auction_log WHERE day=? "
+                            "AND source IN ('snapshot_0925','trends_0925','trades_0925')", (day,)).fetchall()
+    result = {}
+    for code, amount, opening, previous in rows:
+        if not (isinstance(amount, (int, float)) and math.isfinite(amount) and amount > 0 and math.isfinite(amount * 10000)):
+            continue
+        if snapshots is not None:
+            snap = snapshots.get(code) or {}
+            try:
+                if (snap.get("date") != day or not all(
+                        math.isfinite(float(saved)) and float(saved) > 0
+                        and round(float(saved), 2) == round(float(snap[key]), 2)
+                        for saved, key in ((opening, "open"), (previous, "prev_close")))):
+                    continue
+            except (TypeError, ValueError, KeyError):
+                continue
+        result[code] = amount * 10000
+    return result
+
+
+def auction_log_unverified_count(days=30):
+    _init_cache()
+    cutoff = (datetime.now(_CHINA_TZ).date() - timedelta(days=int(days))).strftime("%Y-%m-%d")
+    with connect() as conn:
+        return conn.execute("SELECT COUNT(*) FROM auction_log WHERE day>=? "
+                            "AND source NOT IN ('snapshot_0925','trends_0925','trades_0925')", (cutoff,)).fetchone()[0]
 
 
 def auction_log_update_close(day, updates):
@@ -675,7 +756,7 @@ def auction_log_stats(days=30):
     with connect(timeout=30) as conn:
         rows = conn.execute(
             "SELECT pattern, open_px, close_px, day_pct, hit_limit FROM auction_log "
-            "WHERE day >= ? AND open_px > 0",
+            "WHERE day >= ? AND open_px > 0 AND source IN ('snapshot_0925','trends_0925','trades_0925')",
             (cutoff,),
         ).fetchall()
     agg = {}
@@ -709,19 +790,19 @@ def auction_log_stats(days=30):
 
 # ==================== 全自动模拟测试盘持久化存储 ====================
 
-def paper_account_get(default_initial=100000.0):
+def paper_account_get(default_initial=100000.0, *, connection=None):
     """读取模拟盘资金账户；首次访问自动以 default_initial 初始化。"""
     _init_cache()
     now_s = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
-    with connect(timeout=30) as conn:
+    with nullcontext(connection) if connection is not None else connect(timeout=30) as conn:
         row = conn.execute("SELECT initial_cash, cash, updated_at FROM paper_account WHERE id=1").fetchone()
         if not row:
             init_c = float(default_initial)
             conn.execute(
-                "INSERT INTO paper_account(id, initial_cash, cash, updated_at) VALUES (1, ?, ?, ?)",
+                "INSERT OR IGNORE INTO paper_account(id, initial_cash, cash, updated_at) VALUES (1, ?, ?, ?)",
                 (init_c, init_c, now_s),
             )
-            return {"initial_cash": init_c, "cash": init_c, "updated_at": now_s}
+            row = conn.execute("SELECT initial_cash, cash, updated_at FROM paper_account WHERE id=1").fetchone()
         return {"initial_cash": float(row[0]), "cash": float(row[1]), "updated_at": row[2] or ""}
 
 
@@ -741,9 +822,9 @@ def paper_account_reset(initial_cash=100000.0):
     return {"initial_cash": init_c, "cash": init_c, "updated_at": now_s}
 
 
-def paper_positions_load():
+def paper_positions_load(*, connection=None):
     _init_cache()
-    with connect(timeout=30) as conn:
+    with nullcontext(connection) if connection is not None else connect(timeout=30) as conn:
         rows = conn.execute(
             "SELECT code, name, shares, cost_price, buy_fee, buy_date, buy_strategy, buy_reason, "
             "stop_loss, take_profit, high_water, score, draw_note "
@@ -762,14 +843,38 @@ def paper_positions_load():
     ]
 
 
+def _paper_cash_update(conn, trade, new_cash, now_s, *, buy):
+    """Reject stale account balances inside the same transaction as the fill."""
+    cash, amount, fee, price = (float(v) for v in (new_cash, trade["amount"], trade["fee"], trade["price"]))
+    shares = trade["shares"]
+    if (not all(math.isfinite(v) for v in (cash, amount, fee, price))
+            or cash < 0 or amount <= 0 or fee < 0 or price <= 0
+            or isinstance(shares, bool) or not isinstance(shares, int) or shares <= 0
+            or abs(amount - round(price * shares, 2)) >= .005):
+        raise ValueError("成交金额、费用、股数或账户现金无效，取消成交")
+    expected_cash = cash + amount + fee if buy else cash - amount + fee
+    updated = conn.execute(
+        "UPDATE paper_account SET cash=?, updated_at=? WHERE id=1 AND ABS(cash-?) < 0.005",
+        (cash, now_s, expected_cash),
+    )
+    if updated.rowcount != 1:
+        raise ValueError("账户资金已改变或未初始化，请刷新后重试")
+
+
 def paper_execute_buy(pos, trade, new_cash):
     """单事务原子买入：扣减现金 + 写入持仓 + 记录交割单。"""
     _init_cache()
     now_s = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
     with connect(timeout=30) as conn:
-        conn.execute("UPDATE paper_account SET cash=?, updated_at=? WHERE id=1", (float(new_cash), now_s))
+        conn.execute("BEGIN IMMEDIATE")
+        if (pos["code"] != trade["code"] or pos["shares"] != trade["shares"]
+                or pos["cost_price"] != trade["price"] or pos.get("buy_fee", 0.) != trade["fee"]):
+            raise ValueError("持仓与买入交割信息不一致，取消新开仓")
+        if conn.execute("SELECT 1 FROM paper_positions WHERE code=?", (pos["code"],)).fetchone():
+            raise ValueError("该股已在持仓中，取消重复买入")
+        _paper_cash_update(conn, trade, new_cash, now_s, buy=True)
         conn.execute(
-            "INSERT OR REPLACE INTO paper_positions "
+            "INSERT INTO paper_positions "
             "(code, name, shares, cost_price, buy_fee, buy_date, buy_strategy, buy_reason, "
             "stop_loss, take_profit, high_water, score, draw_note) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -797,7 +902,13 @@ def paper_execute_sell(code, trade, new_cash):
     _init_cache()
     now_s = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
     with connect(timeout=30) as conn:
-        conn.execute("UPDATE paper_account SET cash=?, updated_at=? WHERE id=1", (float(new_cash), now_s))
+        conn.execute("BEGIN IMMEDIATE")
+        position = conn.execute("SELECT shares,buy_date FROM paper_positions WHERE code=?", (code,)).fetchone()
+        if not position or position[0] != trade["shares"] or trade["code"] != code:
+            raise ValueError("持仓已改变或不存在，取消重复卖出")
+        if position[1] >= trade["trade_date"]:
+            raise ValueError("A股T+1限制，当日买入不可卖出")
+        _paper_cash_update(conn, trade, new_cash, now_s, buy=False)
         conn.execute("DELETE FROM paper_positions WHERE code=?", (code,))
         conn.execute(
             "INSERT INTO paper_trades "
@@ -824,13 +935,13 @@ def paper_update_high_waters(updates):
         )
 
 
-def paper_trades_load(limit=200):
+def paper_trades_load(limit=200, *, connection=None):
     _init_cache()
-    with connect(timeout=30) as conn:
+    with nullcontext(connection) if connection is not None else connect(timeout=30) as conn:
         rows = conn.execute(
             "SELECT id, trade_date, trade_time, action, code, name, price, shares, amount, fee, pnl, pnl_pct, strategy, reason "
             "FROM paper_trades ORDER BY id DESC LIMIT ?",
-            (int(limit),),
+            (int(limit) if limit is not None else -1,),
         ).fetchall()
     return [
         {
@@ -860,13 +971,13 @@ def paper_equity_upsert(day, cash, market_value, total_equity, return_pct, posit
         )
 
 
-def paper_equity_load(limit=365):
+def paper_equity_load(limit=365, *, connection=None):
     _init_cache()
-    with connect(timeout=30) as conn:
+    with nullcontext(connection) if connection is not None else connect(timeout=30) as conn:
         rows = conn.execute(
             "SELECT day, cash, market_value, total_equity, return_pct, positions_cnt, benchmark_close "
-            "FROM paper_equity ORDER BY day ASC LIMIT ?",
-            (int(limit),),
+            "FROM paper_equity ORDER BY day DESC LIMIT ?",
+            (int(limit) if limit is not None else -1,),
         ).fetchall()
     return [
         {
@@ -875,5 +986,5 @@ def paper_equity_load(limit=365):
             "positions_cnt": int(r[5]),
             "benchmark_close": float(r[6]) if r[6] is not None else None,
         }
-        for r in rows
+        for r in reversed(rows)
     ]

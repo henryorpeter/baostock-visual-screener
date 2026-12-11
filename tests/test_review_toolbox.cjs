@@ -17,16 +17,17 @@ const element = id => {
       getBoundingClientRect() { return { left: parseFloat(this.style.left) || 20, top: parseFloat(this.style.top) || 816, width: 158, height: 62 }; },
       setPointerCapture(id) { captures.add(id); }, hasPointerCapture(id) { return captures.has(id); }, releasePointerCapture(id) { captures.delete(id); },
       showModal() { this.open = true; },
+      focus() {},
     });
   }
   return elements.get(id);
 };
 const context = vm.createContext({
-  console, URLSearchParams, Intl, Date,
+  console, URLSearchParams, Intl, Date, AbortController,
   innerWidth: 1200, innerHeight: 900,
   localStorage: { getItem: key => storage.get(key) || null, setItem: (key, value) => storage.set(key, value) },
   document: { getElementById: element, querySelectorAll() { return []; } },
-  window: { addEventListener: (type, fn) => events.set(type, fn) },
+  window: { history:{state:null,replaceState(state){this.state=state;}}, addEventListener: (type, fn) => events.set(type, fn) },
 });
 vm.runInContext(source.slice(source.indexOf("  const $ ="), source.lastIndexOf('  document.addEventListener("DOMContentLoaded"')) +
   "\nthis.state = state; this.clampPosition = clampPosition; this.clock = clock; this.stockCode = stockCode; this.stockButton = stockButton;", context);
@@ -109,5 +110,14 @@ assert.match(context.clock("2026/12/10 11:30:00"), /11:30:00/);
   await context.selectAbnormal("000555");
   assert.match(element("reviewAbnormalDetail").innerHTML, /收盘价两路不一致/);
   assert.doesNotMatch(element("reviewAbnormalDetail").innerHTML, /old stock result/);
+  context.window.history.state={krReview:{open:true,tab:"live",date:"2026-12-10"},krNavigation:{view:"paper"}};
+  context.state.controller=null;
+  context.init();
+  assert.equal(context.state.tab,"live","刷新保留复盘工具子页面");
+  assert.equal(context.state.date,"2026-12-10");
+  assert.equal(element("reviewDialog").open,true,"刷新保留打开的工具箱");
+  element("reviewDialog").fire("close",{});
+  assert.equal(context.window.history.state.krReview.open,false,"关闭后刷新不重新弹出");
+  assert.equal(context.window.history.state.krNavigation.view,"paper","子页记录不能覆盖主页面导航");
   console.log("Review drag, keyboard, viewport, storage, safe rendering and historical-bar cutoff checks passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });

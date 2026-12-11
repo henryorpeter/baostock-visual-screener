@@ -177,7 +177,7 @@ def test_stream_final_result_survives_progress_burst(monkeypatch):
 def test_cancelled_paper_task_keeps_slot_until_worker_finishes(monkeypatch, path, handler):
     slots = threading.BoundedSemaphore(1)
     started, release = threading.Event(), threading.Event()
-    def work(*args):
+    def work(*args, **kwargs):
         started.set()
         assert release.wait(5)
         return {"items": []}

@@ -4,11 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=116" />
+  <link rel="stylesheet" href="/static/app.css?v=144" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=127" />
+  <link rel="stylesheet" href="/static/board-desk.css?v=132" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=116" defer></script>
-  <script src="/static/review-toolbox.js?v=127" defer></script>
+  <script src="/static/app.js?v=145" defer></script>
+  <script src="/static/board-desk.js?v=135" defer></script>
+  <script src="/static/review-toolbox.js?v=128" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -168,12 +170,20 @@
       </div>
 
       <div class="screener-right">
+        <label class="inline-field" title="最新模式使用有效快照重算当日信号；历史日期始终使用历史日线">
+          <span>数据</span>
+          <select id="screenDataMode" aria-label="选股数据模式">
+            <option value="live">最新行情分析</option>
+            <option value="daily">收盘日线</option>
+          </select>
+        </label>
         <button class="btn-primary" id="btnRunScreen" type="button">
           <span class="btn-spinner hidden" id="screenSpinner"></span>
           <span id="screenBtnText">开始选股</span>
         </button>
       </div>
     </section>
+    <div class="analysis-status" id="screenDataStatus" role="status" aria-atomic="true">默认按最新行情重算信号；盘中结果未收盘，随行情变化。</div>
 
     <!-- Top thin progress track while scanning -->
     <div class="scan-topline hidden" id="scanTopline">
@@ -886,11 +896,60 @@
   <!-- ==================== VIEW: PAPER TRADING & SMART SELECTOR ==================== -->
   <main class="view" id="view-paper">
     <div class="page-wrap pt-wrap">
-      <!-- Compact High-Contrast Account Command Bar -->
+      <header class="pt-workspace-head">
+        <div><h1>交易台</h1><p>洞察机会，验证策略，记录每一次决策。</p></div>
+        <span class="pt-workspace-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg>模拟账户</span>
+      </header>
+      <div class="pt-desk-tabs" role="tablist" aria-label="模拟交易工作区">
+        <button id="ptOverviewTab" type="button" role="tab" aria-selected="true" aria-controls="ptOverview" tabindex="0">交易总览</button>
+        <button id="ptBoardTab" type="button" role="tab" aria-selected="false" aria-controls="ptBoard" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18h18M5 15l5-5 4 3 5-8M15 5h4v4"/></svg>打板工作台<span>首板 / 回封</span></button>
+      </div>
+      <div class="board-desk hidden" id="ptBoard" role="tabpanel" aria-labelledby="ptBoardTab">
+        <section class="bd-command">
+          <div class="bd-command-copy"><span class="bd-eyebrow">LIMIT-UP DESK</span><h2>盯住机会，核验每一步。</h2><p>首板与回封独立观察 · 实盘及自动委托保持锁定</p></div>
+          <div class="bd-command-actions"><label class="bd-auto"><input type="checkbox" id="bdAuto" />盘中自动观察</label><button type="button" class="bd-primary" id="bdScan">扫描机会<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button></div>
+        </section>
+        <div class="bd-notice" id="bdStatus" role="status" aria-live="polite">按需加载观察数据</div>
+        <div class="bd-market" id="bdMarket" aria-label="主板市场快照"></div>
+        <div class="bd-grid">
+          <section class="bd-panel bd-pool" aria-labelledby="bdPoolTitle">
+            <div class="bd-panel-head"><h3 id="bdPoolTitle">临板观察池</h3><span id="bdPoolCount">0 只</span></div>
+            <form id="bdWatchForm" class="bd-watch-form"><label class="sr-only" for="bdWatchCode">关注股票代码</label><input id="bdWatchCode" maxlength="9" placeholder="输入6位主板代码" autocomplete="off" inputmode="numeric" /><button type="submit" aria-label="添加关注股票">关注</button></form>
+            <p class="bd-help">按距涨停比例、成交额排列，不代表买入优先级。</p>
+            <div id="bdCandidates" class="bd-candidates"></div>
+          </section>
+          <section class="bd-panel bd-detail" aria-labelledby="bdSelectedName">
+            <div class="bd-panel-head"><div><h3 id="bdSelectedName">选择一只观察标的</h3><span id="bdSelectedMeta">主板普通A股 · 首板 / 回封</span></div><button type="button" id="bdKline" disabled>查看K线</button></div>
+            <div class="bd-price-strip" id="bdQuote"></div>
+            <div class="bd-chart-title"><span>已留档快照</span><span id="bdChartScope">采样间隔内变化未知</span></div>
+            <div class="bd-chart" id="bdChart"><div class="bd-empty">扫描后查看实际留档价格与触板事件</div></div>
+            <div class="bd-evidence" id="bdEvidence"></div>
+          </section>
+          <section class="bd-panel bd-decision" aria-labelledby="bdDecisionTitle">
+            <div class="bd-panel-head"><h3 id="bdDecisionTitle">决策审核</h3><span class="bd-lock-badge">观察模式</span></div>
+            <div id="bdDecision"><div class="bd-empty">选择标的，逐项查看条件与拦截原因。</div></div>
+            <label class="bd-mode-label" for="bdMode">观察模式</label><select id="bdMode"><option value="first">首板观察</option><option value="reseal">回封观察</option></select>
+            <button type="button" class="bd-review-btn" id="bdRequest" disabled>核查申请</button>
+            <p class="bd-help">核查会记录通过条件与拦截原因。数据或检验不达标时，不产生委托或成交。</p>
+          </section>
+        </div>
+        <section class="bd-panel bd-journal" aria-label="打板记录与检验">
+          <div class="bd-panel-head bd-journal-head"><div class="bd-journal-tabs" role="tablist" aria-label="打板记录类型"><button type="button" role="tab" id="bdEventsTab" data-bd-ledger="events" aria-controls="bdEventsPanel" aria-selected="true" tabindex="0">观察事件</button><button type="button" role="tab" id="bdRequestsTab" data-bd-ledger="requests" aria-controls="bdRequestsPanel" aria-selected="false" tabindex="-1">申请记录</button><button type="button" role="tab" id="bdValidationTab" data-bd-ledger="validation" aria-controls="bdValidationPanel" aria-selected="false" tabindex="-1">回放与检验</button></div><span>留档可追溯</span></div>
+          <div id="bdEventsPanel" role="tabpanel" aria-labelledby="bdEventsTab"><div id="bdEvents"></div></div>
+          <div id="bdRequestsPanel" class="hidden" role="tabpanel" aria-labelledby="bdRequestsTab"><div id="bdRequests"></div></div>
+          <div id="bdValidationPanel" class="hidden" role="tabpanel" aria-labelledby="bdValidationTab">
+            <div class="bd-replay-toolbar"><label for="bdReplayDay">留档日期</label><input type="date" id="bdReplayDay" /><button type="button" id="bdReplay">读取留档</button><a id="bdExport" class="hidden" download>导出原始记录</a></div>
+            <div id="bdValidation"></div><p class="bd-help" id="bdReplayStatus">选择标的与日期，只回放当时保存的快照，不补造历史盘口。</p>
+          </div>
+        </section>
+        <details class="bd-rules"><summary>数据口径、风险边界与次日持仓管理</summary><div><div id="bdDataErrors"></div><p>涨跌停价取行情实际字段，价格以分校验；缺失、时间倒退、重复时间戳冲突、累计量额倒退均拒收。观察时效15秒，申请审核时效3秒；市场统计与单股报价分别标明时间。</p><p>“封板快照”只说明该次盘口；观察到的开板和回封次数是下限。首板身份需前一交易日收盘及涨停价留档，缺证据时明确待核验。行业元数据不等于盘中题材强度，当前题材交易信号未启用。</p><p>打板风险规则拟定单股10%、打板合计20%、每日最多2次开仓，这些不是可用的开仓额度。当前逐笔数据、撮合及独立收益检验未就绪，所有打板委托保持锁定，申请被拦截不会冻结资金。</p><p>当日买入受T+1约束；次日退出也可能受跳空、停牌、跌停及流动性影响。止损为执行条件，不是亏损上限。现有持仓仍在“交易总览”管理；打板观察不会改动持仓或交割单。</p></div></details>
+      </div>
+      <div class="pt-overview" id="ptOverview" role="tabpanel" aria-labelledby="ptOverviewTab">
+      <!-- Account overview and trading controls -->
       <section class="pt-command-bar">
         <div class="pt-cmd-hero">
           <div class="pt-hero-top">
-            <span class="pt-hero-title">模拟交易台</span>
+            <span class="pt-hero-title">账户总资产 · 元</span>
             <span class="pt-status-pill" id="ptStatusPill">手动模式</span>
             <span class="pt-runtime-msg mono" id="ptRuntimeMsg">就绪</span>
           </div>
@@ -929,7 +988,7 @@
 
         <div class="pt-cmd-actions">
           <div class="pt-act-row">
-            <button class="btn-primary" id="btnPtPicks" type="button">精选今日好票</button>
+            <button class="btn-primary" id="btnPtPicks" type="button">按最新行情精选</button>
             <button class="btn-ghost" id="btnPtRunCycle" type="button" title="执行一轮止盈止损巡检与自动建仓">模拟一轮</button>
             <button class="btn-ghost pt-auto-btn" id="btnPtToggleAuto" type="button">开启自动</button>
           </div>
@@ -962,12 +1021,10 @@
               <label class="pt-field"><span class="pt-field-lbl">移动止盈触发(%)<i class="pt-help" tabindex="0" data-tip="持仓从买入价最高涨超此幅度后，启动「追踪保利润」机制。短线建议6%~8%，未达此涨幅不触发回撤卖。">?</i></span><input type="number" id="ptTrailAct" min="2" max="100" step="1" value="8" /></label>
               <label class="pt-field"><span class="pt-field-lbl">高点回撤卖出(%)<i class="pt-help pt-help-r" tabindex="0" data-tip="启动移动止盈后，价格从持仓最高点回落超过此比例即自动止盈卖出，锁住主升浪利润。建议2%~3%。">?</i></span><input type="number" id="ptTrailDrop" min="0.5" max="20" step="0.5" value="2.5" /></label>
               <label class="pt-field"><span class="pt-field-lbl">最长持股(交易日)<i class="pt-help pt-help-l" tabindex="0" data-tip="持仓满指定交易日仍未触发止盈止损则强制换股轮动，提高资金效率。超短线建议5日，波段10~15日，填0不限制。">?</i></span><input type="number" id="ptMaxHold" min="0" max="120" value="15" /></label>
-              <label class="pt-field"><span class="pt-field-lbl">最低精选评分<i class="pt-help" tabindex="0" data-tip="满分99分，综合策略共振+盘面主力+主线+竞价+人气+画线。自动模拟只买高于此分的标的，宁缺毋滥建议设75~80。">?</i></span><input type="number" id="ptMinScore" min="0" max="95" value="55" /></label>
               <label class="pt-field"><span class="pt-field-lbl">最低日成交额(亿)<i class="pt-help pt-help-r" tabindex="0" data-tip="过滤流动性差的冷门僵尸股，日成交额低于该值的标的直接跳过。常规建议1亿，偏好大票活跃股可设3~5亿。">?</i></span><input type="number" id="ptMinAmt" min="0" max="200" step="0.5" value="1" /></label>
             </div>
             <div class="pt-checks">
               <label class="switch-row"><input type="checkbox" id="ptUseDrawing" checked /><span>画线把关<i class="pt-help pt-help-l" tabindex="0" data-tip="自动运行K线画线：上方3%内有强阻力、下降通道上轨压制、顶背离或缠论卖点直接淘汰，并用下方支撑位自动设动态止损。">?</i></span></label>
-              <label class="switch-row"><input type="checkbox" id="ptUseFund" checked /><span>基本面排雷<i class="pt-help" tabindex="0" data-tip="实时读取东财F10财报，自动剔除连续亏损2期及以上、非金融高负债(≥85%)风险股，对ROE高且净利正增长标的加分。">?</i></span></label>
               <label class="switch-row"><input type="checkbox" id="ptExcludeSt" checked /><span>排除 ST<i class="pt-help" tabindex="0" data-tip="自动跳过所有 ST / *ST 风险警示股票。">?</i></span></label>
               <label class="switch-row"><input type="checkbox" id="ptExcludeGem" /><span>排除双创(300/688)<i class="pt-help pt-help-r" tabindex="0" data-tip="勾选后不选创业板(300/301)和科创板(688/689)，仅做主板10%涨跌幅标的（适合无双创权限或偏稳健账户）。">?</i></span></label>
             </div>
@@ -997,7 +1054,7 @@
                 <span>Token / SendKey / Webhook URL</span>
                 <input type="password" id="ptNotifyToken" autocomplete="off" placeholder="留空表示保持已保存密钥不变" />
               </label>
-              <div class="pt-notify-hint" id="ptNotifyHint">密钥仅存本机 SQLite，历史回放绝不触发推送</div>
+              <div class="pt-notify-hint" id="ptNotifyHint">PushPlus 使用大字价格卡片，可点击名称/代码复制并查看同花顺行情；若客户端不支持一键复制，可长按。其他通道支持长按复制。密钥仅存本机，历史回放不推送。</div>
             </div>
             <div class="pt-set-btns">
               <button class="btn-ghost" id="btnPtTestNotify" type="button">发送测试消息</button>
@@ -1015,7 +1072,11 @@
               <button class="seg-btn active" data-tab="positions" type="button">当前持仓盯盘 <span class="tab-badge" id="ptBadgePos">0</span></button>
               <button class="seg-btn" data-tab="trades" type="button">历史交割单 <span class="tab-badge" id="ptBadgeTrades">0</span></button>
             </div>
-            <span class="pt-ledger-hint" id="ptLedgerHint">止损 ← 现价 → 目标阻标尺实时盯盘 · 点击任意行看 K 线</span>
+            <div class="pt-quote-toolbar">
+              <span class="pt-quote-status" id="ptQuoteStatus" role="status" aria-live="polite" aria-atomic="true">正在获取持仓行情…</span>
+              <button class="btn-ghost" id="btnPtRefreshQuotes" type="button">刷新行情</button>
+            </div>
+            <span class="pt-ledger-hint" id="ptLedgerHint">现价、浮盈与资产同步刷新 · 点击任意行看 K 线</span>
           </div>
           <div class="pt-table-wrap" id="ptPositionsWrap">
             <table class="hot-table pt-table">
@@ -1076,7 +1137,7 @@
         <div class="pt-panel-head">
           <div class="pt-panel-title-group">
             <span class="pt-panel-title">今日精选好票池</span>
-            <span class="pt-picks-meta mono" id="ptPicksMeta">点击「精选今日好票」生成</span>
+            <div class="pt-picks-meta mono" id="ptPicksMeta" role="status" aria-atomic="true">点击「按最新行情精选」生成</div>
           </div>
           <div class="pt-picks-tools">
             <div class="seg-group" id="ptPicksFilterSeg">
@@ -1090,9 +1151,10 @@
         <div class="pt-context-strip hidden" id="ptContextStrip"></div>
         <div class="pt-rejected-bar hidden" id="ptRejectedBar"></div>
         <div class="pt-picks-grid" id="ptPicksList">
-          <div class="pt-empty">点击上方「精选今日好票」，系统将用多策略共振 + 画线支撑阻力 + 排雷为您挑出高分标的</div>
+          <div class="pt-empty">点击上方「按最新行情精选」，使用最新有效快照重算策略与画线结构；盘中信号未收盘</div>
         </div>
       </section>
+      </div>
     </div>
     <div class="pt-loading-mask hidden" id="ptLoadingMask" role="status" aria-live="polite">
       <div class="pt-loading-card">

@@ -1,5 +1,6 @@
 """纯 NumPy 向量化技术指标、20 套选股策略引擎、历史胜率速验与外部软件导出工具。"""
-from collections import OrderedDict
+from bisect import bisect_left
+from collections import Counter, OrderedDict
 from datetime import datetime, timedelta, timezone
 from itertools import groupby
 from operator import itemgetter
@@ -19,6 +20,103 @@ _ARRAY_LOAD_LOCK = threading.Lock()
 _ARRAY_CACHE = OrderedDict()
 _FEAT_CACHE = OrderedDict()
 _PULLBACK_STRATEGIES = frozenset(("上升趋势跌停反包", "涨停洗盘策略"))
+
+
+LIVE_ANALYSIS_VERSION = "snapshot-analysis-v1"
+
+
+def _snapshot_error(q, now):
+    if not isinstance(q, dict) or not q:
+        return "缺少快照"
+    keys = ("open", "high", "low", "close", "prev_close", "volume", "amount", "turn", "pctChg")
+    if any(not isinstance(q.get(k), (int, float, np.number)) or isinstance(q[k], (bool, np.bool_))
+           or not math.isfinite(q[k]) for k in keys):
+        return "快照字段无效"
+    if (min(q[k] for k in keys[:7]) <= 0 or not 0 <= q["turn"] <= 100 or q.get("is_delisted")
+            or not q["low"] <= min(q["open"], q["close"]) <= max(q["open"], q["close"]) <= q["high"]):
+        return "价格或交易量异常"
+    if abs((q["close"] / q["prev_close"] - 1) * 100 - q["pctChg"]) > .06:
+        return "涨跌幅与昨收不一致"
+    avg = q["amount"] / q["volume"]
+    tolerance = max(.02, q["close"] * .0005)
+    if not q["low"] - tolerance <= avg <= q["high"] + tolerance:
+        return "成交量额单位或价格不一致"
+    raw = q.get("quote_ts", "")
+    try:
+        if not isinstance(raw, str) or len(raw) != 14 or not raw.isascii() or not raw.isdigit():
+            raise ValueError()
+        stamp = datetime.strptime(raw, "%Y%m%d%H%M%S").replace(tzinfo=now.tzinfo)
+    except ValueError:
+        return "快照时间无效"
+    if stamp > now or q.get("date") != stamp.date().isoformat() or stamp.strftime("%H:%M") < "09:30":
+        return "快照日期或时间不匹配"
+    if stamp.date() != now.date():
+        if (now.weekday() < 5 and now.strftime("%H:%M") >= "09:30"
+                or not 0 <= (now.date() - stamp.date()).days <= 7 or stamp.strftime("%H:%M") < "15:00"):
+            return "未取得当日行情"
+    else:
+        cutoff = now
+        if "11:30" <= now.strftime("%H:%M") < "13:00":
+            cutoff = now.replace(hour=11, minute=30, second=0, microsecond=0)
+        elif now.strftime("%H:%M") >= "15:00":
+            cutoff = now.replace(hour=15, minute=0, second=0, microsecond=0)
+        if stamp < cutoff - timedelta(seconds=120):
+            return "快照过期"
+    return ""
+
+
+def merge_live_market(frames, snapshots, now, history_date):
+    """Build read-only analysis bars from verified cumulative snapshots; never persist unfinished bars."""
+    now = now or datetime.now(timezone(timedelta(hours=8)))
+    accepted, skipped = {}, Counter()
+    for code in frames:
+        q = snapshots.get(code)
+        error = _snapshot_error(q, now)
+        if error:
+            skipped[error] += 1
+        elif q.get("code", code) != code:
+            skipped["股票代码不匹配"] += 1
+        else:
+            accepted[code] = q
+    day = max((q["date"] for q in accepted.values()), default="")
+    cuts = {code: bisect_left(item[0], day) for code, item in frames.items()} if day else {}
+    history_day = history_date
+    merged, used = {}, {}
+    for code, q in accepted.items():
+        if q["date"] != day:
+            skipped["快照不属于最新交易日"] += 1
+            continue
+        item, cut = frames[code], cuts[code]
+        if len(item[0]) and str(item[0][-1]) > day:
+            skipped["快照早于已有日线"] += 1
+            continue
+        if not history_day:
+            skipped["无法独立确认前一交易日"] += 1
+            continue
+        if not cut or str(item[0][cut-1]) != history_day:
+            skipped["历史日线尚未更新"] += 1
+            continue
+        last_close = float(item[4][cut-1])
+        if not math.isfinite(last_close) or abs(last_close - q["prev_close"]) > .011:
+            skipped["昨收或复权口径不一致"] += 1
+            continue
+        columns = []
+        for values, field in zip(item[1:], ("open", "high", "low", "close", "volume", "amount", "turn", "pctChg")):
+            values = np.append(values[:cut], q[field])
+            values.setflags(write=False)
+            columns.append(values)
+        merged[code] = (tuple(item[0][:cut]) + (day,), *columns)
+        used[code] = q
+    stamps = sorted(q["quote_ts"] for q in used.values())
+    closed = bool(stamps) and all(s[8:12] >= "1500" for s in stamps)
+    return merged, used, {
+        "mode": "latest_close" if closed else "intraday", "date": day, "history_date": history_day,
+        "source": "腾讯行情", "as_of_start": stamps[0] if stamps else None, "as_of_end": stamps[-1] if stamps else None,
+        "generated_at": now.strftime("%Y-%m-%d %H:%M:%S"), "available": bool(merged),
+        "used": len(merged), "requested": len(frames), "skipped": dict(skipped),
+        "notice": ("未取得有效快照，未回退为昨日信号" if not merged else "最新收盘快照分析" if closed
+                   else "盘中未收盘信号，随行情变化；使用实际累计成交量额，不推算全天数据"),
+    }
 
 
 def load_market_arrays(start, end, db_rows, db_newest, db_rev="0"):
@@ -259,6 +357,7 @@ def _fast_indicators_np(o, h, l, c, v, amt, pct, trim=True):
     d_arr = np.full(n, np.nan, dtype=np.float64)
     k_prev = d_prev = 50.0
     for idx, rsv in enumerate(k_arr):
+        rsv = float(rsv)
         if math.isfinite(rsv):
             k_prev = (2.0 * k_prev + rsv) / 3.0
             d_prev = (2.0 * d_prev + k_prev) / 3.0

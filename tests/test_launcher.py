@@ -1,6 +1,8 @@
 import io
 import json
 import sys
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 from contextlib import nullcontext
 
@@ -46,19 +48,24 @@ def test_launcher_stale_server_keeps_requested_port(monkeypatch, capsys):
     def unexpected(*args, **kwargs):
         raise AssertionError("stale server must require a restart on the same port")
     monkeypatch.setattr(launcher, "running_instance", running)
-    monkeypatch.setattr(launcher, "capabilities", lambda port: {})
     monkeypatch.setattr(launcher, "prepare_environment", unexpected)
     monkeypatch.setattr(launcher.webbrowser, "open", unexpected)
     monkeypatch.setattr(launcher.subprocess, "run", unexpected)
-    assert launcher.main(["--prepare"]) == 1
-    assert ports == [8506]
+    for caps in ({}, {"review_toolbox": 3, "paper_risk": "donchian-atr-risk-v1", "board_desk": "board-observer-v1"},
+                 {"review_toolbox": 3, "paper_risk": "donchian-atr-risk-v1", "paper_validation": "advisory", "board_desk": "board-observer-v1"},
+                 {"review_toolbox": 3, "paper_risk": "donchian-atr-risk-v1", "paper_validation": "advisory", "paper_account_lock": False, "board_desk": "board-observer-v1"},
+                 {"review_toolbox": 3, "paper_risk": "donchian-atr-risk-v1", "paper_validation": "advisory", "paper_account_lock": False, "paper_market_filter": False, "board_desk": "board-observer-v1"},
+                 {"review_toolbox": 3, "paper_risk": "donchian-atr-risk-v1", "paper_validation": "advisory", "paper_account_lock": False, "paper_market_filter": False, "paper_fundamental_filter": False, "board_desk": "board-observer-v1"}):
+        monkeypatch.setattr(launcher, "capabilities", lambda port: caps)
+        assert launcher.main(["--prepare"]) == 1
+    assert ports == [8506] * 6
     assert "端口 8506 仍在运行旧版本" in capsys.readouterr().err
 
 
 def test_launcher_opens_and_starts_same_port(monkeypatch):
     calls = []
     monkeypatch.setattr(launcher, "running_instance", lambda port: "ours")
-    monkeypatch.setattr(launcher, "capabilities", lambda port: {"review_toolbox": 3})
+    monkeypatch.setattr(launcher, "capabilities", lambda port: {"build_revision": launcher.source_revision()})
     monkeypatch.setattr(launcher, "prepare_environment", lambda: calls.append("prepare"))
     monkeypatch.setattr(launcher.webbrowser, "open", lambda url: calls.append(url))
     assert launcher.main([]) == 0
@@ -70,3 +77,27 @@ def test_launcher_opens_and_starts_same_port(monkeypatch):
     monkeypatch.setitem(sys.modules, "web_server", SimpleNamespace(run_server=lambda **kw: calls.append(kw)))
     assert launcher.main(["--prepare"]) == 0
     assert calls == ["prepare", {"port": 8506, "open_browser": True}]
+
+
+def test_source_revision_detects_python_and_frontend_changes(monkeypatch):
+    parent = Path(__file__).resolve().parent.parent / ".pytest_tmp"
+    parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=parent) as folder:
+        task_root = Path(folder)
+        (task_root / "static").mkdir()
+        (task_root / "requirements.txt").write_text("", encoding="utf-8")
+        source = task_root / "web_server.py"
+        source.write_text("old", encoding="utf-8")
+        frontend = task_root / "static" / "app.js"
+        frontend.write_text("old", encoding="utf-8")
+        monkeypatch.setattr(launcher, "ROOT", task_root)
+        original = launcher.source_revision()
+        source.write_text("new", encoding="utf-8")
+        changed = launcher.source_revision()
+        assert changed != original
+        frontend.write_text("new", encoding="utf-8")
+        assert launcher.source_revision() != changed
+        # Trading/cache writes cannot make the launcher reject an unchanged server.
+        before = launcher.source_revision()
+        (task_root / "stock_cache.sqlite3").write_bytes(b"dynamic")
+        assert launcher.source_revision() == before

@@ -14,6 +14,16 @@ import webbrowser
 ROOT = Path(__file__).resolve().parent
 
 
+def source_revision():
+    """Fingerprint runnable sources so a live process cannot masquerade as newly edited code."""
+    paths = list(ROOT.glob("*.py")) + list((ROOT / "static").rglob("*")) + [ROOT / "requirements.txt"]
+    digest = hashlib.sha256()
+    for path in sorted(p for p in paths if p.is_file()):
+        digest.update(path.relative_to(ROOT).as_posix().encode("utf-8") + b"\0")
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
 class _NoRedirectHandler(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -83,7 +93,8 @@ def main(argv=None):
         if status == "other":
             raise RuntimeError(f"端口 {args.port} 已被其他程序占用，请先关闭该程序，再重新启动。")
         if status == "ours":
-            if capabilities(args.port).get("review_toolbox") == 3:
+            caps = capabilities(args.port)
+            if caps.get("build_revision") == source_revision():
                 print(f"KLineRadar 已在 http://127.0.0.1:{args.port} 运行。")
                 if not args.no_browser:
                     webbrowser.open(f"http://127.0.0.1:{args.port}")

@@ -1,9 +1,12 @@
-"""全自动模拟测试盘、4 层精选好票、零未来函数历史回放与微信推送回归测试。"""
+"""全自动模拟测试盘、3 层精选好票、零未来函数历史回放与微信推送回归测试。"""
 import asyncio
+from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import json
 from pathlib import Path
 import shutil
 import sys
+import threading
 import uuid
 
 import numpy as np
@@ -69,47 +72,86 @@ def _seed_synthetic_market(days=110):
     return dates
 
 
+def _seed_policy_market(days=110, count=101, weak_background=False):
+    """Synthetic breakouts, optionally surrounded by declining stocks."""
+    dates = pd.bdate_range("2026-06-01", periods=days).strftime("%Y-%m-%d").tolist()
+    rows, names = [], []
+    for k in range(count):
+        code = f"sh.{600001+k}"
+        names.append({"code": code, "code_name": "趋势测试"})
+        prev = 10.
+        for i, day in enumerate(dates):
+            jumps = sum(i >= d for d in (75, 85, 95))
+            close = round(10 + .008*i + .02*np.sin(i*.65+k) + .12*jumps, 2)
+            if weak_background and k:
+                close = round(20 - close, 2)
+            op = round(prev + .005, 2)
+            volume = 20e6 * (2.6 if i in (75, 85, 95) else 1)
+            rows.append(dict(date=day, code=code, open=op, high=round(max(op, close)+.03, 2),
+                             low=round(min(op, close)-.03, 2), close=close, volume=volume,
+                             amount=volume*close, turn=4., pctChg=(close/prev-1)*100, isST="0", turn_source="测试数据"))
+            prev = close
+    db._cache_write(pd.DataFrame(rows))
+    db.cache_universe_save(pd.DataFrame(names))
+    return dates
+
+
+def _ledger_approval(item, quote, cfg, cash, remaining):
+    """Isolate ledger/T+1 tests from selection; use the real configured cash sizing."""
+    price = quote["price"]
+    return pt._size_buy(price, cfg, cash, remaining, round(price*.97, 2), round(price*1.066, 2),
+                        quote.get("limit_up"), quote.get("limit_down"))
+
+
 def test_ashare_fees_t1_and_limit_guards(paper_db, monkeypatch):
     cfg = pt.save_config({"initial_cash": 100000.0, "max_pos_pct": 20.0, "slippage_bps": 0.0})
     db.paper_account_reset(100000.0)
     mgr = pt.get_manager()
+    monkeypatch.setattr(pt, "_buy_approval", _ledger_approval)
+    monkeypatch.setattr(mgr, "refresh_picks", lambda **kw: {"items": [dict(code="sz.002361", name="服务端名称", strategy_main="趋势测试", score=1., reason="测试")]})
+    monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 8, 10, 0, tzinfo=pt._CHINA_TZ))
 
-    # 1. 涨停股票不得买入
+    # 1. 超出实际涨跌停区间的报价仍不得成交。
     monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {
-        "sz.002361": {"price": 11.0, "pctChg": 10.0, "date": "2026-12-08", "limit_up": 11.0, "limit_down": 9.0}
+        "sz.002361": {"price": 11.01, "pctChg": 10.1, "date": "2026-12-08", "limit_up": 11.0, "limit_down": 9.0,
+                      "source": "腾讯行情", "quote_ts": "20261208100000", "tradable": True}
     })
     ok, msg = mgr.manual_buy("sz.002361", "神剑股份")
-    assert not ok and "涨停" in msg
+    assert not ok and "价格越界" in msg
 
-    # 2. 正常买入：100 股整数手 + 精确扣款 + 佣金最低 5 元；传入无效 stop_loss >= 现价自动回退兜底止损 + 落盘净值快照
+    # 2. 按设置的仓位预算精确扣款；客户端参数不能替代服务端候选。
     monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {
-        "sz.002361": {"price": 10.0, "pctChg": 2.5, "date": "2026-12-08", "limit_up": 10.73, "limit_down": 8.78}
+        "sz.002361": {"price": 10.0, "pctChg": 7.88, "date": "2026-12-08", "limit_up": 10.20, "limit_down": 8.34,
+                      "source": "腾讯行情", "quote_ts": "20261208100000", "tradable": True}
     })
     ok, msg = mgr.manual_buy("sz.002361", "神剑股份", stop_loss=10.5)
     assert ok, msg
     positions = db.paper_positions_load()
-    assert len(positions) == 1 and positions[0]["shares"] == 2000 and positions[0]["shares"] % 100 == 0
-    assert positions[0]["stop_loss"] == 9.5  # 10.5 >= exec_px(10.0) 自动回退到 5% 兜底止损
+    assert len(positions) == 1 and positions[0]["shares"] == 1900 and positions[0]["shares"] % 100 == 0
+    assert positions[0]["stop_loss"] == 9.7 and positions[0]["name"] == "服务端名称"
     assert len(db.paper_equity_load()) == 1  # 手动买入同步写入净值快照
-    expected_fee = pt.calc_buy_fee(20000.0, cfg)
-    assert expected_fee == 5.20  # max(5.0, 20000*0.00025=5.0) + 20000*0.00001=0.20
+    expected_fee = pt.calc_buy_fee(19000.0, cfg)
+    assert expected_fee == 5.19
     acct = db.paper_account_get()
-    assert acct["cash"] == pytest.approx(100000.0 - 20000.0 - expected_fee, abs=1e-6)
+    assert acct["cash"] == pytest.approx(100000.0 - 19000.0 - expected_fee, abs=1e-6)
 
     # 3. 当日卖出必须被 T+1 拦截
     ok_same, msg_same = mgr.manual_sell("sz.002361")
     assert not ok_same and "T+1" in msg_same
 
     # 4. 次日跌停不得卖出
+    monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 9, 10, 0, tzinfo=pt._CHINA_TZ))
     monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {
-        "sz.002361": {"price": 9.0, "pctChg": -10.0, "date": "2026-12-09", "limit_up": 11.0, "limit_down": 9.0}
+        "sz.002361": {"price": 9.0, "pctChg": -10.0, "date": "2026-12-09", "limit_up": 11.0, "limit_down": 9.0,
+                      "source": "腾讯行情", "quote_ts": "20261209100000", "tradable": True}
     })
     ok_ld, msg_ld = mgr.manual_sell("sz.002361")
     assert not ok_ld and "跌停" in msg_ld
 
     # 5. 次日正常卖出：含卖出印花税（万5）与佣金过户费，净盈亏准确
     monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {
-        "sz.002361": {"price": 11.0, "pctChg": 5.0, "date": "2026-12-09", "limit_up": 11.5, "limit_down": 9.4}
+        "sz.002361": {"price": 11.0, "pctChg": 5.0, "date": "2026-12-09", "limit_up": 11.5, "limit_down": 9.4,
+                      "source": "腾讯行情", "quote_ts": "20261209100000", "tradable": True}
     })
     ok_s, _ = mgr.manual_sell("sz.002361")
     assert ok_s
@@ -117,9 +159,9 @@ def test_ashare_fees_t1_and_limit_guards(paper_db, monkeypatch):
     trades = db.paper_trades_load()
     sell_t = trades[0]
     assert sell_t["action"] == "SELL"
-    sell_fee = pt.calc_sell_fee(22000.0, cfg)
-    assert sell_fee == pytest.approx(5.50 + 0.22 + 11.00, abs=1e-6)
-    assert sell_t["pnl"] == pytest.approx(22000.0 - sell_fee - (20000.0 + expected_fee), abs=1e-2)
+    sell_fee = pt.calc_sell_fee(20900.0, cfg)
+    assert sell_fee == pytest.approx(5.23 + .21 + 10.45, abs=.01)
+    assert sell_t["pnl"] == pytest.approx(20900.0 - sell_fee - (19000.0 + expected_fee), abs=1e-2)
 
 
 def test_wechat_ssrf_and_token_masking(paper_db):
@@ -176,6 +218,7 @@ def test_backtest_zero_lookahead_and_paper_api(paper_db):
         "strategies": ["海龟突破策略", "阻力位突破策略", "多金叉共振", "2560战法"],
     })
     bt = pt.run_backtest(days=30)
+    assert bt["risk_locked"] is False and bt["account_lock_enabled"] is False
     assert bt["metrics"]["days"] == 30
     assert len(bt["equity"]) == 30
     for row in bt["equity"]:
@@ -210,33 +253,51 @@ def test_backtest_zero_lookahead_and_paper_api(paper_db):
             msgs.append(m)
         await web.web_app(scope, receive, send)
         st_code = next(m["status"] for m in msgs if m["type"] == "http.response.start")
-        return st_code, json.loads(b"".join(m.get("body", b"") for m in msgs))
+        content = b"".join(m.get("body", b"") for m in msgs)
+        return st_code, json.loads(content) if st_code != 404 else content.decode()
 
     code_st, data_st = asyncio.run(_asgi("GET", "/api/paper/state"))
     assert code_st == 200 and data_st["metrics"]["initial_cash"] == 100000.0
     code_cfg_bad, _ = asyncio.run(_asgi("POST", "/api/paper/config", {"enabled": "invalid_bool"}))
     assert code_cfg_bad == 400
     # 空白账户修改 initial_cash 与 max_positions 应立即同步到账户与返回 state
-    code_cfg_ok, data_cfg_ok = asyncio.run(_asgi("POST", "/api/paper/config", {"initial_cash": 10000, "max_positions": 2}))
+    code_cfg_ok, data_cfg_ok = asyncio.run(_asgi("POST", "/api/paper/config", {"initial_cash": 10000, "max_positions": 2,
+                                                                           "use_fundamental_filter": True}))
     assert code_cfg_ok == 200
     assert data_cfg_ok["state"]["metrics"]["initial_cash"] == 10000.0
     assert data_cfg_ok["state"]["metrics"]["cash"] == 10000.0
     assert data_cfg_ok["state"]["config"]["max_positions"] == 2
+    assert "use_fundamental_filter" not in data_cfg_ok["state"]["config"]
     # 精选好票接口必须正常跑通 engine.screen + 画线评估，不报 AttributeError
     code_pk, data_pk = asyncio.run(_asgi("POST", "/api/paper/picks", {"live": False}))
     assert code_pk == 200 and "items" in data_pk and "summary" in data_pk
     code_rst, data_rst = asyncio.run(_asgi("POST", "/api/paper/reset", {"initial_cash": 200000}))
     assert code_rst == 200 and data_rst["state"]["metrics"]["initial_cash"] == 200000.0
+    code_lock, data_lock = asyncio.run(_asgi("POST", "/api/paper/risk/lock"))
+    assert code_lock == 404
+    code_caps, caps = asyncio.run(_asgi("GET", "/api/capabilities"))
+    assert code_caps == 200 and caps["paper_account_lock"] is False
+    assert caps["paper_market_filter"] is False
+    assert caps["paper_fundamental_filter"] is False
+    assert caps["paper_near_limit_filter"] is False
+    assert caps["paper_algorithm"] is False and caps["paper_execution"] == pt.EXECUTION_VERSION
+    assert "paper_risk" not in caps and "paper_validation" not in caps
+    assert data_rst["state"]["risk"]["account_lock_enabled"] is False
+    assert data_rst["state"]["risk"]["broker_connected"] is False
 
 
-def test_backtest_signal_price_is_previous_close_and_cache_invalidates(paper_db, monkeypatch):
-    dates = _seed_synthetic_market(days=110)
-    cfg = pt._normalize_config({"use_drawing_filter": False, "min_amount_yi": .1, "max_hold_days": 1,
+@pytest.mark.parametrize("market", ["small", "weak"])
+def test_backtest_signal_price_is_previous_close_and_cache_invalidates(paper_db, monkeypatch, market):
+    dates = _seed_policy_market(days=110, count=1 if market == "small" else 101, weak_background=market == "weak")
+    cfg = pt._normalize_config({"use_drawing_filter": False, "min_amount_yi": .1, "max_hold_days": 1, "min_score": 0,
                                 "strategies": ["2560战法"]})
     def evaluate(feat, strategies, limit_pct=9.5):
         return [("2560战法", f"signal_close={feat[3][-1]}")]
     monkeypatch.setattr(pt.engine, "_eval_strategies_np", evaluate)
     result = pt.run_backtest(30, cfg)
+    assert result["market_filter_enabled"] is False
+    assert result["fundamental_filter_enabled"] is False
+    assert result["near_limit_filter_enabled"] is False
     buys = [t for t in result["trades"] if t["action"] == "BUY"]
     assert buys
     with db.connect() as conn:
@@ -265,42 +326,64 @@ def test_backtest_signal_price_is_previous_close_and_cache_invalidates(paper_db,
     assert pt.run_backtest(30, cfg) is not result
 
 
-def test_picks_missing_financials_are_rejected_and_historical_mode_is_offline(paper_db, monkeypatch):
+def test_picks_skip_financials_and_keep_quote_provenance(paper_db, monkeypatch):
     dates = _seed_synthetic_market(days=110)
-    cfg = pt._normalize_config({"use_drawing_filter": False, "use_fundamental_filter": True, "min_amount_yi": .1})
+    now = (pd.Timestamp(dates[-1]) + pd.offsets.BDay(1)).to_pydatetime().replace(hour=10, tzinfo=pt._CHINA_TZ)
+    monkeypatch.setattr(pt, "_now_cn", lambda: now)
+    monkeypatch.setattr(pt.sync, "_live_history_day", lambda *a: dates[-1])
+    with db.connect() as conn:
+        previous = conn.execute("SELECT close FROM daily WHERE code='sh.600519' AND date=?", (dates[-1],)).fetchone()[0]
+    price = round(previous * 1.03, 2)
+    snapshot = {"code": "sh.600519", "date": now.date().isoformat(), "quote_ts": now.strftime("%Y%m%d%H%M%S"),
+                "name": "测试股", "open": previous, "high": price, "low": previous, "close": price,
+                "prev_close": previous, "volume": 30e6, "amount": 30e6 * price, "turn": 4.,
+                "pctChg": round((price / previous - 1) * 100, 2)}
+    db._setting_set("paper_config", json.dumps({"use_drawing_filter": False, "use_fundamental_filter": True, "min_amount_yi": .1}))
+    cfg = pt.get_config()
+    assert "use_fundamental_filter" not in cfg
     row = {"代码": "sh.600519", "名称": "测试股", "收盘": 10., "涨跌幅%": 3., "换手率%": 4.,
            "成交额(亿)": 3., "策略": "2560战法", "信号说明": "测试信号"}
     monkeypatch.setattr(pt.engine, "screen", lambda *a, **kw: (pd.DataFrame([row]), {}))
-    monkeypatch.setattr(pt.sync, "_fetch_tencent_snapshots", lambda *a, **kw: {})
+    monkeypatch.setattr(pt.sync, "_fetch_tencent_snapshots", lambda *a, **kw: {"sh.600519": snapshot})
     monkeypatch.setattr(pt.sync, "fetch_hot_ranks", lambda *a, **kw: {})
     monkeypatch.setattr(pt.sync, "fetch_market_leaders", lambda *a, **kw: {})
     monkeypatch.setattr(pt.sync, "fetch_market_flow", lambda *a, **kw: {})
-    monkeypatch.setattr(pt.sync, "fetch_stock_fundamentals", lambda *a, **kw: {})
+    monkeypatch.setattr(pt, "run_backtest", lambda *a, **kw: pytest.fail("精选不得隐式运行历史检验"))
+    financial_calls = []
+    def no_financials(*a, **kw):
+        financial_calls.append(a)
+        raise AssertionError("Trading selection must not request financials")
+    monkeypatch.setattr(pt.sync, "fetch_stock_fundamentals", no_financials)
     result = pt.select_good_stocks(cfg=cfg, live=True)
-    assert result["items"] == []
-    assert any("财报数据缺失" in r["reason"] for r in result["rejected"])
+    assert result["items"][0]["code"] == row["代码"]
+    assert "fundamental_status" not in result["items"][0]
+    assert "financial_source" not in result["items"][0]
+    assert not result["rejected"]
+    assert result["items"][0]["signal_date"] == result["items"][0]["quote_date"] == snapshot["date"]
+    assert result["items"][0]["quote_ts"] == result["items"][0]["signal_ts"] == snapshot["quote_ts"]
     assert result["data_warnings"]
+    assert "validation" not in result and "algorithm" not in result
+    assert all("decision" not in item for item in result["items"])
+    snapshot_calls = []
     def must_not_fetch(*a, **kw):
+        snapshot_calls.append(a)
         raise AssertionError("Historical selection must not request today's data")
     monkeypatch.setattr(pt.sync, "_fetch_tencent_snapshots", must_not_fetch)
     historical = pt.select_good_stocks(cfg=cfg, as_of_date=dates[-1], live=True)
-    assert historical["items"][0]["fundamental_status"] == "not_checked"
     assert historical["items"][0]["quote_source"] == "本地日线"
-    monkeypatch.setattr(pt.sync, "_fetch_tencent_snapshots", lambda *a, **kw: {})
-    monkeypatch.setattr(pt.sync, "fetch_stock_fundamentals", lambda *a, **kw: {"financial": {"report_name": "空字段财报"}})
-    partial = pt.select_good_stocks(cfg=cfg, live=True)
-    assert not partial["items"] and any("财报关键字段不完整" in r["reason"] for r in partial["rejected"])
-    fin = {"report_date": "2026-09-30", "quarters": [{"profit_yi": 2.}, {"profit_yi": 1.}],
-           "loss_streak": 0, "debt_ratio": 20., "roe": 12., "profit_yoy": 5.}
-    monkeypatch.setattr(pt.sync, "fetch_stock_fundamentals", lambda *a, **kw: {"financial": fin})
+    assert not snapshot_calls
     monkeypatch.setattr(pt.sync, "_fetch_tencent_snapshots", lambda *a, **kw: {"sh.600519": {"date": "2099-01-01", "close": 99.}})
-    checked = pt.select_good_stocks(cfg=cfg, live=True)
-    assert checked["items"][0]["fundamental_status"] == "checked"
-    assert checked["items"][0]["quote_source"] == "本地日线" and checked["items"][0]["price"] == 10.
-    assert any("日期不匹配" in warning for warning in checked["data_warnings"])
-    monkeypatch.setattr(pt.sync, "_fetch_tencent_snapshots", lambda *a, **kw: {"sh.600519": {"date": dates[-1], "close": 10., "pctChg": 0.}})
+    mismatched = pt.select_good_stocks(cfg=cfg, live=True)
+    assert not mismatched["items"] and not mismatched["analysis"]["available"]
+    assert mismatched["data_warnings"]
+    monkeypatch.setattr(pt.sync, "_fetch_tencent_snapshots", lambda *a, **kw: {})
+    unavailable = pt.select_good_stocks(cfg=cfg, live=True)
+    assert not unavailable["items"] and not unavailable["analysis"]["available"]
+    monkeypatch.setattr(pt.sync, "_fetch_tencent_snapshots", lambda *a, **kw: {
+        "sh.600519": dict(snapshot, close=previous, pctChg=0.)})
     flat = pt.select_good_stocks(cfg=cfg, live=True)["items"][0]
     assert flat["pctChg"] == 0. and flat["quote_source"] == "腾讯行情"
+    assert not financial_calls
 
 
 def test_picks_reuse_only_matching_config_account_and_revision(paper_db, monkeypatch):
@@ -315,6 +398,8 @@ def test_picks_reuse_only_matching_config_account_and_revision(paper_db, monkeyp
     db.paper_account_reset(200000)
     mgr.refresh_picks(live=False)
     assert len(calls) == 3
+    mgr.refresh_picks(live=False, force=True)
+    assert len(calls) == 4
     assert pt._normalize_config({"strategies": [[], {}, "2560战法", "2560战法"], "max_positions": float("inf")})["strategies"] == ["2560战法"]
 
 
@@ -332,3 +417,567 @@ def test_drawing_failure_and_reported_divergence_do_not_pass_risk_filter(monkeyp
 def test_metrics_without_losses_does_not_invent_profit_ratio():
     metrics = pt._compute_metrics(100., 110., [], [{"action": "SELL", "pnl": 10., "fee": 0.}])
     assert metrics["win_rate"] == 100. and metrics["profit_factor"] is None
+    metrics = pt._compute_metrics(100., 0., [{"total_equity": 0.}],
+                                  [{"action": "SELL", "pnl": pnl} for pnl in (10., -10., 0.)])
+    assert metrics["max_drawdown_pct"] == 100. and metrics["profit_factor"] == 1.
+    assert metrics["closed_trades"] == 3 and metrics["win_rate"] == 33.3
+
+
+def test_pick_scores_keep_raw_points_and_explain_every_component(paper_db, monkeypatch):
+    _seed_synthetic_market()
+    cfg = pt._normalize_config({"min_amount_yi": .1})
+    rows = []
+    for code, price, amount in [("sh.600519", 10., 100.), ("sz.002361", 11., 3.), ("sh.600036", 12., 20.)]:
+        for strategy in ["2560战法", "阻力位突破策略"]:
+            rows.append({"代码": code, "名称": "测试", "收盘": price, "涨跌幅%": 3., "换手率%": 4.,
+                         "成交额(亿)": amount, "策略": strategy, "信号说明": "测试信号"})
+    monkeypatch.setattr(pt.engine, "screen", lambda *a, **kw: (pd.DataFrame(rows), {}))
+    monkeypatch.setattr(pt, "_evaluate_drawing_context", lambda df, price, pct: {
+        "reject": False, "score_delta": {10.: 35., 11.: 60., 12.: 50.}[price], "tags": [],
+        "support": None, "resistance": None, "stop_loss": price * .95, "take_profit": None, "note": "测试"})
+    result = pt.select_good_stocks(cfg=cfg, live=False)
+    assert {item["code"]: item["score"] for item in result["items"]} == {"sz.002361": 128., "sh.600036": 118., "sh.600519": 103.}
+    assert result["items"] == sorted(result["items"], key=pt._pick_sort_key)
+    assert result["score_version"] == "paper-rules-v2"
+    for rank, item in enumerate(result["items"], 1):
+        assert item["rank"] == rank
+        assert item["score"] == sum(p["value"] for p in item["score_components"])
+        assert item["quote_source"] == "本地日线"
+    tied = [dict(code=code, score=110., strategies=["a"] * count, amount_yi=amount)
+            for code, count, amount in [("sz.002361", 2, 3.00001), ("sh.600519", 2, 3.),
+                                         ("sh.600036", 1, 999.), ("sh.600001", 2, 3.00001)]]
+    assert [x["code"] for x in sorted(tied, key=pt._pick_sort_key)] == ["sh.600001", "sz.002361", "sh.600519", "sh.600036"]
+    assert result["ranking_rule"] == pt.PICK_RANKING_RULE
+    policy_tied = [dict(code=code, score=points, strategies=["a"], amount_yi=1., decision=dict(allowed=allowed, strength=strength))
+                   for code, points, allowed, strength in [("sh.600003", 999, False, 100), ("sh.600002", 999, True, 2),
+                                                           ("sh.600001", 1, True, 3), ("sh.600000", 99, True, 3)]]
+    assert [x["code"] for x in sorted(policy_tied, key=pt._pick_sort_key)] == ["sh.600002", "sh.600003", "sh.600000", "sh.600001"]
+
+
+@pytest.mark.parametrize("stale_first, expected", [(False, "sh.600519"), (True, "sz.002361")])
+def test_cycle_uses_shared_ranking_fresh_execution_quote_and_saves_audit(paper_db, monkeypatch, stale_first, expected):
+    now = datetime(2026, 12, 10, 10, 0, tzinfo=pt._CHINA_TZ)
+    monkeypatch.setattr(pt, "_now_cn", lambda: now)
+    pt.save_config({"max_positions": 1, "slippage_bps": 0., "min_score": 100})
+    mgr = pt.get_manager()
+    monkeypatch.setattr(pt, "_buy_approval", _ledger_approval)
+    items = [dict(code=code, name=code, price=10., score=score, strategies=["a", "b"], amount_yi=amount,
+                  strategy_main="a", reason="测试信号", stop_loss=9., take_profit=None, draw_note="",
+                  signal_date="2026-12-09", score_components=[{"label": "测试规则", "value": score}],
+                  decision=dict(allowed=True, strength=strength))
+             for code, score, amount, strength in [("sh.600519", 110., 100., 2), ("sz.002361", 110., 3., 3),
+                                                   ("sh.600001", 99., 999., 999)]]
+    monkeypatch.setattr(pt, "select_good_stocks", lambda **kw: {"date": "2026-12-09", "items": items})
+    def quotes(codes, live=True):
+        return {code: {"price": 12., "pctChg": 2., "date": "2026-12-10", "limit_up": 13., "limit_down": 10.,
+                       "source": "腾讯行情", "quote_ts": "20261210095000" if stale_first and code == "sh.600519" else "20261210100000",
+                       "tradable": True} for code in codes}
+    monkeypatch.setattr(mgr, "_latest_prices_for", quotes)
+    monkeypatch.setattr(pt.sync, "fetch_index_quote", lambda *a, **kw: {})
+    mgr.run_cycle(manual=True)
+    trade, = db.paper_trades_load()
+    assert trade["code"] == expected and trade["price"] == 12.
+    assert "手动运行" in trade["reason"] and "报价腾讯行情 20261210100000" in trade["reason"]
+    assert ("候选#2" if stale_first else "候选#1") in trade["reason"]
+    assert "积分明细：测试规则+" in trade["reason"] and pt.PICK_RANKING_RULE in trade["reason"]
+
+
+@pytest.mark.parametrize("hour, minute", [(9, 20), (11, 30), (12, 0), (14, 57), (17, 31)])
+def test_noncontinuous_session_never_records_paper_fills(paper_db, monkeypatch, hour, minute):
+    monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 10, hour, minute, tzinfo=pt._CHINA_TZ))
+    mgr = pt.get_manager()
+    def must_not_fetch(*a, **kw):
+        raise AssertionError("Out-of-session action must stop before fetching or trading")
+    monkeypatch.setattr(mgr, "_latest_prices_for", must_not_fetch)
+    assert not mgr.manual_buy("sh.600519")[0]
+    assert not mgr.manual_sell("sh.600519")[0]
+    assert mgr.run_cycle(manual=True)["actions"] == []
+    assert db.paper_positions_load() == [] and db.paper_trades_load() == []
+
+
+@pytest.mark.parametrize("patch", [{"source": "本地日线"}, {"quote_ts": "20261210095000"},
+                                   {"quote_ts": "20261210100001"}, {"date": "2026-12-09"},
+                                   {"quote_ts": None}, {"tradable": False}, {"price": float("nan")}])
+def test_unverified_quotes_cannot_buy_or_liquidate_positions(paper_db, monkeypatch, patch):
+    monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 10, 10, 0, tzinfo=pt._CHINA_TZ))
+    monkeypatch.setattr(pt.sync, "fetch_index_quote", lambda *a, **kw: {})
+    mgr = pt.get_manager()
+    quote = dict(price=10., pctChg=2., date="2026-12-10", source="腾讯行情", quote_ts="20261210100000", tradable=True)
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {code: dict(quote) for code in codes})
+    pos = dict(code="sh.600519", name="已有持仓", shares=100, cost_price=10., buy_fee=5.01, buy_date="2026-12-09",
+               high_water=10., stop_loss=9.5, take_profit=12.)
+    trade = dict(trade_date="2026-12-09", trade_time="10:00:00", code=pos["code"], name=pos["name"], price=10.,
+                 shares=100, amount=1000., fee=5.01)
+    db.paper_account_get()
+    db.paper_execute_buy(pos, trade, 98994.99)
+    before_cash = db.paper_account_get()["cash"]
+    quote.update({"price": 8., **patch})
+    assert not mgr.manual_buy("sz.002361")[0]
+    assert not mgr.manual_sell("sh.600519")[0]
+    mgr.run_cycle(allow_buy=False)
+    assert len(db.paper_positions_load()) == 1
+    assert len(db.paper_trades_load()) == 1
+    assert db.paper_account_get()["cash"] == before_cash
+
+
+def test_near_limit_prices_are_allowed_and_simulated_slippage_is_capped(paper_db):
+    cfg = pt.get_config()
+    for price in (10.77, 10.78, 10.99, 11.):
+        plan = pt._size_buy(price, cfg, 100000., [], limit_up=11., limit_down=9.)
+        assert plan["allowed"] and plan["entry_price"] <= 11.
+        assert plan["amount"] == round(plan["shares"] * plan["entry_price"], 2)
+    for price, upper, lower in [(11.01, 11., 9.), (8.99, 11., 9.), (10., None, 9.),
+                                (True, 11., 9.), (float("nan"), 11., 9.), (10., 9., 11.)]:
+        assert not pt._size_buy(price, cfg, 100000., [], limit_up=upper, limit_down=lower)["allowed"]
+    plan = pt._size_buy(11., cfg, 100000., [], limit_up=11., limit_down=9.)
+    assert plan["entry_price"] == 11.
+
+
+def test_atomic_ledger_rejects_duplicate_fills_and_stale_balances(paper_db):
+    db.paper_account_get()
+    def buy(code):
+        pos = dict(code=code, name="测试", shares=100, cost_price=10., buy_fee=5.01,
+                   buy_date="2026-12-09", high_water=10.)
+        trade = dict(code=code, name="测试", shares=100, price=10., amount=1000., fee=5.01,
+                     trade_date="2026-12-09", trade_time="10:00:00")
+        return pos, trade
+    def submit(code):
+        try:
+            db.paper_execute_buy(*buy(code), 98994.99)
+            return True
+        except ValueError:
+            return False
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(submit, ["sh.600001", "sz.000001"])) == [False, True]
+    held, = db.paper_positions_load()
+    assert not submit(held["code"])
+    assert db.paper_account_get()["cash"] == 98994.99 and len(db.paper_trades_load()) == 1
+    sell = dict(code=held["code"], name="测试", shares=100, price=11., amount=1100., fee=5.56,
+                pnl=89.43, pnl_pct=8.9, trade_date="2026-12-10", trade_time="10:00:00")
+    with pytest.raises(ValueError, match="资金"):
+        db.paper_execute_sell(held["code"], sell, 100000.)
+    assert db.paper_positions_load() and len(db.paper_trades_load()) == 1
+    db.paper_execute_sell(held["code"], sell, 100089.43)
+    with pytest.raises(ValueError, match="不存在"):
+        db.paper_execute_sell(held["code"], sell, 101183.87)
+    assert not db.paper_positions_load() and len(db.paper_trades_load()) == 2
+    assert db.paper_account_get()["cash"] == 100089.43
+
+
+@pytest.mark.parametrize("order_path", ["manual", "auto"])
+@pytest.mark.parametrize("code", ["sh.600001", "sh.688001"])
+def test_sell_slippage_respects_one_cent_tick_and_lower_limit(paper_db, monkeypatch, order_path, code):
+    monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 10, 10, tzinfo=pt._CHINA_TZ))
+    monkeypatch.setattr(pt.sync, "fetch_index_quote", lambda *a, **kw: {})
+    cfg = pt.save_config({"slippage_bps": 100.})
+    db.paper_account_get()
+    pos = dict(code=code, name="测试", shares=100, cost_price=10., buy_fee=5.01,
+               buy_date="2026-12-09", high_water=10., stop_loss=9.5)
+    trade = dict(code=pos["code"], name="测试", shares=100, price=10., amount=1000., fee=5.01,
+                 trade_date=pos["buy_date"], trade_time="10:00:00")
+    db.paper_execute_buy(pos, trade, 98994.99)
+    mgr = pt.get_manager()
+    quote = dict(price=9.01, pctChg=-9.9, date="2026-12-10", source="腾讯行情", quote_ts="20261210100000",
+                 tradable=True, limit_up=11., limit_down=9.)
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {c: dict(quote) for c in codes})
+    if order_path == "manual":
+        assert mgr.manual_sell(pos["code"])[0]
+    else:
+        mgr.run_cycle(allow_buy=False)
+    sold = db.paper_trades_load()[0]
+    assert sold["action"] == "SELL" and sold["price"] == 9. and sold["amount"] == 900.
+    assert sold["fee"] == pt.calc_sell_fee(900., cfg)
+    assert pt._slippage_price(10., 5.) == 10.01
+    assert pt._slippage_price(10., -5.) == 10.
+
+
+def test_state_metrics_use_complete_history_but_response_stays_bounded(paper_db, monkeypatch):
+    monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 10, 10, tzinfo=pt._CHINA_TZ))
+    db.paper_account_get()
+    with db.connect() as conn:
+        conn.executemany("INSERT INTO paper_trades(trade_date,trade_time,action,code,name,price,shares,amount,fee,pnl,pnl_pct) "
+                         "VALUES ('2026-12-09','10:00:00','SELL','sh.600001','测试',10,100,1000,.01,1,.1)", [()] * 220)
+        conn.executemany("INSERT INTO paper_equity(day,cash,market_value,total_equity,return_pct,positions_cnt) VALUES (?,?,0,?,0,0)",
+                         [(day.strftime("%Y-%m-%d"), value, value)
+                          for i, day in enumerate(pd.bdate_range(end="2026-12-09", periods=400))
+                          for value in [200000. if i == 0 else 100000.]])
+    state = pt.get_manager().get_state(False)
+    assert len(state["trades"]) == 200 and len(state["equity"]) == 365
+    assert state["metrics"]["realized_pnl"] == 220.
+    assert state["metrics"]["closed_trades"] == 220 and state["metrics"]["total_fees"] == 2.2
+    assert state["metrics"]["max_drawdown_pct"] == 50. and state["risk"]["drawdown_pct"] == 50.
+    original = db.paper_trades_load
+    reads = []
+    def load(limit=200, **kwargs):
+        reads.append(limit)
+        return original(limit, **kwargs)
+    monkeypatch.setattr(db, "paper_trades_load", load)
+    assert pt.get_manager().get_state(False)["metrics"]["closed_trades"] == 220
+    assert reads == [200]  # Unchanged fills reuse accurate cumulative statistics.
+    with db.connect() as conn:
+        conn.execute("INSERT INTO paper_trades(trade_date,trade_time,action,code,name,price,shares,amount,fee,pnl,pnl_pct) "
+                     "VALUES ('2026-12-10','10:00:00','SELL','sh.600001','测试',10,100,1000,.01,-2,-.2)")
+    assert pt.get_manager().get_state(False)["metrics"]["realized_pnl"] == 218.
+    assert reads[-2:] == [200, None]
+    db.paper_account_reset()
+    assert pt.get_manager().get_state(False)["metrics"]["closed_trades"] == 0
+
+
+def test_holding_days_use_observed_market_sessions_not_weekdays(paper_db):
+    with db.connect() as conn:
+        conn.executemany("INSERT INTO daily(code,date,close) VALUES ('sh.600001',?,10)",
+                         [(day,) for day in ("2026-09-30", "2026-10-09", "2026-10-12")])
+    assert pt._count_trade_days_between("2026-09-30", "2026-10-08") == 0
+    assert pt._count_trade_days_between("2026-09-30", "2026-10-09") == 1
+    assert pt._count_trade_days_between("2026-09-30", "2026-10-11") == 1
+    assert pt._count_trade_days_between("2026-09-30", "2026-10-13", current_session=True) == 3
+    assert pt._count_trade_days_between("2026-10-13", "2026-10-13", current_session=True) == 0
+
+
+def test_cycle_stale_quotes_preserve_prior_equity_and_empty_account_records_today(paper_db, monkeypatch):
+    monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 10, 10, tzinfo=pt._CHINA_TZ))
+    monkeypatch.setattr(pt.sync, "fetch_index_quote", lambda *a, **kw: {"price": 3500., "date": "2026-12-09"})
+    db.paper_account_get()
+    pos = dict(code="sh.600001", name="测试", shares=100, cost_price=10., buy_fee=5.01,
+               buy_date="2026-12-09", high_water=10.)
+    trade = dict(code=pos["code"], name="测试", shares=100, price=10., amount=1000., fee=5.01,
+                 trade_date=pos["buy_date"], trade_time="10:00:00")
+    db.paper_execute_buy(pos, trade, 98994.99)
+    db.paper_equity_upsert("2026-12-09", 98994.99, 1200., 100194.99, .19, 1, 3400.)
+    before = db.paper_equity_load()
+    mgr = pt.get_manager()
+    quote = dict(price=10., pctChg=0., date="2026-12-09", source="本地日线", quote_ts=None, tradable=False)
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {c: dict(quote) for c in codes})
+    result = mgr.run_cycle(allow_buy=False)
+    assert db.paper_equity_load() == before and "不保存净值" in result["message"]
+    quote.update(date="2026-12-10", source="腾讯行情", quote_ts="20261210100000", tradable=True, limit_up=11., limit_down=9.)
+    mgr.run_cycle(allow_buy=False)
+    assert db.paper_equity_load()[0] == before[0]
+    today = db.paper_equity_load()[-1]
+    assert today["day"] == "2026-12-10" and today["benchmark_close"] is None
+    db.paper_account_reset()
+    mgr.run_cycle(allow_buy=False)
+    assert db.paper_equity_load()[-1]["day"] == "2026-12-10"
+    assert db.paper_equity_load()[-1]["total_equity"] == 100000.
+
+
+def test_all_equity_writes_require_fresh_matching_remaining_valuations(paper_db, monkeypatch):
+    monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 10, 10, tzinfo=pt._CHINA_TZ))
+    monkeypatch.setattr(pt.sync, "fetch_index_quote", lambda *a, **kw: {})
+    mgr = pt.get_manager()
+    pos = {"code": "sh.600001", "shares": 100}
+    quote = dict(price=10., pctChg=0., date="2026-12-10", source="腾讯行情", quote_ts="20261210100000", tradable=True)
+    def record(q, price=10., day="2026-12-10"):
+        return mgr._record_equity_snapshot(100000., [(pos, price)], 100000., day, q)
+    assert not record({})
+    assert not record({pos["code"]: dict(quote, source="本地日线", date="2026-12-09")})
+    assert not record({pos["code"]: quote}, price=9.)
+    assert not record({pos["code"]: quote}, day="2026-12-09")
+    assert db.paper_equity_load() == []
+    assert record({pos["code"]: quote})
+    assert db.paper_equity_load()[-1]["total_equity"] == 101000.
+    # A cash-only remainder after selling needs no stock-price estimate.
+    assert mgr._record_equity_snapshot(100000., [], 100000., "2026-12-10", {})
+
+
+def test_manual_sell_with_stale_other_position_does_not_save_estimated_equity(paper_db, monkeypatch):
+    monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 10, 10, tzinfo=pt._CHINA_TZ))
+    mgr = pt.get_manager()
+    db.paper_account_get()
+    cash = 100000.
+    for code in ("sh.600001", "sz.000001"):
+        pos = dict(code=code, name="fixture", shares=100, cost_price=10., buy_fee=5.01,
+                   buy_date="2026-12-09", high_water=10.)
+        trade = dict(code=code, name="fixture", shares=100, price=10., amount=1000., fee=5.01,
+                     trade_date=pos["buy_date"], trade_time="10:00:00")
+        cash = round(cash - 1005.01, 2)
+        db.paper_execute_buy(pos, trade, cash)
+    quotes = {"sh.600001": dict(price=10., pctChg=0., date="2026-12-10", source="腾讯行情",
+                               quote_ts="20261210100000", tradable=True, limit_up=11., limit_down=9.),
+              "sz.000001": dict(price=10., pctChg=0., date="2026-12-09", source="本地日线", tradable=False)}
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: quotes)
+    assert mgr.manual_sell("sh.600001")[0]
+    assert db.paper_equity_load() == []
+    assert [p["code"] for p in db.paper_positions_load()] == ["sz.000001"]
+
+
+def test_position_sizing_uses_config_cash_fees_and_existing_exit_settings():
+    cfg = pt._normalize_config({"slippage_bps": 0.})
+    def size(cash, remaining=(), settings=None, **kw):
+        return pt._size_buy(10., settings or cfg, cash, remaining, limit_up=11., limit_down=9., **kw)
+    plan = size(100000.)
+    assert plan["allowed"] and plan["shares"] == 1900
+    assert plan["amount"] + plan["fee"] <= 20000.
+    assert plan["stop_loss"] == 9.5 and plan["take_profit"] is None
+    # A small account can buy a lot, without a fixed ATR/RR threshold.
+    assert size(10000.)["allowed"] and size(10000.)["shares"] == 100
+    assert not size(100.)["allowed"]
+    held = [(dict(shares=5000, stop_loss=1.), 10.)]
+    assert size(50000., held)["shares"] == 1900  # No fixed 60% total or 2% planned-risk cap.
+    large = size(100000., settings=dict(cfg, max_pos_pct=80.))
+    assert large["shares"] == 7900 and large["amount"] + large["fee"] <= 80000.
+    available = size(1010., held, settings=dict(cfg, max_pos_pct=100.))
+    assert available["shares"] == 100 and available["amount"] + available["fee"] <= 1010.
+    exits = size(100000., stop_loss=9.7, take_profit=11.2)
+    assert exits["stop_loss"] == 9.7 and exits["take_profit"] == 11.2
+    fallback = size(100000., stop_loss=10.1, take_profit=9.)
+    assert fallback["stop_loss"] == 9.5 and fallback["take_profit"] is None
+    for cash, positions in [(-1., []), (float("nan"), []), (float("inf"), []),
+                            (100000., [(dict(shares=100), float("nan"))]),
+                            (100000., [(dict(shares=-100), 10.)])]:
+        denied = size(cash, positions)
+        assert not denied["allowed"]
+        json.dumps(denied, allow_nan=False)
+
+
+def test_star_board_new_entries_require_200_shares_and_cap_single_order():
+    cfg = pt._normalize_config({"slippage_bps": 0., "max_pos_pct": 100.})
+    def size(cash, code):
+        return pt._size_buy(10., cfg, cash, [], limit_up=12., limit_down=8., code=code)
+    for code in ("sh.688001", "sh.689009"):
+        assert not size(1010., code)["allowed"]
+        assert "200股" in size(1010., code)["reasons"][0]
+        assert not size(2000., code)["allowed"]  # Commission is part of the minimum budget.
+        assert size(2010., code)["shares"] == 200
+        assert size(1e8, code)["shares"] == 100000
+    for code in ("sh.600001", "sz.000001", "sz.300001", "bj.920001"):
+        assert size(1010., code)["shares"] == 100
+        assert size(1e8, code)["shares"] == 100000
+
+
+def test_account_loss_and_legacy_locks_are_informational(paper_db, monkeypatch):
+    cfg = pt.get_config()
+    monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 10, 10, tzinfo=pt._CHINA_TZ))
+    db.paper_equity_upsert("2026-12-09", 110000., 0., 110000., 10., 0, None)
+    for raw in ('{"reason":"旧版紧急锁"}', "broken", "[]", "null", "{}", '{"reason":123}'):
+        db._setting_set("paper_risk_lock", raw)
+        db._setting_set("paper_risk_tracking", "broken")
+        state = pt._account_risk(cfg, 100000., [])
+        assert not state["locked"] and not state["latched"] and not state["account_lock_enabled"]
+        assert state["daily_loss_pct"] > 2 and state["drawdown_pct"] > 6
+        assert state["reasons"] == []
+        assert db._setting_get("paper_risk_lock") == raw
+        json.dumps(state, allow_nan=False)
+    state = pt._account_risk(cfg, float("nan"), [])
+    assert not state["locked"] and state["daily_loss_pct"] is None and state["exposure_pct"] is None
+    json.dumps(state, allow_nan=False)
+
+
+def test_legacy_lock_cannot_block_ledger_or_selling(paper_db, monkeypatch):
+    monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 10, 10, tzinfo=pt._CHINA_TZ))
+    mgr = pt.get_manager()
+    pos = dict(code="sh.600001", name="既有持仓", shares=100, cost_price=10., buy_fee=5.01,
+               buy_date="2026-12-09", high_water=10., stop_loss=9.5, take_profit=12.)
+    trade = dict(trade_date="2026-12-09", trade_time="10:00:00", code=pos["code"], name=pos["name"],
+                 price=10., shares=100, amount=1000., fee=5.01)
+    db.paper_account_get()
+    db._setting_set("paper_risk_lock", json.dumps({"reason": "旧版紧急锁"}))
+    db.paper_execute_buy(pos, trade, 98994.99)
+    assert len(db.paper_trades_load()) == 1 and db.paper_account_get()["cash"] == 98994.99
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {code: dict(price=10., pctChg=0.,
+                        date="2026-12-10", source="腾讯行情", quote_ts="20261210100000", tradable=True,
+                        limit_up=11., limit_down=9.) for code in codes})
+    monkeypatch.setattr(pt.sync, "fetch_index_quote", lambda *a, **kw: {})
+    assert mgr.manual_sell(pos["code"])[0]
+    assert not db.paper_positions_load() and len(db.paper_trades_load()) == 2
+    assert not mgr.get_state(False)["risk"]["locked"]
+
+
+@pytest.mark.parametrize("order_path", ["manual", "auto"])
+@pytest.mark.parametrize("market", ["small", "weak"])
+def test_paper_orders_validate_data_without_global_locks(paper_db, monkeypatch, order_path, market):
+    dates = _seed_policy_market(62, count=1 if market == "small" else 101, weak_background=market == "weak")
+    next_day = (pd.Timestamp(dates[-1]) + pd.offsets.BDay()).strftime("%Y-%m-%d")
+    now = datetime.fromisoformat(next_day + "T10:00:00").replace(tzinfo=pt._CHINA_TZ)
+    monkeypatch.setattr(pt, "_now_cn", lambda: now)
+    cfg = pt.save_config({"use_drawing_filter": False, "max_positions": 1, "min_score": 0, "max_pos_pct": 80.})
+    frame = pt.engine.load_market_arrays(dates[0], dates[-1], *db._cache_version())["sh.600001"]
+    close = float(frame[4][-1])
+    item = dict(code="sh.600001", name="服务端核查", signal_date=dates[-1],
+                strategy_main="2560战法", score=1., reason="服务端原因", strategies=["2560战法"], amount_yi=2., draw_note="")
+    q = dict(price=close, prev_close=close, pctChg=0., date=next_day, source="腾讯行情",
+             quote_ts=now.strftime("%Y%m%d%H%M%S"), tradable=True, is_st=False, name=item["name"],
+             limit_up=round(close*1.1, 2), limit_down=round(close*.9, 2))
+    monkeypatch.setattr(pt, "run_backtest", lambda *a, **kw: pytest.fail("买入不得隐式运行历史检验"))
+    db.paper_account_get()
+    with db.connect() as conn:
+        conn.execute("UPDATE paper_account SET cash=92000 WHERE id=1")
+    db._setting_set("paper_risk_lock", json.dumps({"reason": "旧版紧急锁"}))
+    db._setting_set("paper_risk_tracking", "broken")
+    account = pt._account_risk(cfg, 92000., [])
+    assert account["daily_loss_pct"] >= 8 and account["drawdown_pct"] >= 8 and not account["locked"]
+    plan = pt._buy_approval(item, q, cfg, 92000., [])
+    assert plan["allowed"], plan
+    for price in (q["limit_up"], q["limit_up"]*.98):
+        assert pt._buy_approval(item, {**q, "price": price}, cfg, 100000., [])["allowed"]
+    for patch in ({"limit_up": None}, {"price": q["limit_up"]+.01},
+                  {"prev_close": close*1.05}, {"quote_ts": "20000101100000"}, {"is_st": True},
+                  {"is_st": None}, {"name": "*ST新风险警示"}, {"name": "退市整理"}):
+        denied = pt._buy_approval(item, {**q, **patch}, cfg, 100000., [])
+        assert not denied["allowed"], patch
+    assert pt._buy_approval(item, {**q, "is_st": True, "name": "ST测试"}, dict(cfg, exclude_st=False), 100000., [])["allowed"]
+    assert not pt._buy_approval({**item, "signal_date": dates[-2]}, q, cfg, 100000., [])["allowed"]
+    assert pt._buy_approval({**item, "fundamental_status": "not_checked"}, q, cfg, 100000., [])["allowed"]
+    assert not pt._buy_approval(None, q, cfg, 100000., [])["allowed"]
+    for cash in (-1., float("nan"), float("inf")):
+        assert not pt._buy_approval(item, q, cfg, cash, [])["allowed"]
+    mgr = pt.get_manager()
+    picks = dict(items=[item], validation=dict(passed=False, version="old", reasons=["样本不足"]), date=dates[-1])
+    monkeypatch.setattr(mgr, "refresh_picks", lambda **kw: picks)
+    monkeypatch.setattr(pt, "select_good_stocks", lambda **kw: picks)
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {code: dict(q) for code in codes})
+    monkeypatch.setattr(mgr, "_dispatch_notify_async", lambda *a, **kw: None)
+    monkeypatch.setattr(pt.sync, "fetch_index_quote", lambda *a, **kw: {})
+    assert not mgr.manual_buy("sh.600002", score=99999, stop_loss=close-.01)[0]
+    assert not db.paper_trades_load()
+    if order_path == "manual":
+        assert mgr.manual_buy(item["code"], name="伪造名称", strategy="伪造策略", score=99999, stop_loss=close-.01)[0]
+    else:
+        result = mgr.run_cycle()
+        assert any("买入" in action for action in result["actions"]), result
+    pos, = db.paper_positions_load()
+    assert pos["name"] == item["name"] and pos["score"] == 1. and pos["stop_loss"] == plan["stop_loss"]
+    assert pos["shares"] == plan["shares"] and pos["shares"]*pos["cost_price"] > 60000.
+    assert pt.PICK_RANKING_RULE in pos["buy_reason"] and "算法批准" not in pos["buy_reason"]
+    assert len(db.paper_trades_load()) == 1
+    state = mgr.get_state(False)
+    assert state["risk"]["algorithm_enabled"] is False and state["risk"]["version"] == pt.EXECUTION_VERSION
+    assert "validation" not in state and "limits" not in state["risk"]
+    assert state["risk"]["real_trading_locked"] and not state["risk"]["broker_connected"]
+    assert state["risk"]["account_lock_enabled"] is False
+    assert state["risk"]["market_filter_enabled"] is False
+    assert state["risk"]["fundamental_filter_enabled"] is False
+    assert state["risk"]["near_limit_filter_enabled"] is False
+    assert state["risk"]["limit_up_mode"] == "paper_simulation"
+    assert not state["risk"]["locked"] and not state["risk"]["latched"]
+
+
+def test_reset_and_configuration_wait_for_inflight_trades(paper_db):
+    mgr = pt.get_manager()
+    db.paper_account_get()
+    for operation in (lambda: mgr.configure({"initial_cash": 200000.}), lambda: mgr.reset_account(300000.)):
+        started = threading.Event()
+        def change_account():
+            started.set()
+            return operation()
+        before = db.paper_account_get()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with mgr._lock:
+                future = pool.submit(change_account)
+                assert started.wait(1)
+                with pytest.raises(TimeoutError):
+                    future.result(timeout=.2)
+                assert db.paper_account_get() == before
+            future.result(timeout=5)
+    assert db.paper_account_get()["initial_cash"] == 300000.
+
+
+def test_live_position_refresh_revalues_one_snapshot_without_writing(paper_db, monkeypatch):
+    now = datetime(2026, 12, 11, 14, 0, tzinfo=pt._CHINA_TZ)
+    monkeypatch.setattr(pt, "_now_cn", lambda: now)
+    monkeypatch.setattr(pt.time, "monotonic", lambda: now.timestamp())
+    db.paper_account_get()
+    pos = dict(code="sh.600519", name="测试持仓", shares=100, cost_price=10., buy_fee=5.01,
+               buy_date="2026-12-10", high_water=10., stop_loss=9., take_profit=12.)
+    trade = dict(trade_date="2026-12-10", trade_time="10:00:00", code=pos["code"], name=pos["name"],
+                 price=10., shares=100, amount=1000., fee=5.01)
+    db.paper_execute_buy(pos, trade, 98994.99)
+    db.paper_equity_upsert("2026-12-10", 98994.99, 1000., 99994.99, -.01, 1)
+    db.paper_equity_upsert("2026-12-11", 98994.99, 1100., 100094.99, .09, 1)
+    before = (db.paper_account_get(), db.paper_positions_load(), db.paper_trades_load(), db.paper_equity_load())
+    mgr = pt.get_manager()
+    quote = dict(price=11., pctChg=10., date="2026-12-11", source="腾讯行情", quote_ts="20261211140000")
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {pos["code"]: dict(quote)})
+    monkeypatch.setattr(mgr, "run_cycle", lambda *a, **kw: pytest.fail("行情刷新不能执行交易"))
+    monkeypatch.setattr(mgr, "_dispatch_notify_async", lambda *a, **kw: pytest.fail("行情刷新不能推送交易"))
+    # A background cycle may hold this lock during network I/O; the read path must stay responsive.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with mgr._lock:
+            first = pool.submit(mgr.get_state).result(timeout=3)
+    quote.update(price=10.5, pctChg=5., quote_ts="20261211140005")
+    now += pt.timedelta(seconds=5)
+    second = mgr.get_state()
+    for state, price in [(first, 11.), (second, 10.5)]:
+        p, = state["positions"]
+        assert p["current_price"] == price and p["market_value"] == price * 100
+        assert p["unrealized_pnl"] == round(price * 100 - 1005.01, 2)
+        assert p["quote_status"] == "live" and p["quote_source"] == "腾讯行情"
+        assert state["metrics"]["total_equity"] == round(98994.99 + price * 100, 2)
+        assert state["equity"][-1]["total_equity"] == state["metrics"]["total_equity"]
+        assert state["equity"][-1]["return_pct"] == state["metrics"]["total_return_pct"]
+        assert state["quotes"]["live_count"] == 1
+    assert second["quotes"]["updated_at"] == "2026-12-11 14:00:05"
+    # Stale, daily and missing data must not acquire a fresh timestamp or a fictitious 0% daily change.
+    now += pt.timedelta(minutes=3)
+    assert mgr.get_state()["positions"][0]["quote_status"] == "delayed"
+    quote.update(source="本地日线", quote_ts=None, price=10.2)
+    now += pt.timedelta(seconds=1)
+    interrupted = mgr.get_state()
+    assert interrupted["quotes"]["delayed_count"] == 1
+    assert interrupted["positions"][0]["current_price"] == 10.5
+    assert "更新中断" in interrupted["positions"][0]["quote_label"]
+    mgr._valuation_cache = ((), 0., {})
+    assert mgr.get_state()["quotes"]["estimated_count"] == 1
+    quote.update(source="腾讯行情", quote_ts="20261211150000", price=99.)
+    now += pt.timedelta(seconds=1)
+    invalid = mgr.get_state()
+    assert invalid["positions"][0]["current_price"] == 10.
+    assert invalid["positions"][0]["quote_status"] == "invalid"
+    assert invalid["positions"][0]["day_pct"] is None
+    # A bad upstream timestamp cannot poison the cache and block the next valid tick.
+    now += pt.timedelta(seconds=1)
+    quote.update(price=10.6, quote_ts=now.strftime("%Y%m%d%H%M%S"))
+    assert mgr.get_state()["positions"][0]["current_price"] == 10.6
+    now += pt.timedelta(seconds=1)
+    quote.update(price=9., quote_ts="20261211140000")
+    regressed = mgr.get_state()["positions"][0]
+    assert regressed["current_price"] == 10.6 and regressed["quote_status"] == "delayed"
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda *a, **kw: {})
+    mgr._valuation_cache = ((), 0., {})
+    now += pt.timedelta(seconds=1)
+    missing = mgr.get_state()["positions"][0]
+    assert missing["quote_status"] == "cost" and missing["quote_time"] is None and missing["day_pct"] is None
+    assert before == (db.paper_account_get(), db.paper_positions_load(), db.paper_trades_load(), db.paper_equity_load())
+
+
+@pytest.mark.parametrize("hm,tick,status", [
+    ("10:00", "20261211095959", "live"),
+    ("10:00", "20261211095000", "delayed"),
+    ("10:00", "20261210150000", "delayed"),
+    ("12:00", "20261211113000", "paused"),
+    ("12:00", "20261211093000", "delayed"),
+    ("15:01", "20261211150000", "closed"),
+    ("15:01", "20261211100000", "delayed"),
+    ("10:00", "20261211100100", "invalid"),
+    ("10:00", "20261311100000", "invalid"),
+])
+def test_position_quote_time_is_not_request_time(hm, tick, status):
+    now = datetime.fromisoformat(f"2026-12-11T{hm}:00+08:00")
+    quote = dict(source="腾讯行情", date=f"{tick[:4]}-{tick[4:6]}-{tick[6:8]}", quote_ts=tick)
+    assert pt._valuation_quote_status(quote, now)["quote_status"] == status
+
+
+def test_position_refresh_reads_atomic_ledger_during_background_fill(paper_db, monkeypatch):
+    db.paper_account_get()
+    mgr = pt.get_manager()
+    original = db.paper_positions_load
+    filled = False
+    def fill_between_account_and_positions(*, connection=None):
+        nonlocal filled
+        if not filled:
+            filled = True
+            pos = dict(code="sh.600519", name="并发成交", shares=100, cost_price=10., buy_fee=5.01,
+                       buy_date="2026-12-10", high_water=10.)
+            trade = dict(trade_date="2026-12-10", trade_time="10:00:00", code=pos["code"], name=pos["name"],
+                         price=10., shares=100, amount=1000., fee=5.01)
+            db.paper_execute_buy(pos, trade, 98994.99)
+        return original(connection=connection)
+    monkeypatch.setattr(db, "paper_positions_load", fill_between_account_and_positions)
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda *a, **kw: {})
+    snapshot = mgr.get_state()
+    assert snapshot["metrics"]["cash"] == 100000.
+    assert snapshot["positions"] == snapshot["trades"] == []
+    following = mgr.get_state()
+    assert following["metrics"]["cash"] == 98994.99
+    assert len(following["positions"]) == len(following["trades"]) == 1
+    assert following["metrics"]["total_equity"] == 99994.99
