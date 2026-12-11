@@ -6571,6 +6571,17 @@ textarea:focus-visible {
   white-space: normal;
 }
 
+.pt-service-status {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding: 0 24px 14px;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.pt-service-status.is-error { color: var(--up); }
+
 .pt-bt-group {
   display: inline-flex;
   align-items: stretch;

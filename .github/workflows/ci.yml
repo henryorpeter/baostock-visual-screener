@@ -7,7 +7,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         python: ['3.12', '3.13']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -32,6 +32,7 @@ jobs:
       - run: node tests/test_intraday_quotes.cjs
       - run: node tests/test_board_polling.cjs
       - run: node tests/test_auction_loading.cjs
+      - run: node tests/test_resident_ui.cjs
       - run: node --check static/board-desk.js
       - run: node --check static/review-toolbox.js
       - run: git diff --check 4b825dc642cb6eb9a060e54bf8d69288fbee4904 HEAD -- . ':(exclude)static/lightweight-charts.standalone.production.js' ':(exclude)README.md'

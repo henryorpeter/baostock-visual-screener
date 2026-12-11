@@ -11,6 +11,7 @@ import math
 import ipaddress
 from pathlib import Path
 import re
+import socket
 import sys
 import threading
 import time
@@ -1478,7 +1479,10 @@ async def api_paper_config(request):
     for bkey in ("enabled", "use_drawing_filter", "exclude_st", "exclude_gem_star", "notify_enabled", "clear_token"):
         if bkey in body and not isinstance(body[bkey], bool):
             return JSONResponse({"error": f"{bkey} 参数必须为布尔值"}, status_code=400)
-    cfg = await asyncio.to_thread(paper_trader.get_manager().configure, body)
+    try:
+        cfg = await asyncio.to_thread(paper_trader.get_manager().configure, body)
+    except RuntimeError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=503)
     paper_trader.get_manager().wake()
     state = await asyncio.to_thread(paper_trader.get_manager().get_state, False)
     return JSONResponse({"ok": True, "config": paper_trader.public_config(cfg), "state": state})
@@ -1787,18 +1791,28 @@ def _parse_allowed_hosts(value):
     return hosts
 
 
-def run_server(host="127.0.0.1", port=8506, open_browser=False, allowed_hosts=None):
+def run_server(host="127.0.0.1", port=8506, open_browser=False, allowed_hosts=None, log_config=uvicorn.config.LOGGING_CONFIG):
     global _ALLOWED_HOSTS
     _ALLOWED_HOSTS = set(allowed_hosts or ())
     _ensure_utf8_stdio()
-    db._init_cache()
-    sync.get_sync_manager_singleton()
-    sync.get_radar_singleton().apply_saved_autostart()
-    paper_trader.get_manager().ensure_background()
-    if open_browser:
-        threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
-    uvicorn.run(web_app, host=host, port=port, log_level="warning", limit_concurrency=64,
-                forwarded_allow_ips="127.0.0.1,::1", h11_max_incomplete_event_size=16384)
+    # Acquire the real listening port before any scheduler or trader can run.
+    with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM) as listener:
+        if sys.platform == "win32":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((host, port))
+        listener.listen(socket.SOMAXCONN)
+        listener.setblocking(False)
+        db._init_cache()
+        sync.get_sync_manager_singleton()
+        sync.get_radar_singleton().apply_saved_autostart()
+        paper_trader.get_manager().ensure_background()
+        if open_browser:
+            threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
+        config = uvicorn.Config(web_app, host=host, port=port, log_level="warning", limit_concurrency=64,
+            forwarded_allow_ips="127.0.0.1,::1", h11_max_incomplete_event_size=16384, log_config=log_config)
+        uvicorn.Server(config).run(sockets=[listener])
 
 
 if __name__ == "__main__":

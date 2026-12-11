@@ -83,6 +83,18 @@
 
 ---
 
+## 后台常驻与自动运行
+
+交易总览中的「开启自动运行」同时启用自动巡检和当前用户的系统常驻任务；关闭网页或浏览器后仍会运行。点击「暂停自动运行」先停止后续自动交易，再取消自启动和自动恢复，网页仍可访问。开关操作失败会明确显示错误，不将未注册的后台任务显示为已常驻。
+
+- **Windows 10/11**：使用当前用户的任务计划程序，通过虚拟环境的 `pythonw.exe` 隐藏运行，不需要管理员权限或保存登录密码。
+- **macOS**：使用当前用户的 `LaunchAgent`，配置保存在 `~/Library/LaunchAgents/`。
+- **Linux**：使用 `systemd --user` 服务与恢复定时器，配置保存在 `$XDG_CONFIG_HOME/systemd/user/` 或 `~/.config/systemd/user/`。需要系统提供可用的 systemd 用户会话；不支持的环境会提示错误。
+
+三种平台均自动识别当前安装目录、用户和 Python 环境，支持空格及中文路径。需要先在目标电脑建立 Python 3.12/3.13 环境并安装依赖，再启动 `python launcher.py --prepare`，在同一个开关中启用常驻。移动项目后应先在原位置暂停，再在新位置重新开启；任务中的路径不会自动指向移动后的文件。
+
+端口固定为 **8506**，交易与调度器启动前先独占监听端口，避免打开多个启动器时出现两套交易任务。系统在登录后自动启动，后台程序退出后约一分钟重试；电脑关机、休眠和断网期间不能正常运行，普通用户任务也不保证注销后运行。Windows/macOS/Linux 的运行方式为用户级常驻，不是无需登录的系统服务。已有持仓和配置保存在原本的本地数据库，不为常驻另建账户；后台异常日志在 `.runtime/resident.log`，最多保留三个约2MB日志文件。
+
 ## 项目目录结构
 
 ```text
@@ -102,6 +114,7 @@ baostock-visual-screener/
 ├── assets/                  # README 演示动图与赞赏码素材
 ├── start.bat                # Windows 一键启动（复用已运行实例，不终止其他程序）
 ├── launcher.py              # 依赖版本检查、端口应用身份验证与安全启动
+├── resident.py              # Windows/macOS/Linux 用户级常驻任务与异常恢复
 ├── requirements.txt         # Python 依赖清单
 ├── LICENSE                  # 非商业署名许可协议（严禁商用）
 └── stock_cache.sqlite3      # 本地行情与自选池缓存库（首次同步后生成，已加入 .gitignore）
@@ -297,7 +310,7 @@ python web_server.py --port 8506
 - **Q：同步行情时偶发少量标的超时或缺失怎么办？**  
   A：再次点击「同步行情」即可，程序会自动跳过已完成项、仅增量补齐缺失的标的。
 - **Q：想运行自动化回归测试怎么执行？**  
-  A：先运行 `python -m pip install -r requirements-dev.txt`，再执行 `python -m pytest -q`；Node 回归为 `node tests/test_stock_flow.cjs`、`node tests/test_frontend.cjs`、`node tests/test_paper_polling.cjs`、`node tests/test_navigation.cjs`、`node tests/test_review_toolbox.cjs`、`node tests/test_intraday_quotes.cjs`、`node tests/test_board_polling.cjs`、`node tests/test_auction_loading.cjs`。测试使用隔离临时库；Node 检查不需要安装前端包。GitHub Actions 会对 Windows/Linux 的 Python 3.12/3.13 运行同组回归。
+  A：先运行 `python -m pip install -r requirements-dev.txt`，再执行 `python -m pytest -q`；Node 回归为 `node tests/test_stock_flow.cjs`、`node tests/test_frontend.cjs`、`node tests/test_paper_polling.cjs`、`node tests/test_navigation.cjs`、`node tests/test_review_toolbox.cjs`、`node tests/test_intraday_quotes.cjs`、`node tests/test_board_polling.cjs`、`node tests/test_auction_loading.cjs`、`node tests/test_resident_ui.cjs`。测试使用隔离临时库；Node 检查不需要安装前端包。GitHub Actions 会对 Windows/macOS/Linux 的 Python 3.12/3.13 运行同组回归。
 
 ---
 

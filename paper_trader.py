@@ -6,6 +6,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from functools import lru_cache
 from html import escape
 import json
+import logging
 import math
 import re
 import threading
@@ -20,6 +21,7 @@ import charts
 import db
 import engine
 import patterns
+import resident
 import sync
 
 
@@ -1146,6 +1148,7 @@ class PaperTradingManager:
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread = None
+        self._background_lock = threading.Lock()
         self._last_picks = None
         self._last_run_at = ""
         self._last_run_msg = "就绪"
@@ -1158,11 +1161,12 @@ class PaperTradingManager:
         self._trade_metrics_cache = (None, {})
 
     def ensure_background(self):
-        cfg = get_config()
-        if cfg.get("enabled") and (self._thread is None or not self._thread.is_alive()):
-            self._stop.clear()
-            self._thread = threading.Thread(target=self._loop, name="paper-trader", daemon=True)
-            self._thread.start()
+        with self._background_lock:
+            cfg = get_config()
+            if cfg.get("enabled") and (self._thread is None or not self._thread.is_alive()):
+                self._stop.clear()
+                self._thread = threading.Thread(target=self._loop, name="paper-trader", daemon=True)
+                self._thread.start()
 
     def wake(self):
         self.ensure_background()
@@ -1170,8 +1174,24 @@ class PaperTradingManager:
 
     def configure(self, patch):
         with self._lock:
-            cfg = save_config(patch)
+            enabling = isinstance(patch, dict) and patch.get("enabled") is True
+            previous = get_config()
+            if enabling:
+                # Do not report automatic persistence until the OS has accepted it.
+                resident.set_enabled(True)
+            try:
+                cfg = save_config(patch)
+            except Exception:
+                if enabling:
+                    try:
+                        resident.set_enabled(previous["enabled"])
+                    except RuntimeError:
+                        logging.exception("恢复后台常驻设置失败")
+                raise
             self._last_picks = self._picks_key = None
+            if isinstance(patch, dict) and patch.get("enabled") is False:
+                # Pause trading before attempting OS changes, even if the OS is unavailable.
+                resident.set_enabled(False)
             return cfg
 
     def reset_account(self, initial_cash=None):
@@ -1183,25 +1203,23 @@ class PaperTradingManager:
 
     def _loop(self):
         while not self._stop.is_set():
-            cfg = get_config()
-            if not cfg.get("enabled"):
-                self._wake.wait(timeout=30.0)
-                self._wake.clear()
-                continue
-            now_dt = _now_cn()
-            hm = now_dt.strftime("%H:%M")
-            is_weekday = now_dt.weekday() < 5
-            in_session = is_weekday and (("09:35" <= hm <= "11:30") or ("13:00" <= hm <= "14:58"))
-            if in_session:
-                try:
-                    allow_buy = hm >= "14:35" or (hm >= "09:40" and self._last_buy_day != now_dt.strftime("%Y-%m-%d"))
-                    self.run_cycle(manual=False, allow_buy=allow_buy)
-                except Exception as exc:
-                    with self._lock:
-                        self._last_run_msg = f"自动轮询异常：{exc}"
-                self._wake.wait(timeout=60.0)
-            else:
-                self._wake.wait(timeout=60.0)
+            interval = 60.
+            try:
+                cfg = get_config()
+                if not cfg.get("enabled"):
+                    interval = 30.
+                else:
+                    now_dt = _now_cn()
+                    hm = now_dt.strftime("%H:%M")
+                    in_session = now_dt.weekday() < 5 and (("09:35" <= hm <= "11:30") or ("13:00" <= hm <= "14:58"))
+                    if in_session:
+                        allow_buy = hm >= "14:35" or (hm >= "09:40" and self._last_buy_day != now_dt.strftime("%Y-%m-%d"))
+                        self.run_cycle(manual=False, allow_buy=allow_buy)
+            except Exception as exc:
+                with self._lock:
+                    self._last_run_msg = f"自动轮询异常：{exc}"
+                logging.exception("自动轮询失败，将在下一轮重试")
+            self._wake.wait(timeout=interval)
             self._wake.clear()
 
     def _latest_prices_for(self, codes, live=True):
@@ -1542,13 +1560,15 @@ class PaperTradingManager:
     def run_cycle(self, manual=False, allow_buy=True):
         """执行一轮完整自动模拟盘：盯持仓止盈止损 -> 精选好票自动建仓 -> 落盘当日净值。"""
         with self._lock:
+            cfg = get_config()
+            if not manual and not cfg.get("enabled"):
+                return {"actions": [], "message": "自动运行已暂停", "updated_at": self._last_run_at}
             now_dt = _now_cn()
             error = _paper_session_error(now_dt)
             if error:
                 self._last_run_at = now_dt.strftime("%H:%M:%S")
                 self._last_run_msg = error
                 return {"actions": [], "message": error, "updated_at": self._last_run_at}
-            cfg = get_config()
             acct = db.paper_account_get(cfg["initial_cash"])
             positions = db.paper_positions_load()
             now_dt = _now_cn()
@@ -1854,7 +1874,8 @@ class PaperTradingManager:
                        "delayed_count": sum(p["quote_status"] == "delayed" for p in enriched_pos),
                        "live_count": sum(p["quote_status"] == "live" for p in enriched_pos)},
             "runtime": {
-                "running": bool(cfg.get("enabled")),
+                "running": bool(cfg.get("enabled") and self._thread and self._thread.is_alive()),
+                "service": resident.status(),
                 "last_run_at": self._last_run_at,
                 "last_run_msg": self._last_run_msg,
             },

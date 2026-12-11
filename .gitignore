@@ -7,3 +7,4 @@ stock_cache.sqlite3-*
 .streamlit/secrets.toml
 .pytest_cache/
 .pytest_tmp/
+.runtime/

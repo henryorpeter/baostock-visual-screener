@@ -48,6 +48,26 @@ def test_manual_order_endpoints_clean_text_and_return_manager_result(monkeypatch
     assert calls[1] == ("sell", ("sh.600519", "手动卖出"))
 
 
+def test_auto_switch_native_failure_is_reported_without_starting_a_worker(monkeypatch):
+    class Manager:
+        def configure(self, patch):
+            assert patch == {"enabled": True}
+            raise RuntimeError("系统拒绝创建常驻任务")
+
+        def wake(self):
+            pytest.fail("failed native setup must not start a worker")
+
+    monkeypatch.setattr(web.paper_trader, "get_manager", Manager)
+    async def run():
+        async def receive():
+            return {"type": "http.request", "body": b'{"enabled":true}', "more_body": False}
+        request = Request({"type": "http", "headers": [(b"content-type", b"application/json")]}, receive)
+        response = await web.api_paper_config(request)
+        assert response.status_code == 503
+        assert json.loads(response.body)["error"] == "系统拒绝创建常驻任务"
+    asyncio.run(run())
+
+
 def test_chart_live_join_requires_adjustment_continuity_and_valid_ohlc():
     history = pd.DataFrame([
         {"date": pd.Timestamp("2026-12-10"), "open": 10., "high": 10.2,

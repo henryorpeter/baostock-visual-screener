@@ -499,6 +499,7 @@ def test_noncontinuous_session_never_records_paper_fills(paper_db, monkeypatch, 
                                    {"quote_ts": "20261210100001"}, {"date": "2026-12-09"},
                                    {"quote_ts": None}, {"tradable": False}, {"price": float("nan")}])
 def test_unverified_quotes_cannot_buy_or_liquidate_positions(paper_db, monkeypatch, patch):
+    pt.save_config({"enabled": True})
     monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 10, 10, 0, tzinfo=pt._CHINA_TZ))
     monkeypatch.setattr(pt.sync, "fetch_index_quote", lambda *a, **kw: {})
     mgr = pt.get_manager()
@@ -569,7 +570,7 @@ def test_atomic_ledger_rejects_duplicate_fills_and_stale_balances(paper_db):
 def test_sell_slippage_respects_one_cent_tick_and_lower_limit(paper_db, monkeypatch, order_path, code):
     monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 10, 10, tzinfo=pt._CHINA_TZ))
     monkeypatch.setattr(pt.sync, "fetch_index_quote", lambda *a, **kw: {})
-    cfg = pt.save_config({"slippage_bps": 100.})
+    cfg = pt.save_config({"slippage_bps": 100., "enabled": True})
     db.paper_account_get()
     pos = dict(code=code, name="测试", shares=100, cost_price=10., buy_fee=5.01,
                buy_date="2026-12-09", high_water=10., stop_loss=9.5)
@@ -635,6 +636,7 @@ def test_holding_days_use_observed_market_sessions_not_weekdays(paper_db):
 
 
 def test_cycle_stale_quotes_preserve_prior_equity_and_empty_account_records_today(paper_db, monkeypatch):
+    pt.save_config({"enabled": True})
     monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 10, 10, tzinfo=pt._CHINA_TZ))
     monkeypatch.setattr(pt.sync, "fetch_index_quote", lambda *a, **kw: {"price": 3500., "date": "2026-12-09"})
     db.paper_account_get()
@@ -833,6 +835,7 @@ def test_paper_orders_validate_data_without_global_locks(paper_db, monkeypatch, 
     if order_path == "manual":
         assert mgr.manual_buy(item["code"], name="伪造名称", strategy="伪造策略", score=99999, stop_loss=close-.01)[0]
     else:
+        pt.save_config({"enabled": True})
         result = mgr.run_cycle()
         assert any("买入" in action for action in result["actions"]), result
     pos, = db.paper_positions_load()

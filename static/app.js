@@ -183,6 +183,7 @@
     paperPollTimer: null,
     paperQuoteController: null,
     paperActionBusy: false,
+    paperServiceError: "",
     paperQuoteError: "",
     paperSettingsOpen: false,
     paperPicksFilter: "all",
@@ -8546,12 +8547,26 @@
     const pill = $("ptStatusPill");
     const autoBtn = $("btnPtToggleAuto");
     if (pill) {
-      pill.textContent = cfg.enabled ? "自动巡检中" : "手动模式";
+      const running = state.paperState?.runtime?.running;
+      pill.textContent = cfg.enabled ? (running ? "自动巡检中" : "自动任务待恢复") : "手动模式";
       pill.classList.toggle("is-live", Boolean(cfg.enabled));
     }
     if (autoBtn) {
-      autoBtn.textContent = cfg.enabled ? "暂停自动模拟" : "开启自动模拟";
+      autoBtn.textContent = cfg.enabled ? "暂停自动运行" : "开启自动运行";
       autoBtn.classList.toggle("active", Boolean(cfg.enabled));
+      autoBtn.setAttribute("aria-pressed", String(Boolean(cfg.enabled)));
+    }
+    const service = state.paperState?.runtime?.service;
+    const host = $("ptServiceStatus");
+    if (host) {
+      const error = state.paperServiceError || service?.error;
+      const mismatch = cfg.enabled && !service?.enabled;
+      host.textContent = error || (cfg.enabled ? (service?.enabled
+        ? "后台常驻已开启 · 关闭网页仍运行 · 登录后自动启动 · 退出后自动恢复"
+        : "常驻尚未启用，请重新开启自动运行；关闭程序后无法自动恢复")
+        : "自动运行已暂停 · 开启后可在后台持续运行");
+      host.classList.toggle("is-error", Boolean(error || mismatch));
+      host.setAttribute("role", error || mismatch ? "alert" : "status");
     }
   }
 
@@ -9257,20 +9272,28 @@
     });
 
     $("btnPtToggleAuto")?.addEventListener("click", async () => {
+      if (state.paperActionBusy) return;
       const next = !Boolean(state.paperState?.config?.enabled);
-      setPtLoading(true, next ? "正在开启自动模拟盘…" : "正在暂停自动模拟盘…", "正在更新后台巡检状态");
+      const btn = $("btnPtToggleAuto");
+      btn.disabled = true;
+      state.paperServiceError = "";
+      setPtLoading(true, next ? "正在启用后台常驻…" : "正在暂停自动运行…", "正在更新系统自启动与后台交易状态");
       try {
         const res = await apiJson("/api/paper/config", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ enabled: next }),
-        });
+        }, 30000);
+        if (res.state) state.paperState = res.state;
         if (state.paperState && res.config) state.paperState.config = res.config;
         syncPaperConfigForm(res.config);
-        showToast(next ? "已开启盘中自动模拟盘（休市零占用）" : "已暂停自动模拟盘");
+        showToast(next ? "后台常驻已开启，关闭网页后仍会运行" : "已暂停自动运行，并取消自启动");
       } catch (err) {
+        state.paperServiceError = err.message;
+        renderPaperExecutionStatus(state.paperState?.config);
         showToast(err.message, true);
       } finally {
+        btn.disabled = false;
         setPtLoading(false);
       }
     });
