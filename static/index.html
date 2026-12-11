@@ -4,11 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=146" />
+  <link rel="stylesheet" href="/static/app.css?v=149" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=127" />
   <link rel="stylesheet" href="/static/board-desk.css?v=132" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=147" defer></script>
+  <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
+  <script src="/static/time-wheel.js?v=149" defer></script>
+  <script src="/static/app.js?v=149" defer></script>
   <script src="/static/board-desk.js?v=135" defer></script>
   <script src="/static/review-toolbox.js?v=128" defer></script>
 </head>
@@ -1010,23 +1012,13 @@
       </section>
 
       <section class="pt-tail-card" aria-labelledby="ptTailTitle">
-        <div class="pt-tail-heading">
-          <div class="pt-tail-copy">
-            <div class="pt-tail-kicker">可选执行策略</div>
-            <h2 id="ptTailTitle">尾盘买入 · 次日冲高回落卖出</h2>
-          </div>
-          <label class="pt-tail-toggle">
-            <span id="ptTailState">未开启</span>
-            <input type="checkbox" id="ptTailNextday" role="switch" aria-label="尾盘买入、次日冲高回落卖出策略" aria-describedby="ptTailSummary ptTailCaveat" disabled />
-            <span class="pt-tail-toggle-track" aria-hidden="true"></span>
-          </label>
-        </div>
+        <button class="pt-sparrow-entry" id="btnPtTailSettings" type="button" aria-haspopup="dialog" aria-controls="ptTailDialog">
+          <span class="pt-sparrow-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="m5 22 9-3 9-13 1 9 4 3-6 1-5 7-3-4-9 3 4-5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="m14 19 8-8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></span>
+          <span class="pt-tail-copy"><span class="pt-tail-kicker">可选执行战法</span><span class="pt-sparrow-title" id="ptTailTitle">麻雀战法</span><span class="pt-sparrow-subtitle">尾盘布局 · 隔日冲高回落退出</span></span>
+          <span class="pt-sparrow-entry-end"><span class="pt-tail-state" id="ptTailState">读取中</span><span class="pt-sparrow-open">查看战法 <span aria-hidden="true">↗</span></span></span>
+        </button>
         <p class="pt-tail-summary" id="ptTailSummary">14:45 起至 14:55 前按已选策略买入；下一交易日未扣费浮盈达到 2% 后跟踪已观察高点，回落 1% 卖出，14:50 起尝试退出。</p>
-        <p class="pt-tail-caveat" id="ptTailCaveat">无法预知次日最高价。仅对新建的自动策略持仓生效，开启后“模拟一轮”也按此时间窗口执行；手动买卖不变。关闭本策略后，已有策略持仓仍按建仓时的退出计划管理；暂停自动运行会停止自动交易。日线历史回放无法验证这套盘中策略。</p>
-        <div class="pt-tail-footer">
-          <p class="pt-tail-feedback" id="ptTailFeedback" role="status" aria-live="polite">正在读取策略状态…</p>
-          <button class="btn-ghost pt-tail-settings-btn" id="btnPtTailSettings" type="button" aria-controls="ptSettingsPanel">调整策略参数 <span aria-hidden="true">↗</span></button>
-        </div>
+        <p class="pt-tail-feedback" id="ptTailCardFeedback" role="status" aria-live="polite">正在读取战法状态…</p>
       </section>
 
       <!-- Collapsible Risk, Strategy & WeChat Push Drawer -->
@@ -1054,17 +1046,6 @@
           <div class="pt-set-card">
             <div class="pt-set-title">参与精选的共振策略（点击勾选）</div>
             <div class="pt-strat-chips" id="ptStrategyChips"></div>
-            <div class="pt-tail-params">
-              <div class="pt-set-title">尾盘策略参数 <span>修改后点击“保存配置”</span></div>
-              <div class="pt-form-grid pt-tail-form-grid">
-                <label class="pt-field"><span>尾盘开始买入</span><input type="time" id="ptTailBuyStart" min="14:30" max="14:55" step="60" value="14:45" required /></label>
-                <label class="pt-field"><span>尾盘停止买入</span><input type="time" id="ptTailBuyEnd" min="14:31" max="14:56" step="60" value="14:55" required /></label>
-                <label class="pt-field"><span>次日最晚退出</span><input type="time" id="ptTailExitTime" min="09:30" max="14:56" step="60" value="14:50" required /></label>
-                <label class="pt-field"><span>未扣费浮盈触发(%)</span><input type="number" id="ptTailProfitActivate" min="0.1" max="30" step="0.1" value="2" required /></label>
-                <label class="pt-field"><span>观察高点回落(%)</span><input type="number" id="ptTailProfitDrawdown" min="0.1" max="10" step="0.1" value="1" required /></label>
-              </div>
-              <p class="pt-tail-param-note">参数随新持仓保存；既有策略持仓沿用原计划。止损、T+1、可用现金和报价校验继续生效；无有效报价时不成交，退出不保证成交或盈利。</p>
-            </div>
           </div>
 
           <div class="pt-set-card">
@@ -1337,6 +1318,32 @@
     </div>
     <div class="review-content" id="reviewContent"></div>
     <footer class="review-footer"><span>金额均标明单位 · 行情与榜单以各自交易日及快照时间为准</span><span class="review-footer-key"><kbd>Esc</kbd> 返回看盘</span></footer>
+  </dialog>
+  <dialog class="pt-sparrow-dialog" id="ptTailDialog" aria-labelledby="ptSparrowTitle" aria-describedby="ptSparrowIntro">
+    <header class="pt-sparrow-header">
+      <div><span class="pt-tail-kicker">交易战法 / T+1</span><h2 id="ptSparrowTitle">麻雀战法 <span class="pt-tail-state" id="ptTailDialogState">读取中</span></h2><p id="ptSparrowIntro">尾盘择机布局，次日跟踪冲高，在回落或到点时尝试退出。</p></div>
+      <button class="pt-sparrow-close" id="btnPtTailClose" type="button" aria-label="关闭麻雀战法弹窗"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
+    </header>
+    <div class="pt-sparrow-body">
+      <ol class="pt-sparrow-steps"><li><span>01</span><div><strong>尾盘买入</strong><small>按交易台已保存的选股策略筛选</small></div></li><li><span>02</span><div><strong>隔日跟踪</strong><small>达到浮盈阈值后跟踪已观察高点</small></div></li><li><span>03</span><div><strong>回落退出</strong><small>触发回落或最晚退出时间时尝试卖出</small></div></li></ol>
+      <div class="pt-sparrow-section-head"><h3>执行参数</h3><span>时间采用北京时间 · 精确到分钟</span></div>
+      <div class="pt-form-grid pt-tail-form-grid">
+        <div class="pt-field"><label for="ptTailBuyStart">尾盘开始买入</label><span class="pt-time-input"><input type="text" id="ptTailBuyStart" data-wheel-time data-min="14:30" data-max="14:55" inputmode="none" pattern="(?:[01][0-9]|2[0-3]):[0-5][0-9]" value="14:45" maxlength="5" autocomplete="off" required /><button type="button" data-time-for="ptTailBuyStart" aria-label="滚动选择尾盘开始买入时间"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg></button></span></div>
+        <div class="pt-field"><label for="ptTailBuyEnd">尾盘停止买入</label><span class="pt-time-input"><input type="text" id="ptTailBuyEnd" data-wheel-time data-min="14:31" data-max="14:56" inputmode="none" pattern="(?:[01][0-9]|2[0-3]):[0-5][0-9]" value="14:55" maxlength="5" autocomplete="off" required /><button type="button" data-time-for="ptTailBuyEnd" aria-label="滚动选择尾盘停止买入时间"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg></button></span></div>
+        <div class="pt-field"><label for="ptTailExitTime">次日最晚退出</label><span class="pt-time-input"><input type="text" id="ptTailExitTime" data-wheel-time data-min="09:30" data-max="14:56" data-market-time inputmode="none" pattern="(?:[01][0-9]|2[0-3]):[0-5][0-9]" value="14:50" maxlength="5" autocomplete="off" required /><button type="button" data-time-for="ptTailExitTime" aria-label="滚动选择次日最晚退出时间"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg></button></span></div>
+        <label class="pt-field"><span>未扣费浮盈触发 <small>%</small></span><input type="number" id="ptTailProfitActivate" min="0.1" max="30" step="0.1" value="2" required /></label>
+        <label class="pt-field"><span>观察高点回落 <small>%</small></span><input type="number" id="ptTailProfitDrawdown" min="0.1" max="10" step="0.1" value="1" required /></label>
+      </div>
+      <p class="pt-sparrow-save-note">“开启战法”会同时保存以上参数；“保存参数”仅更新参数。选股策略在交易台配置中保存，修改参数只影响后续新建持仓。</p>
+      <div class="pt-sparrow-notes" id="ptTailCaveat"><strong>执行说明</strong><p>持续自动买卖需要同时开启交易台的“自动运行”。开启战法后，“模拟一轮”也遵守尾盘买入时段；手动买卖不变。</p><p>无法预知次日最高价。关闭战法后，已有策略持仓仍按建仓时的退出计划管理；暂停自动运行会停止自动交易。止损、T+1、可用现金和报价校验继续生效；无有效报价时不成交，退出不保证成交或盈利。日线历史回放无法验证这套盘中策略。</p></div>
+    </div>
+    <footer class="pt-sparrow-footer"><p class="pt-tail-feedback" id="ptTailFeedback" role="status" aria-live="polite">正在读取战法状态…</p><div class="pt-sparrow-actions"><button class="btn-ghost" id="btnPtTailDisable" type="button" disabled>关闭战法</button><button class="btn-ghost" id="btnPtTailSave" type="button" disabled>保存参数</button><button class="btn-primary" id="btnPtTailEnable" type="button" disabled>开启战法</button></div></footer>
+    <div class="pt-time-wheel" id="ptTimeWheel" popover="auto" role="dialog" aria-labelledby="ptTimeWheelTitle" aria-describedby="ptTimeWheelHint">
+      <div class="pt-time-wheel-head"><h3 id="ptTimeWheelTitle">选择时间</h3><output id="ptTimeWheelPreview"></output></div>
+      <div id="ptTimeWheelMount"></div>
+      <p class="pt-time-wheel-hint" id="ptTimeWheelHint">滚动或上下滑动选择</p><p class="pt-time-wheel-error" id="ptTimeWheelError" role="status" aria-live="polite"></p>
+      <div class="pt-time-wheel-actions"><button class="btn-ghost" id="btnPtTimeCancel" type="button">取消</button><button class="btn-primary" id="btnPtTimeConfirm" type="button">确定时间</button></div>
+    </div>
   </dialog>
   <div class="toast-host" id="toastHost" role="status" aria-live="polite"></div>
 </body>

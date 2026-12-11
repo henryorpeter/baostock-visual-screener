@@ -7,13 +7,22 @@ const source = fs.readFileSync(path.join(__dirname, "../static/app.js"), "utf8")
 const html = fs.readFileSync(path.join(__dirname, "../static/index.html"), "utf8");
 const elements = new Map(), requests = [], renders = [];
 function element(id) {
-  if (!elements.has(id)) elements.set(id, {textContent:"", value:"", checked:false, disabled:false, attrs:{},
-    classList:{toggle(){}}, setAttribute(k,v){this.attrs[k]=v;}, addEventListener(_,fn){this.change=fn;}});
+  if (!elements.has(id)) elements.set(id, {textContent:"", value:"", disabled:false, attrs:{}, dataset:{}, error:"",
+    classList:{toggle(){}}, setAttribute(k,v){this.attrs[k]=v;}, addEventListener(type,fn){this[type]=fn;},
+    hasAttribute(name){return name==="data-market-time" && id==="ptTailExitTime";},
+    setCustomValidity(error){this.error=error;}, reportValidity(){return !this.error && this.value!=="" && (this.type!=="number" || (Number(this.value)>=.1 && Number(this.value)<=this.max));},
+    focus(){}, showModal(){this.open=true;}, close(){this.open=false;}});
   return elements.get(id);
 }
+const defaults={enabled:false, tail_nextday_enabled:false, tail_buy_start:"14:45", tail_buy_end:"14:55",
+  tail_exit_time:"14:50", tail_profit_activate_pct:2, tail_profit_drawdown_pct:.7};
+for(const [id,min,max] of [["ptTailBuyStart","14:30","14:55"],["ptTailBuyEnd","14:31","14:56"],["ptTailExitTime","09:30","14:56"]]) {
+  element(id).dataset={wheelTime:"",min,max};
+}
+for(const [id,max] of [["ptTailProfitActivate",30],["ptTailProfitDrawdown",10]]) Object.assign(element(id),{type:"number",max});
 const state = {view:"paper", paperActionBusy:false, paperTailError:"", paperTailSaving:false,
-  paperState:{config:{enabled:false,tail_nextday_enabled:false}, runtime:{}}};
-const context = vm.createContext({state, $:element, document:{hidden:false},
+  paperState:{config:{...defaults}, runtime:{}}};
+const context = vm.createContext({state, $:element, document:{hidden:false}, window:{},
   stopPaperPolling(){}, loadPaperState(){}, showToast(){},
   renderPaperAll(options){renders.push(options);context.renderPaperTailStrategy(state.paperState.config);},
   apiJson(url,opts){
@@ -21,49 +30,80 @@ const context = vm.createContext({state, $:element, document:{hidden:false},
     return new Promise((resolve,reject)=>requests.push({resolve,reject,payload:JSON.parse(opts.body)}));
   },
 });
+const wheel = fs.readFileSync(path.join(__dirname,"../static/time-wheel.js"),"utf8");
+vm.runInContext(wheel.slice(wheel.indexOf("  function timeError("),wheel.indexOf("  function update(")),context);
+context.window.KrTimeWheel={timeError:context.timeError};
+const timeInput={dataset:{min:"09:30",max:"14:56"},hasAttribute(){return true;}};
+for(const value of ["9:30","24:00","14:60","09:29","14:57","11:30","12:59",""]) assert(context.timeError(value,timeInput));
+for(const value of ["09:30","11:29","13:00","14:56"]) assert.equal(context.timeError(value,timeInput),"");
 vm.runInContext(source.slice(source.indexOf("  function renderPaperTailStrategy("),source.indexOf("  function renderPaperKpis(")),context);
-vm.runInContext(source.slice(source.indexOf('    $("ptTailNextday")?.addEventListener('),source.indexOf('    $("ptStrategyChips")?.addEventListener(')),context);
-const toggle=element("ptTailNextday"), feedback=element("ptTailFeedback"), replay=element("btnPtBacktest");
+vm.runInContext(source.slice(source.indexOf('    $("btnPtTailSettings")?.addEventListener('),source.indexOf('    $("ptStrategyChips")?.addEventListener(')),context);
+const feedback=element("ptTailFeedback"), replay=element("btnPtBacktest");
+function resolve(index) {
+  const cfg={...state.paperState.config,...requests[index].payload};
+  requests[index].resolve({config:cfg});
+}
 (async()=>{
   context.renderPaperTailStrategy(state.paperState.config);
-  assert.equal(toggle.checked,false);
   assert.equal(replay.disabled,false);
-  assert.match(element("ptTailSummary").textContent,/14:45.*14:55.*未扣费浮盈达到 2%.*回落 1%.*14:50/);
+  assert.equal(element("btnPtTailDisable").disabled,true);
+  assert.equal(element("btnPtTailEnable").disabled,false);
+  assert.match(element("ptTailSummary").textContent,/14:45.*14:55.*未扣费浮盈达到 2%.*回落 0.7%.*14:50/);
+  assert.match(html,/麻雀战法/);
   assert.match(html,/无法预知次日最高价/);
   assert.match(html,/已有策略持仓仍按建仓时的退出计划/);
-  element("ptTailBuyStart").value="14:35"; // Unsaved form draft must survive a switch.
-  toggle.checked=true;
-  const enable=toggle.change();
-  await toggle.change();
-  assert.equal(requests.length,1,"重复切换不得并发写入配置");
-  assert.deepEqual(requests[0].payload,{tail_nextday_enabled:true});
-  assert.equal(toggle.disabled,true);
-  requests[0].resolve({config:{enabled:false,tail_nextday_enabled:true}});
-  await enable;
-  assert.equal(state.paperState.config.enabled,false,"策略开关不得启用后台自动运行");
-  assert.equal(toggle.checked,true);
-  assert.equal(toggle.disabled,false);
+  assert.doesNotMatch(html,/id="ptTailNextday"|type="time" id="ptTail/);
+  element("btnPtTailSettings").click();
+  assert.equal(element("ptTailDialog").open,true);
+  assert.equal(element("ptTailProfitDrawdown").value,"0.7","打开弹窗必须保留已保存的自定义参数");
+  element("ptTailBuyStart").value="14:35";
+  element("ptInitialCash").value="123456";
+  const enable=element("btnPtTailEnable").click();
+  await element("btnPtTailEnable").click();
+  assert.equal(requests.length,1,"重复点击不得并发写入配置");
+  assert.deepEqual(requests[0].payload,{tail_buy_start:"14:35",tail_buy_end:"14:55",tail_exit_time:"14:50",
+    tail_profit_activate_pct:2,tail_profit_drawdown_pct:.7,tail_nextday_enabled:true});
+  assert.equal(element("btnPtTailEnable").disabled,true);
+  assert.equal(element("ptTailBuyStart").disabled,true,"保存中禁止继续修改被提交的参数");
+  assert.equal(element("btnPtTailSettings").disabled,true);
+  resolve(0); await enable;
+  assert.equal(element("ptTailBuyStart").disabled,false);
+  assert.equal(state.paperState.config.enabled,false,"开启战法不得启用后台自动运行");
+  assert.equal(state.paperState.config.tail_nextday_enabled,true);
+  assert.equal(element("btnPtTailDisable").disabled,false);
   assert.equal(replay.disabled,true,"日线回放不能冒充盘中策略回放");
-  assert.match(replay.title,/日线数据无法还原/);
   assert.match(feedback.textContent,/自动运行已暂停/);
-  assert.equal(element("ptTailBuyStart").value,"14:35");
+  assert.equal(element("ptInitialCash").value,"123456");
   assert.equal(renders[0].syncConfig,false);
-  toggle.checked=false;
-  const disable=toggle.change();
-  requests[1].resolve({config:{enabled:false,tail_nextday_enabled:false}});
-  await disable;
+  element("ptTailBuyStart").value="invalid";
+  const disable=element("btnPtTailDisable").click();
+  assert.deepEqual(requests[1].payload,{tail_nextday_enabled:false},"关闭战法不受未保存草稿限制");
+  resolve(1); await disable;
   assert.equal(replay.disabled,false);
-  toggle.checked=true;
-  const failed=toggle.change();
-  requests[2].reject(new Error("保存失败"));
-  await failed;
-  context.renderPaperTailStrategy(state.paperState.config);
-  assert.equal(toggle.checked,false,"失败时恢复服务端已保存的开关");
+  await element("btnPtTailEnable").click();
+  assert.equal(requests.length,2,"无效时间禁止开启或保存");
+  for(const [id,value] of [["ptTailBuyStart","14:29"],["ptTailBuyEnd","14:35"],["ptTailExitTime","11:30"],["ptTailProfitDrawdown","0"]]) {
+    context.syncPaperTailForm(state.paperState.config);
+    element(id).value=value;
+    await element("btnPtTailSave").click();
+    assert.equal(requests.length,2,`无效参数 ${id} 不得发出请求`);
+  }
+  context.syncPaperTailForm(state.paperState.config);
+  element("ptTailProfitDrawdown").value="0.9";
+  const save=element("btnPtTailSave").click();
+  assert.equal(Object.hasOwn(requests[2].payload,"tail_nextday_enabled"),false);
+  assert.equal(Object.hasOwn(requests[2].payload,"strategies"),false);
+  resolve(2); await save;
+  assert.equal(state.paperState.config.tail_nextday_enabled,false,"保存参数不得改变开关");
+  assert.equal(state.paperState.config.tail_profit_drawdown_pct,.9);
+  const failed=element("btnPtTailEnable").click();
+  requests[3].reject(new Error("保存失败")); await failed;
+  assert.equal(state.paperState.config.tail_nextday_enabled,false);
   assert.equal(feedback.textContent,"保存失败");
   assert.equal(feedback.attrs.role,"alert");
-  const unsupported=toggle.change();
-  requests[3].resolve({config:{enabled:false}});
+  const unsupported=element("btnPtTailEnable").click();
+  requests[4].resolve({config:{...state.paperState.config,tail_nextday_enabled:true,tail_profit_drawdown_pct:1}});
   await unsupported;
   assert.match(feedback.textContent,/配置未生效/);
-  console.log("tail strategy UI: isolated switch, races, drafts, replay limits and errors passed");
+  console.log("sparrow strategy UI: explicit actions, atomic parameters, races, drafts, validation and errors passed");
 })().catch(error=>{console.error(error);process.exitCode=1;});

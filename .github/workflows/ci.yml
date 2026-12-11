@@ -24,6 +24,7 @@ jobs:
       - run: python -m pip check
       - run: python -m pytest -q
       - run: node --check static/app.js
+      - run: node --check static/time-wheel.js
       - run: node tests/test_stock_flow.cjs
       - run: node tests/test_frontend.cjs
       - run: node tests/test_paper_polling.cjs

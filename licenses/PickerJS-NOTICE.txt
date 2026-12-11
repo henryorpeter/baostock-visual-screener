@@ -1,0 +1,6 @@
+Picker.js 1.2.1
+Upstream: https://github.com/fengyuanchen/pickerjs
+Artifact: https://registry.npmjs.org/pickerjs/-/pickerjs-1.2.1.tgz
+Tarball integrity: sha512-tGsSQiqaEm3fKyqCvyykxVpKPlHtJXNOgN62OEXH4kQtxeMwwTfqAvSUj4hE2BrAEs4VpSG3zH4Tmd0K0WFqmg==
+Bundled JS SHA-256 (LF-normalized): c8c227dbf17ea2dca5eeb2b1e99e3d553949c6b83fc061412caa8ed9e44790f8
+Local unmodified UMD build; MIT license retained. No remote assets required at runtime.

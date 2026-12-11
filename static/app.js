@@ -1238,7 +1238,7 @@
 
     // Keyboard shortcuts: / search, Esc close popovers or return to source, Up/Down step stock
     document.addEventListener("keydown", (e) => {
-      if ($("reviewDialog")?.open) return;
+      if ($("reviewDialog")?.open || $("ptTailDialog")?.open) return;
       const tag = document.activeElement?.tagName;
       const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
       if (e.key === "/" && !inInput && !state.mfFullscreen && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -8530,11 +8530,6 @@
     setVal("ptTrailDrop", cfg.trailing_drop_pct);
     setVal("ptMaxHold", cfg.max_hold_days);
     setVal("ptMinAmt", cfg.min_amount_yi);
-    setVal("ptTailBuyStart", cfg.tail_buy_start ?? "14:45");
-    setVal("ptTailBuyEnd", cfg.tail_buy_end ?? "14:55");
-    setVal("ptTailExitTime", cfg.tail_exit_time ?? "14:50");
-    setVal("ptTailProfitActivate", cfg.tail_profit_activate_pct ?? 2);
-    setVal("ptTailProfitDrawdown", cfg.tail_profit_drawdown_pct ?? 1);
     setChk("ptUseDrawing", cfg.use_drawing_filter);
     setChk("ptExcludeSt", cfg.exclude_st);
     setChk("ptExcludeGem", cfg.exclude_gem_star);
@@ -8581,21 +8576,30 @@
   function renderPaperTailStrategy(cfg) {
     if (!cfg) return;
     const enabled = Boolean(cfg.tail_nextday_enabled);
-    const toggle = $("ptTailNextday");
-    if (toggle) {
-      toggle.checked = enabled;
-      toggle.disabled = Boolean(state.paperTailSaving);
-      toggle.setAttribute("aria-busy", String(Boolean(state.paperTailSaving)));
+    for (const id of ["ptTailBuyStart", "ptTailBuyEnd", "ptTailExitTime", "ptTailProfitActivate", "ptTailProfitDrawdown", "btnPtTailSettings"]) {
+      if ($(id)) $(id).disabled = Boolean(state.paperTailSaving);
     }
-    const label = $("ptTailState");
-    if (label) label.textContent = enabled ? "已开启" : "未开启";
+    for (const [id, inactive] of [["btnPtTailEnable", enabled], ["btnPtTailDisable", !enabled], ["btnPtTailSave", false]]) {
+      const button = $(id);
+      if (!button) continue;
+      button.disabled = inactive || Boolean(state.paperTailSaving) || !state.paperState?.config;
+      button.setAttribute("aria-busy", String(Boolean(state.paperTailSaving)));
+    }
+    for (const id of ["ptTailState", "ptTailDialogState"]) {
+      const label = $(id);
+      if (label) {
+        label.textContent = enabled ? "已开启" : "未开启";
+        label.classList.toggle("is-live", enabled);
+      }
+    }
     const summary = $("ptTailSummary");
     if (summary) {
       const pct = value => Number(value).toLocaleString("zh-CN", { maximumFractionDigits: 2 });
       summary.textContent = `${cfg.tail_buy_start ?? "14:45"} 起至 ${cfg.tail_buy_end ?? "14:55"} 前按已选策略买入；下一交易日未扣费浮盈达到 ${pct(cfg.tail_profit_activate_pct ?? 2)}% 后跟踪已观察高点，回落 ${pct(cfg.tail_profit_drawdown_pct ?? 1)}% 卖出，${cfg.tail_exit_time ?? "14:50"} 起尝试退出。`;
     }
-    const feedback = $("ptTailFeedback");
-    if (feedback) {
+    for (const id of ["ptTailFeedback", "ptTailCardFeedback"]) {
+      const feedback = $(id);
+      if (!feedback) continue;
       feedback.textContent = state.paperTailError || (state.paperTailSaving ? "正在保存策略开关…"
         : enabled ? (cfg.enabled ? "已启用 · 后台按此规则管理新建自动持仓" : "已启用 · 自动运行已暂停；手动“模拟一轮”仍按此规则执行")
           : "策略未开启 · 使用原有买卖规则");
@@ -8610,6 +8614,68 @@
     }
     const days = $("ptBtDays");
     if (days) days.disabled = enabled;
+  }
+
+  function syncPaperTailForm(cfg) {
+    const fields = { ptTailBuyStart: cfg.tail_buy_start ?? "14:45", ptTailBuyEnd: cfg.tail_buy_end ?? "14:55",
+      ptTailExitTime: cfg.tail_exit_time ?? "14:50", ptTailProfitActivate: cfg.tail_profit_activate_pct ?? 2,
+      ptTailProfitDrawdown: cfg.tail_profit_drawdown_pct ?? 1 };
+    for (const [id, value] of Object.entries(fields)) {
+      const input = $(id);
+      if (input) { input.value = String(value); input.setCustomValidity(""); }
+    }
+  }
+
+  function paperTailParameters() {
+    for (const id of ["ptTailBuyStart", "ptTailBuyEnd", "ptTailExitTime", "ptTailProfitActivate", "ptTailProfitDrawdown"]) {
+      const input = $(id);
+      if (!input) return null;
+      input.setCustomValidity("");
+      if (input.dataset.wheelTime !== undefined) {
+        input.setCustomValidity(window.KrTimeWheel?.timeError(input.value, input) ?? "时间选择组件未加载，请刷新页面重试");
+      }
+      if (!input.reportValidity()) return null;
+    }
+    if ($("ptTailBuyStart").value >= $("ptTailBuyEnd").value) {
+      $("ptTailBuyEnd").setCustomValidity("停止买入时间必须晚于开始买入时间");
+      $("ptTailBuyEnd").reportValidity();
+      return null;
+    }
+    return { tail_buy_start: $("ptTailBuyStart").value, tail_buy_end: $("ptTailBuyEnd").value,
+      tail_exit_time: $("ptTailExitTime").value, tail_profit_activate_pct: Number($("ptTailProfitActivate").value),
+      tail_profit_drawdown_pct: Number($("ptTailProfitDrawdown").value) };
+  }
+
+  async function savePaperTailStrategy(enabled) {
+    const cfg = state.paperState?.config;
+    if (!cfg || state.paperActionBusy) return;
+    const payload = enabled === false ? { tail_nextday_enabled: false } : paperTailParameters();
+    if (!payload) return;
+    if (enabled === true) payload.tail_nextday_enabled = true;
+    state.paperActionBusy = state.paperTailSaving = true;
+    state.paperTailError = "";
+    stopPaperPolling();
+    renderPaperTailStrategy(cfg);
+    try {
+      const res = await apiJson("/api/paper/config", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      });
+      const saved = res.config || res.state?.config;
+      if (!saved || Object.entries(payload).some(([key, value]) => saved[key] !== value)) {
+        throw new Error("战法配置未生效，请刷新页面核对后重试");
+      }
+      if (res.state) state.paperState = res.state;
+      state.paperState.config = saved;
+      renderPaperAll({ syncConfig: false, refreshPicks: false, redrawCurve: false });
+      showToast(enabled === true ? "麻雀战法已开启，参数已保存；自动运行状态保持不变"
+        : enabled === false ? "麻雀战法已关闭，既有持仓沿用原退出计划" : "麻雀战法参数已保存，新建策略持仓使用新参数");
+    } catch (err) {
+      state.paperTailError = err.message;
+    } finally {
+      state.paperActionBusy = state.paperTailSaving = false;
+      renderPaperTailStrategy(state.paperState?.config);
+      if (state.view === "paper" && !document.hidden) loadPaperState(true);
+    }
   }
 
   function renderPaperKpis(metrics, cfg) {
@@ -9223,42 +9289,20 @@
     });
 
     $("btnPtTailSettings")?.addEventListener("click", () => {
-      state.paperSettingsOpen = true;
-      $("ptSettingsPanel")?.classList.remove("hidden");
-      $("btnPtSettings")?.classList.add("active");
-      $("ptTailBuyStart")?.focus();
-    });
-
-    $("ptTailNextday")?.addEventListener("change", async () => {
       const cfg = state.paperState?.config;
-      if (!cfg || state.paperActionBusy) {
-        renderPaperTailStrategy(cfg);
-        return;
-      }
-      const next = Boolean($("ptTailNextday").checked);
-      state.paperActionBusy = state.paperTailSaving = true;
-      state.paperTailError = "";
-      stopPaperPolling();
+      if (!cfg) return;
+      syncPaperTailForm(cfg);
       renderPaperTailStrategy(cfg);
-      try {
-        const res = await apiJson("/api/paper/config", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tail_nextday_enabled: next }),
-        });
-        if (res.config?.tail_nextday_enabled !== next) throw new Error("策略配置未生效，请重启本地程序后重试");
-        if (res.state) state.paperState = res.state;
-        else state.paperState.config = res.config;
-        renderPaperAll({ syncConfig: false, refreshPicks: false, redrawCurve: false });
-        showToast(next ? "已开启尾盘策略，自动运行状态保持不变" : "已关闭新建尾盘策略持仓，既有持仓沿用原退出计划");
-      } catch (err) {
-        state.paperTailError = err.message;
-      } finally {
-        state.paperActionBusy = state.paperTailSaving = false;
-        renderPaperTailStrategy(state.paperState?.config);
-        if (state.view === "paper" && !document.hidden) loadPaperState(true);
-      }
+      $("ptTailDialog")?.showModal();
     });
+    $("btnPtTailClose")?.addEventListener("click", () => $("ptTailDialog")?.close());
+    $("ptTailDialog")?.addEventListener("close", () => {
+      window.KrTimeWheel?.close();
+      $("btnPtTailSettings")?.focus();
+    });
+    $("btnPtTailEnable")?.addEventListener("click", () => savePaperTailStrategy(true));
+    $("btnPtTailDisable")?.addEventListener("click", () => savePaperTailStrategy(false));
+    $("btnPtTailSave")?.addEventListener("click", () => savePaperTailStrategy());
 
     $("ptStrategyChips")?.addEventListener("click", (e) => {
       const btn = e.target.closest(".pt-strat-chip");
@@ -9279,19 +9323,6 @@
 
     $("btnPtSaveCfg")?.addEventListener("click", async () => {
       if (state.paperActionBusy) return;
-      const tailFields = ["ptTailBuyStart", "ptTailBuyEnd", "ptTailExitTime", "ptTailProfitActivate", "ptTailProfitDrawdown"];
-      if (tailFields.some(id => { const el = $(id); return el && !el.reportValidity(); })) return;
-      if ($("ptTailBuyStart")?.value >= $("ptTailBuyEnd")?.value) {
-        showToast("尾盘开始买入时间必须早于停止时间", true);
-        $("ptTailBuyEnd")?.focus();
-        return;
-      }
-      const exitTime = $("ptTailExitTime")?.value;
-      if (exitTime >= "11:30" && exitTime < "13:00") {
-        showToast("退出时间请选择连续交易时段，避开午间休市", true);
-        $("ptTailExitTime")?.focus();
-        return;
-      }
       const payload = {
         initial_cash: Number($("ptInitialCash")?.value) || 100000,
         max_positions: Number($("ptMaxPos")?.value) || 5,
@@ -9301,11 +9332,6 @@
         trailing_drop_pct: Number($("ptTrailDrop")?.value) || 2.5,
         max_hold_days: Number($("ptMaxHold")?.value) || 15,
         min_amount_yi: Number($("ptMinAmt")?.value) || 1,
-        tail_buy_start: $("ptTailBuyStart")?.value || "14:45",
-        tail_buy_end: $("ptTailBuyEnd")?.value || "14:55",
-        tail_exit_time: $("ptTailExitTime")?.value || "14:50",
-        tail_profit_activate_pct: Number($("ptTailProfitActivate")?.value ?? 2),
-        tail_profit_drawdown_pct: Number($("ptTailProfitDrawdown")?.value ?? 1),
         use_drawing_filter: Boolean($("ptUseDrawing")?.checked),
         exclude_st: Boolean($("ptExcludeSt")?.checked),
         exclude_gem_star: Boolean($("ptExcludeGem")?.checked),
