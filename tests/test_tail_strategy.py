@@ -1,0 +1,301 @@
+"""Tail entries and causal next-session exits use an isolated paper ledger."""
+from datetime import datetime
+from pathlib import Path
+import shutil
+from types import SimpleNamespace
+import uuid
+
+import pytest
+
+import db
+import paper_trader as pt
+
+
+CODE = "sh.600519"
+
+
+def _time(value):
+    return datetime.fromisoformat(value).replace(tzinfo=pt._CHINA_TZ)
+
+
+@pytest.fixture
+def tail_env(monkeypatch):
+    directory = Path(__file__).resolve().parents[1] / ".pytest_tmp" / uuid.uuid4().hex
+    directory.mkdir(parents=True)
+    monkeypatch.setattr(db, "CACHE_DB", directory / "tail.sqlite3")
+    monkeypatch.setattr(db, "_CACHE_INIT_PATH", None)
+    db._invalidate_status_cache()
+    db._init_cache()
+    manager = pt.PaperTradingManager()
+    monkeypatch.setattr(pt, "_MANAGER", manager)
+    env = SimpleNamespace(now=_time("2026-12-11 14:45:00"), price=10., patch={}, manager=manager, scans=0)
+    monkeypatch.setattr(pt, "_now_cn", lambda: env.now)
+    monkeypatch.setattr(pt.sync, "fetch_index_quote", lambda *a, **kw: {})
+    monkeypatch.setattr(pt, "send_wechat_notify", lambda *a, **kw: pytest.fail("test sent a notification"))
+
+    def quotes(codes, live=True):
+        return {code: {**dict(price=env.price, pctChg=2., date=env.now.date().isoformat(),
+                             quote_ts=env.now.strftime("%Y%m%d%H%M%S"), source="腾讯行情", tradable=True,
+                             limit_up=15., limit_down=7.), **env.patch} for code in codes}
+
+    monkeypatch.setattr(manager, "_latest_prices_for", quotes)
+    env.quotes = quotes
+    env.item = dict(code=CODE, name="测试标的", score=110., strategies=["测试策略"], amount_yi=3.,
+                    strategy_main="测试策略", reason="测试信号", stop_loss=8., take_profit=None,
+                    draw_note="", signal_date="2026-12-11", score_components=[])
+
+    def picks(**kwargs):
+        env.scans += 1
+        return {"date": env.now.date().isoformat(), "items": [dict(env.item)]}
+
+    monkeypatch.setattr(pt, "select_good_stocks", picks)
+    monkeypatch.setattr(manager, "refresh_picks", picks)
+    # Entry timing and accounting are under test; selection approval has its own suite.
+    monkeypatch.setattr(pt, "_buy_approval", lambda item, quote, cfg, cash, remaining:
+                        pt._size_buy(quote["price"], cfg, cash, remaining, item["stop_loss"], None,
+                                     quote["limit_up"], quote["limit_down"], code=item["code"]))
+    pt.save_config({"enabled": True, "tail_nextday_enabled": True, "tail_buy_start": "14:45",
+                    "tail_buy_end": "14:55", "tail_profit_activate_pct": 2., "tail_profit_drawdown_pct": 1.,
+                    "tail_exit_time": "14:50", "max_positions": 1, "min_score": 1,
+                    "initial_cash": 100000., "slippage_bps": 0., "trailing_activate_pct": 8.,
+                    "trailing_drop_pct": 2.5, "notify_enabled": False})
+    try:
+        yield env
+    finally:
+        db._invalidate_status_cache()
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _seed_position(*, plan="", day="2026-12-11"):
+    db.paper_account_get()
+    pos = dict(code=CODE, name="测试标的", shares=100, cost_price=10., buy_fee=5.01,
+               buy_date=day, buy_strategy="测试策略", high_water=10., stop_loss=8., take_profit=None,
+               exit_plan=plan)
+    trade = dict(code=CODE, name=pos["name"], shares=100, price=10., amount=1000., fee=5.01,
+                 trade_date=day, trade_time="14:45:00")
+    db.paper_execute_buy(pos, trade, 98994.99)
+    return pos
+
+
+def test_legacy_position_migration_preserves_the_existing_ledger(tail_env, monkeypatch):
+    _seed_position()
+    before = (db.paper_account_get(), db.paper_positions_load(), db.paper_trades_load())
+    with db.connect() as conn:
+        conn.execute("ALTER TABLE paper_positions DROP COLUMN exit_plan")
+    monkeypatch.setattr(db, "_CACHE_INIT_PATH", None)
+    db._init_cache()
+    assert before == (db.paper_account_get(), db.paper_positions_load(), db.paper_trades_load())
+
+
+@pytest.mark.parametrize("clock, expected", [("14:44:59", False), ("14:45:00", True),
+                                             ("14:54:59", True), ("14:55:00", False)])
+def test_tail_entry_window_is_half_open_in_shared_cycle(tail_env, clock, expected):
+    tail_env.now = _time("2026-12-11 " + clock)
+    tail_env.manager.run_cycle(manual=True)
+    positions = db.paper_positions_load()
+    assert bool(positions) is expected
+    assert len(db.paper_trades_load()) == int(expected)
+    if expected:
+        assert positions[0]["exit_plan"]
+
+
+@pytest.mark.parametrize("clock, stamp", [("14:45:00", "20261211144459"),
+                                         ("14:46:00", "20261211144544")])
+def test_tail_entry_rejects_quote_before_window_or_older_than_15_seconds(tail_env, clock, stamp):
+    tail_env.now = _time("2026-12-11 " + clock)
+    tail_env.patch["quote_ts"] = stamp
+    tail_env.manager.run_cycle(manual=True)
+    assert not db.paper_positions_load() and not db.paper_trades_load()
+
+
+def test_tail_entry_rechecks_window_after_slow_stock_scan(tail_env, monkeypatch):
+    tail_env.now = _time("2026-12-11 14:54:59")
+    def slow_scan(**kwargs):
+        tail_env.now = _time("2026-12-11 14:55:00")
+        return {"date": "2026-12-11", "items": [tail_env.item]}
+    monkeypatch.setattr(pt, "select_good_stocks", slow_scan)
+    tail_env.manager.run_cycle(manual=True)
+    assert not db.paper_positions_load() and not db.paper_trades_load()
+
+
+def test_tail_buy_cannot_sell_or_arm_peak_on_entry_day(tail_env):
+    initial_plan = pt._new_tail_exit_plan(pt.get_config())
+    _seed_position(plan=initial_plan)
+    for clock, price in [("14:46:00", 11.), ("14:51:00", 10.5)]:
+        tail_env.now, tail_env.price = _time("2026-12-11 " + clock), price
+        tail_env.manager.run_cycle(allow_buy=False)
+    pos, = db.paper_positions_load()
+    assert pos["exit_plan"] == initial_plan
+    assert len(db.paper_trades_load()) == 1
+
+
+def test_next_session_observed_peak_survives_restart_and_parameter_changes(tail_env, monkeypatch):
+    _seed_position(plan=pt._new_tail_exit_plan(pt.get_config()))
+    tail_env.now, tail_env.price = _time("2026-12-14 09:35:00"), 10.4
+    tail_env.patch["high"] = 99.  # A daily/earlier high must not manufacture an observed peak.
+    tail_env.manager.run_cycle(allow_buy=False)
+    assert len(db.paper_trades_load()) == 1
+    persisted_plan = db.paper_positions_load()[0]["exit_plan"]
+    assert persisted_plan
+
+    # Disabling new entries and changing defaults must not rewrite an existing exit plan.
+    pt.save_config({"tail_nextday_enabled": False, "tail_profit_activate_pct": 30.,
+                    "tail_profit_drawdown_pct": 10., "tail_exit_time": "14:56"})
+    manager = pt.PaperTradingManager()
+    monkeypatch.setattr(manager, "_latest_prices_for", tail_env.quotes)
+    tail_env.now, tail_env.price = _time("2026-12-14 09:35:05"), 10.29
+    manager.run_cycle(allow_buy=False)
+    assert not db.paper_positions_load()
+    sell, buy = db.paper_trades_load()
+    assert buy["action"] == "BUY" and sell["action"] == "SELL" and sell["price"] == 10.29
+    assert sell["trade_date"] == "2026-12-14"
+    assert sell["pnl"] == pytest.approx(1029. - pt.calc_sell_fee(1029., pt.get_config()) - 1005.01)
+    manager.run_cycle(allow_buy=False)
+    assert len(db.paper_trades_load()) == 2
+
+
+@pytest.mark.parametrize("clock, expected_sell", [("14:49:59", False), ("14:50:00", True)])
+def test_next_session_deadline_exits_even_without_profit(tail_env, clock, expected_sell):
+    _seed_position(plan=pt._new_tail_exit_plan(pt.get_config()))
+    tail_env.now, tail_env.price = _time("2026-12-14 " + clock), 9.9
+    tail_env.manager.run_cycle(allow_buy=False)
+    assert bool(db.paper_positions_load()) is not expected_sell
+    assert len(db.paper_trades_load()) == (2 if expected_sell else 1)
+
+
+@pytest.mark.parametrize("patch", [{"quote_ts": "20261214093444"}, {"source": "本地日线"},
+                                   {"quote_ts": None}, {"tradable": False}])
+def test_tail_exit_requires_a_fresh_verified_quote(tail_env, patch):
+    _seed_position(plan=pt._new_tail_exit_plan(pt.get_config()))
+    tail_env.now, tail_env.price = _time("2026-12-14 09:35:00"), 10.4
+    tail_env.manager.run_cycle(allow_buy=False)
+    before = db.paper_positions_load()[0]["exit_plan"]
+    tail_env.now, tail_env.price = _time("2026-12-14 09:35:05"), 10.2
+    tail_env.patch.update(patch)
+    tail_env.manager.run_cycle(allow_buy=False)
+    assert len(db.paper_trades_load()) == 1
+    assert db.paper_positions_load()[0]["exit_plan"] == before
+
+
+@pytest.mark.parametrize("stamp", ["20261214093504", "20261214093505"])
+def test_tail_exit_rejects_older_or_conflicting_same_timestamp_quote(tail_env, stamp):
+    _seed_position(plan=pt._new_tail_exit_plan(pt.get_config()))
+    tail_env.now, tail_env.price = _time("2026-12-14 09:35:05"), 10.4
+    tail_env.manager.run_cycle(allow_buy=False)
+    before = db.paper_positions_load()[0]["exit_plan"]
+    tail_env.now, tail_env.price = _time("2026-12-14 09:35:10"), 10.2
+    tail_env.patch["quote_ts"] = stamp
+    tail_env.manager.run_cycle(allow_buy=False)
+    assert len(db.paper_trades_load()) == 1
+    assert db.paper_positions_load()[0]["exit_plan"] == before
+
+
+def test_missed_deadline_retries_after_limit_down_at_next_tradable_quote(tail_env):
+    _seed_position(plan=pt._new_tail_exit_plan(pt.get_config()))
+    tail_env.now, tail_env.price = _time("2026-12-14 14:50:00"), 7.
+    tail_env.patch.update(pctChg=-10., limit_down=7.)
+    tail_env.manager.run_cycle(allow_buy=False)
+    assert len(db.paper_trades_load()) == 1
+    tail_env.now, tail_env.price = _time("2026-12-15 09:35:00"), 9.9
+    tail_env.patch.clear()
+    tail_env.manager.run_cycle(allow_buy=False)
+    assert not db.paper_positions_load() and len(db.paper_trades_load()) == 2
+
+
+def test_existing_ordinary_position_keeps_normal_exit_rules(tail_env):
+    _seed_position()
+    tail_env.now, tail_env.price = _time("2026-12-14 14:50:00"), 10.1
+    tail_env.manager.run_cycle(allow_buy=False)
+    pos, = db.paper_positions_load()
+    assert pos["exit_plan"] == "" and len(db.paper_trades_load()) == 1
+
+
+def test_manual_buy_is_not_restricted_to_tail_window_or_tagged(tail_env):
+    tail_env.now = _time("2026-12-11 10:00:00")
+    ok, message = tail_env.manager.manual_buy(CODE)
+    assert ok, message
+    pos, = db.paper_positions_load()
+    assert pos["exit_plan"] == "" and len(db.paper_trades_load()) == 1
+
+
+def test_tail_mode_rejects_daily_backtest_before_market_work(tail_env, monkeypatch):
+    monkeypatch.setattr(pt, "_completed_market_day", lambda *a, **kw: pytest.fail("unsupported replay read market data"))
+    with pytest.raises(ValueError):
+        pt.run_backtest(days=60)
+
+
+def test_fast_exit_scheduler_throttles_even_failed_market_scans(tail_env, monkeypatch):
+    clocks = ["14:45:00", "14:45:05", "14:46:00"]
+    ticks = [1000., 1005., 1060.]
+    calls, waits = [], []
+    state = {"index": 0}
+    tail_env.now = _time("2026-12-11 " + clocks[0])
+    monkeypatch.setattr(pt.time, "monotonic", lambda: ticks[state["index"]])
+    def cycle(*, manual, allow_buy):
+        calls.append(allow_buy)
+        if len(calls) == 1:
+            raise RuntimeError("temporary scan failure")
+    monkeypatch.setattr(tail_env.manager, "run_cycle", cycle)
+    def wait(timeout):
+        waits.append(timeout)
+        if state["index"] == len(clocks) - 1:
+            tail_env.manager._stop.set()
+        else:
+            state["index"] += 1
+            tail_env.now = _time("2026-12-11 " + clocks[state["index"]])
+    monkeypatch.setattr(tail_env.manager._wake, "wait", wait)
+    tail_env.manager._loop()
+    assert calls == [True, False, True] and waits == [5., 5., 5.]
+
+
+def test_corrupt_exit_plan_cannot_silently_change_to_ordinary_exit_rules(tail_env):
+    _seed_position(plan="not valid JSON")
+    tail_env.now, tail_env.price = _time("2026-12-14 14:50:00"), 7.9
+    tail_env.manager.run_cycle(allow_buy=False)
+    pos, = db.paper_positions_load()
+    assert pos["exit_plan"] == "not valid JSON" and len(db.paper_trades_load()) == 1
+
+
+@pytest.mark.parametrize("patch", [{"tail_nextday_enabled": "true"}, {"tail_buy_start": "14:55"},
+                                   {"tail_buy_end": "14:57"}, {"tail_exit_time": "11:30"},
+                                   {"tail_profit_activate_pct": float("nan")},
+                                   {"tail_profit_drawdown_pct": True}])
+def test_invalid_strategy_configuration_preserves_the_saved_settings(tail_env, patch):
+    before = pt.get_config()
+    with pytest.raises(ValueError):
+        pt.save_config(patch)
+    assert pt.get_config() == before
+
+
+def test_decimal_activation_and_pullback_thresholds_are_inclusive(tail_env):
+    pos = _seed_position(plan=pt._new_tail_exit_plan(pt.get_config()))
+    tail_env.now, tail_env.price = _time("2026-12-14 09:35:00"), 10.2
+    updated, reason = pt._tail_exit_signal(pos, tail_env.quotes([CODE])[CODE], tail_env.now)
+    assert reason == ""
+    pos["exit_plan"] = updated
+    tail_env.now, tail_env.price = _time("2026-12-14 09:35:05"), 10.10
+    updated, reason = pt._tail_exit_signal(pos, tail_env.quotes([CODE])[CODE], tail_env.now)
+    assert reason == ""  # 10.10 is above the exact 10.098 pullback threshold.
+    pos["exit_plan"] = updated
+    tail_env.now, tail_env.price = _time("2026-12-14 09:35:10"), 10.09
+    _, reason = pt._tail_exit_signal(pos, tail_env.quotes([CODE])[CODE], tail_env.now)
+    assert reason
+
+    cfg = {**pt.get_config(), "tail_profit_activate_pct": 5., "tail_profit_drawdown_pct": 2.}
+    pos["exit_plan"] = pt._new_tail_exit_plan(cfg)
+    tail_env.now, tail_env.price = _time("2026-12-14 09:36:00"), 10.5
+    pos["exit_plan"], reason = pt._tail_exit_signal(pos, tail_env.quotes([CODE])[CODE], tail_env.now)
+    assert reason == ""
+    tail_env.now, tail_env.price = _time("2026-12-14 09:36:05"), 10.29
+    _, reason = pt._tail_exit_signal(pos, tail_env.quotes([CODE])[CODE], tail_env.now)
+    assert reason  # Exactly 10.5 * .98, with no binary float boundary drift.
+
+
+def test_global_pause_stops_tagged_exits_before_touching_quotes(tail_env, monkeypatch):
+    _seed_position(plan=pt._new_tail_exit_plan(pt.get_config()))
+    pt.save_config({"enabled": False})
+    tail_env.now, tail_env.price = _time("2026-12-14 14:50:00"), 9.9
+    before = (db.paper_account_get(), db.paper_positions_load(), db.paper_trades_load())
+    monkeypatch.setattr(tail_env.manager, "_latest_prices_for", lambda *a, **kw: pytest.fail("paused cycle fetched quotes"))
+    tail_env.manager.run_cycle()
+    assert before == (db.paper_account_get(), db.paper_positions_load(), db.paper_trades_load())

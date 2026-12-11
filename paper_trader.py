@@ -30,6 +30,7 @@ _PICK_IO_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="paper-io")
 _BACKTEST_LOCK = threading.Lock()
 PICK_RANKING_RULE = "规则积分降序 → 命中策略数降序 → 分析时点成交额降序 → 股票代码升序（完全同条件时固定顺序）"
 EXECUTION_VERSION = "strategy-score-v1"
+TAIL_EXIT_MODE = "tail-nextday-v1"
 
 DEFAULT_STRATEGIES = [
     "海龟突破策略",
@@ -44,6 +45,12 @@ DEFAULT_STRATEGIES = [
 
 DEFAULT_CONFIG = {
     "enabled": False,
+    "tail_nextday_enabled": False,
+    "tail_buy_start": "14:45",
+    "tail_buy_end": "14:55",
+    "tail_profit_activate_pct": 2.0,
+    "tail_profit_drawdown_pct": 1.0,
+    "tail_exit_time": "14:50",
     "initial_cash": 100000.0,
     "max_positions": 5,
     "max_pos_pct": 20.0,
@@ -294,12 +301,115 @@ def _clamp_int(val, default, lo, hi):
         return default
 
 
+def _tail_config_error(cfg):
+    if type(cfg.get("tail_nextday_enabled", False)) is not bool:
+        return "尾盘隔日策略开关必须为布尔值"
+    times = {key: cfg.get(key, DEFAULT_CONFIG[key]) for key in ("tail_buy_start", "tail_buy_end", "tail_exit_time")}
+    if any(not isinstance(value, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value) for value in times.values()):
+        return "策略时间必须是有效的 HH:MM 北京时间"
+    if not "14:30" <= times["tail_buy_start"] < times["tail_buy_end"] <= "14:56":
+        return "尾盘买入时间需满足 14:30 ≤ 开始 < 截止 ≤ 14:56，截止时刻不再买入"
+    if not ("09:30" <= times["tail_exit_time"] < "11:30" or "13:00" <= times["tail_exit_time"] <= "14:56"):
+        return "次日退出时间需在连续竞价时段内，最晚 14:56"
+    for key, lo, hi, label in (("tail_profit_activate_pct", .1, 30., "冲高启动幅度"),
+                               ("tail_profit_drawdown_pct", .1, 10., "峰值回落幅度")):
+        value = cfg.get(key, DEFAULT_CONFIG[key])
+        if not _finite(value) or not lo <= value <= hi:
+            return f"{label}需为 {lo:g}%–{hi:g}% 之间的有效数值"
+    return ""
+
+
+def _tail_quote_error(quote, now):
+    error = _execution_quote_error(quote, now)
+    if error:
+        return error
+    stamp = datetime.strptime(quote["quote_ts"], "%Y%m%d%H%M%S").replace(tzinfo=_CHINA_TZ)
+    if (now - stamp).total_seconds() > 15 or _paper_session_error(stamp):
+        return "尾盘隔日策略需连续竞价时段内且不超过15秒的有效报价"
+    return ""
+
+
+def _tail_buy_error(cfg, now, quote=None):
+    if not cfg.get("tail_nextday_enabled"):
+        return ""
+    if _paper_session_error(now) or not cfg["tail_buy_start"] <= now.strftime("%H:%M") < cfg["tail_buy_end"]:
+        return f"尾盘策略仅在 {cfg['tail_buy_start']}–{cfg['tail_buy_end']} 前新建仓"
+    if quote is not None:
+        error = _tail_quote_error(quote, now)
+        if error:
+            return error
+        stamp = quote["quote_ts"][8:10] + ":" + quote["quote_ts"][10:12]
+        if not cfg["tail_buy_start"] <= stamp < cfg["tail_buy_end"]:
+            return "报价时间不在尾盘买入窗口内，不补记窗口外成交"
+    return ""
+
+
+def _new_tail_exit_plan(cfg):
+    return json.dumps({"mode": TAIL_EXIT_MODE, "activate_pct": cfg["tail_profit_activate_pct"],
+        "drawdown_pct": cfg["tail_profit_drawdown_pct"], "exit_time": cfg["tail_exit_time"],
+        "first_exit_day": "", "peak": 0., "last_quote_ts": "", "last_price": 0.}, ensure_ascii=False, sort_keys=True)
+
+
+def _tail_exit_signal(pos, quote, now):
+    """Only observed, monotonic next-session quotes can form a peak; never use daily high."""
+    error = _tail_quote_error(quote, now)
+    if error:
+        raise ValueError(error)
+    try:
+        plan = json.loads(pos["exit_plan"])
+        if not isinstance(plan, dict) or plan.get("mode") != TAIL_EXIT_MODE:
+            raise ValueError("unknown exit mode")
+        error = _tail_config_error({"tail_profit_activate_pct": plan["activate_pct"],
+            "tail_profit_drawdown_pct": plan["drawdown_pct"], "tail_exit_time": plan["exit_time"]})
+        if error or not _finite(plan["peak"]) or plan["peak"] < 0 or not _finite(pos["cost_price"]) or pos["cost_price"] <= 0:
+            raise ValueError(error or "invalid observed peak or entry")
+        first = plan["first_exit_day"]
+        if first:
+            datetime.strptime(first, "%Y-%m-%d")
+            if not pos["buy_date"] < first <= quote["date"]:
+                raise ValueError("invalid exit day")
+        last = plan["last_quote_ts"]
+        if not isinstance(last, str) or not _finite(plan["last_price"]) or plan["last_price"] < 0:
+            raise ValueError("invalid prior quote")
+        if last:
+            if len(last) != 14 or not last.isascii() or not last.isdigit() or plan["last_price"] <= 0:
+                raise ValueError("invalid prior quote")
+            datetime.strptime(last, "%Y%m%d%H%M%S")
+    except (TypeError, KeyError, ValueError) as exc:
+        raise ValueError("持仓退出计划无效，未执行自动卖出，请检查持仓") from exc
+    if last and (quote["quote_ts"] < last or quote["quote_ts"] == last and quote["price"] != plan["last_price"]):
+        raise ValueError("报价时间倒退或同时间戳价格冲突，本轮不更新峰值或成交")
+    if quote["date"] <= pos["buy_date"]:
+        return pos["exit_plan"], ""
+    plan["first_exit_day"] = first or quote["date"]
+    plan["peak"] = max(plan["peak"], quote["price"])
+    plan["last_quote_ts"], plan["last_price"] = quote["quote_ts"], quote["price"]
+    reason = ""
+    if quote["date"] > plan["first_exit_day"] or (not first and _count_trade_days_between(pos["buy_date"], quote["date"], current_session=True) > 1):
+        reason = "尾盘隔日：错过退出交易日，按恢复后的有效报价补执行退出"
+    else:
+        peak, price = Decimal(str(plan["peak"])), Decimal(str(quote["price"]))
+        active = Decimal(str(pos["cost_price"])) * (1 + Decimal(str(plan["activate_pct"])) / 100)
+        pullback = peak * (1 - Decimal(str(plan["drawdown_pct"])) / 100)
+        if peak >= active and price <= pullback:
+            reason = f"尾盘隔日：已观察峰值 {plan['peak']:.2f} 回落 {plan['drawdown_pct']:g}%"
+        elif min(now.strftime("%H:%M"), quote["quote_ts"][8:10] + ":" + quote["quote_ts"][10:12]) >= plan["exit_time"]:
+            reason = f"尾盘隔日：到达 {plan['exit_time']} 退出时间，按当前有效报价离场"
+    return json.dumps(plan, ensure_ascii=False, sort_keys=True), reason
+
+
 def _normalize_config(raw):
     cfg = dict(DEFAULT_CONFIG)
     if not isinstance(raw, dict):
         return cfg
     if isinstance(raw.get("enabled"), bool):
         cfg["enabled"] = raw["enabled"]
+    if isinstance(raw.get("tail_nextday_enabled"), bool):
+        cfg["tail_nextday_enabled"] = raw["tail_nextday_enabled"]
+    if not _tail_config_error({**cfg, **{k: raw[k] for k in raw if k.startswith("tail_")}}):
+        for key in cfg:
+            if key.startswith("tail_") and key in raw:
+                cfg[key] = raw[key]
     cfg["initial_cash"] = _clamp_float(raw.get("initial_cash"), cfg["initial_cash"], 10000.0, 1e8)
     cfg["max_positions"] = _clamp_int(raw.get("max_positions"), cfg["max_positions"], 1, 20)
     cfg["max_pos_pct"] = _clamp_float(raw.get("max_pos_pct"), cfg["max_pos_pct"], 5.0, 100.0)
@@ -347,6 +457,9 @@ def save_config(patch):
             merged[k] = v
         if patch.get("clear_token") is True:
             merged["notify_token"] = ""
+        error = _tail_config_error(merged)
+        if error:
+            raise ValueError(error)
         cur = _normalize_config(merged)
     db._setting_set("paper_config", json.dumps(cur, ensure_ascii=False))
     # 若当前模拟账户为空白（无持仓且无交割记录），同步更新初始资金与可用现金，所见即所得
@@ -1153,6 +1266,7 @@ class PaperTradingManager:
         self._last_run_at = ""
         self._last_run_msg = "就绪"
         self._last_buy_day = ""
+        self._last_tail_scan_at = -math.inf
         self._picks_lock = threading.Lock()
         self._picks_key = None
         self._picks_at = 0.0
@@ -1211,9 +1325,22 @@ class PaperTradingManager:
                 else:
                     now_dt = _now_cn()
                     hm = now_dt.strftime("%H:%M")
-                    in_session = now_dt.weekday() < 5 and (("09:35" <= hm <= "11:30") or ("13:00" <= hm <= "14:58"))
+                    tagged = any(p.get("exit_plan") for p in db.paper_positions_load())
+                    fast_watch = cfg.get("tail_nextday_enabled") or tagged
+                    in_session = not _paper_session_error(now_dt) and (fast_watch or hm >= "09:35")
                     if in_session:
-                        allow_buy = hm >= "14:35" or (hm >= "09:40" and self._last_buy_day != now_dt.strftime("%Y-%m-%d"))
+                        interval = 5. if fast_watch else 60.
+                        if cfg.get("tail_nextday_enabled"):
+                            allow_buy = not _tail_buy_error(cfg, now_dt) and time.monotonic() - self._last_tail_scan_at >= 60
+                            if allow_buy:
+                                # Even a failed/empty full-market scan consumes this minute's attempt.
+                                self._last_tail_scan_at = time.monotonic()
+                        else:
+                            allow_buy = hm >= "14:35" or (hm >= "09:40" and self._last_buy_day != now_dt.strftime("%Y-%m-%d"))
+                            if tagged and allow_buy:
+                                allow_buy = time.monotonic() - self._last_tail_scan_at >= 60
+                                if allow_buy:
+                                    self._last_tail_scan_at = time.monotonic()
                         self.run_cycle(manual=False, allow_buy=allow_buy)
             except Exception as exc:
                 with self._lock:
@@ -1276,28 +1403,31 @@ class PaperTradingManager:
         ).start()
 
     @staticmethod
-    def _format_buy_item_md(name, code, exec_px, shares, amt, fee, pos_pct, strategy, sl, tp, cfg, reason, score=None, index=None):
+    def _format_buy_item_md(name, code, exec_px, shares, amt, fee, pos_pct, strategy, sl, tp, cfg, reason, score=None, index=None, exit_plan=""):
         """格式化单只买入标的的券商条件单照抄卡片（支持单发与多只合并发）。"""
         limit_px = round(exec_px * 1.005, 2)
-        act_pct = float(cfg.get("trailing_activate_pct", 8.0))
-        drop_pct = float(cfg.get("trailing_drop_pct", 2.5))
+        tail = json.loads(exit_plan) if exit_plan else None
+        act_pct = float(tail["activate_pct"] if tail else cfg.get("trailing_activate_pct", 8.0))
+        drop_pct = float(tail["drawdown_pct"] if tail else cfg.get("trailing_drop_pct", 2.5))
         trail_trig = round(exec_px * (1.0 + act_pct / 100.0), 2)
         sl_pct = ((sl / exec_px) - 1.0) * 100.0 if exec_px > 0 else -float(cfg.get("stop_loss_pct", 5.0))
         prefix = f"{index}. " if index is not None else ""
         sc_txt = f" · 评分 {int(score)}" if score is not None else ""
-        tp_txt = f" ｜ 阻力止盈 **`{tp:.2f}`**" if tp else ""
+        tp_txt = (f" ｜ 下一可卖交易日 {tail['exit_time']} 未触发也按有效报价退出；不保证卖在最高点" if tail
+                  else f" ｜ 阻力止盈 **`{tp:.2f}`**" if tp else "")
         stock = _notify_stock(name, code, cfg)
         price = _notify_price("买入参考", exec_px, cfg)
         strategy, reason = _notify_text(strategy, cfg), _notify_text(reason, cfg)
         if _notify_html(cfg):
-            tp_html = f" ｜ 阻力止盈 <strong>{tp:.2f}</strong>" if tp else ""
+            tp_html = (f" ｜ 下一可卖交易日 <strong>{tail['exit_time']}</strong> 未触发也按有效报价退出；不保证卖在最高点" if tail
+                       else f" ｜ 阻力止盈 <strong>{tp:.2f}</strong>" if tp else "")
             return _notify_wrap(
                 f'<p style="margin:0 0 8px;font-weight:700">{prefix}买入参考{sc_txt}</p>{stock}{price}'
                 f'<p>限价 ≤ <strong>{limit_px:.2f}</strong> 元 ｜ <strong>{shares}</strong> 股<br>'
                 f'{amt:,.2f} 元 / 约 {pos_pct:.1f}% 仓</p>'
                 f'<p>策略依据：{strategy} · {reason}</p>'
                 f'<p>止损条件单：跌破 <strong>{sl:.2f}</strong>（{sl_pct:.1f}%）卖出</p>'
-                f'<p>回落止盈单：涨超 <strong>{trail_trig:.2f}</strong>（+{act_pct:.0f}%）'
+                f'<p>回落止盈单：涨超 <strong>{trail_trig:.2f}</strong>（+{act_pct:g}%）'
                 f'回落 <strong>{drop_pct:.1f}%</strong> 卖出{tp_html}</p>'
             )
         return (
@@ -1305,7 +1435,7 @@ class PaperTradingManager:
             f"- 限价：`≤ {limit_px:.2f}` ｜ `{shares}` 股（{amt:,.2f} 元 / 约 {pos_pct:.1f}% 仓）\n"
             f"- 策略依据：{strategy} · {reason}\n"
             f"- 止损条件单：跌破 **`{sl:.2f}`**（{sl_pct:.1f}%）卖出\n"
-            f"- 回落止盈单：涨超 **`{trail_trig:.2f}`**（+{act_pct:.0f}%）回落 **`{drop_pct:.1f}%`** 卖出{tp_txt}"
+            f"- 回落止盈单：涨超 **`{trail_trig:.2f}`**（+{act_pct:g}%）回落 **`{drop_pct:.1f}%`** 卖出{tp_txt}"
         )
 
     @staticmethod
@@ -1354,7 +1484,7 @@ class PaperTradingManager:
                 parts.extend(PaperTradingManager._format_buy_item_md(
                     b["name"], b["code"], b["price"], b["shares"], b["amount"], b["fee"],
                     b["pos_pct"], b["strategy"], b["sl"], b["tp"], cfg, b["reason"],
-                    score=b.get("score"), index=idx,
+                    score=b.get("score"), index=idx, exit_plan=b.get("exit_plan", ""),
                 ) for idx, b in enumerate(bought_items, 1))
                 parts.append('<p>券商条件单提示：止损委托价选<strong>买三/买五价或市价最优五档</strong>，'
                              '监控时段 09:30–14:57，有效期 20~30 天。</p>')
@@ -1375,7 +1505,7 @@ class PaperTradingManager:
                 lines.append(PaperTradingManager._format_buy_item_md(
                     b["name"], b["code"], b["price"], b["shares"], b["amount"], b["fee"],
                     b["pos_pct"], b["strategy"], b["sl"], b["tp"], cfg, b["reason"],
-                    score=b.get("score"), index=idx,
+                    score=b.get("score"), index=idx, exit_plan=b.get("exit_plan", ""),
                 ))
             lines.append("> 券商条件单提示：止损委托价选**买三/买五价或市价最优五档**，监控时段 `09:30-14:57`，有效期 20~30 天。")
             parts.append("\n\n".join(lines))
@@ -1595,6 +1725,17 @@ class PaperTradingManager:
                     remaining.append((p, cur_px))
                     actions.append(f"跳过{p['name']}：{error}")
                     continue
+                tail_reason = ""
+                if p.get("exit_plan"):
+                    try:
+                        updated, tail_reason = _tail_exit_signal(p, q, _now_cn())
+                        if updated != p["exit_plan"]:
+                            db.paper_update_exit_plan(p, updated)
+                            p["exit_plan"] = updated
+                    except ValueError as exc:
+                        remaining.append((p, cur_px))
+                        actions.append(f"跳过{p['name']}：{exc}")
+                        continue
                 new_hw = max(p["high_water"], cur_px)
                 if new_hw > p["high_water"]:
                     hw_updates.append((new_hw, p["code"]))
@@ -1608,6 +1749,8 @@ class PaperTradingManager:
                 sell_reason = ""
                 if p["stop_loss"] and cur_px <= p["stop_loss"]:
                     sell_reason = f"触发止损位 {p['stop_loss']:.2f}"
+                elif p.get("exit_plan"):
+                    sell_reason = tail_reason
                 else:
                     act_px = p["cost_price"] * (1.0 + float(cfg["trailing_activate_pct"]) / 100.0)
                     trail_px = p["high_water"] * (1.0 - float(cfg["trailing_drop_pct"]) / 100.0)
@@ -1624,6 +1767,8 @@ class PaperTradingManager:
                 if sell_reason:
                     now_dt = _now_cn()
                     error = _execution_quote_error(q, now_dt)
+                    if not error and p.get("exit_plan"):
+                        error = _tail_quote_error(q, now_dt)
                     if error:
                         remaining.append((p, cur_px))
                         actions.append(f"跳过{p['name']}：{error}")
@@ -1662,6 +1807,10 @@ class PaperTradingManager:
             # 2. 若有空仓位，运行精选好票并自动建仓
             slots_free = int(cfg["max_positions"]) - len(remaining)
             held_codes = {p["code"] for p, _ in remaining}
+            tail_error = _tail_buy_error(cfg, _now_cn())
+            if allow_buy and slots_free > 0 and tail_error:
+                actions.append(tail_error)
+                allow_buy = False
             if allow_buy and slots_free > 0:
                 picks_res = select_good_stocks(cfg=cfg, live=True, top_n=12)
                 self._last_picks = picks_res
@@ -1684,6 +1833,8 @@ class PaperTradingManager:
                         continue
                     q = buy_quotes.get(item["code"])
                     error = _execution_quote_error(q, _now_cn())
+                    if not error:
+                        error = _tail_buy_error(cfg, _now_cn(), q)
                     if error:
                         actions.append(f"跳过{item['name']}：{error}")
                         continue
@@ -1695,6 +1846,8 @@ class PaperTradingManager:
                     # 使用实盘行情日期记 buy_date，确保盘中买入严格执行 T+1（不误用昨日缓存日期）
                     now_dt = _now_cn()
                     error = _execution_quote_error(q, now_dt)
+                    if not error:
+                        error = _tail_buy_error(cfg, now_dt, q)
                     if error:
                         actions.append(f"跳过{item['name']}：{error}")
                         continue
@@ -1716,12 +1869,19 @@ class PaperTradingManager:
                         "buy_reason": audit,
                         "stop_loss": sl, "take_profit": tp,
                         "high_water": exec_px, "score": item["score"], "draw_note": item["draw_note"],
+                        "exit_plan": _new_tail_exit_plan(cfg) if cfg.get("tail_nextday_enabled") else "",
                     }
+                    if pos["exit_plan"]:
+                        pos["buy_strategy"] += " · 尾盘隔日"
+                        pos["buy_reason"] += (f" · 尾盘隔日计划：{cfg['tail_buy_start']}–{cfg['tail_buy_end']}前买入；"
+                            f"下一可卖交易日观察浮盈{cfg['tail_profit_activate_pct']:g}%后峰值回落"
+                            f"{cfg['tail_profit_drawdown_pct']:g}%退出，最晚{cfg['tail_exit_time']}按有效报价退出；"
+                            "阈值未扣费，不预知最高点，异常报价或跌停无法卖出则顺延")
                     trade = {
                         "trade_date": trade_day, "trade_time": now_dt.strftime("%H:%M:%S"),
                         "code": item["code"], "name": item["name"], "price": exec_px,
                         "shares": shares, "amount": amt, "fee": fee,
-                        "strategy": item["strategy_main"], "reason": pos["buy_reason"],
+                        "strategy": pos["buy_strategy"], "reason": pos["buy_reason"],
                     }
                     try:
                         db.paper_execute_buy(pos, trade, new_cash)
@@ -1739,6 +1899,7 @@ class PaperTradingManager:
                         "shares": shares, "amount": amt, "fee": fee, "pos_pct": pos_pct,
                         "strategy": "、".join(item["strategies"][:3]), "sl": sl, "tp": tp,
                         "score": item["score"], "reason": item["draw_note"] or item["reason"],
+                        "exit_plan": pos["exit_plan"],
                     })
 
             # 3. Only persist today's fresh valuation; stale fallbacks must never overwrite past equity.
@@ -1887,6 +2048,8 @@ class PaperTradingManager:
 def run_backtest(days=60, cfg=None):
     """Causal paper replay: close signals, next-session opening fills and configured exits."""
     c = _normalize_config(cfg) if isinstance(cfg, dict) else get_config()
+    if c.get("tail_nextday_enabled"):
+        raise ValueError("尾盘隔日策略需要尾盘及次日分时数据，当前日线回放无法验证；请关闭该策略后回放普通策略")
     days = _clamp_int(days, 60, 10, 250)
     # ponytail: serialize backtests to avoid duplicate cold work; per-key locks if distinct runs need concurrency.
     with _BACKTEST_LOCK:

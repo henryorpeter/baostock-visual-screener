@@ -68,6 +68,26 @@ def test_auto_switch_native_failure_is_reported_without_starting_a_worker(monkey
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("payload", [
+    {"tail_nextday_enabled": 1}, {"tail_nextday_enabled": "true"},
+    {"tail_buy_start": "15:00"}, {"tail_buy_start": "14:55", "tail_buy_end": "14:45"},
+    {"tail_exit_time": "12:00"}, {"tail_profit_activate_pct": True},
+    {"tail_profit_drawdown_pct": 0}, {"tail_profit_activate_pct": "NaN"},
+])
+def test_tail_strategy_api_rejects_bad_config_without_saving_or_waking(monkeypatch, payload):
+    monkeypatch.setattr(web.paper_trader, "get_config", lambda: dict(web.paper_trader.DEFAULT_CONFIG))
+    monkeypatch.setattr(web.paper_trader.db, "_setting_set", lambda *a: pytest.fail("invalid strategy saved"))
+    monkeypatch.setattr(web.paper_trader.PaperTradingManager, "wake", lambda self: pytest.fail("invalid strategy woke trader"))
+    monkeypatch.setattr(web.paper_trader, "get_manager", web.paper_trader.PaperTradingManager)
+    async def run():
+        async def receive():
+            return {"type": "http.request", "body": json.dumps(payload).encode(), "more_body": False}
+        request = Request({"type": "http", "headers": [(b"content-type", b"application/json")]}, receive)
+        response = await web.api_paper_config(request)
+        assert response.status_code == 400
+    asyncio.run(run())
+
+
 def test_chart_live_join_requires_adjustment_continuity_and_valid_ohlc():
     history = pd.DataFrame([
         {"date": pd.Timestamp("2026-12-10"), "open": 10., "high": 10.2,

@@ -122,6 +122,8 @@ def _init_cache():
                 high_water REAL NOT NULL,
                 score REAL,
                 draw_note TEXT)""")
+            if "exit_plan" not in {row[1] for row in conn.execute("PRAGMA table_info(paper_positions)")}:
+                conn.execute("ALTER TABLE paper_positions ADD COLUMN exit_plan TEXT NOT NULL DEFAULT ''")
             conn.execute("""CREATE TABLE IF NOT EXISTS paper_trades (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 trade_date TEXT NOT NULL,
@@ -827,7 +829,7 @@ def paper_positions_load(*, connection=None):
     with nullcontext(connection) if connection is not None else connect(timeout=30) as conn:
         rows = conn.execute(
             "SELECT code, name, shares, cost_price, buy_fee, buy_date, buy_strategy, buy_reason, "
-            "stop_loss, take_profit, high_water, score, draw_note "
+            "stop_loss, take_profit, high_water, score, draw_note, exit_plan "
             "FROM paper_positions ORDER BY buy_date DESC, code"
         ).fetchall()
     return [
@@ -838,6 +840,7 @@ def paper_positions_load(*, connection=None):
             "take_profit": float(r[9]) if r[9] is not None else None,
             "high_water": float(r[10]), "score": float(r[11]) if r[11] is not None else None,
             "draw_note": r[12] or "",
+            "exit_plan": r[13] or "",
         }
         for r in rows
     ]
@@ -876,13 +879,14 @@ def paper_execute_buy(pos, trade, new_cash):
         conn.execute(
             "INSERT INTO paper_positions "
             "(code, name, shares, cost_price, buy_fee, buy_date, buy_strategy, buy_reason, "
-            "stop_loss, take_profit, high_water, score, draw_note) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "stop_loss, take_profit, high_water, score, draw_note, exit_plan) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 pos["code"], pos["name"], int(pos["shares"]), float(pos["cost_price"]),
                 float(pos.get("buy_fee", 0.0)), pos["buy_date"], pos.get("buy_strategy", ""),
                 pos.get("buy_reason", ""), pos.get("stop_loss"), pos.get("take_profit"),
                 float(pos["high_water"]), pos.get("score"), pos.get("draw_note", ""),
+                pos.get("exit_plan", ""),
             ),
         )
         conn.execute(
@@ -933,6 +937,18 @@ def paper_update_high_waters(updates):
             "UPDATE paper_positions SET high_water = MAX(high_water, ?) WHERE code = ?",
             [(float(hw), c) for hw, c in updates],
         )
+
+
+def paper_update_exit_plan(pos, updated):
+    """Persist the observed peak only for the unchanged position/plan."""
+    _init_cache()
+    with connect(timeout=30) as conn:
+        changed = conn.execute(
+            "UPDATE paper_positions SET exit_plan=? WHERE code=? AND buy_date=? AND exit_plan=?",
+            (updated, pos["code"], pos["buy_date"], pos["exit_plan"]),
+        )
+        if changed.rowcount != 1:
+            raise ValueError("持仓退出计划已改变，本轮不执行卖出，请重新巡检")
 
 
 def paper_trades_load(limit=200, *, connection=None):

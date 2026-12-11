@@ -83,6 +83,16 @@
 
 ---
 
+## 可选尾盘隔日策略
+
+交易台提供独立开关，默认关闭。开启后，自动巡检及“模拟一轮”仅在设定的尾盘窗口按当前已选策略、积分和仓位买入；逐只手动买卖不受此窗口限制。默认买入窗口为北京时间 **14:45 ≤ 时间 < 14:55**，同时核对实际报价时间，扫描超时不补记窗口外买入；没有合格候选或可用仓位时不买入。
+
+新建的策略持仓遵守 T+1：下一可卖交易日从实际收到的有效现价开始记录高点，未扣费浮盈达到 **2%** 后，从已观察高点回落 **1%** 时尝试卖出；**14:50** 起仍持有则按有效报价尝试退出。原止损继续生效，退出参数和已观察高点随持仓保存，重启后接着跟踪；关闭策略只影响后续新建仓，已有策略持仓沿用入场计划。暂停自动运行会暂停自动交易；恢复时若已错过有记录的退出交易日，则在后续有效报价下补执行。缺失历史交易日不按日历推算。
+
+买入窗口、启动幅度、回落幅度和退出时间可在“调整策略参数”中修改并保存。这里只能跟踪已观察高点，**无法预知或保证卖在次日最高点，也不保证盈利**；信号幅度未扣费用，成交盈亏包含原有费用和滑点。策略持仓盘中约每5秒检查一次，完整选股最多每分钟一次，网络及扫描耗时可能延后检查；仅接受15秒内连续竞价有效报价，数据异常或跌停无法卖出时保留持仓并重试。
+
+当前日线不能还原尾盘买入价及次日冲高回落顺序，开启该策略时禁止用现有日线回放冒充策略验证；关闭后可运行原有普通策略回放。该功能沿用本地模拟账户，没有新增券商下单通道。
+
 ## 后台常驻与自动运行
 
 交易总览中的「开启自动运行」同时启用自动巡检和当前用户的系统常驻任务；关闭网页或浏览器后仍会运行。点击「暂停自动运行」先停止后续自动交易，再取消自启动和自动恢复，网页仍可访问。开关操作失败会明确显示错误，不将未注册的后台任务显示为已常驻。
@@ -310,7 +320,7 @@ python web_server.py --port 8506
 - **Q：同步行情时偶发少量标的超时或缺失怎么办？**  
   A：再次点击「同步行情」即可，程序会自动跳过已完成项、仅增量补齐缺失的标的。
 - **Q：想运行自动化回归测试怎么执行？**  
-  A：先运行 `python -m pip install -r requirements-dev.txt`，再执行 `python -m pytest -q`；Node 回归为 `node tests/test_stock_flow.cjs`、`node tests/test_frontend.cjs`、`node tests/test_paper_polling.cjs`、`node tests/test_navigation.cjs`、`node tests/test_review_toolbox.cjs`、`node tests/test_intraday_quotes.cjs`、`node tests/test_board_polling.cjs`、`node tests/test_auction_loading.cjs`、`node tests/test_resident_ui.cjs`。测试使用隔离临时库；Node 检查不需要安装前端包。GitHub Actions 会对 Windows/macOS/Linux 的 Python 3.12/3.13 运行同组回归。
+  A：先运行 `python -m pip install -r requirements-dev.txt`，再执行 `python -m pytest -q`；Node 回归为 `node tests/test_stock_flow.cjs`、`node tests/test_frontend.cjs`、`node tests/test_paper_polling.cjs`、`node tests/test_navigation.cjs`、`node tests/test_review_toolbox.cjs`、`node tests/test_intraday_quotes.cjs`、`node tests/test_board_polling.cjs`、`node tests/test_auction_loading.cjs`、`node tests/test_resident_ui.cjs`、`node tests/test_tail_strategy_ui.cjs`。测试使用隔离临时库；Node 检查不需要安装前端包。GitHub Actions 会对 Windows/macOS/Linux 的 Python 3.12/3.13 运行同组回归。
 
 ---
 

@@ -1476,11 +1476,13 @@ async def api_paper_config(request):
     body, err = await _read_json_dict(request, max_bytes=32_768)
     if err:
         return JSONResponse({"error": err[0]}, status_code=err[1])
-    for bkey in ("enabled", "use_drawing_filter", "exclude_st", "exclude_gem_star", "notify_enabled", "clear_token"):
+    for bkey in ("enabled", "tail_nextday_enabled", "use_drawing_filter", "exclude_st", "exclude_gem_star", "notify_enabled", "clear_token"):
         if bkey in body and not isinstance(body[bkey], bool):
             return JSONResponse({"error": f"{bkey} 参数必须为布尔值"}, status_code=400)
     try:
         cfg = await asyncio.to_thread(paper_trader.get_manager().configure, body)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
     except RuntimeError as exc:
         return JSONResponse({"error": str(exc)}, status_code=503)
     paper_trader.get_manager().wake()

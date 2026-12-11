@@ -4,11 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=145" />
+  <link rel="stylesheet" href="/static/app.css?v=146" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=127" />
   <link rel="stylesheet" href="/static/board-desk.css?v=132" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
-  <script src="/static/app.js?v=146" defer></script>
+  <script src="/static/app.js?v=147" defer></script>
   <script src="/static/board-desk.js?v=135" defer></script>
   <script src="/static/review-toolbox.js?v=128" defer></script>
 </head>
@@ -1000,13 +1000,33 @@
                 <option value="120">120日</option>
                 <option value="200">200日</option>
               </select>
-                <button class="pt-bt-btn" id="btnPtBacktest" type="button" title="T 日收盘信号、T+1 开盘模拟撮合；基于本地样本，历史股票池与财报并不完整">历史回放</button>
+              <button class="pt-bt-btn" id="btnPtBacktest" type="button" title="T 日收盘信号、T+1 开盘模拟撮合；基于本地样本，历史股票池与财报并不完整">历史回放</button>
             </div>
             <button class="btn-ghost" id="btnPtSettings" type="button">风控 / 微信</button>
             <button class="btn-ghost pt-danger-btn" id="btnPtReset" type="button">重置</button>
           </div>
         </div>
         <p class="pt-service-status" id="ptServiceStatus" role="status" aria-live="polite">正在确认后台常驻状态…</p>
+      </section>
+
+      <section class="pt-tail-card" aria-labelledby="ptTailTitle">
+        <div class="pt-tail-heading">
+          <div class="pt-tail-copy">
+            <div class="pt-tail-kicker">可选执行策略</div>
+            <h2 id="ptTailTitle">尾盘买入 · 次日冲高回落卖出</h2>
+          </div>
+          <label class="pt-tail-toggle">
+            <span id="ptTailState">未开启</span>
+            <input type="checkbox" id="ptTailNextday" role="switch" aria-label="尾盘买入、次日冲高回落卖出策略" aria-describedby="ptTailSummary ptTailCaveat" disabled />
+            <span class="pt-tail-toggle-track" aria-hidden="true"></span>
+          </label>
+        </div>
+        <p class="pt-tail-summary" id="ptTailSummary">14:45 起至 14:55 前按已选策略买入；下一交易日未扣费浮盈达到 2% 后跟踪已观察高点，回落 1% 卖出，14:50 起尝试退出。</p>
+        <p class="pt-tail-caveat" id="ptTailCaveat">无法预知次日最高价。仅对新建的自动策略持仓生效，开启后“模拟一轮”也按此时间窗口执行；手动买卖不变。关闭本策略后，已有策略持仓仍按建仓时的退出计划管理；暂停自动运行会停止自动交易。日线历史回放无法验证这套盘中策略。</p>
+        <div class="pt-tail-footer">
+          <p class="pt-tail-feedback" id="ptTailFeedback" role="status" aria-live="polite">正在读取策略状态…</p>
+          <button class="btn-ghost pt-tail-settings-btn" id="btnPtTailSettings" type="button" aria-controls="ptSettingsPanel">调整策略参数 <span aria-hidden="true">↗</span></button>
+        </div>
       </section>
 
       <!-- Collapsible Risk, Strategy & WeChat Push Drawer -->
@@ -1034,6 +1054,17 @@
           <div class="pt-set-card">
             <div class="pt-set-title">参与精选的共振策略（点击勾选）</div>
             <div class="pt-strat-chips" id="ptStrategyChips"></div>
+            <div class="pt-tail-params">
+              <div class="pt-set-title">尾盘策略参数 <span>修改后点击“保存配置”</span></div>
+              <div class="pt-form-grid pt-tail-form-grid">
+                <label class="pt-field"><span>尾盘开始买入</span><input type="time" id="ptTailBuyStart" min="14:30" max="14:55" step="60" value="14:45" required /></label>
+                <label class="pt-field"><span>尾盘停止买入</span><input type="time" id="ptTailBuyEnd" min="14:31" max="14:56" step="60" value="14:55" required /></label>
+                <label class="pt-field"><span>次日最晚退出</span><input type="time" id="ptTailExitTime" min="09:30" max="14:56" step="60" value="14:50" required /></label>
+                <label class="pt-field"><span>未扣费浮盈触发(%)</span><input type="number" id="ptTailProfitActivate" min="0.1" max="30" step="0.1" value="2" required /></label>
+                <label class="pt-field"><span>观察高点回落(%)</span><input type="number" id="ptTailProfitDrawdown" min="0.1" max="10" step="0.1" value="1" required /></label>
+              </div>
+              <p class="pt-tail-param-note">参数随新持仓保存；既有策略持仓沿用原计划。止损、T+1、可用现金和报价校验继续生效；无有效报价时不成交，退出不保证成交或盈利。</p>
+            </div>
           </div>
 
           <div class="pt-set-card">

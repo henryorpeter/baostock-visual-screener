@@ -184,6 +184,8 @@
     paperQuoteController: null,
     paperActionBusy: false,
     paperServiceError: "",
+    paperTailError: "",
+    paperTailSaving: false,
     paperQuoteError: "",
     paperSettingsOpen: false,
     paperPicksFilter: "all",
@@ -8528,6 +8530,11 @@
     setVal("ptTrailDrop", cfg.trailing_drop_pct);
     setVal("ptMaxHold", cfg.max_hold_days);
     setVal("ptMinAmt", cfg.min_amount_yi);
+    setVal("ptTailBuyStart", cfg.tail_buy_start ?? "14:45");
+    setVal("ptTailBuyEnd", cfg.tail_buy_end ?? "14:55");
+    setVal("ptTailExitTime", cfg.tail_exit_time ?? "14:50");
+    setVal("ptTailProfitActivate", cfg.tail_profit_activate_pct ?? 2);
+    setVal("ptTailProfitDrawdown", cfg.tail_profit_drawdown_pct ?? 1);
     setChk("ptUseDrawing", cfg.use_drawing_filter);
     setChk("ptExcludeSt", cfg.exclude_st);
     setChk("ptExcludeGem", cfg.exclude_gem_star);
@@ -8568,6 +8575,41 @@
       host.classList.toggle("is-error", Boolean(error || mismatch));
       host.setAttribute("role", error || mismatch ? "alert" : "status");
     }
+    renderPaperTailStrategy(cfg);
+  }
+
+  function renderPaperTailStrategy(cfg) {
+    if (!cfg) return;
+    const enabled = Boolean(cfg.tail_nextday_enabled);
+    const toggle = $("ptTailNextday");
+    if (toggle) {
+      toggle.checked = enabled;
+      toggle.disabled = Boolean(state.paperTailSaving);
+      toggle.setAttribute("aria-busy", String(Boolean(state.paperTailSaving)));
+    }
+    const label = $("ptTailState");
+    if (label) label.textContent = enabled ? "已开启" : "未开启";
+    const summary = $("ptTailSummary");
+    if (summary) {
+      const pct = value => Number(value).toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+      summary.textContent = `${cfg.tail_buy_start ?? "14:45"} 起至 ${cfg.tail_buy_end ?? "14:55"} 前按已选策略买入；下一交易日未扣费浮盈达到 ${pct(cfg.tail_profit_activate_pct ?? 2)}% 后跟踪已观察高点，回落 ${pct(cfg.tail_profit_drawdown_pct ?? 1)}% 卖出，${cfg.tail_exit_time ?? "14:50"} 起尝试退出。`;
+    }
+    const feedback = $("ptTailFeedback");
+    if (feedback) {
+      feedback.textContent = state.paperTailError || (state.paperTailSaving ? "正在保存策略开关…"
+        : enabled ? (cfg.enabled ? "已启用 · 后台按此规则管理新建自动持仓" : "已启用 · 自动运行已暂停；手动“模拟一轮”仍按此规则执行")
+          : "策略未开启 · 使用原有买卖规则");
+      feedback.classList.toggle("is-error", Boolean(state.paperTailError));
+      feedback.setAttribute("role", state.paperTailError ? "alert" : "status");
+    }
+    const backtest = $("btnPtBacktest");
+    if (backtest) {
+      backtest.disabled = enabled;
+      backtest.title = enabled ? "日线数据无法还原尾盘买入与次日冲高回落路径；关闭本策略后可运行原有日线回放"
+        : "T 日收盘信号、T+1 开盘模拟撮合；基于本地样本，历史股票池与财报并不完整";
+    }
+    const days = $("ptBtDays");
+    if (days) days.disabled = enabled;
   }
 
   function renderPaperKpis(metrics, cfg) {
@@ -9180,6 +9222,44 @@
       $("btnPtSettings")?.classList.toggle("active", state.paperSettingsOpen);
     });
 
+    $("btnPtTailSettings")?.addEventListener("click", () => {
+      state.paperSettingsOpen = true;
+      $("ptSettingsPanel")?.classList.remove("hidden");
+      $("btnPtSettings")?.classList.add("active");
+      $("ptTailBuyStart")?.focus();
+    });
+
+    $("ptTailNextday")?.addEventListener("change", async () => {
+      const cfg = state.paperState?.config;
+      if (!cfg || state.paperActionBusy) {
+        renderPaperTailStrategy(cfg);
+        return;
+      }
+      const next = Boolean($("ptTailNextday").checked);
+      state.paperActionBusy = state.paperTailSaving = true;
+      state.paperTailError = "";
+      stopPaperPolling();
+      renderPaperTailStrategy(cfg);
+      try {
+        const res = await apiJson("/api/paper/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tail_nextday_enabled: next }),
+        });
+        if (res.config?.tail_nextday_enabled !== next) throw new Error("策略配置未生效，请重启本地程序后重试");
+        if (res.state) state.paperState = res.state;
+        else state.paperState.config = res.config;
+        renderPaperAll({ syncConfig: false, refreshPicks: false, redrawCurve: false });
+        showToast(next ? "已开启尾盘策略，自动运行状态保持不变" : "已关闭新建尾盘策略持仓，既有持仓沿用原退出计划");
+      } catch (err) {
+        state.paperTailError = err.message;
+      } finally {
+        state.paperActionBusy = state.paperTailSaving = false;
+        renderPaperTailStrategy(state.paperState?.config);
+        if (state.view === "paper" && !document.hidden) loadPaperState(true);
+      }
+    });
+
     $("ptStrategyChips")?.addEventListener("click", (e) => {
       const btn = e.target.closest(".pt-strat-chip");
       if (!btn) return;
@@ -9198,6 +9278,20 @@
     });
 
     $("btnPtSaveCfg")?.addEventListener("click", async () => {
+      if (state.paperActionBusy) return;
+      const tailFields = ["ptTailBuyStart", "ptTailBuyEnd", "ptTailExitTime", "ptTailProfitActivate", "ptTailProfitDrawdown"];
+      if (tailFields.some(id => { const el = $(id); return el && !el.reportValidity(); })) return;
+      if ($("ptTailBuyStart")?.value >= $("ptTailBuyEnd")?.value) {
+        showToast("尾盘开始买入时间必须早于停止时间", true);
+        $("ptTailBuyEnd")?.focus();
+        return;
+      }
+      const exitTime = $("ptTailExitTime")?.value;
+      if (exitTime >= "11:30" && exitTime < "13:00") {
+        showToast("退出时间请选择连续交易时段，避开午间休市", true);
+        $("ptTailExitTime")?.focus();
+        return;
+      }
       const payload = {
         initial_cash: Number($("ptInitialCash")?.value) || 100000,
         max_positions: Number($("ptMaxPos")?.value) || 5,
@@ -9207,6 +9301,11 @@
         trailing_drop_pct: Number($("ptTrailDrop")?.value) || 2.5,
         max_hold_days: Number($("ptMaxHold")?.value) || 15,
         min_amount_yi: Number($("ptMinAmt")?.value) || 1,
+        tail_buy_start: $("ptTailBuyStart")?.value || "14:45",
+        tail_buy_end: $("ptTailBuyEnd")?.value || "14:55",
+        tail_exit_time: $("ptTailExitTime")?.value || "14:50",
+        tail_profit_activate_pct: Number($("ptTailProfitActivate")?.value ?? 2),
+        tail_profit_drawdown_pct: Number($("ptTailProfitDrawdown")?.value ?? 1),
         use_drawing_filter: Boolean($("ptUseDrawing")?.checked),
         exclude_st: Boolean($("ptExcludeSt")?.checked),
         exclude_gem_star: Boolean($("ptExcludeGem")?.checked),
@@ -9222,6 +9321,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
+        state.paperTailError = "";
         if (res.state) {
           state.paperState = res.state;
           state.paperBtData = null;
@@ -9250,6 +9350,7 @@
     });
 
     $("btnPtTestNotify")?.addEventListener("click", async () => {
+      if (state.paperActionBusy) return;
       const btn = $("btnPtTestNotify");
       if (btn) btn.disabled = true;
       setPtLoading(true, "正在发送微信测试消息…", "请检查手机微信/企业微信是否收到推送");
@@ -9299,6 +9400,7 @@
     });
 
     $("btnPtPicks")?.addEventListener("click", async () => {
+      if (state.paperActionBusy) return;
       const btn = $("btnPtPicks");
       if (btn) { btn.disabled = true; btn.textContent = "精选中…"; }
       setPtLoading(true, "正在按最新行情精选…", "正在获取全市场有效快照，重算当日策略与画线结构…");
@@ -9320,6 +9422,7 @@
     });
 
     $("btnPtRunCycle")?.addEventListener("click", async () => {
+      if (state.paperActionBusy) return;
       const btn = $("btnPtRunCycle");
       if (btn) { btn.disabled = true; btn.textContent = "执行中…"; }
       setPtLoading(true, "正在执行一轮自动模拟…", "正在巡检持仓、筛选标的并执行模拟撮合…");
@@ -9341,6 +9444,7 @@
     });
 
     $("btnPtBacktest")?.addEventListener("click", async () => {
+      if (state.paperActionBusy) return;
       const btn = $("btnPtBacktest");
       const days = Number($("ptBtDays")?.value) || 60;
       if (btn) { btn.disabled = true; btn.textContent = "回放中…"; }
@@ -9372,6 +9476,7 @@
     });
 
     $("btnPtReset")?.addEventListener("click", async () => {
+      if (state.paperActionBusy) return;
       if (!window.confirm("确定要清空当前模拟盘的所有持仓、交割单和净值曲线并重新注资吗？")) return;
       setPtLoading(true, "正在重置模拟盘…", "正在清空持仓与交割记录并重新初始化账户");
       try {
@@ -9440,6 +9545,7 @@
       }
       const bBtn = e.target.closest("[data-pt-buy-idx]");
       if (bBtn && !bBtn.disabled) {
+        if (state.paperActionBusy) return;
         const it = (state.paperState?.picks?.items || [])[Number(bBtn.dataset.ptBuyIdx)];
         if (!it) return;
         bBtn.disabled = true;
@@ -9464,6 +9570,7 @@
     const onLedgerClick = async (e) => {
       const sBtn = e.target.closest("[data-pt-sell-code]");
       if (sBtn && !sBtn.disabled) {
+        if (state.paperActionBusy) return;
         e.stopPropagation();
         sBtn.disabled = true;
         setPtLoading(true, "正在执行模拟卖出…", "正在校验 T+1 与跌停状态并结算佣金印花税");
