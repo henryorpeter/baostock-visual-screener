@@ -284,6 +284,8 @@ class BoardDesk:
                 for code in codes:
                     try:
                         quote = normalize_quote(code, raw_quotes.get(code), now)
+                        if latest_day and quote["day"] < latest_day:
+                            raise ValueError("行情交易日倒退，未覆盖最新观察记录")
                         if quote["day"] not in prior_days:
                             prior_days[quote["day"]] = conn.execute("SELECT MAX(date) FROM daily WHERE date<?", (quote["day"],)).fetchone()[0]
                         data = self._store(quote, conn, code in focus_codes or quote["close_cents"] >= quote["limit_up_cents"] * .96,
@@ -328,7 +330,7 @@ class BoardDesk:
         issues = []
         if quote["day"] != now.date().isoformat() or not 0 <= age <= LIMITS["order_max_age_seconds"]:
             issues.append("行情超过打板3秒审核时限或不是当日")
-        session = paper._paper_session_error(now)
+        session = paper._paper_session_error(now) or paper._paper_session_error(now - timedelta(seconds=age))
         if session:
             issues.append(session)
         if quote["code"] in self._errors:

@@ -31,6 +31,7 @@ def paper_db(monkeypatch):
     db._invalidate_status_cache()
     db._init_cache()
     monkeypatch.setattr(pt, "_MANAGER", pt.PaperTradingManager())
+    monkeypatch.setattr(pt.sync, "fetch_index_quote", lambda *a, **kw: {})
     try:
         yield
     finally:
@@ -101,6 +102,13 @@ def _ledger_approval(item, quote, cfg, cash, remaining):
     price = quote["price"]
     return pt._size_buy(price, cfg, cash, remaining, round(price*.97, 2), round(price*1.066, 2),
                         quote.get("limit_up"), quote.get("limit_down"))
+
+
+def test_fees_round_half_cents_up_after_combining_charges():
+    assert pt.calc_buy_fee(9500., {}) == 5.10
+    assert pt.calc_sell_fee(9500., {}) == 9.85
+    assert pt.calc_sell_fee(9499., {}) == 9.84
+    assert pt.calc_sell_fee(20900., {}) == 15.88
 
 
 def test_ashare_fees_t1_and_limit_guards(paper_db, monkeypatch):
@@ -200,13 +208,20 @@ def test_drawing_filter_blocks_overhead_resistance(monkeypatch):
     assert res["reject"] is True and "阻力位" in res["reject_reason"]
 
     monkeypatch.setattr(pt.patterns, "analyze_kline", lambda kdf, interval="日线", **_: {
-        "sr": [{"price": 11.50}, {"price": 9.70}],
-        "divergences": [], "channel": {"kind": "up"}, "box": {"status": "向上突破", "low": 9.70, "target_up": 11.80},
+        "sr": [{"price": 11.50}, {"price": 9.50}],
+        "divergences": [], "channel": {"kind": "up"}, "box": {"status": "向上突破", "bot": 9.70, "target": 11.20},
         "chan": {"signals": []},
     })
     res2 = pt._evaluate_drawing_context(df, price=10.0, stop_loss_pct=5.0)
     assert res2["reject"] is False and res2["score_delta"] > 15
     assert res2["stop_loss"] == round(9.70 * 0.985, 2)
+    assert res2["support"] == 9.70 and res2["take_profit"] == 11.20
+
+    monkeypatch.setattr(pt.patterns, "analyze_kline", lambda *a, **kw: {
+        "channel": {"kind": "down", "high_end": 10.10, "high_proj": 9.20},
+    })
+    assert pt._evaluate_drawing_context(df, 10., 5.)["reject_reason"] == "受下降通道上轨压制"
+    assert not pt._evaluate_drawing_context(df, 9.70, 5.)["reject"]
 
 
 def test_backtest_zero_lookahead_and_paper_api(paper_db):
@@ -290,8 +305,131 @@ def test_backtest_zero_lookahead_and_paper_api(paper_db):
 def test_st_limit_detection_uses_quote_trade_date(day, old_rule):
     assert pt.is_limit_up("sh.600001", "ST测试", 5., trade_date=day) is old_rule
     assert pt.is_limit_down("sh.600001", "ST测试", -5., trade_date=day) is old_rule
-    assert pt.is_limit_up("sh.600001", "ST测试", 10., trade_date=day)
-    assert pt.is_limit_down("sh.600001", "ST测试", -10., trade_date=day)
+    # An above-band percentage by itself does not prove the stock hit its limit.
+    assert pt.is_limit_up("sh.600001", "ST测试", 10., trade_date=day) is (not old_rule)
+    assert pt.is_limit_down("sh.600001", "ST测试", -10., trade_date=day) is (not old_rule)
+
+
+@pytest.mark.parametrize("detect,side", [(pt.is_limit_up, 1), (pt.is_limit_down, -1)])
+def test_price_limit_needs_actual_boundary_and_obeys_unrestricted_session(detect, side):
+    code = "sz.301661"
+    actual = 100. + side * 20.
+    assert not detect(code, "C测试", 20. * side, actual, actual, no_price_limit=True)
+    assert not detect(code, "C测试", 55. * side)
+    assert not detect(code, "测试", 19.99 * side, actual - side * .01, actual)
+    assert not detect(code, "测试", 20.01 * side, actual + side * .01, actual)
+    assert detect(code, "测试", 20. * side, actual, actual)
+    assert detect(code, "测试", 20. * side, actual, prev_close=100.)
+    assert not detect(code, "测试", 19.99 * side, actual - side * .01, prev_close=100.)
+
+
+def test_unrestricted_live_quote_stays_visible_and_never_creates_price_bands(paper_db, monkeypatch):
+    dates = _seed_policy_market(count=1)
+    code = "sh.600001"
+    now = (pd.Timestamp(dates[-1]) + pd.offsets.BDay()).to_pydatetime().replace(hour=10, tzinfo=pt._CHINA_TZ)
+    monkeypatch.setattr(pt, "_now_cn", lambda: now)
+    prev = db._cache_read(code, dates[-1], dates[-1]).close.iloc[0]
+    price = round(prev * 1.25, 2)
+    snap = dict(code=code, name="测试", isST="0", open=prev, close=price, high=price, low=prev, prev_close=prev,
+                pctChg=round((price / prev - 1) * 100, 2), volume=30e6, amount=30e6 * price, turn=5.,
+                date=now.date().isoformat(), quote_ts=now.strftime("%Y%m%d%H%M%S"), no_price_limit=True,
+                limit_up=None, limit_down=None)
+    monkeypatch.setattr(pt.sync, "_live_history_day", lambda *a: dates[-1])
+    monkeypatch.setattr(pt.sync, "_fetch_tencent_snapshots", lambda *a, **k: {code: snap})
+    for key in ("fetch_hot_ranks", "fetch_market_leaders", "fetch_market_flow"):
+        monkeypatch.setattr(pt.sync, key, lambda *a, **k: {})
+    monkeypatch.setattr(pt.engine, "_eval_strategies_np", lambda *a, **k: [("2560战法", "信号")])
+    cfg = pt._normalize_config({"strategies": ["2560战法"], "use_drawing_filter": False})
+    item, = pt.select_good_stocks(cfg=cfg, live=True)["items"]
+    q = pt.get_manager()._latest_prices_for([code])[code]
+    assert q["no_price_limit"] is item["no_price_limit"] is True
+    assert q["limit_up"] is q["limit_down"] is None and q["price"] == item["price"] == price
+    denied = pt._buy_approval(item, q, cfg, 100000., [])
+    assert not denied["allowed"] and "无涨跌幅限制" in denied["reasons"][0]
+    snap.update(isST="1")
+    assert not pt.select_good_stocks(cfg=cfg, live=True)["items"]
+
+
+def test_picks_rank_only_the_signal_session_and_use_its_st_status(paper_db, monkeypatch):
+    dates = pd.bdate_range(end="2026-07-03", periods=130).strftime("%Y-%m-%d").tolist()
+    rows, names = [], []
+    for code, name, gain, n_days in [("sh.600001", "ST后改名", 1.05, 130), ("sh.600002", "旧报价", 1.8, 129),
+                                     ("sh.600003", "已摘帽", 1.9, 130)]:
+        names.append({"code": code, "code_name": name})
+        for i, day in enumerate(dates[:n_days]):
+            price = 10. * gain if i == n_days - 1 else 10.
+            rows.append(dict(code=code, date=day, open=price, high=price, low=price, close=price, volume=30e6,
+                             amount=299999999., turn=5., turn_source="观察", pctChg=(price / 10 - 1) * 100,
+                             isST="1" if code == "sh.600003" and day == dates[-1] else "0"))
+    db.cache_universe_save(pd.DataFrame(names))
+    db._cache_write(pd.DataFrame(rows))
+    cfg = pt._normalize_config({"strategies": ["RPS强势突破"], "use_drawing_filter": False, "exclude_st": True})
+    result = pt.select_good_stocks(cfg=cfg, as_of_date="2026-07-04", live=False)
+    item, = result["items"]
+    assert result["analysis"]["skipped"] == {"当日缺少日线": 1}
+    assert item["code"] == "sh.600001" and item["signal_date"] == result["date"] == dates[-1]
+    assert item["amount_yi"] < 3 and "成交额≥3亿" not in str(item["score_components"])
+    assert "RPS 100.0" in item["reason"]
+
+
+def test_picks_cannot_publish_or_cache_mixed_market_revisions(paper_db, monkeypatch):
+    _seed_synthetic_market()
+    mgr = pt.get_manager()
+    def changed(*a, **kw):
+        db._setting_set("cache_rev", uuid.uuid4().hex)
+        return pd.DataFrame([{"代码": "sh.600519", "名称": "测试", "收盘": 10., "涨跌幅%": 3., "换手率%": 4.,
+                              "成交额(亿)": 3., "策略": "2560战法", "信号说明": "信号"}]), {}
+    monkeypatch.setattr(pt.engine, "screen", changed)
+    pt.save_config({"use_drawing_filter": False})
+    for result in (pt.select_good_stocks(live=False), mgr.refresh_picks(live=False)):
+        assert result["stale"] and not result["items"] and "行情" in result["summary"]
+    assert mgr._last_picks is mgr._picks_key is None
+
+
+@pytest.mark.parametrize("patch", [None, {"turn": None}, {"turn": .2}, {"amount": 9e6}, {"volume": 0},
+                                   {"close": 9.9, "pctChg": -1.}, {"close": 11., "pctChg": 10.}])
+def test_replay_rps_cannot_bypass_signal_filters(paper_db, patch):
+    dates = _seed_policy_market(days=140, count=1)
+    with db.connect() as conn:
+        conn.execute("UPDATE daily SET open=10,high=10,low=10,close=10,volume=30000000,amount=300000000,"
+                     "pctChg=0,turn=NULL")
+        values = dict(close=10.3, pctChg=3., turn=4., amount=309e6, volume=30e6)
+        values.update(patch or {})
+        conn.execute("UPDATE daily SET close=:close,open=:close,high=:close,low=:close,turn=:turn,"
+                     "pctChg=:pctChg,amount=:amount,volume=:volume WHERE date=:date", dict(values, date=dates[-10]))
+    cfg = pt._normalize_config({"strategies": ["RPS强势突破"], "use_drawing_filter": False,
+                                "min_amount_yi": 1., "max_hold_days": 1, "min_score": 55 if patch is None else 0})
+    result = pt.run_backtest(10, cfg)
+    buys = [(t["code"], t["trade_date"]) for t in result["trades"] if t["action"] == "BUY"]
+    assert buys == ([("sh.600001", dates[-9])] if patch is None else [])
+    if patch is None:
+        assert any(t["action"] == "SELL" and t["trade_date"] == dates[-8] for t in result["trades"])
+
+
+def test_backtest_turnover_coverage_counts_the_window_before_strategy_filters(paper_db):
+    dates = _seed_policy_market(days=80, count=4)
+    with db.connect() as conn:
+        # Warmup bars and no-volume days do not enter the ratio. Exactly half is not a low day.
+        conn.execute("UPDATE daily SET turn_source=NULL WHERE date<? OR (date=? AND code IN ('sh.600001','sh.600002'))",
+                     (dates[-10], dates[-10]))
+        conn.execute("UPDATE daily SET turn=CASE code WHEN 'sh.600001' THEN -1 WHEN 'sh.600002' THEN 101 "
+                     "WHEN 'sh.600003' THEN NULL ELSE turn END WHERE date=?", (dates[-9],))
+        conn.execute("UPDATE daily SET volume=0 WHERE date=? OR (date=? AND code='sh.600004')", (dates[-8], dates[-9]))
+        # Valid rates outside the strategy band, ST and a newly listed GEM stock still count.
+        conn.execute("UPDATE daily SET turn=0, isST='1' WHERE code='sh.600001' AND date=?", (dates[-7],))
+        conn.execute("UPDATE daily SET turn=45, code='sz.301000' WHERE code='sh.600002' AND date=?", (dates[-1],))
+    result = pt.run_backtest(10, {"exclude_st": True, "exclude_gem_star": True, "use_drawing_filter": False})
+    assert result["turnover_coverage"] == {"traded_rows": 35, "verified_rows": 30, "percent": 85.71, "low_days": 1}
+    json.dumps(result["turnover_coverage"], allow_nan=False)
+
+
+def test_backtest_turnover_coverage_has_no_percentage_without_traded_rows(paper_db, monkeypatch):
+    dates = _seed_policy_market(days=80, count=1)
+    with db.connect() as conn:
+        conn.execute("UPDATE daily SET volume=NULL WHERE date>=?", (dates[-10],))
+    monkeypatch.setattr(pt, "_completed_market_day", lambda: dates[-1])
+    result = pt.run_backtest(10, {"use_drawing_filter": False})
+    assert result["turnover_coverage"] == {"traded_rows": 0, "verified_rows": 0, "percent": None, "low_days": 0}
 
 
 def test_backtest_uses_each_sessions_st_flag_and_rule_date_including_warmup(paper_db, monkeypatch):
@@ -342,6 +480,8 @@ def test_backtest_signal_price_is_previous_close_and_cache_invalidates(paper_db,
     assert result["near_limit_filter_enabled"] is False
     buys = [t for t in result["trades"] if t["action"] == "BUY"]
     assert buys
+    timed_exits = [t for t in result["trades"] if "交易日轮动" in t["reason"]]
+    assert timed_exits and all(t["trade_time"] == "15:00:00" for t in timed_exits)
     with db.connect() as conn:
         for trade in buys:
             previous = conn.execute("SELECT close FROM daily WHERE code=? AND date<? ORDER BY date DESC LIMIT 1",
@@ -366,6 +506,77 @@ def test_backtest_signal_price_is_previous_close_and_cache_invalidates(paper_db,
     with db.connect() as conn:
         conn.execute("UPDATE app_settings SET value='changed-bars' WHERE key='cache_rev'")
     assert pt.run_backtest(30, cfg) is not result
+
+
+@pytest.fixture
+def replay_market(paper_db, monkeypatch):
+    dates = _seed_policy_market(days=110, count=2)[-10:]
+    with db.connect() as conn:
+        conn.execute("UPDATE daily SET open=10,close=10,high=10,low=10,pctChg=0,turn=4")
+        # The second stock supplies market dates during gaps in the first stock's bars.
+        conn.execute("UPDATE daily SET turn=NULL WHERE code='sh.600002'")
+        conn.execute("UPDATE daily SET open=10.5,close=10.5,high=10.5,low=10.3,pctChg=5 "
+                     "WHERE code='sh.600001' AND date=?", (dates[1],))
+    monkeypatch.setattr(pt.engine, "_eval_strategies_np", lambda *a, **kw: [("2560战法", "信号")])
+    cfg = pt._normalize_config({"use_drawing_filter": False, "min_amount_yi": .1, "max_hold_days": 15,
+                                "min_score": 0, "max_positions": 1, "slippage_bps": 10, "strategies": ["2560战法"]})
+    return dates, cfg
+
+
+def test_replay_slippage_report_does_not_charge_twice_or_use_later_extremes(replay_market):
+    dates, cfg = replay_market
+    with db.connect() as conn:
+        conn.execute("UPDATE daily SET open=9.90,low=9.90,high=10.3,close=10.1,pctChg=-3.81 "
+                     "WHERE code='sh.600001' AND date=?", (dates[2],))
+    result = pt.run_backtest(10, cfg)
+    buy, sell = list(reversed(result["trades"]))[:2]
+    assert (buy["trade_date"], buy["reference_price"], buy["price"]) == (dates[1], 10.50, 10.51)
+    assert (sell["trade_date"], sell["reference_price"], sell["price"]) == (dates[2], 9.90, 9.89)
+    for trade in (buy, sell):
+        assert trade["reference_source"] == "open" and trade["trade_time"] == "09:30:00"
+        assert trade["slippage_cost"] == trade["shares"] / 100
+    assert result["metrics"]["total_slippage_cost"] == round(sum(t["slippage_cost"] for t in result["trades"]), 2)
+    expected = cfg["initial_cash"] - buy["amount"] - buy["fee"] + sell["amount"] - sell["fee"]
+    assert result["equity"][2]["cash"] == round(expected, 2)
+    assert result["valuation_summary"]["affected_days"] == 0
+    with db.connect() as conn:
+        conn.execute("UPDATE daily SET low=9.60,high=10.60 WHERE code='sh.600001' AND date IN (?,?)", dates[1:3])
+        conn.execute("UPDATE app_settings SET value='wider-ranges' WHERE key='cache_rev'")
+    assert list(reversed(pt.run_backtest(10, cfg)["trades"]))[:2] == [buy, sell]
+
+
+@pytest.mark.parametrize("price,expected", [(9.46, True), (9.45, False), (7.20, False)])
+def test_replay_exit_requires_an_actual_executable_price(replay_market, price, expected):
+    dates, cfg = replay_market
+    with db.connect() as conn:
+        conn.execute("UPDATE daily SET open=?,low=?,high=?,close=?,pctChg=? WHERE code='sh.600001' AND date=?",
+                     (price, price, price, price, 100 * (price / 10.50 - 1), dates[2]))
+    result = pt.run_backtest(10, dict(cfg, slippage_bps=0))
+    exits = [t["price"] for t in result["trades"] if t["action"] == "SELL" and t["trade_date"] == dates[2]]
+    assert exits == ([price] if expected else [])
+    if price < 9.45:
+        assert result["rejections"]["卖出参考价超出可核验范围"] == 1
+
+
+def test_replay_carries_last_known_mark_only_until_quote_returns(replay_market):
+    dates, cfg = replay_market
+    with db.connect() as conn:
+        conn.execute("DELETE FROM daily WHERE code='sh.600001' AND date=?", (dates[2],))
+        conn.execute("UPDATE daily SET volume=NULL WHERE code='sh.600001' AND date=?", (dates[3],))
+        conn.execute("UPDATE daily SET volume=0 WHERE code='sh.600001' AND date=?", (dates[9],))
+    result = pt.run_backtest(10, dict(cfg, slippage_bps=0))
+    rows = result["equity"]
+    assert [i for i, row in enumerate(rows) if row["carried_positions"]] == [2, 3, 9]
+    shares = result["trades"][-1]["shares"]
+    for idx, price_day, price in [(2, 1, 10.5), (3, 1, 10.5), (9, 8, 10.)]:
+        carried, = rows[idx]["carried_positions"]
+        assert carried["source"] == "last_available_close" and carried["price_date"] == dates[price_day]
+        assert carried["code"] == "sh.600001" and carried["shares"] == shares and carried["price"] == price
+        assert carried["market_value"] == rows[idx]["market_value"] == shares * price
+    assert result["valuation_summary"] == {"affected_days": 3, "affected_codes": 1, "ending_count": 1,
+                                             "ending_market_value": shares * 10.}
+    assert result["metrics"]["total_slippage_cost"] == 0
+    assert any("缺少当日收盘价" in w for w in result["data_warnings"])
 
 
 def test_picks_skip_financials_and_keep_quote_provenance(paper_db, monkeypatch):
@@ -482,10 +693,12 @@ def test_metrics_without_losses_does_not_invent_profit_ratio():
 
 
 def test_pick_scores_keep_raw_points_and_explain_every_component(paper_db, monkeypatch):
-    _seed_synthetic_market()
+    dates = _seed_synthetic_market()
     cfg = pt._normalize_config({"min_amount_yi": .1})
     rows = []
     for code, price, amount in [("sh.600519", 10., 100.), ("sz.002361", 11., 3.), ("sh.600036", 12., 20.)]:
+        with db.connect() as conn:
+            conn.execute("UPDATE daily SET amount=? WHERE code=? AND date=?", (amount * 1e8, code, dates[-1]))
         for strategy in ["2560战法", "阻力位突破策略"]:
             rows.append({"代码": code, "名称": "测试", "收盘": price, "涨跌幅%": 3., "换手率%": 4.,
                          "成交额(亿)": amount, "策略": strategy, "信号说明": "测试信号"})
@@ -577,6 +790,44 @@ def test_unverified_quotes_cannot_buy_or_liquidate_positions(paper_db, monkeypat
     assert len(db.paper_positions_load()) == 1
     assert len(db.paper_trades_load()) == 1
     assert db.paper_account_get()["cash"] == before_cash
+
+
+@pytest.mark.parametrize("clock, stamp", [("09:30:01", "092959"), ("13:00:01", "125959")])
+def test_execution_rejects_fresh_tick_from_outside_session(clock, stamp):
+    now = datetime.fromisoformat(f"2026-12-10T{clock}+08:00")
+    q = dict(source="腾讯行情", date="2026-12-10", quote_ts="20261210" + stamp,
+             price=10., pctChg=0., tradable=True)
+    assert pt._execution_quote_error(q, now)
+    assert not pt._execution_quote_error(dict(q, quote_ts=now.strftime("%Y%m%d%H%M%S")), now)
+
+
+def test_intraday_fill_must_follow_the_signal_quote(paper_db, monkeypatch):
+    now = datetime.fromisoformat("2026-12-10T10:00:05+08:00")
+    monkeypatch.setattr(pt, "_now_cn", lambda: now)
+    with db.connect() as conn:
+        conn.execute("INSERT INTO daily(code,date,close) VALUES ('sh.600001','2026-12-09',10)")
+    item = dict(code="sh.600001", name="测试", analysis_mode="intraday", history_date="2026-12-09",
+                signal_date="2026-12-10", signal_ts="20261210100003", price=10.)
+    q = dict(price=10., prev_close=10., pctChg=0., date="2026-12-10", source="腾讯行情",
+             quote_ts=item["signal_ts"], tradable=True, is_st=False, limit_up=11., limit_down=9.)
+    def allowed(**patch):
+        return pt._buy_approval(item, {**q, **patch}, pt.DEFAULT_CONFIG, 100000., [])["allowed"]
+    assert allowed() and allowed(quote_ts="20261210100004", price=10.1)
+    assert not allowed(quote_ts="20261210100002")
+    assert not allowed(price=10.1)
+
+
+@pytest.mark.parametrize("patch", [{"code": "sz.000002"}, {"pctChg": 8.}, {"close": 10.005}, {"low": 10.1}])
+def test_invalid_live_price_never_reaches_valuation_or_fills(paper_db, monkeypatch, patch):
+    code = "sh.600001"
+    now = datetime.fromisoformat("2026-12-10T10:00:05+08:00")
+    monkeypatch.setattr(pt, "_now_cn", lambda: now)
+    snap = dict(code=code, date="2026-12-10", quote_ts="20261210100005", prev_close=10.,
+                open=10., low=9.95, high=10.2, close=10., pctChg=0., volume=1000., limit_up=11., limit_down=9.)
+    monkeypatch.setattr(pt.sync, "_fetch_tencent_snapshots", lambda *a, **k: {code: snap})
+    assert pt.get_manager()._latest_prices_for([code])[code]["price"] == 10.
+    snap.update(patch)
+    assert not pt.get_manager()._latest_prices_for([code])
 
 
 def test_near_limit_prices_are_allowed_and_simulated_slippage_is_capped(paper_db):
@@ -671,7 +922,9 @@ def test_state_metrics_use_complete_history_but_response_stays_bounded(paper_db,
         reads.append(limit)
         return original(limit, **kwargs)
     monkeypatch.setattr(db, "paper_trades_load", load)
-    assert pt.get_manager().get_state(False)["metrics"]["closed_trades"] == 220
+    with monkeypatch.context() as cache_hit:
+        cache_hit.setattr(pt, "_trade_metrics", lambda *a: pytest.fail("recalculated unchanged trade history"))
+        assert pt.get_manager().get_state(False)["metrics"]["closed_trades"] == 220
     assert reads == [200]  # Unchanged fills reuse accurate cumulative statistics.
     with db.connect() as conn:
         conn.execute("INSERT INTO paper_trades(trade_date,trade_time,action,code,name,price,shares,amount,fee,pnl,pnl_pct) "
@@ -740,23 +993,32 @@ def test_all_equity_writes_require_fresh_matching_remaining_valuations(paper_db,
     assert mgr._record_equity_snapshot(100000., [], 100000., "2026-12-10", {})
 
 
-def test_manual_sell_with_stale_other_position_does_not_save_estimated_equity(paper_db, monkeypatch):
+@pytest.mark.parametrize("channel", [None, "pushplus", "serverchan"])
+def test_sell_with_stale_other_position_never_saves_or_notifies_estimated_equity(paper_db, monkeypatch, channel):
     monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 10, 10, tzinfo=pt._CHINA_TZ))
     mgr = pt.get_manager()
     db.paper_account_get()
     cash = 100000.
     for code in ("sh.600001", "sz.000001"):
         pos = dict(code=code, name="fixture", shares=100, cost_price=10., buy_fee=5.01,
-                   buy_date="2026-12-09", high_water=10.)
+                   buy_date="2026-12-09", high_water=10., stop_loss=9.5)
         trade = dict(code=code, name="fixture", shares=100, price=10., amount=1000., fee=5.01,
                      trade_date=pos["buy_date"], trade_time="10:00:00")
         cash = round(cash - 1005.01, 2)
         db.paper_execute_buy(pos, trade, cash)
-    quotes = {"sh.600001": dict(price=10., pctChg=0., date="2026-12-10", source="腾讯行情",
+    quotes = {"sh.600001": dict(price=9.4, pctChg=-6., date="2026-12-10", source="腾讯行情",
                                quote_ts="20261210100000", tradable=True, limit_up=11., limit_down=9.),
               "sz.000001": dict(price=10., pctChg=0., date="2026-12-09", source="本地日线", tradable=False)}
     monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: quotes)
-    assert mgr.manual_sell("sh.600001")[0]
+    notices = []
+    monkeypatch.setattr(mgr, "_dispatch_notify_async", lambda title, body, cfg: notices.append(body))
+    if channel:
+        pt.save_config({"notify_channel": channel})
+        mgr.run_cycle(manual=True, allow_buy=False)
+        assert "持仓估值待核验" in notices[0] and "可用现金" in notices[0]
+        assert "总资产" not in notices[0] and "仓位" not in notices[0]
+    else:
+        assert mgr.manual_sell("sh.600001")[0]
     assert db.paper_equity_load() == []
     assert [p["code"] for p in db.paper_positions_load()] == ["sz.000001"]
 
@@ -877,6 +1139,7 @@ def test_paper_orders_validate_data_without_global_locks(paper_db, monkeypatch, 
         assert not denied["allowed"], patch
     assert pt._buy_approval(item, {**q, "is_st": True, "name": "ST测试"}, dict(cfg, exclude_st=False), 100000., [])["allowed"]
     assert not pt._buy_approval({**item, "signal_date": dates[-2]}, q, cfg, 100000., [])["allowed"]
+    assert not pt._buy_approval({**item, "data_revision": "stale"}, q, cfg, 100000., [])["allowed"]
     assert pt._buy_approval({**item, "fundamental_status": "not_checked"}, q, cfg, 100000., [])["allowed"]
     assert not pt._buy_approval(None, q, cfg, 100000., [])["allowed"]
     for cash in (-1., float("nan"), float("inf")):
@@ -964,7 +1227,7 @@ def test_live_position_refresh_revalues_one_snapshot_without_writing(paper_db, m
     db.paper_equity_upsert("2026-12-11", 98994.99, 1100., 100094.99, .09, 1)
     before = (db.paper_account_get(), db.paper_positions_load(), db.paper_trades_load(), db.paper_equity_load())
     mgr = pt.get_manager()
-    quote = dict(price=11., pctChg=10., date="2026-12-11", source="腾讯行情", quote_ts="20261211140000")
+    quote = dict(price=11., pctChg=10., date="2026-12-11", source="腾讯行情", quote_ts="20261211140000", tradable=True)
     monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {pos["code"]: dict(quote)})
     monkeypatch.setattr(mgr, "run_cycle", lambda *a, **kw: pytest.fail("行情刷新不能执行交易"))
     monkeypatch.setattr(mgr, "_dispatch_notify_async", lambda *a, **kw: pytest.fail("行情刷新不能推送交易"))
@@ -977,6 +1240,7 @@ def test_live_position_refresh_revalues_one_snapshot_without_writing(paper_db, m
     second = mgr.get_state()
     for state, price in [(first, 11.), (second, 10.5)]:
         p, = state["positions"]
+        assert p["sellable"] and p["hold_days"] == 1
         assert p["current_price"] == price and p["market_value"] == price * 100
         assert p["unrealized_pnl"] == round(price * 100 - 1005.01, 2)
         assert p["quote_status"] == "live" and p["quote_source"] == "腾讯行情"
@@ -1010,11 +1274,16 @@ def test_live_position_refresh_revalues_one_snapshot_without_writing(paper_db, m
     quote.update(price=9., quote_ts="20261211140000")
     regressed = mgr.get_state()["positions"][0]
     assert regressed["current_price"] == 10.6 and regressed["quote_status"] == "delayed"
+    quote.update(quote_ts=regressed["quote_ts"], price=9., pctChg=-10.)
+    now += pt.timedelta(seconds=1)
+    conflict = mgr.get_state()["positions"][0]
+    assert conflict["current_price"] == 10.6 and conflict["quote_status"] == "delayed"
     monkeypatch.setattr(mgr, "_latest_prices_for", lambda *a, **kw: {})
     mgr._valuation_cache = ((), 0., {})
     now += pt.timedelta(seconds=1)
     missing = mgr.get_state()["positions"][0]
     assert missing["quote_status"] == "cost" and missing["quote_time"] is None and missing["day_pct"] is None
+    assert not missing["sellable"] and missing["hold_days"] == 0
     assert before == (db.paper_account_get(), db.paper_positions_load(), db.paper_trades_load(), db.paper_equity_load())
 
 

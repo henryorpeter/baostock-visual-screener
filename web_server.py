@@ -42,7 +42,7 @@ from launcher import source_revision
 
 STATIC_DIR = Path(__file__).with_name("static")
 _BUILD_REVISION = source_revision()
-_UNIVERSE_CACHE = {"ts": 0.0, "data": []}
+_UNIVERSE_CACHE = {"version": None, "data": []}
 _UNIVERSE_LOCK = threading.Lock()
 _SCREEN_SEM = threading.BoundedSemaphore(2)
 _WATCHLIST_LOCK = threading.Lock()
@@ -93,10 +93,12 @@ def _parse_finite_float(val, default, lo, hi, field_name):
         return None, f"参数 {field_name} 必须是有效数字"
     if not math.isfinite(f):
         return None, f"参数 {field_name} 不能为 NaN 或无穷大"
-    return max(lo, min(hi, f)), None
+    if not lo <= f <= hi:
+        return None, f"参数 {field_name} 应在 {lo:g} 至 {hi:g} 之间"
+    return f, None
 
 
-def _parse_bounded_int(val, default, lo, hi, field_name):
+def _parse_bounded_int(val, default, lo, hi, field_name, *, clamp=True):
     if val is None or val == "":
         return default, None
     if isinstance(val, bool) or isinstance(val, float) and not val.is_integer():
@@ -105,6 +107,8 @@ def _parse_bounded_int(val, default, lo, hi, field_name):
         n = int(val)
     except (TypeError, ValueError, OverflowError):
         return None, f"参数 {field_name} 必须是整数"
+    if not clamp and not lo <= n <= hi:
+        return None, f"参数 {field_name} 应在 {lo} 至 {hi} 之间"
     return max(lo, min(hi, n)), None
 
 
@@ -168,15 +172,11 @@ def _clean_text(value, limit):
 
 
 def _get_universe_cached(force=False):
-    now = time.monotonic()
     with _UNIVERSE_LOCK:
-        if not force and _UNIVERSE_CACHE["data"] and (now - _UNIVERSE_CACHE["ts"]) < 30.0:
-            return _UNIVERSE_CACHE["data"]
-    data = db.cache_universe_load()
-    with _UNIVERSE_LOCK:
-        _UNIVERSE_CACHE["ts"] = now
-        _UNIVERSE_CACHE["data"] = data
-    return data
+        version = (db.CACHE_DB.resolve(), db._setting_get("cache_rev"))
+        if force or _UNIVERSE_CACHE["version"] != version:
+            _UNIVERSE_CACHE.update(version=version, data=db.cache_universe_load())
+        return _UNIVERSE_CACHE["data"]
 
 
 def _watchlist_with_quotes():
@@ -191,14 +191,14 @@ def _watchlist_with_quotes():
         latest_map = {
             r[0]: r[1:]
             for r in conn.execute(
-                """
+                f"""
                 WITH mx AS (
                     SELECT w.code, MAX(d.date) AS last_d
                     FROM wl_q w LEFT JOIN daily d ON d.code = w.code
                     GROUP BY w.code
                 )
                 SELECT m.code, d.date, d.close, d.pctChg,
-                    CASE WHEN d.turn_source IS NOT NULL THEN d.turn END, d.amount
+                    CASE WHEN d.turn_source IS NOT NULL THEN d.turn END, {db.DAILY_AMOUNT_SQL}
                 FROM mx m LEFT JOIN daily d ON d.code = m.code AND d.date = m.last_d
                 """
             )
@@ -326,7 +326,7 @@ def _run_screen_core(body, emit=None):
     min_amount, err_msg = _parse_finite_float(body.get("min_amount"), 0.0, 0.0, 10000.0, "min_amount")
     if err_msg:
         return None, (err_msg, 400)
-    max_stocks, err_msg = _parse_bounded_int(body.get("max_stocks"), 6000, 10, 6000, "max_stocks")
+    max_stocks, err_msg = _parse_bounded_int(body.get("max_stocks"), 6000, 10, 6000, "max_stocks", clamp=False)
     if err_msg:
         return None, (err_msg, 400)
     exclude_st = body.get("exclude_st", True)
@@ -338,7 +338,10 @@ def _run_screen_core(body, emit=None):
     if not (_valid_date_str(start_str) and _valid_date_str(end_str)):
         return None, ("日期格式无效，请使用 YYYY-MM-DD", 400)
 
+    if end_str > today_dt.isoformat():
+        return None, ("截止日期不能晚于今天", 400)
     started = time.perf_counter()
+    version = db._cache_version()
     universe = _get_universe_cached()
     if not universe:
         return None, ("本地还没有股票列表，请先点击「同步行情」", 400)
@@ -352,15 +355,19 @@ def _run_screen_core(body, emit=None):
     if start_dt >= end_dt:
         return None, ("开始日期必须早于结束日期", 400)
 
-    if not live and end_dt >= today_dt:
+    latest_daily = not live and end_dt == today_dt
+    if latest_daily:
         completed = paper_trader._completed_market_day()
         if not completed:
             return None, ("本地暂无已收盘日线，请先同步行情", 400)
         end_str = min(end_str, completed)
+        end_dt = date.fromisoformat(end_str)
+        if start_dt > end_dt:
+            return None, ("所选区间暂无已收盘日线", 400)
 
     _report(10, f"正在加载本地行情缓存（{len(selected):,} 只股票）…", 0, len(selected), 0)
     lookback_start = min(start_dt, end_dt - timedelta(days=210))
-    db_rows, db_newest, db_rev = db._cache_version()
+    db_rows, db_newest, db_rev = version
     frames = engine.load_market_arrays(
         lookback_start.strftime("%Y-%m-%d"), end_str, db_rows, db_newest, db_rev
     )
@@ -368,6 +375,7 @@ def _run_screen_core(body, emit=None):
         return None, ("本地没有所选日期区间的行情缓存，请先同步行情", 400)
 
     snapshots = {}
+    st_by_code = {}
     analysis = {"mode": "historical", "date": max(str(f[0][-1]) for f in frames.values() if len(f[0])),
                 "source": "本地日线", "available": True, "used": len(frames), "skipped": {},
                 "generated_at": paper_trader._now_cn().strftime("%Y-%m-%d %H:%M:%S"), "notice": "已收盘日线分析"}
@@ -382,6 +390,16 @@ def _run_screen_core(body, emit=None):
             {code: frames[code] for code, _ in selected if code in frames}, raw_snapshots, paper_trader._now_cn(),
             history_date=history_day)
         selected = [(code, snapshots.get(code, {}).get("name") or name) for code, name in selected]
+        st_by_code = {code: snap["isST"] == "1" for code, snap in snapshots.items() if snap.get("isST") in ("0", "1")}
+    else:
+        # A cross-sectional rank must never compare prices from different sessions.
+        if analysis["date"] < start_str:
+            return None, ("所选区间暂无已收盘日线", 400)
+        st_by_code = db.daily_st_flags(analysis["date"])
+        used = sum(code in frames and str(frames[code][0][-1]) == analysis["date"] for code, _ in selected)
+        analysis["used"] = used
+        if used < len(selected):
+            analysis["skipped"] = {"当日缺少日线": len(selected) - used}
 
     _report(22, f"缓存加载完成，开始扫描 {len(selected):,} 只股票（{len(strategies)} 套策略）…", 0, len(selected), 0)
 
@@ -392,7 +410,7 @@ def _run_screen_core(body, emit=None):
         selected, frames, strategies,
         min_change=min_change, min_turn=0.0, max_turn=max_turn,
         on_progress=_on_progress,
-        window_start=start_str,
+        window_start=analysis.get("date") or start_str, st_by_code=st_by_code,
         exclude_st=exclude_st, exclude_gem_star=exclude_gem_star, min_amount=min_amount,
     )
     sparks = scan_stats.pop("sparks", {})
@@ -450,28 +468,37 @@ def _run_screen_core(body, emit=None):
         aggregated.sort(key=lambda x: (x["count"], x["pctChg"] if x["pctChg"] is not None else -999.0), reverse=True)
 
         if db_newest and end_str < db_newest:
-            _report(97, "正在计算历史 5 / 10 日胜率速验…", len(selected), len(selected), len(signals))
+            _report(99, "正在计算历史 5 / 10 日胜率速验…", len(selected), len(selected), len(signals))
             fwd_df = engine.compute_forward_returns(result_df, end_str)
             if not fwd_df.empty:
                 for _, r in fwd_df.iterrows():
                     forward_returns.append({
                         "strategy": r["策略"],
                         "samples": int(r["样本数"]),
+                        "samples5": int(r["5日样本数"]),
+                        "samples10": int(r["10日样本数"]),
                         "win5": _clean_num(r["5日胜率%"], 1),
                         "avg5": _clean_num(r["5日均涨幅%"], 2),
                         "win10": _clean_num(r["10日胜率%"], 1),
                         "avg10": _clean_num(r["10日均涨幅%"], 2),
                     })
 
-    avg_chg = _clean_num(result_df["涨跌幅%"].mean(), 2) if not result_df.empty else None
-    if not result_df.empty:
-        limit_up = int(sum(
-            1 for c, nm, pct in zip(result_df["代码"], result_df["名称"], result_df["涨跌幅%"])
-            if pd.notna(pct) and float(pct) >= engine._limit_pct_threshold(str(c), str(nm), frames[str(c)][0][-1])
-        ))
-    else:
-        limit_up = 0
+    # 按股票统计，不按命中策略数加权。策略的近涨停阈值不能当作涨停价。
+    changes = [row["pctChg"] for row in aggregated if row["pctChg"] is not None]
+    avg_chg = _clean_num(math.fsum(changes) / len(changes), 2) if changes else None
+    limit_up = 0
+    for row in aggregated:
+        code = row["code"]
+        closes = frames[code][4]
+        quote = snapshots.get(code) or {"date": row["signal_date"],
+                                        "prev_close": _clean_num(closes[-2]) if len(closes) > 1 else None}
+        limit_name = ("ST" if st_by_code[code] else "") if code in st_by_code else row["name"]
+        limit = sync._calc_limit_up(code, limit_name, quote)
+        if limit > 0 and float(closes[-1]) == limit:
+            limit_up += 1
 
+    if db._cache_version() != version:
+        return None, ("选股期间行情已更新，请重新扫描", 409)
     analysis["generated_at"] = paper_trader._now_cn().strftime("%Y-%m-%d %H:%M:%S")
     return {
         "signals": signals,
@@ -593,7 +620,7 @@ def _merge_live_bar_into_kline(frame, quote, interval, already_resampled):
         hi = float(quote["high"])
         lo = float(quote["low"])
         cl = float(quote["close"])
-        vol = float(quote.get("volume") or 0.0)
+        vol = _clean_num(quote.get("volume"))
         q_ts = pd.Timestamp(quote["date"])
     except (KeyError, TypeError, ValueError):
         return frame
@@ -601,8 +628,8 @@ def _merge_live_bar_into_kline(frame, quote, interval, already_resampled):
         return frame
     if not (0 < lo <= min(op, cl) <= max(op, cl) <= hi):
         return frame
-    if not math.isfinite(vol) or vol < 0:
-        vol = 0.0
+    if vol is None or vol < 0:
+        vol = math.nan
     d = frame[["date", "open", "high", "low", "close", "volume"]].copy()
     d["date"] = pd.to_datetime(d["date"])
     d = d.sort_values("date").reset_index(drop=True)
@@ -621,7 +648,7 @@ def _merge_live_bar_into_kline(frame, quote, interval, already_resampled):
         return d
 
     new_row = pd.DataFrame(
-        [{"date": q_ts, "open": op, "high": hi, "low": lo, "close": cl, "volume": max(0.0, vol)}]
+        [{"date": q_ts, "open": op, "high": hi, "low": lo, "close": cl, "volume": vol}]
     )
     return pd.concat([d, new_row], ignore_index=True)
 
@@ -631,7 +658,7 @@ def _live_kline_error(local_frame, extended_frame, interval, live_info):
     quote = live_info.get("quote") or {}
     day = quote.get("date", "")
     prices = [_clean_num(quote.get(key)) for key in ("open", "high", "low", "close")]
-    if not _valid_date_str(day) or any(value is None for value in prices):
+    if day != live_info.get("date", day) or not _valid_date_str(day) or any(value is None for value in prices):
         return "实时行情日期或价格无效，当前展示历史行情"
     op, hi, lo, close = prices
     if not 0 < lo <= min(op, close) <= max(op, close) <= hi:
@@ -641,7 +668,7 @@ def _live_kline_error(local_frame, extended_frame, interval, live_info):
     if daily is None or daily.empty or previous is None or previous <= 0:
         return "无法核验实时行情与历史复权口径，当前展示历史行情"
     prior = daily.loc[daily.date < pd.Timestamp(day)]
-    if prior.empty or not np.isclose(prior.iloc[-1].close, previous, rtol=0, atol=.011):
+    if prior.empty or not np.isclose(prior.iloc[-1].close, previous, rtol=0, atol=.00501):
         return "实时昨收与历史复权口径不一致，当前展示历史行情，请同步行情"
     return ""
 
@@ -666,8 +693,8 @@ _ANALYSIS_CACHE_LOCK = threading.Lock()
 _ANALYSIS_CACHE_TTL = 120.0
 
 
-def _cache_analysis_put(code, interval, end_str, name, ticker, analysis):
-    key = (str(db.CACHE_DB.resolve()), code, interval, end_str, db._cache_version())
+def _cache_analysis_put(code, interval, end_str, name, ticker, analysis, version):
+    key = (str(db.CACHE_DB.resolve()), code, interval, end_str, version)
     with _ANALYSIS_CACHE_LOCK:
         if len(_ANALYSIS_CACHE) >= 48:
             oldest_k = min(_ANALYSIS_CACHE.items(), key=lambda kv: kv[1][0])[0]
@@ -701,6 +728,18 @@ def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info)
     return bars, analysis
 
 
+def _verified_daily_close(code, day, bar, prior):
+    """Use a recorded quote only on the same date, volume and price scale as the chart."""
+    with db.connect() as conn:
+        quote = sync._board_close_proofs(conn, day, [code]).get(code)
+    volume = _clean_num(bar.volume)
+    if (not quote or prior is None or abs(prior - quote["prev_close"]) > .00501
+            or not all(_clean_num(bar[key]) == quote[key] for key in ("open", "high", "low", "close"))
+            or not sync._same_daily_volume(volume, quote["volume"])):
+        return None
+    return quote
+
+
 async def api_kline(request):
     code = request.path_params["code"].strip()
     if not _valid_code(code):
@@ -727,6 +766,7 @@ async def api_kline(request):
             return default
 
     # Optional network enrichment has a deadline; the local database remains available during outages.
+    version = await asyncio.to_thread(db._cache_version)
     local_task = asyncio.to_thread(db._cache_read, code, "1990-01-01", end_str)
     ext_task = _optional_source(sync.fetch_kline_history, code, interval, end_str)
     if end_str >= today_str:
@@ -752,10 +792,14 @@ async def api_kline(request):
         overlap = ext_frame.merge(local_frame, on="date", suffixes=("_ext", "_local")).tail(1)
         price_cols = ("open", "high", "low", "close") if interval == "日线" else ("close",)
         aligned = not overlap.empty and all(
-            np.isclose(overlap[f"{col}_ext"].iloc[0], overlap[f"{col}_local"].iloc[0], rtol=0, atol=.011)
+            np.isclose(overlap[f"{col}_ext"].iloc[0], overlap[f"{col}_local"].iloc[0], rtol=0, atol=.00501)
             for col in price_cols
         )
-        if aligned and interval == "日线":
+        if (aligned and interval == "日线" and not sync._same_daily_volume(
+                overlap.volume_ext.iloc[0], overlap.volume_local.iloc[0])):
+            use_ext = False
+            data_warnings.append("多年行情与本地日线的重叠成交量不一致，当前使用本地日线")
+        elif aligned and interval == "日线":
             tail = local_frame.loc[local_frame.date > ext_frame.date.iloc[-1], ext_frame.columns]
             if not tail.empty:
                 ext_frame = pd.concat([ext_frame, tail], ignore_index=True)
@@ -791,13 +835,16 @@ async def api_kline(request):
             data_warnings.append(scale_error)
             use_live_ticker = False
 
+    close_quote = None
+    no_price_limit = False
     if use_live_ticker:
         q = live_info["quote"]
         ticker_date = q["date"]
         t_open, t_high, t_low, t_close = q["open"], q["high"], q["low"], q["close"]
         change, amp = q["pctChg"], q["amp"]
         latest_amt, latest_vol = q["amount"], q["volume"]
-        t_limit_up, t_limit_down = q.get("limit_up"), q.get("limit_down")
+        no_price_limit = q.get("no_price_limit") is True
+        t_limit_up, t_limit_down = (None, None) if no_price_limit else (q.get("limit_up"), q.get("limit_down"))
         is_live = bool(q.get("is_live"))
         quote_time = q.get("quote_time") or ""
         if live_info.get("name") and name == code:
@@ -807,27 +854,41 @@ async def api_kline(request):
         use_ext_ticker = use_ext and (local_frame.empty or interval == "日线" and ext_last_date > local_last_date)
         ticker_src = ext_frame if use_ext_ticker else local_frame
         latest = ticker_src.iloc[-1]
-        prior = ticker_src.iloc[-2].close if len(ticker_src) > 1 else latest.close
+        prior = _clean_num(ticker_src.iloc[-2].close) if len(ticker_src) > 1 else None
         ticker_date = pd.Timestamp(latest.date).strftime("%Y-%m-%d")
         t_open, t_high, t_low, t_close = latest.open, latest.high, latest.low, latest.close
-        change = (float(latest.close) / float(prior) - 1.0) * 100.0 if prior else 0.0
-        amp = ((float(latest.high) - float(latest.low)) / float(prior) * 100.0) if prior else 0.0
+        is_daily_src = (not use_ext_ticker) or interval == "日线"
+        if is_daily_src and prior and code != "sh.000001":
+            close_quote = await asyncio.to_thread(_verified_daily_close, code, ticker_date, latest, prior)
+        if close_quote:
+            prior, change = close_quote["prev_close"], close_quote["pctChg"]
+        else:
+            change = (float(latest.close) / prior - 1.0) * 100.0 if prior and prior > 0 else None
+        amp = (float(latest.high) - float(latest.low)) / prior * 100.0 if prior and prior > 0 else None
         latest_amt = getattr(latest, "amount", None)
         latest_vol = latest.volume
-        is_daily_src = (not use_ext_ticker) or interval == "日线"
         if not is_daily_src:
             # Only the period's final close is also a known daily value.
             t_open = t_high = t_low = change = amp = latest_amt = latest_vol = None
         quote = (live_info or {}).get("quote")
-        if quote and quote.get("date") == ticker_date:
+        if (is_daily_src and quote and quote.get("date") == live_info.get("date") == ticker_date
+                and all(_clean_num(quote.get(k)) == _clean_num(latest[k]) for k in ("open", "high", "low", "close"))):
+            no_price_limit = quote.get("no_price_limit") is True
             quote_vol = _clean_num(quote.get("volume"))
             quote_amt = _clean_num(quote.get("amount"))
             latest_vol_num = _clean_num(latest_vol)
-            if quote_vol and quote_amt is not None and latest_vol_num is not None and abs(quote_vol - latest_vol_num) <= 100:
+            if (quote_vol and quote_amt is not None and latest_vol_num is not None
+                    and sync._same_daily_volume(quote_vol, latest_vol_num) and _clean_num(latest_amt) is None):
                 latest_amt = quote_amt
         t_limit_up, t_limit_down = None, None
-        if is_daily_src and code != "sh.000001" and prior and float(prior) > 0:
-            ratio = sync._board_limit_ratio(code, name, ticker_date)
+        if close_quote and not no_price_limit:
+            t_limit_up, t_limit_down = close_quote["limit_up"], close_quote["limit_down"]
+        # Without a verified limit, a short history cannot rule out an IPO's first five sessions.
+        elif (is_daily_src and not no_price_limit and len(ticker_src) > 5 and code != "sh.000001"
+              and prior and prior > 0 and prior == round(prior, 2)):
+            flag = getattr(latest, "isST", None)
+            limit_name = ("ST" if flag == "1" else "") if flag in ("0", "1") else name
+            ratio = sync._board_limit_ratio(code, limit_name, ticker_date)
             t_limit_up = sync._price_limit(float(prior), ratio)
             t_limit_down = sync._price_limit(float(prior), -ratio)
         if code == "sh.000001" and _clean_num(latest_amt) is None:
@@ -841,26 +902,30 @@ async def api_kline(request):
     base_kline = ext_frame if use_ext else local_frame
     history_source = "extended+local" if appended_local else ("extended" if use_ext else "local")
     history_source_label = "腾讯前复权历史 + 本地日线" if appended_local else ("腾讯前复权历史" if use_ext else "本地日线")
-    local_turns = {
-        row.date.strftime("%Y-%m-%d"): (float(row.turn), row.turn_source)
-        for row in local_frame.itertuples(index=False)
-        if isinstance(row.turn_source, str) and _clean_num(row.turn) is not None
-    }
-    turn_days = {ticker_date}
-    if interval == "日线":
-        turn_days.update(base_kline["date"].dt.strftime("%Y-%m-%d"))
+    volumes = dict(zip(base_kline.date.dt.strftime("%Y-%m-%d"), base_kline.volume)) if interval == "日线" else {}
+    volumes[ticker_date] = _clean_num(latest_vol)
+    local_turns = {}
+    for row in local_frame.itertuples(index=False):
+        day = row.date.strftime("%Y-%m-%d")
+        if (isinstance(row.turn_source, str) and _clean_num(row.turn) is not None
+                and sync._same_daily_volume(row.volume, volumes.get(day))):
+            local_turns[day] = (float(row.turn), row.turn_source)
+    turn_days = {day for day, vol in volumes.items() if vol and vol > 0 and day not in local_turns}
     if is_live:
         turn_days.discard(ticker_date)
+    elif volumes[ticker_date] and _clean_num(latest_amt) is None:
+        turn_days.add(ticker_date)
     (bars, analysis), wl_rows, daily_stats = await asyncio.gather(
         asyncio.to_thread(_build_kline_bars, base_kline, interval, use_ext, use_live_ticker, live_info),
         asyncio.to_thread(db.watchlist_load),
-        _optional_source(sync.fetch_kline_daily_stats, code, turn_days, latest_vol, default={}),
+        _optional_source(sync.fetch_kline_daily_stats, code, turn_days, volumes, default={}),
     )
     provider_turns = {day: (turn, source) for day, (turn, source, _) in daily_stats.items()}
     amount_src = daily_stats.get(ticker_date)
-    if not is_live and amount_src and amount_src[2] is not None and amount_src[2] >= 0:
+    # Supplement missing turnover data without replacing exact local amounts with rounded quotes.
+    if not is_live and _clean_num(latest_amt) is None and amount_src and amount_src[2] is not None and amount_src[2] > 0:
         latest_amt = amount_src[2]
-    turns = local_turns | provider_turns
+    turns = provider_turns | local_turns
     if use_live_ticker:
         quote_turn = _clean_num(q.get("turn"), 3)
         if is_live:
@@ -882,7 +947,11 @@ async def api_kline(request):
     wl_codes = {r[0] for r in wl_rows}
     ticker_payload = {
         "date": ticker_date,
-        "quote_source": "腾讯行情" if use_live_ticker else (f"腾讯前复权{interval}快照" if use_ext_ticker and interval != "日线" else ("腾讯前复权历史" if use_ext_ticker else "本地日线")),
+        "quote_source": "腾讯行情" if use_live_ticker or close_quote else (
+            f"腾讯前复权{interval}快照" if use_ext_ticker and interval != "日线" else ("腾讯前复权历史" if use_ext_ticker else "本地日线")),
+        "change_basis": "quote" if use_live_ticker or close_quote or code == "sh.000001" else "adjusted",
+        "no_price_limit": no_price_limit,
+        "limits_estimated": bool(t_limit_up and not (use_live_ticker or close_quote)),
         "open": _clean_num(t_open, 2),
         "high": _clean_num(t_high, 2),
         "low": _clean_num(t_low, 2),
@@ -891,7 +960,7 @@ async def api_kline(request):
         "amp": _clean_num(amp, 2),
         "turn": _clean_num(latest_turn, 3),
         "turn_source": turn_source,
-        "amount": _clean_num(latest_amt, 0),
+        "amount": _clean_num(latest_amt, 2),
         "amount_str": charts._fmt_amount(latest_amt),
         "volume_str": charts._fmt_volume(latest_vol),
         "rsi6": last_bar.get("rsi6"),
@@ -901,7 +970,7 @@ async def api_kline(request):
         "is_live": is_live,
         "quote_time": quote_time,
     }
-    _cache_analysis_put(code, interval, end_str, name, ticker_payload, analysis)
+    _cache_analysis_put(code, interval, end_str, name, ticker_payload, analysis, version)
     return JSONResponse({
         "code": code,
         "name": name,
@@ -953,8 +1022,8 @@ async def api_diagnosis(request):
                 return nm, {}, None
             ana = patterns.analyze_kline(kdf, interval=interval)
             last = kdf.iloc[-1]
-            prev_c = float(kdf.iloc[-2]["close"]) if len(kdf) > 1 else float(last["close"])
-            pct = (float(last["close"]) / prev_c - 1.0) * 100.0 if prev_c > 0 else 0.0
+            prev_c = _clean_num(kdf.iloc[-2]["close"]) if len(kdf) > 1 else None
+            pct = (float(last["close"]) / prev_c - 1.0) * 100.0 if prev_c and prev_c > 0 else None
             tkr = {
                 "date": pd.Timestamp(last["date"]).date().isoformat(),
                 "close": _clean_num(last["close"], 2),
@@ -1013,6 +1082,7 @@ async def api_intraday(request):
         "quote_ts": live.get("quote_ts"),
         "is_live": bool(live["is_live"]),
         "prev_close": _clean_num(live["prev_close"], 2),
+        "no_price_limit": live.get("no_price_limit") is True,
         "limit_up": _clean_num(live.get("limit_up"), 2),
         "limit_down": _clean_num(live.get("limit_down"), 2),
         "in_watchlist": code in wl_codes,
@@ -1029,6 +1099,7 @@ async def api_intraday(request):
             "amount": _clean_num(q["amount"], 0),
             "amount_str": charts._fmt_amount(q["amount"]),
             "volume_str": charts._fmt_volume(q["volume"]),
+            "no_price_limit": q.get("no_price_limit") is True,
             "limit_up": _clean_num(live.get("limit_up"), 2),
             "limit_down": _clean_num(live.get("limit_down"), 2),
             "rsi6": None,
@@ -1274,8 +1345,6 @@ async def api_sync_status(_request):
         local_status["db_name"] = db.CACHE_DB.name
         mgr = sync.get_sync_manager_singleton()
         st = mgr.snapshot(local_status=local_status)
-        if not st.get("running") and local_status.get("stocks", 0) > 0:
-            _get_universe_cached(force=not _UNIVERSE_CACHE["data"])
         return local_status, st
 
     local_status, st = await asyncio.to_thread(_gather)
@@ -1400,7 +1469,7 @@ async def api_export(request):
             headers={"Content-Disposition": f'attachment; filename="klineradar_codes_{today_tag}.txt"'},
         )
     # Default: CSV（文本列中和公式注入风险，空列表保留表头并放工作线程避免阻塞事件循环）
-    csv_cols = ["策略", "代码", "名称", "收盘", "涨跌幅%", "换手率%", "成交额(亿)", "信号说明"]
+    csv_cols = ["策略", "代码", "名称", "收盘", "涨跌幅%", "换手率%", "成交额(亿)", "信号说明", "信号日期"]
     def _build_csv():
         df = pd.DataFrame([
             {
@@ -1412,6 +1481,7 @@ async def api_export(request):
                 "换手率%": _clean_num(r.get("turn")),
                 "成交额(亿)": _clean_num(r.get("amount_yi")),
                 "信号说明": _csv_safe_cell(r.get("reason", "")),
+                "信号日期": _csv_safe_cell(r.get("signal_date", "")),
             }
             for r in rows
         ], columns=csv_cols)

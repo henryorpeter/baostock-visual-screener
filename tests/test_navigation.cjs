@@ -194,5 +194,14 @@ async function detail(origin, code = "sh.600519") {
   context.restoreNavigation(savedIntraday);
   assert.equal(context.state.currentCode,"sh.600519");
   assert.equal(context.state.interval,"分时","刷新必须恢复切换后的周期");
+  context.marketToday=()=>"2026-12-12";
+  context.state.scanRange={start:"2026-01-01",end:"2026-07-06"};
+  await context.openStock("sh.600519","历史信号",{useScanRange:true});
+  assert.equal(context.state.interval,"日线","历史信号不能自动打开最新分时");
+  const historical=structuredClone(window.history.state.krNavigation);
+  context.state.scanRange=null;
+  context.state.klineRange=null;
+  context.restoreNavigation(historical);
+  assert.equal(context.state.klineRange.end,"2026-07-06","刷新恢复历史截止日");
   console.log("Navigation Esc, source button, native back/forward, scrolling and editing-priority checks passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });

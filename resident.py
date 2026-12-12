@@ -230,6 +230,8 @@ def set_enabled(enabled):
     if type(enabled) is not bool:
         raise ValueError("自动运行状态必须为布尔值")
     with _STATUS_LOCK:
+        # A failed native operation can still have changed the OS task.
+        _STATUS_CACHE = (0., None)
         value = _native("enable" if enabled else "disable")
         if value["enabled"] != enabled or enabled and not value["installed"]:
             raise RuntimeError("后台任务未按要求更新，自动运行状态未修改，请重试")

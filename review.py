@@ -130,12 +130,15 @@ def _validate(kind, data, params):
     if kind == "dragon-detail":
         numeric(data, "current_price", "quote_change", "turnover_rate")
         previous_day = ""
+        today = datetime.now(sync._CHINA_TZ).date()
         for row in data["daily_k_lines"]:
-            numeric(row, "open_price", "close_price", "high_price", "low_price", "ma5", "ma10", "ma20", "ma60")
+            numeric(row, "open_price", "close_price", "high_price", "low_price", "ma5", "ma10", "ma20", "ma60", "volume")
+            if row.get("volume") is not None and row["volume"] < 0:
+                raise SourceError("上游K线成交量无效")
             day = row.get("trade_date", "")
             try:
                 parsed_day = datetime.strptime(day, "%Y-%m-%d").date()
-                if parsed_day.isoformat() != day or parsed_day > datetime.now(sync._CHINA_TZ).date():
+                if parsed_day.isoformat() != day or parsed_day > today:
                     raise ValueError()
             except (TypeError, ValueError):
                 raise SourceError("上游K线日期无效或位于未来") from None
@@ -147,6 +150,9 @@ def _validate(kind, data, params):
                 op, cl, hi, lo = ohlc
                 if lo <= 0 or hi < max(op, cl, lo) or lo > min(op, cl):
                     raise SourceError("上游K线价格关系无效")
+        # The source can append newer bars to an older ranking. Bound the cached API result, too.
+        if previous_day > data["trade_date"]:
+            data = {**data, "daily_k_lines": [row for row in data["daily_k_lines"] if row["trade_date"] <= data["trade_date"]]}
         for group in data["reason_groups"]:
             numeric(group, "buy_total", "sell_total", "net_buy_total")
             if any(group.get(key) is not None and group[key] < 0 for key in ("buy_total", "sell_total")):

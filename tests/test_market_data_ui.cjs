@@ -17,6 +17,9 @@ load('  function renderMarketRankTable(','  function initMarketFlowEvents(');
 load('  function fmtBookVal(','  function updateIntradayInPlace(');
 load('  function hotQuoteLabel(','  function renderMiniIntradaySvg(');
 load('  function renderHotTable(','  function stopLeadersPolling(');
+load('  function buildHotLookup(', '  function buildDockRowHtml(');
+load('  function renderTickerTags(', '  function lineData(');
+load('  function renderMiniIntradaySvg(', '  async function flushHotMiniQueue(');
 load('  function starMapLayoutWeight(','  function renderStarMapCanvas(');
 load('  function updateStarMapPopover(','  function hitTestStarMap(');
 load('  const RADAR_SHORT_TAG','  // ==================== 09:25 CALL AUCTION');
@@ -42,6 +45,16 @@ assert.match(element('mfRankBody').innerHTML,/涨0 \/ 跌--/);
 context.syncMfChartHeader=()=>{};context.drawMarketFlowChart=()=>{};
 context.renderMarketFlow({market_flow:{latest:{main:2,super:1}},breadth:{up:10,down:5,flat:1}});
 assert.equal(element('mfMainNet').textContent,'+2.00亿');
+assert.match(element('mfMoodTag').textContent,/未核验/);
+const snapshot={board:'industry',sort_by:'net',available:true,is_live:true,updated_at:'18:35:01',inflow:[{name:'A',net_yi:1}],
+  market_flow:{latest:{date:'2026-12-11',t:'15:00',main:2},status:'last_session'},
+  breadth:{trade_date:'2026-12-11',source:'local',up:10,down:5,flat:1}};
+context.renderMarketFlow(snapshot);
+assert.equal(element('mfUpdatedAt').textContent,'行业榜 · 日期未核验');
+assert.match(element('mfMainPeriod').textContent,/12-11 15:00.*历史/);
+assert.match(element('mfMoodTag').textContent,/12-11.*本地/);
+context.renderMarketFlow({...snapshot,sectors_trade_date:'2026-12-10',sectors_verified:true,stale:true});
+assert.match(element('mfUpdatedAt').textContent,/12-10 缓存/);
 context.renderMarketFlow({market_flow:{},breadth:{up:null,down:5,flat:null}});
 assert.equal(element('mfMainNet').textContent,'--','missing refresh packet must clear prior headline values');
 assert.equal(element('mfOrderTiers').innerHTML,'');
@@ -67,6 +80,24 @@ assert.equal(bookElements.get('.ob-bar-ask').style.width,'0%');
 context.renderOrderbookPane(bookCtx,{});
 assert.equal(rows.get('卖1').querySelector('.ob-px').textContent,'--');
 
+// Popularity, leader tags, and sampled prices must belong to the signal / ticker's session.
+const code = 'sz.000001', day = '2026-12-11', prior = '2026-12-10';
+const hot = {code,rank:1,quote_date:day,quote_status:'snapshot'};
+Object.assign(context.state, {dockTab:'signals', dockMode:'hot_fuse', hotData:{ths:[hot],trade_date:day,available:true,stale:false},
+  aggregated:[{code,signal_date:day,strategies:['突破']}], leadersData:{trade_date:day,complete:true},
+  leaderMap:{[code]:{quote_asof:day+' 15:00:00',role:'换手龙',sector:'行业'}}});
+assert.equal(context.computeVisibleRows().length,1);
+for(const patch of [{trade_date:prior},{available:false},{stale:true},{ths:[{...hot,quote_status:'invalid'}]}]) {
+  const saved=context.state.hotData; context.state.hotData={...saved,...patch};
+  assert.equal(context.computeVisibleRows().length,0); context.state.hotData=saved;
+}
+context.renderTickerTags({code,ticker:{date:day}});
+assert.match(element('tickerTags').innerHTML,/换手龙.*突破/);
+context.renderTickerTags({code,ticker:{date:prior}});
+assert.equal(element('tickerTags').innerHTML,'');
+const mini = {trade_date:day,prev_close:10,prices:[10,11]};
+assert.match(context.renderMiniIntradaySvg(mini), /<svg/);
+for(const patch of [{trade_date:prior},{prev_close:null},{prices:[10,-1]}]) assert.doesNotMatch(context.renderMiniIntradaySvg({...mini,...patch}), /<svg/);
 // Invalid hot quotes remain visibly unverified even if an older server sends a number.
 context.syncHotBoardButtons=()=>{};context.stopHotMiniObserver=()=>{};context.observeHotMiniIntraday=()=>{};
 context.renderMiniIntradaySvg=()=>'';context.state.hotBoard='ths';
@@ -113,4 +144,19 @@ assert.doesNotMatch(element('radarStatsProof').innerHTML,/胜率|<small>1\/10<\/
 context.state.radarStats=[];context.state.radarStatsUnverified=27804;
 context.renderRadarStats(element('radarStatsProof'));
 assert.match(element('radarStatsProof').innerHTML,/历史未核验27804条，不计入统计/,'empty verified results must explain why retained legacy records are excluded');
+load('  function setMfLoading(', '  function syncMfChartHeader(');
+Object.assign(context, {URLSearchParams, apiJson:async()=>({available:false})});
+(async()=>{
+  Object.assign(context.state,{view:'market',mfData:snapshot,mfBoard:'industry',mfSort:'net'});
+  await context.loadMarketFlow(true);
+  assert.equal(context.state.mfData.is_live,false);
+  assert.equal(context.state.mfData.stale,true);
+  assert.equal(context.state.mfData.inflow[0].name,'A');
+  context.state.mfSort='pct';
+  context.apiJson=async()=>{throw Error('offline')};
+  await context.loadMarketFlow(false,true);
+  assert.equal(context.state.mfData.available,false);
+  assert.equal(element('mfTopIn').textContent,'--');
+  assert.equal(element('mfMainNet').textContent,'--');
+})().catch(err=>{console.error(err);process.exitCode=1});
 console.log('Market UI missing values, partial books, hot quotes, honest layout weights and source-event radar passed');

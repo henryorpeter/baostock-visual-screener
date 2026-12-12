@@ -132,14 +132,17 @@ def test_daily_quote_replacement_then_period_resample_preserves_volume(interval)
     assert result.iloc[0].open == 10. and result.iloc[0].close == 10.5
 
 
-@pytest.mark.parametrize("day,upper,lower", [("2026-07-03", 1.21, 1.09), ("2026-07-06", 1.27, 1.04)])
+@pytest.mark.parametrize("day,upper,lower", [("2026-07-03", 1.21, 1.09), ("2026-07-06", 1.27, 1.04), ("2026-07-07", None, None)])
 def test_historical_kline_st_limit_uses_session_rule_and_exchange_cent_rounding(monkeypatch, day, upper, lower):
     history = pd.DataFrame({
-        "date": pd.bdate_range(end=day, periods=2), "open": [1.15, 1.15], "high": [1.15, 1.15],
-        "low": [1.15, 1.15], "close": [1.15, 1.15], "volume": [1000., 1000.],
-        "amount": [1150., 1150.], "turn": [1., 1.], "turn_source": ["测试", "测试"],
+        "date": pd.bdate_range(end=day, periods=6), "open": 1.15, "high": 1.15,
+        "low": 1.15, "close": 1.15, "volume": 1000., "amount": 1150., "turn": 1., "turn_source": "测试",
     })
+    if upper is None:
+        history = history.tail(1)
+    monkeypatch.setattr(web.db, "_cache_version", lambda: (len(history), day, 0))
     monkeypatch.setattr(web.db, "_cache_read", lambda *a: history.copy())
+    monkeypatch.setattr(web, "_verified_daily_close", lambda *a: None)
     monkeypatch.setattr(web.db, "watchlist_load", lambda: [])
     monkeypatch.setattr(web, "_get_universe_cached", lambda: [("sh.600001", "ST测试")])
     monkeypatch.setattr(web.sync, "fetch_kline_history", lambda *a: None)
@@ -153,3 +156,60 @@ def test_historical_kline_st_limit_uses_session_rule_and_exchange_cent_rounding(
     ticker = json.loads(response.body)["ticker"]
     assert ticker["date"] == day and ticker["is_live"] is False
     assert (ticker["limit_up"], ticker["limit_down"]) == (upper, lower)
+    if upper is None:
+        assert ticker["pctChg"] is None and ticker["amp"] is None
+
+
+@pytest.mark.parametrize("prior,close,up,down,pct", [(7.041, 7.04, 7.74, 6.34, 0.), (13.541, 13.82, 14.89, 12.19, 2.07)])
+def test_closed_quote_and_adjusted_series_use_their_own_basis(monkeypatch, prior, close, up, down, pct):
+    from contextlib import nullcontext
+    day, code = "2026-12-11", "sh.600001"
+    frame = pd.DataFrame({"date": pd.bdate_range(end=day, periods=2), "volume": [10000., 20000.],
+                          "turn_source": [None, None], "turn": [None, None],
+                          **{k: [prior, close] for k in ("open", "high", "low", "close")}})
+    proof = dict(frame.iloc[-1], prev_close=round(prior, 2), limit_up=up, limit_down=down, pctChg=pct)
+    monkeypatch.setattr(web.db, "connect", lambda: nullcontext(None))
+    monkeypatch.setattr(web.db, "_cache_version", lambda: (2, day, 1))
+    monkeypatch.setattr(web.db, "_cache_read", lambda *a: frame.copy())
+    monkeypatch.setattr(web.db, "watchlist_load", lambda: [])
+    monkeypatch.setattr(web, "_get_universe_cached", lambda: [(code, "测试")])
+    monkeypatch.setattr(web, "_today", lambda: pd.Timestamp("2026-12-12").date())
+    monkeypatch.setattr(web.sync, "fetch_kline_history", lambda *a: None)
+    monkeypatch.setattr(web.sync, "fetch_kline_daily_stats", lambda *a: {})
+    monkeypatch.setattr(web.sync, "_board_close_proofs", lambda *a: {code: proof})
+    monkeypatch.setattr(web, "_ANALYSIS_CACHE", {})
+    request = Request({"type": "http", "headers": [], "path_params": {"code": code}, "query_string": b"end=2026-12-11"})
+    data = json.loads(asyncio.run(web.api_kline(request)).body)
+    ticker = data["ticker"]
+    assert data["bars"][0]["close"] == prior and ticker["change_basis"] == "quote"
+    assert (ticker["pctChg"], ticker["limit_up"], ticker["limit_down"]) == (pct, up, down)
+    proof["volume"] = 1000.
+    ticker = json.loads(asyncio.run(web.api_kline(request)).body)["ticker"]
+    assert ticker["change_basis"] == "adjusted" and ticker["limit_up"] is None
+    assert ticker["pctChg"] == round((close / prior - 1) * 100, 2)
+
+
+@pytest.mark.parametrize("count,quote_day,unlimited,upper", [
+    (4, None, False, None), (6, "2026-12-11", True, None), (6, "2026-12-10", False, 12.),
+])
+def test_kline_never_invents_ipo_limits_or_replaces_exact_amount(monkeypatch, count, quote_day, unlimited, upper):
+    code, day = "sz.301661", "2026-12-11"
+    frame = pd.DataFrame({"date": pd.bdate_range(end=day, periods=count), "volume": 10000.,
+                          "amount": 100001.48, "turn": 1., "turn_source": "已核验",
+                          "open": 10., "high": 11., "low": 9., "close": 10.})
+    quote = dict(frame.iloc[-1], date=quote_day, amount=100000., no_price_limit=True)
+    info = {"date": quote_day, "quote": quote} if quote_day else None
+    monkeypatch.setattr(web, "_today", lambda: pd.Timestamp("2026-12-12").date())
+    monkeypatch.setattr(web.db, "_cache_version", lambda: (count, day, 1))
+    monkeypatch.setattr(web.db, "_cache_read", lambda *a: frame.copy())
+    monkeypatch.setattr(web, "_verified_daily_close", lambda *a: None)
+    monkeypatch.setattr(web.db, "watchlist_load", lambda: [])
+    monkeypatch.setattr(web, "_get_universe_cached", lambda: [(code, "测试")])
+    monkeypatch.setattr(web.sync, "fetch_intraday_minute", lambda *a: info)
+    monkeypatch.setattr(web.sync, "fetch_kline_history", lambda *a: None)
+    monkeypatch.setattr(web.sync, "fetch_kline_daily_stats", lambda *a: {day: (1., "同花顺", 100001.)})
+    monkeypatch.setattr(web, "_ANALYSIS_CACHE", {})
+    req = Request({"type": "http", "headers": [], "path_params": {"code": code}, "query_string": b""})
+    ticker = json.loads(asyncio.run(web.api_kline(req)).body)["ticker"]
+    assert ticker["no_price_limit"] is unlimited and ticker["limit_up"] == upper
+    assert ticker["amount"] == 100001.48

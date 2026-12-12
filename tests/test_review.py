@@ -103,6 +103,21 @@ def test_dragon_detail_rejects_future_or_noncanonical_kline_dates(invalid_day):
         review._validate("dragon", {"trade_date": "2026-1-01", "stocks": []}, {})
 
 
+def test_historical_dragon_detail_keeps_only_bars_through_the_ranking_date():
+    days = ["2026-01-05", "2026-01-06", "2026-01-07"]
+    bars = [dict(trade_date=day, open_price=10, high_price=11, low_price=9, close_price=10,
+                 volume=volume) for day, volume in zip(days, [None, 1234, 9876])]
+    detail = dict(stock_code="000555", trade_date=days[1], reason_groups=[], daily_k_lines=bars)
+    params = dict(code="000555", date=days[1])
+    result = review._validate("dragon-detail", detail, params)
+    assert result["daily_k_lines"] == bars[:2]
+    assert len(detail["daily_k_lines"]) == 3
+    for invalid in (-1, True, "1万"):
+        bars[1]["volume"] = invalid
+        with pytest.raises(review.SourceError, match="成交量|数值类型"):
+            review._validate("dragon-detail", detail, params)
+
+
 def test_endpoint_only_accepts_fixed_readonly_queries(monkeypatch):
     calls = []
     def fetch(kind, **params):

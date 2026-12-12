@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=156" />
-  <link rel="stylesheet" href="/static/review-toolbox.css?v=127" />
-  <link rel="stylesheet" href="/static/board-desk.css?v=132" />
+  <link rel="stylesheet" href="/static/app.css?v=163" />
+  <link rel="stylesheet" href="/static/review-toolbox.css?v=162" />
+  <link rel="stylesheet" href="/static/board-desk.css?v=162" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=156" defer></script>
+  <script src="/static/app.js?v=164" defer></script>
   <script src="/static/board-desk.js?v=135" defer></script>
   <script src="/static/review-toolbox.js?v=155" defer></script>
 </head>
@@ -35,7 +35,7 @@
         <button class="nav-tab" data-view="market" type="button" title="实时监听两市主力资金流向、涨跌家数与板块资金热力地图">盘面监控</button>
         <button class="nav-tab" data-view="leaders" type="button" title="沪深 A 股涨停池、行业聚类与龙头候选依据">主线龙头</button>
         <button class="nav-tab" data-view="auction" type="button" title="09:25 集合竞价爆量抢筹与弱转强选股">竞价选股</button>
-        <button class="nav-tab" data-view="paper" type="button" title="四层漏斗精选好票 + 画线风控全自动模拟测试盘 + 微信买卖推送">模拟交易</button>
+        <button class="nav-tab" data-view="paper" type="button" title="模拟持仓、策略巡检与打板观察">模拟交易</button>
         <button class="nav-tab" data-view="hot" type="button">人气热榜</button>
         <button class="nav-tab" data-view="strategies" type="button">策略矩阵</button>
         <button class="nav-tab" data-view="cache" type="button">数据缓存</button>
@@ -117,13 +117,13 @@
 
         <label class="inline-field" title="当日最低涨跌幅(%)，默认0%（跌停反包与涨停洗盘策略会自动豁免0%限制；也可填负值或留空）">
           <span>涨幅≥</span>
-          <input id="inputMinChange" type="number" step="0.5" value="0" placeholder="不限" />
+          <input id="inputMinChange" type="number" min="-35" max="35" step="any" value="0" placeholder="默认 0" />
           <span class="unit">%</span>
         </label>
 
         <label class="inline-field" title="当日最低成交额(亿元)">
           <span>额≥</span>
-          <input id="inputMinAmount" type="number" step="0.5" min="0" value="0" />
+          <input id="inputMinAmount" type="number" step="any" min="0" max="10000" value="0" />
           <span class="unit">亿</span>
         </label>
 
@@ -158,11 +158,11 @@
               <div class="field-grid-2">
                 <label class="stack-field">
                   <span>最高换手率 (%)</span>
-                  <input id="inputMaxTurn" type="number" min="1" max="100" step="1" value="100" />
+                  <input id="inputMaxTurn" type="number" min="0" max="100" step="any" required value="100" />
                 </label>
                 <label class="stack-field">
                   <span>最大扫描股数</span>
-                  <input id="inputMaxStocks" type="number" min="100" max="6000" step="500" value="6000" />
+                  <input id="inputMaxStocks" type="number" min="10" max="6000" step="1" required value="6000" />
                 </label>
               </div>
               <div class="more-hint">将截止日期设为历史交易日，可自动触发「历史胜率速验」</div>
@@ -217,31 +217,24 @@
         <!-- Pre-Scan Placeholder (Instant startup, zero K-line overhead) -->
         <div class="empty-stage" id="emptyStage">
           <div class="empty-inner">
-            <svg class="empty-mark" viewBox="0 0 64 40" width="56" height="36" aria-hidden="true">
-              <line x1="10" y1="8" x2="10" y2="33" stroke="currentColor" stroke-width="1.5" opacity="0.4" />
-              <rect x="7" y="15" width="6" height="12" rx="1" fill="var(--down)" opacity="0.7" />
-              <line x1="24" y1="12" x2="24" y2="36" stroke="currentColor" stroke-width="1.5" opacity="0.4" />
-              <rect x="21" y="18" width="6" height="11" rx="1" fill="var(--down)" opacity="0.55" />
-              <line x1="38" y1="6" x2="38" y2="30" stroke="currentColor" stroke-width="1.5" opacity="0.4" />
-              <rect x="35" y="11" width="6" height="13" rx="1" fill="var(--up)" opacity="0.85" />
-              <line x1="52" y1="3" x2="52" y2="25" stroke="currentColor" stroke-width="1.5" opacity="0.4" />
-              <rect x="49" y="6" width="6" height="14" rx="1" fill="var(--up)" />
-            </svg>
-            <h1 class="empty-title">请先选股或搜索个股</h1>
-            <p class="empty-sub" id="emptySubtitle">已默认勾选「趋势突破」策略组 · 点击下方按钮扫描沪深 A 股（暂不支持北交所），或按 <kbd>/</kbd> 搜索股票看盘</p>
-
-            <div class="empty-actions">
-              <button class="btn-primary btn-lg" id="btnEmptyRunScreen" type="button">按当前策略开始选股</button>
+            <div class="empty-heading">
+              <div>
+                <h1 class="empty-title">行情终端</h1>
+                <p class="empty-sub" id="emptySubtitle">选择策略扫描沪深 A 股，或按 <kbd>/</kbd> 搜索个股</p>
+              </div>
+              <button class="btn-primary btn-lg" id="btnEmptyRunScreen" type="button">扫描已选策略</button>
             </div>
-
             <div class="empty-quick-row">
-              <span class="empty-quick-label">按流派速选：</span>
+              <h2>快捷选股</h2>
               <div class="empty-quick-groups" id="emptyQuickGroups"></div>
             </div>
-
             <div class="empty-wl-row hidden" id="emptyWatchlistRow">
-              <span class="empty-quick-label">自选快捷看盘：</span>
-              <div class="empty-wl-chips" id="emptyWatchlistChips"></div>
+              <div class="empty-heading">
+                <h2>自选股</h2>
+                <button id="btnEmptyWatchlist" type="button" class="empty-more">查看全部</button>
+              </div>
+              <div class="watch-preview watch-columns" aria-hidden="true"><span>股票</span><span>日线价格</span><span>涨跌幅</span><span>行情日期</span></div>
+              <div id="emptyWatchlistChips"></div>
             </div>
           </div>
         </div>
@@ -419,7 +412,7 @@
                 <thead>
                   <tr>
                     <th>策略</th>
-                    <th class="num">样本数</th>
+                    <th class="num" title="分别统计截止日与对应交易日都有有效收盘价的股票">5 / 10日样本</th>
                     <th class="num">5日胜率</th>
                     <th class="num">5日均涨</th>
                     <th class="num">10日胜率</th>
@@ -692,8 +685,8 @@
     <div class="page-wrap">
       <div class="page-head">
         <div>
-          <h2 class="page-title">沪深 A 股人气热榜</h2>
-          <p class="page-sub" id="hotMetaSub">聚合「同花顺热榜 + 东方财富人气榜」实时龙头 · 点击任意标的立即打开分时看盘</p>
+          <h2 class="page-title">人气热榜</h2>
+          <p class="page-sub" id="hotMetaSub">同花顺与东方财富 · 点击股票查看分时</p>
         </div>
         <div class="hot-head-actions">
           <div class="seg-mini hot-seg" id="hotBoardSeg">
@@ -733,7 +726,7 @@
     <div class="page-wrap mf-wrap">
       <div class="mf-head">
         <div class="mf-head-left">
-          <h2 class="page-title">盘面实时动向</h2>
+          <h2 class="page-title">盘面监控</h2>
           <span class="mf-live-pill"><span class="mf-live-dot" aria-hidden="true"></span><span id="mfUpdatedAt">等待刷新</span></span>
         </div>
         <div class="mf-head-controls">
@@ -755,7 +748,7 @@
         <div class="mf-tape-card mf-tape-main" id="mfMainCard">
           <div class="mf-tape-top">
             <span class="mf-tape-k" id="mfMainLabel">两市主力净流</span>
-            <span class="mf-tape-badge mono" id="mfMainPeriod">分时实时</span>
+            <span class="mf-tape-badge mono" id="mfMainPeriod">等待行情</span>
           </div>
           <strong class="mf-tape-big mono" id="mfMainNet">--</strong>
           <div class="mf-tape-tiers mono" id="mfOrderTiers">
@@ -766,7 +759,7 @@
         </div>
         <div class="mf-tape-card mf-tape-breadth">
           <div class="mf-tape-top">
-            <span class="mf-tape-k">市场情绪宽度</span>
+            <span class="mf-tape-k">涨跌家数</span>
             <span class="mf-mood-pill" id="mfMoodTag">观察中</span>
           </div>
           <div class="mf-breadth-nums mono">
@@ -898,10 +891,10 @@
     <div class="page-wrap">
       <div class="page-head">
         <div>
-          <h2 class="page-title">20 套形态与指标策略矩阵</h2>
-          <p class="page-sub">沪深 A 股高速扫描 · 支持自由组合多策略共振，点击任一流派或单策略即可应用</p>
+          <h2 class="page-title">策略矩阵</h2>
+          <p class="page-sub">勾选多套策略组合扫描，或单独运行一套策略。</p>
         </div>
-        <button class="btn-primary" id="btnMatrixRun" type="button">使用已选策略开始选股</button>
+        <button class="btn-primary" id="btnMatrixRun" type="button">扫描已选策略</button>
       </div>
       <div class="matrix-grid" id="strategyMatrixGrid"></div>
     </div>
@@ -911,7 +904,7 @@
   <main class="view" id="view-paper">
     <div class="page-wrap pt-wrap">
       <header class="pt-workspace-head">
-        <div><h1>交易台</h1><p>洞察机会，验证策略，记录每一次决策。</p></div>
+        <h1>交易台</h1>
         <span class="pt-workspace-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg>模拟账户</span>
       </header>
       <div class="pt-desk-tabs" role="tablist" aria-label="模拟交易工作区">
@@ -920,7 +913,7 @@
       </div>
       <div class="board-desk hidden" id="ptBoard" role="tabpanel" aria-labelledby="ptBoardTab">
         <section class="bd-command">
-          <div class="bd-command-copy"><span class="bd-eyebrow">LIMIT-UP DESK</span><h2>盯住机会，核验每一步。</h2><p>首板与回封独立观察 · 实盘及自动委托保持锁定</p></div>
+          <div class="bd-command-copy"><h2>首板与回封</h2><p>仅观察和模拟，实盘及自动委托已锁定。</p></div>
           <div class="bd-command-actions"><label class="bd-auto"><input type="checkbox" id="bdAuto" />盘中自动观察</label><button type="button" class="bd-primary" id="bdScan">扫描机会<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button></div>
         </section>
         <div class="bd-notice" id="bdStatus" role="status" aria-live="polite">按需加载观察数据</div>
@@ -1095,7 +1088,7 @@
           <div class="pt-panel-head">
             <div class="seg-group" id="ptLedgerSeg">
               <button class="seg-btn active" data-tab="positions" type="button">当前持仓盯盘 <span class="tab-badge" id="ptBadgePos">0</span></button>
-              <button class="seg-btn" data-tab="trades" type="button">历史交割单 <span class="tab-badge" id="ptBadgeTrades">0</span></button>
+              <button class="seg-btn" data-tab="trades" type="button"><span id="ptTradesLabel">历史交割单</span> <span class="tab-badge" id="ptBadgeTrades">0</span></button>
             </div>
             <div class="pt-quote-toolbar">
               <span class="pt-quote-status" id="ptQuoteStatus" role="status" aria-live="polite" aria-atomic="true">正在获取持仓行情…</span>
@@ -1108,9 +1101,9 @@
               <thead>
                 <tr>
                   <th>标的 / 买入策略</th>
-                  <th class="num">持仓 / 成本</th>
-                  <th class="num">现价 / 今日</th>
-                  <th class="num">浮动盈亏</th>
+                  <th class="num">持仓 / 买入价</th>
+                  <th class="num">估值价 / 涨跌</th>
+                  <th class="num" title="已扣除买入费用">浮动盈亏</th>
                   <th style="min-width:175px">止损 ← 现价 → 目标阻</th>
                   <th>状态 / 画线依据</th>
                   <th class="num">操作</th>
@@ -1161,7 +1154,7 @@
       <section class="pt-panel pt-picks-panel">
         <div class="pt-panel-head">
           <div class="pt-panel-title-group">
-            <span class="pt-panel-title">今日精选好票池</span>
+            <span class="pt-panel-title">策略候选</span>
             <div class="pt-picks-meta mono" id="ptPicksMeta" role="status" aria-atomic="true">点击「按最新行情精选」生成</div>
           </div>
           <div class="pt-picks-tools">
@@ -1200,15 +1193,15 @@
     <div class="page-wrap">
       <div class="page-head">
         <div>
-          <h2 class="page-title">本地行情数据库与增量同步</h2>
-          <p class="page-sub">沪深 A 股日线保存在本地 SQLite，断网可用；交易日收盘后支持自动增量补齐，暂不支持北交所</p>
+          <h2 class="page-title">行情数据</h2>
+          <p class="page-sub">本地保存沪深 A 股日线，支持收盘后自动同步。</p>
         </div>
         <button class="btn-primary" id="btnManualSync" type="button">立即增量同步</button>
       </div>
 
       <div class="kpi-strip" id="cacheKpiStrip">
         <div class="kpi-cell">
-          <span class="kpi-label">已覆盖股票</span>
+          <span class="kpi-label">最新日线 / 当前股票池</span>
           <span class="kpi-val" id="kpiStocks">--</span>
         </div>
         <div class="kpi-cell">
@@ -1306,10 +1299,9 @@
     </div>
   </div>
 
-  <button class="review-launcher" id="reviewLauncher" type="button" aria-haspopup="dialog" aria-controls="reviewDialog" title="点击打开复盘工具箱；拖动调整位置；Alt + 方向键移动">
+  <button class="review-launcher" id="reviewLauncher" type="button" aria-label="复盘工具箱" aria-haspopup="dialog" aria-controls="reviewDialog" title="点击打开复盘工具箱；拖动调整位置；Alt + 方向键移动">
     <span class="review-launcher-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M5 4v16m7-18v18m7-14v16" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><rect x="2.5" y="8" width="5" height="7" rx="1" fill="currentColor"/><rect x="9.5" y="5" width="5" height="9" rx="1" fill="currentColor"/><rect x="16.5" y="11" width="5" height="6" rx="1" fill="currentColor"/></svg></span>
-    <span>复盘工具箱<small aria-hidden="true">REVIEW DESK</small></span>
-    <svg class="review-launcher-arrow" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m9 6 6 6-6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span>复盘工具箱</span>
   </button>
   <dialog class="review-dialog" id="reviewDialog" aria-labelledby="reviewTitle">
     <header class="review-header">

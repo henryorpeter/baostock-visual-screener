@@ -1,21 +1,23 @@
 /* Review desk: scoped trading surfaces, native controls and local system fonts. */
 .review-launcher {
   position: fixed; left: 20px; bottom: 22px; z-index: 100;
-  display: flex; align-items: center; gap: 12px; padding: 11px 16px 11px 11px;
-  border: 1px solid #40516d; border-radius: 16px;
-  background: #18263c; color: #f2f6ff; box-shadow: 0 6px 20px #07152b26;
-  font: 600 14px/1.4 "Segoe UI", "Microsoft YaHei UI", sans-serif; text-align: left; cursor: grab;
+  display: flex; align-items: center; gap: 8px; padding: 7px 13px 7px 9px; min-height: 44px;
+  border: 1px solid var(--border-strong); border-radius: 8px;
+  background: var(--bg-elevated); color: var(--text-primary); box-shadow: 0 3px 10px #07152b20;
+  font: inherit; font-weight: 600; text-align: left; cursor: grab;
   -webkit-font-smoothing: antialiased; white-space: nowrap;
   transition: background .16s ease, border-color .16s ease, box-shadow .16s ease;
   touch-action: none; user-select: none; -webkit-user-select: none;
 }
-.review-launcher:hover { background: #20324d; border-color: #819bce; box-shadow: 0 8px 24px #07152b33; }
+.review-launcher:hover { background: var(--bg-active); border-color: var(--text-muted); }
 .review-launcher:focus-visible { outline: 3px solid #668ee8; outline-offset: 4px; }
 .review-launcher.dragging { cursor: grabbing; box-shadow: 0 12px 28px #07152b40; }
-.review-launcher-icon { display: grid; place-items: center; flex: 0 0 38px; height: 38px; color: #c5d7ff; background: #2b4164; border-radius: 11px; }
-.review-launcher svg { width: 23px; height: 23px; pointer-events: none; }
-.review-launcher small { display: block; margin-top: 3px; font-size: 10px; line-height: 1.3; letter-spacing: 1.5px; color: #b2c3dd; font-weight: 500; }
-.review-launcher .review-launcher-arrow { width: 16px; height: 16px; margin-left: 3px; color: #b2c3dd; }
+.review-launcher-icon { display: grid; place-items: center; width: 26px; height: 26px; color: var(--accent); }
+.review-launcher svg { width: 21px; height: 21px; pointer-events: none; }
+@media (max-width: 960px) {
+  .review-launcher { left: 8px; bottom: max(8px, env(safe-area-inset-bottom)); width: 44px; padding: 0; justify-content: center; }
+  .review-launcher > span:not(.review-launcher-icon) { display: none; }
+}
 .review-dialog {
   --bg-base: #101722; --bg-panel: #151e2b; --bg-elevated: #1c2838; --bg-hover: #202d40;
   --bg-input: #111a27; --border: #2b384a; --border-strong: #43536a;

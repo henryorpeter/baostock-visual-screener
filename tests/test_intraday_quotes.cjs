@@ -21,6 +21,15 @@ const data = () => ({code:"sz.000001",date:"2026-12-11",is_live:true,quote_time:
   points:[{hhmm:"09:30",price:10,avg:10,vol:100},{hhmm:"09:31",price:10.1,avg:10.05,vol:200}]});
 const quote = overrides => ({code:"sz.000001",date:"2026-12-11",quote_ts:"20261211093201",quote_time:"09:32:01",price:10.2,pctChg:2,...overrides});
 const build = () => context.buildIntradaySeriesData(data(),{upAlpha:"red",downAlpha:"green"});
+const noon=context.buildIntradaySeriesData({...data(),is_live:false,points:[
+  {hhmm:"11:30",price:10.2,avg:10.1,vol:9300},
+  {hhmm:"13:00",price:10.3,avg:10.1,vol:0},
+  {hhmm:"13:01",price:10.4,avg:10.2,vol:800},
+]},{});
+assert.deepEqual(Array.from(noon.priceData, p=>context.slots.byTs.get(p.time)),["11:30","13:00","13:01"],"午后开盘不能覆盖上午收盘");
+assert.deepEqual(Array.from(noon.priceData, p=>p.value),[10.2,10.3,10.4]);
+assert.deepEqual(Array.from(noon.avgData, p=>p.value),[10.1,10.1,10.2]);
+assert.deepEqual(Array.from(noon.volData, p=>p.value),[9300,0,800]);
 const withAuction=data();
 withAuction.auction_points=[{time:"09:25:00",hhmm:"09:25",sec:600,price:10,vol:50,amt:500}];
 const auctionBuilt=context.buildIntradaySeriesData(withAuction,{upAlpha:"red",downAlpha:"green"});

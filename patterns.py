@@ -25,22 +25,22 @@ def _r2(val):
 def _swing_points(high, low, left_right):
     """严格局部高低点检测，返回 (swing_highs, swing_lows)，元素为 (idx, price)。"""
     n = len(high)
-    highs, lows = [], []
     if n < left_right * 2 + 1:
-        return highs, lows
-    for i in range(left_right, n - left_right):
-        h_win = high[i - left_right : i + left_right + 1]
-        l_win = low[i - left_right : i + left_right + 1]
-        hi = float(high[i])
-        lo = float(low[i])
-        if hi >= float(np.max(h_win)) and hi > float(np.min(h_win)):
-            # 平台等高只保留最右侧确认点
-            if hi > float(np.max(high[i + 1 : i + left_right + 1])) or not highs or highs[-1][0] < i - left_right:
-                highs.append((i, hi))
-        if lo <= float(np.min(l_win)) and lo < float(np.max(l_win)):
-            if lo < float(np.min(low[i + 1 : i + left_right + 1])) or not lows or lows[-1][0] < i - left_right:
-                lows.append((i, lo))
-    return highs, lows
+        return [], []
+
+    def extrema(values, sign):
+        # 低点取反后与高点共用相同的平台去重规则。只遍历已确认的窗口极值。
+        windows = np.lib.stride_tricks.sliding_window_view(sign * np.asarray(values, dtype=np.float64), 2 * left_right + 1)
+        center = windows[:, left_right]
+        candidates = np.flatnonzero((center >= windows.max(axis=1)) & (center > windows.min(axis=1)))
+        points = []
+        for j in candidates.tolist():
+            i = j + left_right
+            if not points or points[-1][0] < j or center[j] > windows[j, left_right + 1:].max():
+                points.append((i, float(values[i])))
+        return points
+
+    return extrema(high, 1), extrema(low, -1)
 
 
 def _detect_sr(high, low, close, atr_now, offset, interval):
@@ -159,26 +159,19 @@ def _detect_trend_and_channel(high, low, close, atr_arr, atr_now, offset, interv
                 total_move = abs(slope * (n - 1 - i1))
                 if total_move < 0.03 * last_close:
                     continue
-                xs = np.arange(i1, n, dtype=np.float64)
-                ys = p1 + slope * (xs - i1)
+                end_px = p1 + slope * (n - 1 - i1)
+                proj_px = p1 + slope * (n - 1 + proj_ext - i1)
+                too_broken = last_close < end_px - 2.5 * atr_now if is_up else last_close > end_px + 2.5 * atr_now
+                if end_px <= 0 or proj_px <= 0 or too_broken:
+                    continue
+                ys = p1 + slope * np.arange(n - i1, dtype=np.float64)
                 atrs = atr_arr[i1:n]
-                if is_up:
-                    viol = int(np.sum(close[i1:n] < ys - 0.5 * atrs))
-                    touches = int(np.sum(np.abs(low[i1:n] - ys) <= 0.65 * atrs))
-                    broken = bool(close[-1] < ys[-1] - 0.8 * atr_now)
-                    too_broken = bool(close[-1] < ys[-1] - 2.5 * atr_now)
-                else:
-                    viol = int(np.sum(close[i1:n] > ys + 0.5 * atrs))
-                    touches = int(np.sum(np.abs(high[i1:n] - ys) <= 0.65 * atrs))
-                    broken = bool(close[-1] > ys[-1] + 0.8 * atr_now)
-                    too_broken = bool(close[-1] > ys[-1] + 2.5 * atr_now)
-                max_viol = max(1, int(0.03 * (n - i1)))
-                if viol > max_viol or too_broken:
+                violations = close[i1:n] < ys - 0.5 * atrs if is_up else close[i1:n] > ys + 0.5 * atrs
+                viol = np.count_nonzero(violations)
+                if viol > max(1, int(0.03 * (n - i1))):
                     continue
-                end_px = float(ys[-1])
-                proj_px = float(p1 + slope * (n - 1 + proj_ext - i1))
-                if end_px <= 0 or proj_px <= 0:
-                    continue
+                touches = np.count_nonzero(np.abs((low if is_up else high)[i1:n] - ys) <= 0.65 * atrs)
+                broken = last_close < end_px - 0.8 * atr_now if is_up else last_close > end_px + 0.8 * atr_now
                 # 评分：触碰多 + 跨度稳 + 近期确认 + 未破位加分
                 score = touches * 3.0 + min(span, 80) * 0.08 + (i2 / max(1, n)) * 4.0 - viol * 2.5 - (3.0 if broken else 0.0)
                 if best is None or score > best["_score"]:
@@ -1866,9 +1859,10 @@ def _analyze_volume(close, high, low, vol, vol_ma5, vol_ma10, obv, obv_ma30):
         "divergence": None,
         "state_label": "量能数据不足",
     }
-    if n < 10 or vol is None or len(vol) != n:
+    if (n < 10 or vol is None or len(vol) != n
+            or not np.isfinite(vol[-35:]).all() or (vol[-35:] < 0).any()):
         return empty
-    v = np.where(np.isfinite(vol) & (vol > 0), vol, 0.0)
+    v = vol
     if float(np.max(v[-10:])) <= 0:
         return empty
 

@@ -122,7 +122,7 @@ def test_service_status_is_cached_and_failures_never_report_success(monkeypatch)
     monkeypatch.setattr(resident, "_native", fail)
     with pytest.raises(RuntimeError):
         REAL_SET_ENABLED(True)
-    assert REAL_STATUS(refresh=True)["error"] == "native service unavailable"
+    assert REAL_STATUS()["error"] == "native service unavailable"
     with pytest.raises(ValueError):
         REAL_SET_ENABLED(1)
 

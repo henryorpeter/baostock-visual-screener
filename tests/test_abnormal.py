@@ -2,6 +2,7 @@ from copy import deepcopy
 from datetime import date, datetime, timedelta
 from decimal import Decimal as D
 from fractions import Fraction as F
+from math import prod
 import random
 
 import pytest
@@ -71,11 +72,14 @@ def test_forecast_ticks_are_first_prices_that_reach_each_threshold():
     stock = rows([1]*43+[D("1.1"), D("1.1")])
     index = rows([1]*43+[D("1.01"), D("1.02")])
     result = calc.calculate("sz.000555", "测试", stock, index, index_change="1.25")
+    # Recompute every interval independently of the optimized suffix table.
+    def growth(bars):
+        return prod((F(bar["close"]) / F(bar["preclose"]) for bar in bars), start=F(1))
     for metric in result["metrics"]:
         n, future = metric["days"], metric["tomorrow"]
         def deviations(price):
             sr, ir = stock[-(n-1):], index[-(n-1):]
-            return [(calc._growth(sr[start:]) * F(price) / F(stock[-1]["close"]) - calc._growth(ir[start:]) * F(D("1.0125")))*100 for start in range(len(sr)+1)]
+            return [(growth(sr[start:]) * F(price) / F(stock[-1]["close"]) - growth(ir[start:]) * F(D("1.0125")))*100 for start in range(len(sr)+1)]
         up = D(str(future["up_price"]))
         assert max(deviations(up)) >= metric["upper"]
         assert max(deviations(up-D("0.01"))) < metric["upper"]
@@ -123,6 +127,39 @@ def test_manual_events_and_turnover_precision():
     for row in stock[-3:]:
         row["turn"] = D("10.00")
     assert calc.calculate("sz.000555", "测试", stock, index)["turnover"]["hit"] is True
+
+
+@pytest.mark.parametrize("offset, volume", [(-8, 0), (-2, None), (-1, 0), (-3, "missing")])
+def test_turnover_and_daily_prices_never_use_a_suspended_or_unknown_session(offset, volume):
+    stock, index = rows(), rows()
+    for row in stock[-8:-3]:
+        row["turn"] = D("0.20")
+    for row in stock[-3:]:
+        row["turn"] = D("10.00")
+    if volume == "missing":
+        del stock[offset]["volume"]
+    else:
+        stock[offset]["volume"] = volume
+    data = calc.calculate("sz.000555", "测试", stock, index)
+    assert data["turnover"] == dict(available=False, hit=None)
+    assert data["metrics"][0]["available"] is (offset < -3)
+    assert data["metrics"][1]["missing_dates"] == [stock[offset]["date"]]
+    assert data["daily"][offset]["stock_change"] is None
+    assert data["daily"][offset]["deviation"] is None
+    if offset == -1:
+        assert data["price"] is None
+
+
+def test_normalized_inputs_preserve_boundary_and_ignore_later_exclusions():
+    stock, index = rows([1] * 44 + [D("1.2")]), rows()
+    expected = calc.calculate("sz.000555", "测试", stock, index)
+    assert calc.calculate("000555", "测试", stock, index) == expected
+    stock[-1].update(close=12.0, preclose="10", turn=1.0, volume="10")
+    index[-1].update(close="10", preclose=10.0)
+    original = deepcopy((stock, index))
+    result = calc.calculate("000555", "测试", stock, index, excluded_dates=["2026-12-01"])
+    assert result == expected and result["metrics"][0]["upper_hit"]
+    assert (stock, index) == original
 
 
 def test_quote_parser_and_cross_source_mismatch(monkeypatch):

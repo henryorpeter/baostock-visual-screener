@@ -57,9 +57,12 @@ def test_snapshot_recalculates_breakout_without_mutating_history():
     ({"quote_ts": "broken"}, "时间无效"),
     ({"high": 9.}, "异常"),
     ({"volume": 300000.}, "单位"),
+    ({"status": "S"}, "停牌"),
+    ({"status": "D"}, "退市"),
     ({"close": float("nan")}, "字段无效"),
     ({"turn": True}, "字段无效"),
     ({"prev_close": 9., "pctChg": 16.67}, "复权"),
+    ({"prev_close": 9.99, "pctChg": 5.11}, "复权"),
     ({"pctChg": 4.}, "涨跌幅"),
     ({"code": "sz.000001"}, "代码"),
 ])
@@ -159,7 +162,26 @@ def test_history_never_fetches_today_and_latest_never_falls_back(market, monkeyp
     assert latest["stats"]["newest"] is None and len(calls) == 1
 
 
-def test_historical_scan_limit_count_uses_each_stocks_actual_session(market, monkeypatch):
+def test_scan_statistics_count_each_stock_once_and_require_the_limit_price(market, monkeypatch):
+    codes = [CODE, "sh.600002", "sh.600003"]
+    histories = {code: frame() for code in codes}
+    histories[codes[0]][4][-1], histories[codes[1]][4][-1] = 11., 10.96
+    monkeypatch.setattr(web, "_get_universe_cached", lambda: [(code, code) for code in codes])
+    monkeypatch.setattr(engine, "load_market_arrays", lambda *a: histories)
+    rows = pd.DataFrame([(codes[i], "测试", strategy, px, pct) for i, strategy, px, pct in (
+        (0, "甲", 11., 10.), (0, "乙", 11., 10.), (1, "甲", 10.96, 9.6), (2, "甲", 10., 0.),
+    )], columns=["代码", "名称", "策略", "收盘", "涨跌幅%"])
+    monkeypatch.setattr(engine, "screen", lambda *a, **kw: (rows, {}))
+    body = {"strategies": ["海龟突破策略"], "end": "2026-12-10"}
+    result, error = web._run_screen_core(body)
+    assert not error
+    stats = result["stats"]
+    assert (stats["hit_count"], stats["unique_count"], stats["limit_up"], stats["avg_chg"]) == (4, 3, 1, 6.53)
+    for invalid in ({"max_stocks": 0}, {"max_turn": -1}, {"end": "2026-12-12"}):
+        assert web._run_screen_core(body | invalid)[1][1] == 400
+
+
+def test_historical_scan_only_compares_stocks_on_same_session(market, monkeypatch):
     histories = {}
     for code, day in ((CODE, "2026-07-03"), ("sh.600002", "2026-07-06")):
         dates = tuple(pd.bdate_range(end=day, periods=90).strftime("%Y-%m-%d"))
@@ -172,11 +194,27 @@ def test_historical_scan_limit_count_uses_each_stocks_actual_session(market, mon
     monkeypatch.setattr(db, "_cache_version", lambda: (180, "2026-07-06", 0))
     result, error = web._run_screen_core({"strategies": ["海龟突破策略"], "start": "2026-06-01",
                                          "end": "2026-07-06", "live": False, "exclude_st": False})
-    assert error is None and len(result["aggregated"]) == 2
-    assert {row["signal_date"] for row in result["signals"]} == {"2026-07-03", "2026-07-06"}
-    # The older ST session had a 5% limit; the July 6 session has a 10% limit.
-    assert result["analysis"]["date"] == "2026-07-06"
-    assert result["stats"]["limit_up"] == 1
+    assert error is None and [r["code"] for r in result["aggregated"]] == ["sh.600002"]
+    assert {row["signal_date"] for row in result["signals"]} == {"2026-07-06"}
+    assert result["analysis"]["used"] == 1 and result["analysis"]["skipped"] == {"当日缺少日线": 1}
+    assert result["stats"]["limit_up"] == 0
+
+
+def test_historical_st_filter_and_concurrent_update(market, monkeypatch):
+    body = {"strategies": ["海龟突破策略"], "end": "2026-12-10", "live": False}
+    with db.connect() as conn:
+        conn.execute("UPDATE daily SET isST='1' WHERE date='2026-12-10'")
+    result, error = web._run_screen_core(body)
+    assert not error and result["stats"]["filtered"] == 1
+    result, _ = web._run_screen_core({**body, "exclude_st": False})
+    assert result["stats"]["filtered"] == 0
+    old_screen = engine.screen
+    def concurrent_sync(*args, **kwargs):
+        result = old_screen(*args, **kwargs)
+        db._setting_set("cache_rev", "new-day")
+        return result
+    monkeypatch.setattr(engine, "screen", concurrent_sync)
+    assert web._run_screen_core(body)[1][1] == 409
 
 
 @pytest.mark.parametrize("change,sector_change,expected", [
@@ -225,6 +263,20 @@ def test_hot_rank_scoring_requires_current_metadata_and_verified_individual_quot
     assert sum(p["value"] for p in parts if p["label"] in ("双榜人气", "单榜人气Top30")) == (expected if valid else 0.)
 
 
+def _flow_pick(monkeypatch, breadth, flow, **change):
+    base = dict({"available": True, "stale": False, "trade_date": "2026-12-11"}, **change)
+    def fetch(board, *a, **kw):
+        if board == "stock":
+            return dict(base, inflow=[{"code": CODE, "net_yi": 10.}], outflow=[])
+        return dict(base, inflow=[{"name": "测试行业"}], outflow=[], breadth=breadth, market_flow=flow)
+    monkeypatch.setattr(sync, "fetch_market_flow", fetch)
+    monkeypatch.setattr(db, "stock_profile_get", lambda *a, **kw: {"industries": ["测试行业"]})
+    cfg = dict(pt.DEFAULT_CONFIG, strategies=["海龟突破策略"], min_amount_yi=0, use_drawing_filter=False)
+    result = pt.select_good_stocks(cfg)
+    assert len(result["items"]) == 1
+    return result["market_context"], {p["label"]: p["value"] for p in result["items"][0]["score_components"]}
+
+
 @pytest.mark.parametrize("change,valid", [
     ({}, True),
     ({"trade_date": ""}, False),
@@ -233,21 +285,44 @@ def test_hot_rank_scoring_requires_current_metadata_and_verified_individual_quot
     ({"stale": True}, False),
 ])
 def test_flow_without_verified_analysis_date_cannot_change_score(market, monkeypatch, change, valid):
-    base = dict({"available": True, "stale": False, "trade_date": "2026-12-11"}, **change)
-    def flow(board, *a, **kw):
-        if board == "stock":
-            return dict(base, inflow=[{"code": CODE, "net_yi": 10.}], outflow=[])
-        return dict(base, inflow=[{"name": "测试行业"}], outflow=[],
-                    breadth={"up": 60, "down": 40}, market_flow={"latest": {"main": 100.}})
-    monkeypatch.setattr(sync, "fetch_market_flow", flow)
-    monkeypatch.setattr(db, "stock_profile_get", lambda *a, **kw: {"industries": ["测试行业"]})
-    cfg = dict(pt.DEFAULT_CONFIG, strategies=["海龟突破策略"], min_amount_yi=0, use_drawing_filter=False)
-    result = pt.select_good_stocks(cfg)
-    assert len(result["items"]) == 1
-    parts = result["items"][0]["score_components"]
+    breadth = {"trade_date": "2026-12-11", "quote_status": "live", "up": 60, "down": 40}
+    flow = {"status": "available", "latest": {"date": "2026-12-11", "main": 100.}}
+    context, parts = _flow_pick(monkeypatch, breadth, flow, **change)
     labels = {"盘面环境", "个股资金流入前排", "资金板块·测试行业"}
-    assert sum(p["value"] for p in parts if p["label"] in labels) == (15. if valid else 0.)
-    assert (result["market_context"] is not None) is valid
+    assert sum(parts.get(label, 0.) for label in labels) == (15. if valid else 0.)
+    assert (context is not None) is valid
+
+
+@pytest.mark.parametrize("change,expected", [
+    ({}, 2.), ({"quote_status": "snapshot", "down": 0}, 2.), ({"up": 0}, -6.),
+    ({"trade_date": "2026-12-10"}, 0.), ({"quote_status": "cached"}, 0.),
+    ({"quote_status": None}, 0.), ({"down": None}, 0.), ({"down": -1}, 0.),
+    ({"up": True}, 0.), ({"up": 12.5}, 0.), ({"up": 0, "down": 0}, 0.),
+])
+def test_breadth_validates_both_counts_and_its_own_timestamp(market, monkeypatch, change, expected):
+    breadth = dict({"trade_date": "2026-12-11", "quote_status": "live", "up": 60, "down": 40}, **change)
+    context, parts = _flow_pick(monkeypatch, breadth, {"status": "cached", "latest": {"date": "2026-12-11", "main": 100.}})
+    assert parts["资金板块·测试行业"] == 6. and parts["盘面环境"] == expected
+    if expected:
+        assert context["main_flow_yi"] is None and context["up_cnt"] == breadth["up"] and context["down_cnt"] == breadth["down"]
+    else:
+        assert context is None
+
+
+@pytest.mark.parametrize("status,day,main,expected", [
+    ("available", "2026-12-11", 100., 2.), ("daily", "2026-12-11", 100., 2.),
+    ("available", "2026-12-10", 100., 0.), ("available", None, 100., 0.),
+    ("last_session", "2026-12-11", 100., 0.), ("stale", "2026-12-11", 100., 0.),
+    (None, "2026-12-11", 100., 0.), ("available", "2026-12-11", float("inf"), 0.),
+])
+def test_market_flow_only_uses_current_verified_latest_point(market, monkeypatch, status, day, main, expected):
+    flow = {"status": status, "latest": {"date": day, "main": main}}
+    context, parts = _flow_pick(monkeypatch, {"up": 60, "down": 40}, flow)
+    assert parts["资金板块·测试行业"] == 6. and parts["盘面环境"] == expected
+    if expected:
+        assert context["up_cnt"] is context["down_cnt"] is None and context["main_flow_yi"] == main
+    else:
+        assert context is None
 
 
 def test_calendar_failure_does_not_trust_the_local_last_date(monkeypatch):

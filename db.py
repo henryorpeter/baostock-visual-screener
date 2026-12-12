@@ -13,6 +13,12 @@ import pandas as pd
 
 
 DAILY_FIELDS = "date,code,open,high,low,close,volume,amount,turn,pctChg,isST"
+# Older caches estimated amount as adjusted close × volume. Never promote such a
+# value to verified money when a later sync supplies only the turnover rate.
+DAILY_AMOUNT_SQL = """CASE WHEN turn_source IS NULL AND (
+    ABS(amount - close * volume) < 0.005 OR
+    (turn IS NOT NULL AND volume > 0 AND ABS(amount - ROUND(amount / volume, 2) * volume) < 0.005)
+    ) THEN NULL ELSE amount END"""
 CACHE_DB = Path(__file__).with_name("stock_cache.sqlite3")
 _CHINA_TZ = timezone(timedelta(hours=8))
 AUTO_SYNC_TIMES = ["15:15", "15:30", "15:35", "16:00", "17:00", "18:00", "20:00"]
@@ -20,7 +26,7 @@ AUTO_SYNC_TIMES = ["15:15", "15:30", "15:35", "16:00", "17:00", "18:00", "20:00"
 _INIT_LOCK = threading.Lock()
 _CACHE_INIT_PATH = None
 _STATUS_LOCK = threading.Lock()
-_STATUS_CACHE = {"ts": 0.0, "data": None, "ver": None, "ver_ts": 0.0, "gen": 0}
+_STATUS_CACHE = {"data": None, "ver": None, "ver_ts": 0.0, "gen": 0}
 
 
 @contextmanager
@@ -41,7 +47,6 @@ def connect(timeout=30):
 def _invalidate_status_cache():
     with _STATUS_LOCK:
         _STATUS_CACHE["gen"] += 1
-        _STATUS_CACHE["ts"] = 0.0
         _STATUS_CACHE["data"] = None
         _STATUS_CACHE["rev"] = None
         _STATUS_CACHE["ver"] = None
@@ -220,11 +225,18 @@ def save_radar_auto_config(auto_all=None, min_delta_wan=None):
         _setting_set("radar_min_delta_wan", str(max(100, min(50000, int(min_delta_wan)))))
 
 
+def daily_st_flags(day):
+    """只返回信号当日明确记录的 ST 状态；缺失时由调用方回退到名称。"""
+    with connect() as conn:
+        return {code: flag == "1" for code, flag in conn.execute(
+            "SELECT code,isST FROM daily WHERE date=? AND isST IN ('0','1')", (day,))}
+
+
 def _cache_read(code, start, end):
     _init_cache()
     with connect(timeout=30) as conn:
         frame = pd.read_sql_query(
-            "SELECT date,code,open,high,low,close,volume,amount,"
+            f"SELECT date,code,open,high,low,close,volume,{DAILY_AMOUNT_SQL} AS amount,"
             "CASE WHEN turn_source IS NOT NULL THEN turn END AS turn,pctChg,isST,turn_source FROM daily "
             "WHERE code=? AND date BETWEEN ? AND ? ORDER BY date", conn,
             params=(code, start, end),
@@ -256,19 +268,22 @@ def _cache_write(frame):
     data["turn"] = data["turn"].where(data["turn"].ge(0))
     data["turn_source"] = data["turn_source"].where(data["turn_source"].map(lambda v: isinstance(v, str) and bool(v.strip())), None)
     data["turn_source"] = data["turn_source"].where(data["turn"].notna(), None)
+    # Only lot-rounded data may differ from an exact share count, by up to half a lot.
+    same_volume = """(excluded.volume = daily.volume OR (ABS(excluded.volume - daily.volume) <= 50
+                     AND (excluded.volume % 100 = 0 OR daily.volume % 100 = 0)))"""
     with connect(timeout=30) as conn:
         conn.executemany(
-            """INSERT INTO daily (date,code,open,high,low,close,volume,amount,turn,pctChg,isST,turn_source)
+            f"""INSERT INTO daily (date,code,open,high,low,close,volume,amount,turn,pctChg,isST,turn_source)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(code,date) DO UPDATE SET open=excluded.open, high=excluded.high,
                    low=excluded.low, close=excluded.close, volume=excluded.volume,
                    amount=CASE WHEN excluded.amount IS NOT NULL THEN excluded.amount
-                       WHEN ABS(excluded.volume - daily.volume) <= 100 THEN daily.amount END,
+                       WHEN {same_volume} THEN {DAILY_AMOUNT_SQL} END,
                    pctChg=excluded.pctChg, isST=excluded.isST,
                    turn=CASE WHEN excluded.turn_source IS NOT NULL THEN excluded.turn
-                       WHEN ABS(excluded.volume - daily.volume) <= 100 THEN daily.turn END,
+                       WHEN {same_volume} THEN daily.turn END,
                    turn_source=CASE WHEN excluded.turn_source IS NOT NULL THEN excluded.turn_source
-                       WHEN ABS(excluded.volume - daily.volume) <= 100 THEN daily.turn_source END""",
+                       WHEN {same_volume} THEN daily.turn_source END""",
             data.itertuples(index=False, name=None),
         )
         # 每次写库递增版本号，确保除权回补等同行数覆写也能即时失效内存选股缓存
@@ -281,27 +296,25 @@ def _cache_write(frame):
 
 
 def cache_status(force=False):
-    now = time.monotonic()
     with _STATUS_LOCK:
         cached_data = _STATUS_CACHE["data"]
         cached_rev = _STATUS_CACHE.get("rev")
-        if not force and cached_data is not None and (now - _STATUS_CACHE["ts"]) < 10.0:
-            return dict(cached_data)
         snap_gen = _STATUS_CACHE["gen"]
     _init_cache()
     db_mtime_ns = CACHE_DB.stat().st_mtime_ns if CACHE_DB.exists() else 0
     with connect(timeout=30) as conn:
+        conn.execute("BEGIN")
         rev_row = conn.execute("SELECT value FROM app_settings WHERE key='cache_rev'").fetchone()
         named = conn.execute("SELECT COUNT(*) FROM stock_names").fetchone()[0]
-        cur_rev = (rev_row[0] if rev_row else "0", int(named or 0), db_mtime_ns)
+        cur_rev = (CACHE_DB, rev_row[0] if rev_row else "0", int(named or 0), db_mtime_ns)
         if not force and cached_data is not None and cached_rev == cur_rev:
-            with _STATUS_LOCK:
-                if _STATUS_CACHE["gen"] == snap_gen:
-                    _STATUS_CACHE["ts"] = now
             return dict(cached_data)
         rows = conn.execute("SELECT COUNT(*) FROM daily").fetchone()[0]
         earliest = conn.execute("SELECT MIN(date) FROM daily").fetchone()[0]
         newest = conn.execute("SELECT MAX(date) FROM daily").fetchone()[0]
+        newest_named = conn.execute(
+            "SELECT COUNT(*) FROM daily d JOIN stock_names s ON s.code=d.code WHERE d.date=?", (newest,)
+        ).fetchone()[0]
         # 递归松散索引扫描替代 COUNT(DISTINCT code) 全索引扫描（1.3M 行从 ~1.4s 降至 ~34ms）
         stocks = conn.execute(
             "WITH RECURSIVE codes(c) AS ("
@@ -317,11 +330,11 @@ def cache_status(force=False):
         "earliest": earliest,
         "newest": newest,
         "named": named or 0,
+        "newest_named": newest_named,
         "size_mb": size_mb,
     }
     with _STATUS_LOCK:
         if _STATUS_CACHE["gen"] == snap_gen:
-            _STATUS_CACHE["ts"] = now
             _STATUS_CACHE["data"] = data
             _STATUS_CACHE["rev"] = cur_rev
     return dict(data)
@@ -378,6 +391,7 @@ def _cache_version():
     _init_cache()
     db_mtime_ns = CACHE_DB.stat().st_mtime_ns if CACHE_DB.exists() else 0
     with connect(timeout=30) as conn:
+        conn.execute("BEGIN")
         rev_row = conn.execute("SELECT value FROM app_settings WHERE key='cache_rev'").fetchone()
         rev_val = rev_row[0] if rev_row else "0"
         cur_key = (str(CACHE_DB.resolve()), rev_val, db_mtime_ns)
@@ -601,9 +615,9 @@ def prev_day_summary(before_date):
         if not dates:
             return "", {}
         prev_date = dates[0]
-        prev5_date = dates[-1] if len(dates) >= 5 else None
+        prev5_date = dates[5] if len(dates) == 6 else None
         rows = conn.execute(
-            "SELECT code, open, high, low, close, volume, amount, "
+            f"SELECT code, open, high, low, close, volume, {DAILY_AMOUNT_SQL}, "
             "CASE WHEN turn_source IS NOT NULL THEN turn END, pctChg FROM daily WHERE date = ?",
             (prev_date,),
         ).fetchall()

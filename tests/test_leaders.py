@@ -54,6 +54,7 @@ def test_theme_source_pagination_and_exact_historical_reasons(monkeypatch):
         page = params["page"]
         return {"status_code": 0, "data": {"date": params["date"], "page": {"total": 2}, "info": [{
             "code": "000721" if page == 1 else "000888", "reason_type": "机器人+回购+机器人", "limit_up_type": "换手板",
+            "latest": "11.00",
             "last_limit_up_time": int(datetime(2026, 12, 10, 10, 0, tzinfo=sync._CHINA_TZ).timestamp())}]}}
     monkeypatch.setattr(sync, "_https_json", provider)
     result = FETCH_THEMES("20261210", "20261211", True)
@@ -61,15 +62,20 @@ def test_theme_source_pagination_and_exact_historical_reasons(monkeypatch):
     assert result["sz.000721"]["themes"] == ["机器人", "回购"]
     assert result["sz.000721"]["source_date"] == "20261210"
     assert result["sz.000721"]["board_type"] == "换手板"
+    assert result["sz.000721"]["price"] == 11
     assert all(call["date"] == "20261210" for call in calls)
     assert FETCH_THEMES("20261210", "20261211") is result and len(calls) == 2
 
 
-@pytest.mark.parametrize("problem", ["date", "duplicate", "timestamp", "future", "reason", "count", "fractional_time"])
+@pytest.mark.parametrize("problem", ["date", "duplicate", "timestamp", "future", "reason", "count", "fractional_time",
+                                    "bool_price", "negative_price", "nonfinite_price"])
 def test_theme_source_rejects_corruption_without_success_cache(monkeypatch, problem):
     row = {"code": "000721", "reason_type": "机器人",
            "last_limit_up_time": int(NOW.replace(hour=15).timestamp())}
     payload = {"status_code": 0, "data": {"date": "20261211", "page": {"total": 1}, "info": [row]}}
+    if problem == "bool_price": row["latest"] = True
+    if problem == "negative_price": row["latest"] = -1
+    if problem == "nonfinite_price": row["latest"] = "nan"
     if problem == "date": payload["data"]["date"] = "20261210"
     if problem == "duplicate": payload["data"]["info"].append(dict(row))
     if problem == "timestamp": row["last_limit_up_time"] -= 86400
@@ -202,6 +208,17 @@ def test_force_refresh_bypasses_historical_pool_cache(monkeypatch):
     assert len(calls) == 2
 
 
+def test_failed_force_refresh_cannot_resurrect_an_old_unverified_pool(monkeypatch):
+    day = "20261210"
+    sync._ZT_DAY_CACHE[day] = (sync.time.monotonic(), [pool_row()])
+    sync._LEADER_THEME_CACHE[day] = (sync.time.monotonic(), {"sz.000721": {"price": 11.}})
+    monkeypatch.setattr(sync, "_urllib_json", lambda *a, **kw: {})
+    monkeypatch.setattr(sync, "_https_json", lambda *a, **kw: {})
+    for force in (True, False):
+        assert sync._fetch_zt_pool_day(day, "20261211", force) is None
+        assert FETCH_THEMES(day, "20261211", force) is None
+
+
 def test_valid_empty_pool_remains_distinct_from_provider_failure(monkeypatch):
     monkeypatch.setattr(sync, "_urllib_json", lambda *a, **kw:
                         {"rc": 0, "data": {"qdate": 20261211, "tc": 0, "pool": []}})
@@ -216,6 +233,61 @@ def test_missing_session_is_visible_and_cannot_generate_trade_leaders(monkeypatc
     assert result["missing_dates"]
     assert result["notice"]
     assert result["leader_map"] == {}
+
+
+def test_history_archive_needs_independent_same_day_codes_and_prices(monkeypatch):
+    archive = {}
+    monkeypatch.setattr(sync.db, "_setting_get", archive.get)
+    monkeypatch.setattr(sync.db, "_setting_set", archive.__setitem__)
+    sessions = ["20261211", "20261210"]
+    old = [pool_row(), pool_row("000888")]
+    pools = {sessions[0]: [pool_row()], sessions[1]: old}
+    records = {"sz." + r["c"]: {"source_date": sessions[1], "price": 11., "themes": []} for r in old}
+    reasons = {sessions[1]: records}
+    assert sync._restore_leader_history(sessions, pools, reasons) == []
+    assert archive and sync._restore_leader_history(sessions, {}, {}) == []
+    monkeypatch.setattr(sync.db, "_setting_set", lambda *args: pytest.fail("Unchanged history must not be rewritten"))
+    pools[sessions[1]] = old[::-1]
+    assert sync._restore_leader_history(sessions, pools, reasons) == []
+    # Simulate an incomplete response after a restart, without current-day data.
+    pools.clear()
+    assert sync._restore_leader_history(sessions, pools, reasons) == [sessions[1]]
+    assert pools == {sessions[1]: old}
+    for change in ({"price": 10.99}, {"source_date": sessions[0]}, {"price": None}):
+        unmatched = {**records, "sz.000721": {**records["sz.000721"], **change}}
+        assert sync._restore_leader_history(sessions, {}, {sessions[1]: unmatched}) == []
+    assert not sync._confirmed_history_pool(sessions[1], [old[0], old[0]], records)
+    assert not sync._confirmed_history_pool(sessions[1], old[:1], records)
+    assert sync._restore_leader_history(sessions[1:], {}, reasons) == []
+    for bad in ([pool_row(p=10000), old[1]], [pool_row(p=11001), old[1]], old[:1], []):
+        pools[sessions[1]] = bad
+        assert sync._restore_leader_history(sessions, pools, reasons) == [] and not pools
+    assert not sync._confirmed_history_pool(sessions[1], [pool_row(p=1000)], {
+        "sz.000721": {"source_date": sessions[1], "price": True}})
+
+
+def test_unreadable_archive_preserves_live_sample_and_never_overwrites_history(monkeypatch):
+    def busy(*args):
+        raise sync.sqlite3.OperationalError("busy")
+    monkeypatch.setattr(sync.db, "_setting_get", busy)
+    monkeypatch.setattr(sync.db, "_setting_set", lambda *args: pytest.fail("Read failure must not overwrite history"))
+    pools = {"20261210": [pool_row()]}
+    reasons = {"20261210": {"sz.000721": {"source_date": "20261210", "price": 11.}}}
+    assert sync._restore_leader_history(["20261211", "20261210"], pools, reasons) == []
+    assert pools == {"20261210": [pool_row()]}
+
+
+def test_current_price_conflict_suspends_themes_but_keeps_independently_verified_height(monkeypatch):
+    symbols = ["000721", "000888", "000999"]
+    market(monkeypatch, {"20261211": [pool_row(c) for c in symbols]}, {"sz." + c: quote(c) for c in symbols})
+    reasons = {"sz." + c: {"price": 10.99 if i == 0 else 11., "source_date": "20261211",
+                            "reason": "机器人", "themes": ["机器人"]} for i, c in enumerate(symbols)}
+    monkeypatch.setattr(sync, "_fetch_leader_themes", lambda *a: reasons)
+    result = sync.fetch_market_leaders(force=True, days=1)
+    assert result["complete"] and result["core_leaders"]
+    assert not result["theme_complete"] and not result["theme_leaders"]
+    assert result["workflow"]["status"] == "paused" and "价格差异" in result["theme_notice"]
+    assert "sz.000721" not in result["themes"][0]["member_codes"]
 
 
 def test_historical_height_cannot_crown_a_broken_stock_as_current_leader(monkeypatch):
@@ -455,3 +527,13 @@ def test_incomplete_role_evidence_never_publishes_display_candidates(monkeypatch
     assert all(not group["candidates"] for group in result["role_groups"])
     assert all(group["status"] in ("paused", "insufficient") for group in result["role_groups"])
     assert not result["leader_map"]
+
+
+def test_preopen_cache_cannot_hide_the_first_open_session(monkeypatch):
+    before = NOW.replace(hour=9, minute=29, second=59)
+    after = NOW.replace(hour=9, minute=30, second=1)
+    monkeypatch.setattr(sync, "_ifzq_json", lambda *a, **k: {
+        "data": {"sh000001": {"day": [["2026-12-10", 1, 1, 1, 1, 1]]}}})
+    monkeypatch.setattr(sync, "_probe_snapshot_date", lambda: "2026-12-11")
+    assert sync._leader_sessions(1, before) == ["20261210"]
+    assert sync._leader_sessions(1, after) == ["20261211"]

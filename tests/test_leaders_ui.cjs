@@ -239,6 +239,10 @@ const data = {requested_days:5,days:1,trade_date:'2026-12-09',date_range:'2026-1
   data.complete=false;
   context.renderLeaders();
   assert.match(element('leadersSpotlight').innerHTML,/暂停认定/);
+  assert.doesNotMatch(element('leadersSpotlight').innerHTML,/leader-role-empty/);
+  data.notice='样本缺失：2026-12-10；未用更早日期补齐，暂停候选认定';
+  context.renderLeaders();
+  assert.equal(element('leadersNotice').textContent,data.notice);
   assert.doesNotMatch(element('leadersSpotlight').innerHTML,/多身份股票|观察候选/,'incomplete data must withdraw role observations');
   state.leadersMulti=true;context.renderLeaders();
   assert.match(element('leadersTableBody').innerHTML,/测试股票/,'historical filter must retain a previous seven-board stock even if its last pool-day lbc was one');

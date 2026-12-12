@@ -134,7 +134,7 @@ def test_scan_recovers_only_prefiltered_candidates_and_records_provenance(auctio
     try:
         db._cache_write(pd.DataFrame([{"date": "2026-12-10", "code": CODE, "open": 10.1,
             "high": 10.2, "low": 9.8, "close": 10., "volume": 1e7, "amount": 1e8,
-            "turn": 1., "pctChg": -1., "isST": "0"}]))
+            "turn": 1., "turn_source": "test", "pctChg": -1., "isST": "0"}]))
         db.cache_universe_save(pd.DataFrame([{"code": CODE, "code_name": "测试股"}]))
         live = mode == "trends_live"
         if live:
@@ -303,7 +303,8 @@ def test_raw_freeze_covers_every_valid_stock_before_filters_or_top50(auction_env
     {"quote_ts": "20261211092701"}, {"quote_ts": "20261211092459"},
     {"quote_ts": "20261211093000"}, {"quote_ts": "20261210092600"},
     {"high": 10.51}, {"low": 10.49}, {"close": 10.49}, {"open": float("nan")},
-    {"amount": 0.}, {"amount": float("inf")}, {"prev_close": -1.}])
+    {"amount": 0.}, {"amount": float("inf")}, {"prev_close": -1.},
+    {"volume": 20000}, {"volume": 0}, {"code": "sz.000002"}, {"is_delisted": True}])
 def test_raw_freeze_rejects_stale_future_unmatched_or_invalid_snapshots(auction_env, monkeypatch, change):
     auction_env.current = datetime(2026, 12, 11, 9, 27, tzinfo=sync._CHINA_TZ)
     monkeypatch.setattr(db, "auction_observations_save", lambda *a: pytest.fail("invalid observation cannot be persisted"))

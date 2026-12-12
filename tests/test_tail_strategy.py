@@ -300,6 +300,17 @@ def test_decimal_activation_and_pullback_thresholds_are_inclusive(tail_env):
     assert reason  # Exactly 10.5 * .98, with no binary float boundary drift.
 
 
+def test_ordinary_trailing_activation_includes_exact_boundary(tail_env):
+    tail_env.price = 9.75
+    assert tail_env.manager.manual_buy(CODE)[0]
+    tail_env.now, tail_env.price = _time("2026-12-14 09:35:00"), 10.53  # Exactly +8%.
+    tail_env.manager.run_cycle(allow_buy=False)
+    tail_env.now, tail_env.price = _time("2026-12-14 09:36:00"), 10.26
+    tail_env.manager.run_cycle(allow_buy=False)
+    assert not db.paper_positions_load()
+    assert "移动止盈" in db.paper_trades_load()[0]["reason"]
+
+
 def test_tail_pause_stops_its_exits_before_touching_quotes(tail_env, monkeypatch):
     _seed_position(plan=pt._new_tail_exit_plan(pt.get_config()))
     pt.save_config({"tail_nextday_enabled": False})

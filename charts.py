@@ -86,9 +86,13 @@ def _rsi_series(close, window):
 
 def _resample_kline(frame, interval, already_resampled=False, for_drawing=False):
     d = frame.copy()
-    d["date"] = pd.to_datetime(d["date"])
-    d = d.sort_values("date").dropna(subset=["open", "high", "low", "close"])
-    d["volume"] = pd.to_numeric(d.volume, errors="coerce").fillna(0)
+    if not pd.api.types.is_datetime64_any_dtype(d["date"]):
+        d["date"] = pd.to_datetime(d["date"])
+    if not d["date"].is_monotonic_increasing:
+        d = d.sort_values("date")
+    d = d.dropna(subset=["open", "high", "low", "close"])
+    volume = pd.to_numeric(d.volume, errors="coerce")
+    d["volume"] = volume.where(np.isfinite(volume) & (volume >= 0))
     if already_resampled:
         period = None
     elif interval == "周线":
@@ -98,23 +102,28 @@ def _resample_kline(frame, interval, already_resampled=False, for_drawing=False)
     else:
         period = None
     if period is not None:
+        # 缺一日量则周期总量未知；不能用其余日期的部分成交量代替全周或全月。
+        incomplete = d.volume.isna().groupby(period, sort=True).any().to_numpy()
         d = d.groupby(period, sort=True).agg(
             date=("date", "last"), open=("open", "first"), high=("high", "max"),
             low=("low", "min"), close=("close", "last"), volume=("volume", "sum"),
         ).reset_index(drop=True)
+        d.loc[incomplete, "volume"] = np.nan
     if for_drawing:
         # Only these causal indicators are consumed by support/channel/Chan and volume analysis.
-        d["dif"] = d.close.ewm(span=12, adjust=False).mean() - d.close.ewm(span=26, adjust=False).mean()
-        d["dea"] = d.dif.ewm(span=9, adjust=False).mean()
-        d["macd_hist"] = (d.dif - d.dea) * 2
-        prev_c = d.close.shift(1)
-        tr = pd.concat([(d.high - d.low), (d.high - prev_c).abs(), (d.low - prev_c).abs()], axis=1).max(axis=1)
-        d["atr14"] = tr.ewm(alpha=1.0 / 14.0, min_periods=14, adjust=False).mean()
-        d["vol_ma5"] = d.volume.rolling(5).mean()
-        d["vol_ma10"] = d.volume.rolling(10).mean()
-        d["obv"] = (np.sign(d.close.diff().fillna(0.0)) * d.volume).cumsum()
-        d["obv_ma30"] = d.obv.rolling(30).mean()
-        return d
+        close, volume = d.close, d.volume
+        dif = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+        dea = dif.ewm(span=9, adjust=False).mean()
+        prev = close.shift().to_numpy()
+        high, low = d.high.to_numpy(), d.low.to_numpy()
+        tr = pd.Series(np.fmax.reduce([high - low, np.abs(high - prev), np.abs(low - prev)]), index=d.index)
+        obv = (np.sign(close.diff().fillna(0.0)) * volume).cumsum()
+        return pd.DataFrame({
+            **dict(d.items()), "dif": dif, "dea": dea, "macd_hist": (dif - dea) * 2,
+            "atr14": tr.ewm(alpha=1.0 / 14.0, min_periods=14, adjust=False).mean(),
+            "vol_ma5": volume.rolling(5).mean(), "vol_ma10": volume.rolling(10).mean(),
+            "obv": obv, "obv_ma30": obv.rolling(30).mean(),
+        })
     # 主图均线 MA / EMA / BOLL / BBI / SAR / KC
     for window in (3, 5, 6, 10, 12, 20, 24, 30):
         d[f"ma{window}"] = d.close.rolling(window).mean()

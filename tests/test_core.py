@@ -115,6 +115,12 @@ def test_db_cache_read_write_status_and_watchlist(isolated_db):
     uni = pd.DataFrame([{"code": "sh.600519", "code_name": "贵州茅台"}])
     db.cache_universe_save(uni)
     assert db.cache_universe_load() == [("sh.600519", "贵州茅台")]
+    import web_server as web
+    assert web._get_universe_cached() == [("sh.600519", "贵州茅台")]
+    db.cache_universe_save(pd.DataFrame([("sh.600519", "新名称"), ("sz.000001", "另一只")], columns=uni.columns))
+    assert web._get_universe_cached() == [("sh.600519", "新名称"), ("sz.000001", "另一只")]
+    status = db.cache_status()
+    assert (status["stocks"], status["named"], status["newest_named"]) == (1, 2, 1)
 
 
 def test_invalid_price_relationships_cannot_enter_cache(isolated_db):
@@ -165,6 +171,14 @@ def test_untrimmed_indicators_match_every_historical_prefix():
         assert engine._eval_strategies_np(tuple(a[:stop] for a in full), list(engine.STRATEGIES)) == engine._eval_strategies_np(prefix, list(engine.STRATEGIES))
 
 
+def test_swings_keep_confirmed_edges_of_equal_price_plateaus():
+    import patterns
+    highs = np.array([1., 1., 3., 3., 3., 2., 1., 4.])
+    upper, lower = patterns._swing_points(highs, 10. - highs, 2)
+    assert upper == [(2, 3.), (4, 3.)]
+    assert lower == [(2, 7.), (4, 7.)]
+
+
 def test_drawing_fast_path_preserves_all_consumed_analysis():
     import patterns
     frame = _make_ohlcv(n=180, seed=27)
@@ -209,10 +223,13 @@ def test_market_ranges_keep_features_and_concurrent_loads_share_work(isolated_db
     assert engine._cached_indicators("sh.600000", market["sh.600000"]) is feat
     assert not market["sh.600000"][4].flags.writeable
     import web_server as web
-    web._cache_analysis_put("sh.600000", "日线", last, "测试", {}, {})
+    web._cache_analysis_put("sh.600000", "日线", last, "测试", {}, {}, version)
     assert web._cache_analysis_get("sh.600000", "日线", last) is not None
+    assert db.cache_status()["rows"] == 90
     with db.connect() as conn:
+        conn.execute("DELETE FROM daily WHERE date=?", (first,))
         conn.execute("UPDATE app_settings SET value='external-writer' WHERE key='cache_rev'")
+    assert db.cache_status()["rows"] == 89
     assert db._cache_version()[2] == "external-writer", "External updates must invalidate caches immediately"
     assert web._cache_analysis_get("sh.600000", "日线", last) is None
     db.cache_universe_save(pd.DataFrame([{"code": "sh.600000", "code_name": "新名称"}]))
@@ -560,6 +577,12 @@ def test_extended_daily_tail_requires_matching_adjustment_scale(isolated_db, mon
     assert payload["history_source"] == "extended+local" and payload["ticker"]["quote_source"] == "本地日线"
     assert payload["bars"][-1]["time"] == payload["ticker"]["date"] == last
     assert payload["bars"][-1]["close"] == round(frame.close.iloc[-1], 3)
+    extended.loc[extended.index[-1], "volume"] = 500.
+    status, _, raw = _asgi_call(web.web_app, "GET", "/api/kline/sh.600519", f"end={last}")
+    payload = json.loads(raw)
+    assert status == 200 and payload["history_source"] == "local"
+    assert any("成交量不一致" in w for w in payload["data_warnings"])
+    extended.loc[extended.index[-1], "volume"] = frame.volume.iloc[-2]
     extended[["open", "high", "low", "close"]] *= .5
     status, _, raw = _asgi_call(web.web_app, "GET", "/api/kline/sh.600519", f"end={last}")
     payload = json.loads(raw)
@@ -936,7 +959,7 @@ def test_sync_history_http_day_key_and_autosync_failure_guard(isolated_db, monke
     assert db._setting_get("auto_sync_last_date", "") == ""
 
 
-def test_sh_index_quote_and_api(monkeypatch):
+def test_sh_index_quote_and_api(isolated_db, monkeypatch):
     import json
     import web_server
 
@@ -945,7 +968,7 @@ def test_sh_index_quote_and_api(monkeypatch):
     parts[3] = "3650.20"
     parts[4] = "3606.49"
     parts[5] = "3600.54"
-    parts[30] = datetime.now().strftime("%Y%m%d") + "112500"
+    parts[30] = "20261203112500"
     parts[31] = "43.71"
     parts[32] = "1.21"
     parts[33] = "3653.84"
@@ -1403,7 +1426,7 @@ def test_call_auction_screener_accuracy_and_modes(isolated_db, monkeypatch):
         # 故意写入当日 2026-12-02 的更大数据，验证 prev_day_summary 绝不误拿当日当昨日
         {"date": "2026-12-02", "code": "sz.002261", "open": 29.5, "high": 30.7, "low": 29.2, "close": 30.7, "volume": 3e8, "amount": 9.0e9, "turn": 26.5, "pctChg": 10.0, "isST": "0"},
     ]
-    db._cache_write(pd.DataFrame(df_rows))
+    db._cache_write(pd.DataFrame(df_rows).assign(turn_source="test"))
     db.cache_universe_save(pd.DataFrame([
         {"code": "sz.002261", "code_name": "拓维信息"},
         {"code": "sh.600111", "code_name": "一字封板股"},
@@ -1411,7 +1434,9 @@ def test_call_auction_screener_accuracy_and_modes(isolated_db, monkeypatch):
     ]))
     db.stock_profile_save("sz.002261", {"industries": ["计算机", "软件开发"], "region": "湖南", "concepts": ["华为昇腾"], "themes": []})
     sync._AUCTION_CACHE.clear()
-    monkeypatch.setattr(sync, "fetch_hot_ranks", lambda force=False: {"dual": [{"code": "sz.002261"}], "ths": [], "em": []})
+    monkeypatch.setattr(sync, "fetch_hot_ranks", lambda force=False: {
+        "available": True, "stale": False, "trade_date": "2026-12-02",
+        "dual": [{"code": "sz.002261", "quote_date": "2026-12-02", "quote_status": "live"}], "ths": [], "em": []})
 
     # 1. 09:18 撮合前必须拒绝返回虚假榜单
     monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, progress=None: {
@@ -1588,7 +1613,7 @@ def test_radar_legacy_evidence_is_preserved_but_not_counted(isolated_db):
         assert conn.execute("SELECT COUNT(*),MAX(abr),MAX(evidence_version) FROM radar_log").fetchone() == (1, 75., 0)
 
 
-def test_intraday_orderbook_and_ticks_accuracy(monkeypatch):
+def test_intraday_orderbook_and_ticks_accuracy(isolated_db, monkeypatch):
     qt = [""] * 35
     qt[7], qt[8] = "195003", "179432"
     # 买1~买5 (qt[9..18]) 与 卖1~卖5 (qt[19..28])
@@ -1641,7 +1666,8 @@ def test_intraday_orderbook_and_ticks_accuracy(monkeypatch):
     st_m, _, raw_m = _asgi_call(web_server.web_app, "POST", "/api/intraday/mini", json_body={"codes": ["sz.002361"]})
     assert st_m == 200
     m_body = json.loads(raw_m)
-    assert "sz.002361" in m_body["items"] and m_body["items"]["sz.002361"]["prev_close"] == 8.31
+    assert m_body["items"]["sz.002361"]["prev_close"] == 8.31
+    assert m_body["items"]["sz.002361"]["trade_date"] == "2026-12-03"
 
 
 def test_mini_intraday_overnight_expiry(monkeypatch):
@@ -1652,7 +1678,7 @@ def test_mini_intraday_overnight_expiry(monkeypatch):
         time.monotonic(), True, {"prev_close": 1.0, "prices": [1.0, 1.1], "total_slots": 241, "pts_count": 2}
     )
     monkeypatch.setattr(sync, "fetch_intraday_minute", lambda code, include_auction=False: {
-        "prev_close": 8.88,
+        "date": "2026-12-03", "prev_close": 8.88,
         "points": [{"hhmm": "09:30", "price": 8.95}, {"hhmm": "09:31", "price": 9.10}],
     })
     res = sync.fetch_intraday_mini_batch(["sz.002361"])
@@ -1699,7 +1725,7 @@ def test_call_auction_flat_zero_pct_and_post_open_backfill(isolated_db, monkeypa
         {"date": "2026-12-03", "code": "sz.002361", "open": 9.8, "high": 10.1, "low": 9.7, "close": 10.0, "volume": 2e7, "amount": 2.0e8, "turn": 5.0, "pctChg": -1.0, "isST": "0"},
         {"date": "2026-12-03", "code": "sz.002362", "open": 20.0, "high": 20.5, "low": 19.8, "close": 20.0, "volume": 1e7, "amount": 2.0e8, "turn": 3.0, "pctChg": 0.5, "isST": "0"},
     ])
-    db._cache_write(df_prev)
+    db._cache_write(df_prev.assign(turn_source="test"))
     db.cache_universe_save(pd.DataFrame([
         {"code": "sz.002361", "code_name": "高开平收股"},
         {"code": "sz.002362", "code_name": "早盘掉队股"},
@@ -1748,11 +1774,17 @@ def test_update_cache_ex_div_full_range_and_sina_amount(isolated_db, monkeypatch
     })
     def _fake_em(code, f_start, f_end, name="", **kwargs):
         seen_starts.append(f_start)
-        return _make_ohlcv(n=3, start="2026-01-05", code=code)
+        adjusted = df.copy()
+        adjusted[["open", "close", "high", "low"]] /= 2
+        last = adjusted.iloc[[-1]].assign(date=pd.Timestamp(f_end), open=10.1, close=10.2, high=10.3, low=10.,
+                                          volume=1e6, amount=1.02e7, pctChg=2.)
+        return pd.concat([adjusted, last], ignore_index=True)
 
     monkeypatch.setattr(sync, "_history_eastmoney", _fake_em)
+    monkeypatch.setattr(sync, "_history_http", lambda *a, **k: pytest.fail("unexpected history retry"))
     monkeypatch.setattr(sync, "BAOSTOCK_AVAILABLE", False)
-    sync.update_cache([("sh.600111", "除权测试")], "2026-11-20", "2026-11-25", None)
+    result = sync.update_cache([("sh.600111", "除权测试")], "2026-11-20", "2026-11-25", None)
+    assert result["updated"] == 1 and result["failed"] == 0
     assert seen_starts == ["2026-01-05"]  # 检测到除权后必须回补到本地最早日，不留断崖
 
     # 2. 新浪历史接口成交额必须按未复权原始价格×成交量计算
@@ -2257,6 +2289,7 @@ def test_daily_turnover_keeps_verified_values_by_trade_date(isolated_db, monkeyp
     monkeypatch.setattr(sync, "fetch_intraday_minute", lambda *a: None)
     rows = _make_ohlcv(n=3, start="2026-12-03", code="sh.600519")
     rows["turn"] = [0.36, 0.35, 0.36]
+    rows.loc[rows.index[-1], "amount"] = np.nan  # Exercise the missing-amount fallback.
     rows["turn_source"] = [None, "东方财富", None]
     db._cache_write(rows)
     missing = rows.assign(turn=np.nan, turn_source=None)
@@ -2265,10 +2298,18 @@ def test_daily_turnover_keeps_verified_values_by_trade_date(isolated_db, monkeyp
     assert np.isnan(stored.turn.iloc[0]) and stored.turn.iloc[1] == 0.35
     assert stored.turn_source.iloc[1] == "东方财富"
 
-    monkeypatch.setattr(sync, "fetch_kline_daily_stats", lambda code, days, volume: {"2026-12-07": (0.346, "同花顺", 6585975200.0)})
+    captured = {}
+
+    def supplement(code, days, volumes):
+        captured.update(days=days, volumes=volumes)
+        return {"2026-12-04": (0.312, "同花顺", 8000.), "2026-12-07": (0.346, "同花顺", 6585975200.0)}
+
+    monkeypatch.setattr(sync, "fetch_kline_daily_stats", supplement)
     status, _, raw = _asgi_call(web_server.web_app, "GET", "/api/kline/sh.600519", "end=2026-12-07")
     result = json.loads(raw)
     assert status == 200
+    assert captured["days"] == {"2026-12-03", "2026-12-07"}
+    assert captured["volumes"] == dict(zip(rows.date.dt.strftime("%Y-%m-%d"), rows.volume))
     assert [bar["turn"] for bar in result["bars"]] == [None, 0.35, 0.346]
     assert result["ticker"]["turn"] == 0.346 and result["ticker"]["turn_source"] == "同花顺"
     assert result["ticker"]["amount"] == 6585975200.0
@@ -2276,7 +2317,7 @@ def test_daily_turnover_keeps_verified_values_by_trade_date(isolated_db, monkeyp
 
 def test_turnover_provider_parses_ths_and_checks_snapshot_date_and_volume(monkeypatch):
     response = type("Response", (), {
-        "text": 'quotebridge({"data":"20261204,10,11,9,10,800,8000,0.350;20261207,10,11,9,10,900,9000,0.346"})',
+        "text": 'quotebridge_v6_line_hs_600519_00_last({"data":"20261204,10,11,9,10,802,8020,0.350;20261207,10,11,9,10,900,9000,0.346"})',
         "raise_for_status": lambda self: None,
     })()
     session = type("Session", (), {"get": lambda self, *a, **k: response})()
@@ -2285,7 +2326,15 @@ def test_turnover_provider_parses_ths_and_checks_snapshot_date_and_volume(monkey
     monkeypatch.setattr(sync, "_em_turnover_quote", lambda *a: None)
     sync._ths_turnover.cache_clear()
     try:
-        assert sync.fetch_kline_daily_stats("sh.600519", {"2026-12-07"}) == {"2026-12-07": (0.346, "同花顺公开日线口径", 9000.0)}
+        first, last = "2026-12-04", "2026-12-07"
+        expected = {last: (0.346, "同花顺公开日线口径", 9000.0)}
+        assert sync.fetch_kline_daily_stats("sh.600519", {last}) == expected
+        assert sync.fetch_kline_daily_stats("sh.600519", {first, last}, {first: 803, last: 900}) == expected
+        assert sync.fetch_kline_daily_stats("sh.600519", {first, last}, {first: 800}) == {
+            first: (0.350, "同花顺公开日线口径", 8020.0)}
+        assert not sync.fetch_kline_daily_stats("sh.600111", {last}, {last: 900})
+        monkeypatch.setattr(sync, "_em_turnover", lambda *a: {last: (1.0, "东方财富", 2000, 20000.)})
+        assert not sync.fetch_kline_daily_stats("sh.600519", {last}, {last: 1000})
     finally:
         sync._ths_turnover.cache_clear()
 
@@ -2300,11 +2349,12 @@ def test_sync_backfills_turnover_for_matching_session_only(isolated_db, monkeypa
     first, last = "2026-12-07", "2026-12-08"
     matched, mismatched = "sh.600519", "sh.600111"
     rows = pd.concat([_make_ohlcv(n=2, start=first, code=code) for code in (matched, mismatched)])
-    db._cache_write(rows.assign(volume=10000, turn=np.nan, turn_source=None))
+    db._cache_write(rows.assign(open=9.5, high=9.6, low=9.4, close=9.5, volume=10000, amount=np.nan,
+                                turn=np.nan, turn_source=None))
     monkeypatch.setattr(sync, "_recent_trade_days", lambda *a: (last, first))
     monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda *a, **k: {
-        matched: {"date": last, "quote_ts": "20261208150000", "turn": 0.32, "volume": 10000, "amount": 95000},
-        mismatched: {"date": last, "quote_ts": "20261208150000", "turn": 0.22, "volume": 9000, "amount": 90000},
+        matched: {"code": matched, "close": 9.5, "date": last, "quote_ts": "20261208150000", "turn": 0.32, "volume": 10000, "amount": 95000},
+        mismatched: {"code": mismatched, "close": 9.5, "date": last, "quote_ts": "20261208150000", "turn": 0.22, "volume": 9000, "amount": 90000},
     })
 
     result = sync.update_cache([(matched, ""), (mismatched, "")], first, last, None)
@@ -2313,6 +2363,36 @@ def test_sync_backfills_turnover_for_matching_session_only(isolated_db, monkeypa
     assert pd.isna(matched_daily.turn.iloc[0])
     assert matched_daily.turn.iloc[1] == 0.32 and matched_daily.amount.iloc[1] == 95000
     assert db._cache_read(mismatched, first, last).turn.isna().all()
+
+
+@pytest.mark.parametrize("identity", [{}, {"code": "000722"}, {"code": "000721", "market": 1}])
+def test_stock_day_flow_rejects_missing_or_conflicting_identity(monkeypatch, identity):
+    data = {**identity, "klines": ["2025-01-02,10000,-10000,0,10000,0"]}
+    monkeypatch.setattr(sync, "_https_json", lambda *a, **kw: {"data": data})
+    assert sync._fetch_em_day_flow("0.000721", unit_div=1e4) is None
+
+
+@pytest.mark.parametrize("market", [0, "0"])
+def test_stock_day_flow_uses_matching_backup_after_wrong_market(monkeypatch, market):
+    def fake_json(url, *args, **kwargs):
+        primary = url.startswith("https://push2his.")
+        net = 90000 if primary else 20000
+        return {"data": {"code": "000721", "market": 1 if primary else market,
+                         "klines": [f"2025-01-02,{net},-{net},0,{net},0"]}}
+
+    monkeypatch.setattr(sync, "_https_json", fake_json)
+    result = sync._fetch_em_day_flow("0.000721", unit_div=1e4)
+    assert result["latest"]["main"] == 2.0
+
+
+def test_day_flow_market_pair_does_not_require_single_stock_identity(monkeypatch):
+    def fake_json(url, params, *args, **kwargs):
+        if (params["secid"], params.get("secid2")) == ("1.000001", "0.399001"):
+            return {"data": {"klines": ["2025-01-02,100000000,-100000000,0,100000000,0"]}}
+
+    monkeypatch.setattr(sync, "_https_json", fake_json)
+    result = sync._fetch_em_day_flow("1.000001", secid2="0.399001")
+    assert result["latest"]["main"] == 1.0
 
 
 def test_stock_flow_preserves_dates_and_does_not_reuse_previous_day(isolated_db, monkeypatch):
@@ -2327,7 +2407,7 @@ def test_stock_flow_preserves_dates_and_does_not_reuse_previous_day(isolated_db,
 
     def fake_json(url, *args, **kwargs):
         if url.endswith("/daykline/get"):
-            return {"data": {"klines": ["invalid,1,2,3,4,5", f"{yesterday},10000,-,0,10000,0"]}}
+            return {"data": {"code": "600519", "klines": ["invalid,1,2,3,4,5", f"{yesterday},10000,-,0,10000,0"]}}
         if calls["fail"]:
             raise RuntimeError("test outage")
         return {"data": {"code": "600519", "klines": [f"{today} 09:32,10000,-,0,10000,0", f"{yesterday} 15:00,50000,0,0,0,50000"]}}
@@ -2418,10 +2498,10 @@ def test_audit_bug_regressions(isolated_db):
 
     # 6. 持久化保护：当日东财真实分时资金曲线不得被降级日线容灾覆盖
     today_d = datetime.now().strftime("%Y-%m-%d")
-    intraday_mf = {"period": "intraday", "latest": {"t": "14:55", "main": -120.5}, "points": [{"t": "14:55", "main": -120.5}]}
+    intraday_mf = {"period": "intraday", "latest": {"date": today_d, "t": "14:55", "main": -120.5}, "points": [{"t": "14:55", "main": -120.5}]}
     sync._mflow_save_persisted(("industry", "net"), {"trade_date": today_d, "market_flow": intraday_mf, "breadth": {"up": 2000, "down": 3000, "flat": 100}})
     _, sh1 = sync._mflow_load_persisted(("industry", "net"))
-    daily_fb = {"period": "daily", "label": "沪深300ETF", "latest": {"t": "12-07", "main": -5.5}, "points": [{"t": "12-07", "main": -5.5}]}
+    daily_fb = {"period": "daily", "label": "沪深300ETF", "latest": {"date": today_d, "t": "12-07", "main": -5.5}, "points": [{"t": "12-07", "main": -5.5}]}
     sync._mflow_save_persisted(("industry", "net"), {"trade_date": today_d, "market_flow": daily_fb}, prev_shared=sh1)
     _, sh2 = sync._mflow_load_persisted(("industry", "net"))
     assert sh2["market_flow"]["period"] == "intraday" and sh2["market_flow"]["latest"]["main"] == -120.5

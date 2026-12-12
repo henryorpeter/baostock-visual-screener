@@ -32,6 +32,8 @@ def _snapshot_error(q, now):
     if any(not isinstance(q.get(k), (int, float, np.number)) or isinstance(q[k], (bool, np.bool_))
            or not math.isfinite(q[k]) for k in keys):
         return "快照字段无效"
+    if q.get("status") in ("D", "S"):
+        return "退市或停牌快照"
     if (min(q[k] for k in keys[:7]) <= 0 or not 0 <= q["turn"] <= 100 or q.get("is_delisted")
             or not q["low"] <= min(q["open"], q["close"]) <= max(q["open"], q["close"]) <= q["high"]):
         return "价格或交易量异常"
@@ -97,7 +99,7 @@ def merge_live_market(frames, snapshots, now, history_date):
             skipped["历史日线尚未更新"] += 1
             continue
         last_close = float(item[4][cut-1])
-        if not math.isfinite(last_close) or abs(last_close - q["prev_close"]) > .011:
+        if not math.isfinite(last_close) or abs(last_close - q["prev_close"]) > .00501:
             skipped["昨收或复权口径不一致"] += 1
             continue
         columns = []
@@ -249,7 +251,7 @@ def _load_market_arrays_raw(start, end):
     with db.connect(timeout=30) as conn:
         # +date 抑制 idx_daily_date，直接按主键 (code, date) 顺序扫描：零临时盘排序，速度快 3 倍且规避 Windows %TEMP% 报错
         rows = conn.execute(
-            "SELECT code,date,open,high,low,close,volume,amount,"
+            f"SELECT code,date,open,high,low,close,volume,{db.DAILY_AMOUNT_SQL},"
             "CASE WHEN turn_source IS NOT NULL THEN turn END,pctChg "
             "FROM daily WHERE +date BETWEEN ? AND ? AND close IS NOT NULL ORDER BY code,date",
             (start, end),
@@ -531,11 +533,11 @@ def indicators(frame):
 def screen(
     codes, frames, strategies, min_change, min_turn, max_turn,
     on_progress=None, window_start=None,
-    exclude_st=True, exclude_gem_star=False, min_amount=0.0,
+    exclude_st=True, exclude_gem_star=False, min_amount=0.0, st_by_code=None,
 ):
     rows = []
     sparks = {}
-    stats = {"ready": 0, "missing": 0, "short": 0, "filtered": 0, "missing_turn": 0}
+    stats = {"ready": 0, "missing": 0, "short": 0, "filtered": 0, "missing_turn": 0, "missing_amount": 0}
     window_start_str = pd.Timestamp(window_start).strftime("%Y-%m-%d") if window_start is not None else None
     non_rps = [s for s in strategies if s != "RPS强势突破"]
     bull_strats = [s for s in non_rps if s not in _PULLBACK_STRATEGIES]
@@ -567,86 +569,63 @@ def screen(
         total_codes = max(1, len(codes))
         last_tick = 0.0
         for i, (code, name) in enumerate(codes, 1):
-            if exclude_st and "ST" in str(name).upper():
+            is_st = st_by_code.get(code) if st_by_code is not None else None
+            if is_st is None:
+                is_st = "ST" in str(name).upper()
+            if exclude_st and is_st:
                 stats["filtered"] += 1
                 continue
             if exclude_gem_star and _is_gem_or_star(code):
                 stats["filtered"] += 1
                 continue
             item = frames.get(code)
-            if item is None:
+            # 同一套校验同时覆盖 DataFrame 和本地只读行情数组；只有后者允许缓存指标。
+            frame = isinstance(item, pd.DataFrame)
+            if item is None or (frame and item.empty):
                 stats["missing"] += 1
-            elif isinstance(item, pd.DataFrame):
-                if item.empty:
-                    stats["missing"] += 1
-                else:
-                    last_dt = item["date"].iloc[-1]
-                    last_dt_str = last_dt.strftime("%Y-%m-%d") if hasattr(last_dt, "strftime") else str(last_dt)[:10]
-                    if window_start_str is not None and last_dt_str < window_start_str:
-                        stats["missing"] += 1
-                    elif len(item) < 70:
-                        stats["short"] += 1
-                    else:
-                        stats["ready"] += 1
-                        o = item["open"].to_numpy(dtype=np.float64)
-                        h = item["high"].to_numpy(dtype=np.float64)
-                        l = item["low"].to_numpy(dtype=np.float64)
-                        c = item["close"].to_numpy(dtype=np.float64)
-                        v = item["volume"].to_numpy(dtype=np.float64)
-                        amt = item["amount"].to_numpy(dtype=np.float64)
-                        t = item["turn"].to_numpy(dtype=np.float64)
-                        pct = item["pctChg"].to_numpy(dtype=np.float64)
-                        last_close = float(c[-1])
-                        last_turn = float(t[-1])
-                        if not allow_missing_turn and np.isnan(last_turn):
-                            stats["missing_turn"] += 1
-                        last_pct = float(pct[-1])
-                        last_amt = float(amt[-1])
-                        if need_rps and len(c) >= 121:
-                            rps_pool[code] = (name, c, h, last_close, last_turn, last_pct, last_amt)
-                        turn_ok = allow_missing_turn if np.isnan(last_turn) else min_turn <= last_turn <= max_turn
-                        pct_ok = (not np.isnan(last_pct)) and (last_pct >= min_change)
-                        pullback_pct_ok = (not np.isnan(last_pct)) and (min_change == 0.0 or last_pct >= min_change)
-                        amt_ok = (min_amt_yuan <= 0.0) or ((not np.isnan(last_amt)) and last_amt >= min_amt_yuan)
-                        active_strats = (bull_strats if pct_ok else []) + (pullback_strats if pullback_pct_ok else [])
-                        if active_strats and turn_ok and amt_ok:
-                            feat = _fast_indicators_np(o, h, l, c, v, amt, pct)
-                            if feat is not None:
-                                limits = _strategy_limit_context(code, name, item["date"].to_numpy(), pct)
-                                for strategy, reason in _eval_strategies_np(feat, active_strats, **limits):
-                                    _record_spark(code, c)
-                                    _append_row(strategy, code, name, last_close, last_pct, last_turn, last_amt, reason)
+                continue
+            if frame:
+                dates = item["date"].to_numpy()
+                o, h, l, c, v, amt, t, pct = (
+                    item[k].to_numpy(dtype=np.float64) for k in
+                    ("open", "high", "low", "close", "volume", "amount", "turn", "pctChg")
+                )
+                source = item["turn_source"].iloc[-1] if "turn_source" in item else None
+                last_turn = float(t[-1]) if isinstance(source, str) and source.strip() else math.nan
             else:
                 dates, o, h, l, c, v, amt, t, pct = item
-                n_bars = len(c)
-                if n_bars == 0:
-                    stats["missing"] += 1
-                elif window_start_str is not None and dates[-1] < window_start_str:
-                    stats["missing"] += 1
-                elif n_bars < 70:
-                    stats["short"] += 1
-                else:
-                    stats["ready"] += 1
-                    last_close = float(c[-1])
-                    last_turn = float(t[-1])
-                    if not allow_missing_turn and np.isnan(last_turn):
-                        stats["missing_turn"] += 1
-                    last_pct = float(pct[-1])
-                    last_amt = float(amt[-1])
-                    if need_rps and n_bars >= 121:
-                        rps_pool[code] = (name, c, h, last_close, last_turn, last_pct, last_amt)
-                    turn_ok = allow_missing_turn if np.isnan(last_turn) else min_turn <= last_turn <= max_turn
-                    pct_ok = (not np.isnan(last_pct)) and (last_pct >= min_change)
-                    pullback_pct_ok = (not np.isnan(last_pct)) and (min_change == 0.0 or last_pct >= min_change)
-                    amt_ok = (min_amt_yuan <= 0.0) or ((not np.isnan(last_amt)) and last_amt >= min_amt_yuan)
-                    active_strats = (bull_strats if pct_ok else []) + (pullback_strats if pullback_pct_ok else [])
-                    if active_strats and turn_ok and amt_ok:
-                        feat = _cached_indicators(code, item)
-                        if feat is not None:
-                            limits = _strategy_limit_context(code, name, dates, pct)
-                            for strategy, reason in _eval_strategies_np(feat, active_strats, **limits):
-                                _record_spark(code, c)
-                                _append_row(strategy, code, name, last_close, last_pct, last_turn, last_amt, reason)
+                last_turn = float(t[-1]) if len(t) else math.nan
+            if not len(c) or (window_start_str is not None and str(dates[-1])[:10] < window_start_str):
+                stats["missing"] += 1
+            elif len(c) < 70:
+                stats["short"] += 1
+            elif not (0 < v[-1] < math.inf and 0 < l[-1] <= c[-1] <= h[-1] < math.inf
+                      and l[-1] <= o[-1] <= h[-1]):
+                stats["missing"] += 1
+            else:
+                stats["ready"] += 1
+                last_close = float(c[-1])
+                if not allow_missing_turn and np.isnan(last_turn):
+                    stats["missing_turn"] += 1
+                last_pct = float(pct[-1])
+                last_amt = float(amt[-1])
+                if min_amt_yuan > 0 and not math.isfinite(last_amt):
+                    stats["missing_amount"] += 1
+                if need_rps and len(c) >= 121:
+                    rps_pool[code] = (name, c, h, last_close, last_turn, last_pct, last_amt)
+                turn_ok = allow_missing_turn if np.isnan(last_turn) else min_turn <= last_turn <= max_turn
+                pct_ok = math.isfinite(last_pct) and last_pct >= min_change
+                pullback_pct_ok = math.isfinite(last_pct) and (min_change == 0.0 or last_pct >= min_change)
+                amt_ok = min_amt_yuan <= 0.0 or (math.isfinite(last_amt) and last_amt >= min_amt_yuan)
+                active_strats = (bull_strats if pct_ok else []) + (pullback_strats if pullback_pct_ok else [])
+                if active_strats and turn_ok and amt_ok:
+                    feat = (_fast_indicators_np(o, h, l, c, v, amt, pct) if frame
+                            else _cached_indicators(code, item))
+                    if feat is not None:
+                        limits = _strategy_limit_context(code, "ST" if is_st else "", dates, pct)
+                        for strategy, reason in _eval_strategies_np(feat, active_strats, **limits):
+                            _record_spark(code, c)
+                            _append_row(strategy, code, name, last_close, last_pct, last_turn, last_amt, reason)
 
             now = time.monotonic()
             if i == total_codes or i % 500 == 0 or (now - last_tick) >= 0.25:
@@ -675,8 +654,8 @@ def screen(
                     continue
                 name, c, h, last_close, last_turn, last_pct, last_amt = rps_pool[code]
                 turn_ok = allow_missing_turn if np.isnan(last_turn) else min_turn <= last_turn <= max_turn
-                pct_ok = (not np.isnan(last_pct)) and (last_pct >= min_change)
-                amt_ok = (min_amt_yuan <= 0.0) or ((not np.isnan(last_amt)) and last_amt >= min_amt_yuan)
+                pct_ok = math.isfinite(last_pct) and last_pct >= min_change
+                amt_ok = min_amt_yuan <= 0.0 or (math.isfinite(last_amt) and last_amt >= min_amt_yuan)
                 if pct_ok and turn_ok and amt_ok and last_close >= float(np.nanmax(h[-120:])) * 0.9:
                     _record_spark(code, c)
                     _append_row(
@@ -684,7 +663,7 @@ def screen(
                         f"本次扫描样本 RPS {rank:.1f}，收盘处于 120 日高点 90% 内",
                     )
 
-        _emit(0.99, stage=3, detail="正在排序信号榜并生成迷你走势数据…",
+        _emit(0.97, stage=3, detail="正在排序信号榜并生成迷你走势数据…",
               hits=len(rows), scanned=total_codes, total=total_codes)
         return pd.DataFrame(rows).sort_values("涨跌幅%", ascending=False).reset_index(drop=True) if rows else pd.DataFrame()
 
@@ -697,40 +676,28 @@ def compute_forward_returns(result_df, signal_end_str):
     """若本地 SQLite 存在 signal_end_str 之后的交易日，快速统计各策略后续 5 日 / 10 日收益与胜率。"""
     if result_df is None or result_df.empty:
         return pd.DataFrame()
-    codes = result_df["代码"].unique().tolist()
-    db._init_cache()
-    with db.connect(timeout=30) as conn:
-        conn.execute("CREATE TEMP TABLE fwd_codes (code TEXT PRIMARY KEY)")
-        conn.executemany("INSERT OR IGNORE INTO fwd_codes VALUES (?)", ((c,) for c in codes))
-        rows = conn.execute(
-            "SELECT d.code, d.date, d.close FROM daily d "
-            "JOIN fwd_codes f ON d.code = f.code "
-            "WHERE d.date > ? AND d.close IS NOT NULL ORDER BY d.code, d.date",
-            (signal_end_str,),
-        ).fetchall()
-    if not rows:
-        return pd.DataFrame()
-
-    future_closes = {}
-    for code, _dt, cl in rows:
-        try:
-            val = float(cl)
-        except (TypeError, ValueError):
-            continue
-        if np.isfinite(val):
-            future_closes.setdefault(code, []).append(val)
-
-    # 以信号当日收盘价为基准计算 T+5 / T+10 涨跌幅
+    # 以全市场的交易日定位截止日和 T+5/T+10。停牌或缺数不能拿个股的下一根 K 线代替。
     base_close = dict(result_df[["代码", "收盘"]].drop_duplicates("代码").itertuples(index=False, name=None))
+    db._init_cache()
     ret5_map, ret10_map = {}, {}
-    for code, closes in future_closes.items():
-        base = base_close.get(code)
-        if base is None or not np.isfinite(base) or base <= 0:
-            continue
-        if len(closes) >= 5:
-            ret5_map[code] = (closes[4] / base - 1.0) * 100.0
-        if len(closes) >= 10:
-            ret10_map[code] = (closes[9] / base - 1.0) * 100.0
+    with db.connect(timeout=30) as conn:
+        conn.execute("BEGIN")  # 日历和价格读取同一份 SQLite 快照。
+        cutoff = conn.execute("SELECT MAX(date) FROM daily WHERE date <= ?", (signal_end_str,)).fetchone()[0]
+        dates = [row[0] for row in conn.execute(
+            "SELECT DISTINCT date FROM daily WHERE date > ? ORDER BY date LIMIT 10", (signal_end_str,))]
+        if not cutoff or len(dates) < 5:
+            return pd.DataFrame()
+        for code, initial, day, close in conn.execute(
+            "SELECT d.code, b.close, d.date, d.close FROM daily d "
+            "JOIN daily b ON b.code=d.code AND b.date=? WHERE d.date IN (?,?)",
+            (cutoff, dates[4], dates[9] if len(dates) >= 10 else None),
+        ):
+            if (not isinstance(initial, (int, float)) or not math.isfinite(initial) or initial <= 0
+                    or pd.isna(base_close.get(code)) or initial != base_close[code]
+                    or not isinstance(close, (int, float)) or not math.isfinite(close) or close <= 0):
+                continue
+            returns = ret5_map if day == dates[4] else ret10_map
+            returns[code] = (close / initial - 1.0) * 100.0
     if not ret5_map and not ret10_map:
         return pd.DataFrame()
 
@@ -739,7 +706,7 @@ def compute_forward_returns(result_df, signal_end_str):
         r10 = [ret10_map[c] for c in c_list if c in ret10_map]
         return {
             "策略": label,
-            "样本数": len(c_list),
+            "样本数": len(c_list), "5日样本数": len(r5), "10日样本数": len(r10),
             "5日胜率%": round(sum(1 for v in r5 if v > 0) / len(r5) * 100.0, 1) if r5 else float("nan"),
             "5日均涨幅%": round(float(np.mean(r5)), 2) if r5 else float("nan"),
             "10日胜率%": round(sum(1 for v in r10 if v > 0) / len(r10) * 100.0, 1) if r10 else float("nan"),

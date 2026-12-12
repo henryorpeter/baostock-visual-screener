@@ -5,9 +5,18 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import db
 import sync
 import paper_trader
 import resident
+
+
+@pytest.fixture(scope="session", autouse=True)
+def sandbox_cache(tmp_path_factory):
+    # Even code running after a per-test fixture tears down must not open the user's cache.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(db, "CACHE_DB", tmp_path_factory.mktemp("kline") / "fallback.sqlite3")
+        yield
 
 
 @pytest.fixture(autouse=True)

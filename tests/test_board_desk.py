@@ -115,6 +115,25 @@ def test_same_day_cumulative_regression_rejected(isolated, patch):
     assert desk.replay("sh.600001", "2026-12-10")["count"] == 1
 
 
+def test_book_audit_checks_tick_session_as_well_as_request_session(isolated):
+    desk, now, raw = isolated
+    now[0] = now[0].replace(hour=13, second=1)
+    raw["sh.600001"] = quote("20261210125959")
+    row = desk.scan()["items"][0]
+    assert not next(check["passed"] for check in row["decision"]["checks"] if check["label"] == "打板行情时效")
+
+
+def test_prior_day_response_cannot_refresh_or_backfill_a_current_scan(isolated):
+    desk, now, raw = isolated
+    desk.scan()
+    raw["sh.600001"] = quote("20261209150000")
+    now[0] += timedelta(seconds=2)
+    state = desk.scan()
+    assert not state["items"][0]["fresh"]
+    assert state["items"][0]["quote_ts"] == "20261210100000"
+    assert not desk.replay("sh.600001", "2026-12-09")["samples"]
+
+
 def test_exact_prior_day_evidence_is_required(isolated):
     desk, now, raw = isolated
     board._storage()

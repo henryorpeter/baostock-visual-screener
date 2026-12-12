@@ -269,11 +269,38 @@ def _number(value):
     return None if value is None else float(value)
 
 
-def _growth(rows):
-    result = Fraction(1)
+def _validated_history(rows, *, stock=False):
+    """Normalize without mutating shared source bars; a non-trading day is a gap for all stock metrics."""
+    history, previous = {}, ""
     for row in rows:
-        result *= Fraction(row["close"]) / Fraction(row["preclose"])
-    return result
+        day = _day(row["date"])
+        close, preclose = _decimal(row["close"]), _decimal(row["preclose"])
+        if day <= previous or min(close, preclose) <= 0:
+            raise DataError("计算输入日线乱序、重复或价格无效")
+        previous = day
+        bar = dict(date=day, close=close, preclose=preclose)
+        if stock:
+            if row.get("volume") is None or _decimal(row["volume"]) <= 0:
+                continue
+            if row.get("turn") is not None:
+                bar["turn"] = _decimal(row["turn"])
+                if bar["turn"] < 0:
+                    raise DataError("换手率无效")
+        history[day] = bar
+    return history
+
+
+def _suffix_growth(days, history, benchmark):
+    """Exact stock/index factors by suffix length; stop at the first unverified session."""
+    growth = [(Fraction(1), Fraction(1))]
+    for day in reversed(days):
+        if day not in history:
+            break
+        stock, index = history[day], benchmark[day]
+        sg, ig = growth[-1]
+        growth.append((sg * Fraction(stock["close"]) / Fraction(stock["preclose"]),
+                       ig * Fraction(index["close"]) / Fraction(index["preclose"])))
+    return growth
 
 
 def _threshold(current_close, stock_growth, index_growth, threshold, upward):
@@ -287,18 +314,16 @@ def _threshold(current_close, stock_growth, index_growth, threshold, upward):
 
 def calculate(code, name, stock_rows, index_rows, *, normal_reset="", severe_reset="", index_change="0", events="", listing_day=None, excluded_dates=()):
     """Pure calculation. Every candidate ends on the selected session; no rounded daily % sums."""
-    config = rules(stock_code(code))
+    code = stock_code(code)
+    config = rules(code)
     index_change = _decimal(index_change)
     if not -50 <= index_change <= 50:
         raise ValueError("假设的指数涨跌幅需在 -50% 至 50% 之间")
     if not stock_rows or not index_rows:
         raise DataError("缺少股票或基准指数日线")
-    for rows in (stock_rows, index_rows):
-        previous = ""
-        for row in rows:
-            if _day(row["date"]) <= previous or min(_decimal(row["close"]), _decimal(row["preclose"])) <= 0:
-                raise DataError("计算输入日线乱序、重复或价格无效")
-            previous = row["date"]
+    history = _validated_history(stock_rows, stock=True)
+    benchmark = _validated_history(index_rows)
+    index_rows = list(benchmark.values())
     as_of = index_rows[-1]["date"]
     if as_of < RULE_DATE:
         raise ValueError("当前规则版本仅支持 2026-07-06 起的交易日")
@@ -307,18 +332,18 @@ def calculate(code, name, stock_rows, index_rows, *, normal_reset="", severe_res
     for reset in (normal_reset, severe_reset):
         if reset and (_day(reset) < RULE_DATE or reset >= as_of):
             raise ValueError("公告日期需在规则生效日至计算日之前；公告次一交易日起重新计算")
-    history = {row["date"]: row for row in stock_rows}
-    benchmark = {row["date"]: row for row in index_rows}
-    excluded_dates = set(excluded_dates)
-    eligible_day = max([RULE_DATE, listing_day or RULE_DATE] + [day for day in excluded_dates])
-    eligible = [row["date"] for row in index_rows if row["date"] >= eligible_day and row["date"] not in excluded_dates]
+    excluded_dates = {day for day in excluded_dates if _day(day) <= as_of}
+    eligible_day = max(RULE_DATE, _day(listing_day) if listing_day else RULE_DATE, *excluded_dates)
+    eligible = [day for day in benchmark if day >= eligible_day and day not in excluded_dates]
     if not eligible or as_of in excluded_dates:
         raise DataError("上市初期无涨跌幅限制的交易日不参与异动计算")
     warnings = ["这是价格与换手率条件测算，交易所最终认定以公告为准。"]
     if not normal_reset or not severe_reset:
         warnings.append("尚未完整校准普通/严重异动公告重置日期；滚动结果不作为正式异动认定。")
     warnings.append("下一交易日价格假设未发生除权除息、复牌或无涨跌幅限制等特殊情形。")
-    current = stock_rows[-1]["close"]
+    current = history[as_of]["close"] if as_of in history else None
+    growth = _suffix_growth(eligible[-30:], history, benchmark)
+    index_factor = 1 + Fraction(index_change) / 100
     metrics = []
     daily = []
     with localcontext() as ctx:
@@ -327,17 +352,16 @@ def calculate(code, name, stock_rows, index_rows, *, normal_reset="", severe_res
                                         (10, config["upper10"], config["lower10"], severe_reset),
                                         (30, config["upper30"], config["lower30"], severe_reset)):
             window = [day for day in eligible[-n:] if not reset or day > reset]
-            missing = [day for day in window if day not in history or history[day].get("volume", 1) <= 0]
+            missing = [day for day in window if day not in history]
             metric = dict(days=n, upper=upper, lower=lower, reset=reset or None, available=not missing, missing_dates=missing)
             if missing:
                 metric["message"] = "股票缺失交易日或停牌，拒绝跨缺口计算"
                 metrics.append(metric)
                 continue
             candidates = []
-            for start in range(len(window)):
-                days = window[start:]
-                sg, ig = _growth([history[day] for day in days]), _growth([benchmark[day] for day in days])
-                candidates.append(dict(start=days[0], sessions=len(days), deviation=(sg - ig) * 100,
+            for length in range(len(window), 0, -1):
+                sg, ig = growth[length]
+                candidates.append(dict(start=window[-length], sessions=length, deviation=(sg - ig) * 100,
                                        stock_return=(sg - 1) * 100, index_return=(ig - 1) * 100))
             if not candidates:
                 metric.update(available=False, message="公告重置后暂无可计算的交易日")
@@ -350,27 +374,21 @@ def calculate(code, name, stock_rows, index_rows, *, normal_reset="", severe_res
                           upper_hit=maximum["deviation"] >= upper, lower_hit=minimum["deviation"] <= lower,
                           sessions=len(window), window_start=window[0])
             # Consider every suffix of up to N-1 sessions, since the next session rolls out one day.
-            previous_days = [day for day in eligible[-(n-1):] if not reset or day > reset]
             tomorrow_up, tomorrow_down = [], []
-            if any(day not in history or history[day].get("volume", 1) <= 0 for day in previous_days):
-                metric["tomorrow"] = None
-            else:
-                for start in range(len(previous_days) + 1):
-                    days = previous_days[start:]
-                    sg = _growth([history[day] for day in days])
-                    ig = _growth([benchmark[day] for day in days]) * (1 + Fraction(index_change) / 100)
-                    tomorrow_up.append(_threshold(current, sg, ig, upper, True))
-                    down = _threshold(current, sg, ig, lower, False)
-                    if down is not None:
-                        tomorrow_down.append(down)
-                up, down = min(tomorrow_up), max(tomorrow_down, default=None)
-                low_limit = (current * (1 - Decimal(config["limit"]) / 100)).quantize(_CENT, rounding=ROUND_HALF_UP)
-                high_limit = (current * (1 + Decimal(config["limit"]) / 100)).quantize(_CENT, rounding=ROUND_HALF_UP)
-                metric["tomorrow"] = dict(up_price=_number(up), down_price=_number(down),
-                    up_change=_number((up / current - 1) * 100), down_change=_number((down / current - 1) * 100) if down is not None else None,
-                    up_reachable=up <= high_limit,
-                    down_reachable=down is not None and down >= low_limit,
-                    limit_up=_number(high_limit), limit_down=_number(low_limit))
+            for sg, previous_index in growth[:min(n, len(window) + 1)]:
+                ig = previous_index * index_factor
+                tomorrow_up.append(_threshold(current, sg, ig, upper, True))
+                down = _threshold(current, sg, ig, lower, False)
+                if down is not None:
+                    tomorrow_down.append(down)
+            up, down = min(tomorrow_up), max(tomorrow_down, default=None)
+            low_limit = (current * (1 - Decimal(config["limit"]) / 100)).quantize(_CENT, rounding=ROUND_HALF_UP)
+            high_limit = (current * (1 + Decimal(config["limit"]) / 100)).quantize(_CENT, rounding=ROUND_HALF_UP)
+            metric["tomorrow"] = dict(up_price=_number(up), down_price=_number(down),
+                up_change=_number((up / current - 1) * 100), down_change=_number((down / current - 1) * 100) if down is not None else None,
+                up_reachable=up <= high_limit,
+                down_reachable=down is not None and down >= low_limit,
+                limit_up=_number(high_limit), limit_down=_number(low_limit))
             metrics.append(metric)
         for row in index_rows[-35:]:
             stock = history.get(row["date"])
