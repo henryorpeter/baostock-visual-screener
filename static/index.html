@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=155" />
+  <link rel="stylesheet" href="/static/app.css?v=156" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=127" />
   <link rel="stylesheet" href="/static/board-desk.css?v=132" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=155" defer></script>
+  <script src="/static/app.js?v=156" defer></script>
   <script src="/static/board-desk.js?v=135" defer></script>
   <script src="/static/review-toolbox.js?v=155" defer></script>
 </head>
@@ -572,18 +572,25 @@
 
   <!-- ==================== VIEW 1.5: MAINLINE SECTORS & LEADERS ==================== -->
   <main class="view" id="view-leaders">
-    <div class="page-wrap">
-      <div class="page-head">
+    <div class="page-wrap leaders-page">
+      <div class="page-head leaders-page-head">
         <div>
-          <h2 class="page-title">主线观察与龙头候选</h2>
-          <p class="page-sub" id="leadersMeta">东方财富涨停池 · 行业涨停聚类（非题材归因）· 正在核对数据日期与候选依据</p>
+          <h2 class="page-title">主线龙头</h2>
+          <p class="leaders-dateline" id="leadersDateline">正在核验交易日</p>
         </div>
-        <div class="hot-head-actions">
+        <details class="leaders-data-notes">
+          <summary>数据与口径</summary>
+          <p class="page-sub" id="leadersMeta">正在核对数据日期与候选依据</p>
+          <p>角色为规则筛选候选；题材来源观点与封板先后不能证明因果带动。缺失数据不补算，周期总龙须有完整周期证据。</p>
+        </details>
+      </div>
+      <div class="leaders-toolbar">
           <div class="seg-mini" id="leadersDaysSeg" role="group" aria-label="主线统计周期">
-            <button class="seg-btn active" data-days="5" type="button">近5日主线</button>
-            <button class="seg-btn" data-days="10" type="button">近10日主线</button>
-            <button class="seg-btn" data-days="1" type="button">最新涨停池</button>
+            <button class="seg-btn active" data-days="5" type="button">近5日</button>
+            <button class="seg-btn" data-days="10" type="button">近10日</button>
+            <button class="seg-btn" data-days="1" type="button">最新涨停</button>
           </div>
+        <div class="hot-head-actions">
           <button class="btn-secondary" id="btnLeadersOnly" type="button" title="仅显示有明确规则依据的候选；不代表已确认题材龙头">仅看候选</button>
           <button class="btn-secondary" id="btnLeadersMulti" type="button" title="仅显示样本内有 2 连板及以上记录的股票；不代表当前仍在连板">≥2板记录</button>
           <button class="btn-primary" id="btnLeadersRefresh" type="button">刷新</button>
@@ -591,13 +598,14 @@
       </div>
 
       <p class="page-sub" id="leadersNotice" role="status">正在核验样本完整性…</p>
-      <section class="leaders-workflow hidden" id="leadersWorkflow" aria-label="主线研判五阶段"></section>
-      <section class="leaders-tournaments hidden" id="leadersTournaments" aria-label="题材晋级观察"></section>
       <div class="kpi-strip hidden" id="leadersKpi"></div>
-      <div class="auc-sectors hidden" id="leadersSectors"></div>
+      <div class="leaders-section-heading"><h3>龙头观察</h3><span>身位 · 换手 · 容量 · 周期</span></div>
       <div class="leaders-grid hidden" id="leadersSpotlight" aria-label="空间龙、换手龙、中军龙与周期总龙观察"></div>
       <section id="leadersThemes" aria-label="题材领涨与带动观察"></section>
-
+      <section class="leaders-workflow hidden" id="leadersWorkflow" aria-label="主线研判五阶段"></section>
+      <section class="leaders-tournaments hidden" id="leadersTournaments" aria-label="题材晋级观察"></section>
+      <div class="leaders-section-heading leaders-table-heading"><h3>涨停样本</h3><span>按行业筛选 · 点击股票查看行情</span></div>
+      <div class="auc-sectors hidden" id="leadersSectors"></div>
       <div class="hot-table-wrap" id="leadersTableWrap">
         <table class="hot-table">
           <thead id="leadersTableHead">

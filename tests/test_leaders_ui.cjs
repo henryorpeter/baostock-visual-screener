@@ -7,7 +7,7 @@ const source = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8')
 const elements = new Map(), timers = new Map();
 let nextTimer = 0, requests = 0, response;
 const element = id => {
-  if (!elements.has(id)) elements.set(id, {textContent:'', innerHTML:'', attrs:{}, classList:{add(){},remove(){}}, setAttribute(k,v){this.attrs[k]=v;}});
+  if (!elements.has(id)) elements.set(id, {textContent:'', innerHTML:'', attrs:{}, classList:{add(){},remove(){},toggle(){}}, setAttribute(k,v){this.attrs[k]=v;}});
   return elements.get(id);
 };
 const state = {view:'leaders', leadersReqSeq:0, leadersPollGen:0, leadersSector:'', watchlistCodes:new Set()};
@@ -32,6 +32,7 @@ const data = {requested_days:5,days:1,trade_date:'2026-12-09',date_range:'2026-1
   assert.doesNotMatch(element('leadersTableBody').innerHTML,/1\.11亿/);
   assert.match(element('leadersNotice').textContent,/上游日期缺失.*样本不完整.*2026-12-10/);
   assert.match(element('leadersMeta').textContent,/东方财富涨停池.*非题材归因.*2026-12-09/);
+  assert.match(element('leadersDateline').textContent,/样本日 2026-12-09 · 行情待核验/,'the overview must keep the source date and incomplete status');
   assert.match(element('leadersSectors').innerHTML,/展示 1 \/ 200只/);
   assert.doesNotMatch(element('leadersKpi').innerHTML,/测试股票/,'a candidate name must not inherit another stock highest board count');
   assert.match(element('leadersKpi').innerHTML,/依据不足/,'a non-mainline sector must not be declared strongest mainline');
@@ -47,6 +48,8 @@ const data = {requested_days:5,days:1,trade_date:'2026-12-09',date_range:'2026-1
   assert.doesNotMatch(element('leadersThemes').innerHTML,/题材领涨候选|过往题材|主线观察/,'incomplete source cannot promote a theme candidate, nor display past-only themes as current');
   assert.match(element('leadersTableBody').innerHTML,/同花顺涨停原因 · 2026-12-09：&lt;script&gt;/);
   data.complete=true;data.theme_complete=true;context.renderLeaders();
+  assert.match(element('leadersDateline').textContent,/样本日 2026-12-09 · 行情样本完整/);
+  assert.match(element('leadersThemes').innerHTML,/<details[^>]*data-leader-key="theme:source"/,'source boundaries remain available through native disclosure');
   assert.match(element('leadersThemes').innerHTML,/题材领涨候选.*测试题材.*同题材封板 2只.*此后封板 1只/s);
   assert.doesNotMatch(element('leadersThemes').innerHTML,/<img/,'theme source text must be escaped');
   assert.match(element('leadersThemes').innerHTML,/时间先后不等于因果带动/);
@@ -65,6 +68,8 @@ const data = {requested_days:5,days:1,trade_date:'2026-12-09',date_range:'2026-1
   assert.match(element('leadersSpotlight').innerHTML,/证据不足/);
   assert.match(element('leadersSpotlight').innerHTML,/换手 --%.*成交 0\.00亿/s,'unknown and valid zero must stay distinct');
   assert.doesNotMatch(element('leadersSpotlight').innerHTML,/<script>|<img/);
+  assert.match(element('leadersSpotlight').innerHTML,/<details[^>]*data-leader-key="evidence:height:测试题材:sz.000002"[^>]*>[\s\S]*?&lt;script&gt;源证据&lt;\/script&gt;[\s\S]*?核验报价 2026-12-11 15:00:00[\s\S]*?<\/details>/,'candidate evidence keeps its original text and quote timestamp');
+  assert.match(element('leadersSpotlight').innerHTML,/<details[^>]*data-leader-key="rule:height"[^>]*>[\s\S]*?题材涨停样本内[\s\S]*?比较范围&lt;img/,'the full scope survives the compact card subtitle');
   assert.match(element('leadersTableBody').innerHTML,/空间龙候选.*换手龙候选/s,'one stock may show several roles');
   assert.equal((element('leadersTableBody').innerHTML.match(/>空间龙候选</g)||[]).length,1,'same role must not repeat');
   assert.doesNotMatch(element('leadersTableBody').innerHTML,/>连板高度候选</,'space role must replace the synonymous legacy height badge');

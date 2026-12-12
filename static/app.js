@@ -6521,7 +6521,7 @@
     const breadth = Array.isArray(workflow.market_breadth) ? workflow.market_breadth : [];
     const status = verified ? leaderWorkflowStatus(workflow.status) : state.leadersError ? "刷新失败，结论已撤回" : "样本未完整，结论待核验";
     const notice = verified ? workflow.notice || "五阶段按数据顺序核验，状态仅作流程记录。" : "完整行情与题材样本核验通过后显示当前结论。";
-    renderLeaderEvidence(host, `<div class="leaders-workflow-head"><div><h3>主线研判流程</h3><p class="page-sub">${escHtml(leaderDisplayValue(notice))}</p></div><span class="leader-role-status${verified ? " is-observing" : ""}">${escHtml(status)}</span></div><div class="leaders-workflow-stages">${stages.map((stage, index) => `<details class="leader-workflow-stage" data-leader-key="${escHtml(`workflow:${stage.key || index}`)}"><summary data-leader-focus="${escHtml(`workflow:${stage.key || index}`)}"><span class="workflow-stage-index">${index + 1}</span><strong>${escHtml(leaderDisplayValue(stage.title || stage.key || `阶段${index + 1}`))}</strong><span class="workflow-stage-status">${escHtml(verified ? leaderWorkflowStatus(stage.status) : "暂停")}</span><time>${escHtml(leaderDisplayValue(stage.time || "时间未提供"))}</time></summary><p>${escHtml(leaderDisplayValue(verified ? stage.summary || "阶段说明未提供" : "当前样本未完整核验，已撤回本阶段结论。"))}</p></details>`).join("")}</div>${breadth.length ? `<div class="leaders-breadth"><span class="auc-sec-label">${verified ? "市场宽度" : "历史样本宽度"}</span>${breadth.slice(-5).map(item => `<span class="profile-chip">${escHtml(leaderDisplayValue(item.date))} · 涨停 ${escHtml(leaderDisplayValue(item.limit_up_count))} · ${escHtml(leaderDisplayValue(item.multi_board_count))}只连板 · 最高${escHtml(leaderDisplayValue(item.highest_board))}板</span>`).join("")}</div>` : ""}`);
+    renderLeaderEvidence(host, `<div class="leaders-workflow-head"><h3>研判口径</h3><span class="leader-role-status">${escHtml(status)}</span></div><details class="leader-evidence-details leaders-method-note" data-leader-key="workflow:notice"><summary data-leader-focus="workflow:notice">五阶段说明</summary><p>${escHtml(leaderDisplayValue(notice))}</p></details><div class="leaders-workflow-stages">${stages.map((stage, index) => `<details class="leader-workflow-stage" data-leader-key="${escHtml(`workflow:${stage.key || index}`)}"><summary data-leader-focus="${escHtml(`workflow:${stage.key || index}`)}"><span class="workflow-stage-index">${String(index + 1).padStart(2, "0")}</span><strong>${escHtml(leaderDisplayValue(stage.title || stage.key || `阶段${index + 1}`))}</strong><span class="workflow-stage-status">${escHtml(verified ? leaderWorkflowStatus(stage.status) : "暂停")}</span><time>${escHtml(leaderDisplayValue(stage.time || "时间未提供"))}</time></summary><p>${escHtml(leaderDisplayValue(verified ? stage.summary || "阶段说明未提供" : "当前样本未完整核验，已撤回本阶段结论。"))}</p></details>`).join("")}</div>${breadth.length ? `<div class="leaders-breadth"><span class="auc-sec-label">${verified ? "市场宽度" : "历史样本宽度"}</span>${breadth.slice(-5).map(item => `<span class="profile-chip">${escHtml(leaderDisplayValue(item.date))} · 涨停 ${escHtml(leaderDisplayValue(item.limit_up_count))} · ${escHtml(leaderDisplayValue(item.multi_board_count))}只连板 · 最高${escHtml(leaderDisplayValue(item.highest_board))}板</span>`).join("")}</div>` : ""}`);
   }
 
   function renderLeaderTournamentCandidate(candidate, date, focusKey, cache, poolDate = date) {
@@ -6568,8 +6568,9 @@
       const candidates = Array.isArray(tournament.candidates) ? tournament.candidates : [];
       const detailKey = `tournament:${tournament.theme || ti}`;
       return `<details class="leader-tournament" data-leader-key="${escHtml(detailKey)}">
-        <summary data-leader-focus="${escHtml(detailKey)}"><strong>${escHtml(leaderDisplayValue(tournament.theme || "题材未命名"))}</strong><span class="workflow-stage-status">${escHtml(leaderWorkflowStatus(tournament.status))}</span><span>${escHtml(leaderDisplayValue(tournament.scope || "范围未提供"))}</span></summary>
+        <summary data-leader-focus="${escHtml(detailKey)}"><strong>${escHtml(leaderDisplayValue(tournament.theme || "题材未命名"))}</strong><span class="workflow-stage-status">${escHtml(leaderWorkflowStatus(tournament.status))}</span><span class="leader-tournament-preview">最新 ${escHtml(leaderDisplayValue(history.at(-1)?.count))}只 · 最高 ${escHtml(leaderDisplayValue(history.at(-1)?.highest_board))}板</span></summary>
         <div class="leader-tournament-body">
+          <p class="leader-role-scope">${escHtml(leaderDisplayValue(tournament.scope || "范围未提供"))}</p>
           ${tournament.notice ? `<p class="page-sub">${escHtml(leaderDisplayValue(tournament.notice))}</p>` : ""}
           ${history.length ? `<div class="leader-tournament-section"><b>逐日涨停</b><div class="leader-ladder-row">${history.map(item => `<span class="profile-chip">${escHtml(leaderDisplayValue(item.date))} · ${escHtml(leaderDisplayValue(item.count))}只 · 最高${escHtml(leaderDisplayValue(item.highest_board))}板</span>`).join("")}</div></div>` : ""}
           <div class="leader-tournament-section"><b>当前梯队 · ${escHtml(leaderDisplayValue(tournament.ladder_status || "梯队状态未提供"))}</b><div class="leader-ladder-row">
@@ -6618,10 +6619,13 @@
 
     const isMulti = Number(data.requested_days || data.days || 1) > 1;
     if (meta) meta.textContent = `${data.source || "东方财富涨停池"} · 报价核验：${data.quote_source || "来源未提供"} · ${data.classification || "行业涨停聚类（非题材归因）"} · ${data.date_range || data.trade_date || "数据日期未确认"} · 已核验${(data.sample_dates || []).length || data.days || 0}个交易日 · 更新于 ${data.updated_at || "--"}`;
+    const dateline = $("leadersDateline");
+    if (dateline) dateline.textContent = `样本日 ${data.trade_date || "待核验"} · ${data.complete === true && !state.leadersError ? "行情样本完整" : "行情待核验"} · 更新 ${data.updated_at?.slice(11) || "--"}`;
     const notice = $("leadersNotice");
     if (notice) {
-      const text = [state.leadersError, data.notice, data.complete === false ? "样本不完整，候选依据不足。" : "", (data.missing_dates || []).length ? `缺失日期：${data.missing_dates.join("、")}` : "", "角色为规则筛选候选，不代表已确认题材龙头；报价缺失时不使用历史价格代替。"].filter(Boolean).join(" ");
+      const text = [state.leadersError, data.notice, data.complete === false ? "样本不完整，候选依据不足。" : "", (data.missing_dates || []).length ? `缺失日期：${data.missing_dates.join("、")}` : "", data.theme_complete === false ? data.theme_notice || "题材样本未完整核验。" : ""].filter(Boolean).join(" ");
       notice.textContent = text;
+      notice.classList.toggle("hidden", !text);
       notice.setAttribute("role", state.leadersError ? "alert" : "status");
     }
 
@@ -6650,7 +6654,8 @@
       const currentThemes = (data.themes || []).filter(x => finiteNumber(x.count) > 0).slice(0, 8);
       const themeLeaders = themeComplete ? (data.theme_leaders || []).filter(x => (!state.leadersMulti || finiteNumber(x.current_lbc) >= 2)) : [];
       renderLeaderEvidence(themesWrap, `
-        <p class="page-sub">题材观察 · ${escHtml(data.theme_source || "题材来源未核验")} · ${themeComplete ? "样本已核验" : state.leadersError ? "刷新未通过，暂停题材候选" : "样本不完整，暂停题材候选"}${data.theme_notice ? ` · ${escHtml(data.theme_notice)}` : ""} · 涨停原因是来源观点；封板时间先后不等于因果带动。</p>
+        <div class="leaders-section-heading"><h3>题材前排</h3><span>${themeComplete ? "样本已核验" : "题材待核验"}</span></div>
+        <details class="leader-evidence-details leaders-theme-notes" data-leader-key="theme:source"><summary data-leader-focus="theme:source">题材观察 · 来源与范围</summary><p>${escHtml(data.theme_source || "题材来源未核验")} · ${themeComplete ? "样本已核验" : state.leadersError ? "刷新未通过，暂停题材候选" : "样本不完整，暂停题材候选"}${data.theme_notice ? ` · ${escHtml(data.theme_notice)}` : ""} · 涨停原因是来源观点；封板时间先后不等于因果带动。</p></details>
         <div class="auc-sectors">
           <span class="auc-sec-label">${themeComplete ? "活跃题材：" : "已取得题材记录："}</span>
           ${currentThemes.length ? currentThemes.map(t => `<span class="profile-chip">${escHtml(t.theme)} · 最新日${fmtNum(t.count, 0)}只 · 已核验${fmtNum(t.verified_count, 0)}只 · 活跃${fmtNum(t.active_days, 0)}/${fmtNum(t.sample_days, 0)}日${themeComplete && t.is_mainline ? " · 主线观察" : ""}</span>`).join("") : `<span class="page-sub">暂无符合规则的活跃题材</span>`}
@@ -6666,9 +6671,8 @@
               <p>首封时间已核验 ${fmtNum(r.timing_known_count, 0)} / ${fmtNum(r.timing_total, 0)}只；仅比较同日首封先后。</p>
               ${(r.followers || []).length ? `<ul class="leader-evidence-list">${r.followers.map(f => `<li><button class="leader-stock-open leader-follow-stock" type="button" data-code="${escHtml(f.code)}" data-name="${escHtml(f.name)}" data-leader-focus="${escHtml(`follower:${r.theme}:${r.code}:${f.code}`)}"><strong>${escHtml(f.name)}</strong><span>${escHtml(shortCode(f.code))}</span></button><span>首封 ${escHtml(f.first_seal || "--")} · 晚 ${finiteNumber(f.lag_seconds) === null ? "--" : fmtNum(f.lag_seconds / 60, 1)}分钟 · ${fmtNum(f.current_lbc, 0)}板</span></li>`).join("")}</ul>` : `<p>${Array.isArray(r.followers) ? "尚无已核验的后封板股票；不据此推断板块带动。" : "来源未提供后续封板明细，名单尚未核验。"}</p>`}
             </details>
-            <div class="leader-card-reason" title="${escHtml(r.reason || "")}">${escHtml(r.reason || "原因未提供")}</div>
             <div class="hot-stock-sub">核验报价 ${escHtml(r.quote_asof || "时间未确认")}</div>
-            <div class="leader-card-reason" title="${escHtml(r.notice || "时间先后不等于因果带动")}">${escHtml(r.notice || "时间先后不等于因果带动")}</div>
+            <details class="leader-evidence-details" data-leader-key="${escHtml(`reason:${r.theme}:${r.code}`)}"><summary data-leader-focus="${escHtml(`reason:${r.theme}:${r.code}`)}">题材原因与局限</summary><p>${escHtml(r.reason || "原因未提供")}</p><p>${escHtml(r.notice || "时间先后不等于因果带动")}</p></details>
           </article>`).join("")}</div>` : ""}`);
       const openThemeCard = e => {
         const card = e.target.closest(".leader-stock-open");
@@ -6682,8 +6686,8 @@
       kpi.classList.remove("hidden");
       if (isMulti) {
         kpi.innerHTML = `
-          <div class="kpi-cell"><div class="kpi-label">活跃行业</div><div class="kpi-val mono up">${topSec ? `${escHtml(topSec.sector)} (${topSec.count}板次·${topSec.active_days}天)` : "依据不足"}</div></div>
-          <div class="kpi-cell"><div class="kpi-label">最新样本日最高连板</div><div class="kpi-val mono up">${data.current_max_lbc ?? 0} 连板</div><div class="hot-stock-sub">${escHtml(candidateSummary || "暂无已核验高度候选")}</div></div>
+          <div class="kpi-cell"><div class="kpi-label">活跃行业</div><div class="kpi-val">${topSec ? escHtml(topSec.sector) : "依据不足"}</div><div class="hot-stock-sub">${topSec ? `${topSec.count}板次 · 活跃${topSec.active_days}天` : "行业聚类样本"}</div></div>
+          <div class="kpi-cell"><div class="kpi-label">最新样本日最高连板</div><div class="kpi-val leader-key-value">${data.current_max_lbc ?? 0} 连板</div><div class="hot-stock-sub">${escHtml(candidateSummary || "暂无已核验高度候选")}</div></div>
           <div class="kpi-cell"><div class="kpi-label">历史样本最高记录</div><div class="kpi-val mono">${data.max_lbc} 连板</div><div class="hot-stock-sub">≥2板记录 ${data.multi_board_cnt}只</div></div>
           <div class="kpi-cell"><div class="kpi-label">最新样本日涨停</div><div class="kpi-val mono">${data.latest_day_zt ?? 0} 家</div><div class="hot-stock-sub">今日池内 ${data.today_zt ?? 0}家</div></div>
         `;
@@ -6733,15 +6737,14 @@
         const noticeText = !rolesVerified ? "本轮数据核验未通过，暂停角色候选；请重新刷新。" : paused ? group.notice || "题材样本未完整核验，暂停此类角色候选。" : group.notice || "当前证据不足，暂不列入候选。";
         return `<section class="leader-role-group" data-leader-role="${escHtml(group.key)}">
           <div class="leader-card-top"><h3>${escHtml(group.title)}</h3><span class="leader-role-status${status === "观察候选" ? " is-observing" : ""}">${status}</span></div>
-          <p class="leader-role-scope">${escHtml(group.scope || "比较范围未提供")}</p>
-          <details class="leader-evidence-details" data-leader-key="${escHtml(`rule:${group.key}`)}"><summary data-leader-focus="${escHtml(`rule:${group.key}`)}">判断口径与证据范围</summary><p>${escHtml(group.criteria || "规则未提供，不能确认角色")}</p><p>${escHtml(noticeText)}</p></details>
+          <p class="leader-role-scope">${escHtml({height:"全市场涨停池 · 当前身位",exchange:"题材涨停样本 · 明确换手板型",capacity:"题材涨停子样本 · 容量观察",cycle:"区间核心观察 · 周期未确认"}[group.key] || "比较范围待核验")}</p>
           ${candidates.length ? candidates.map(r => `<article class="leader-role-candidate">
             <button class="leader-stock-open" type="button" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}" data-leader-focus="${escHtml(`role:${group.key}:${r.theme || ""}:${r.code}`)}"><strong>${escHtml(r.name)}</strong><span class="leader-lbc-pill">${fmtNum(r.current_lbc, 0)}板</span></button>
             <div class="leader-card-meta"><span>${escHtml(group.key === "cycle" ? "区间核心观察" : r.role || `${group.title}候选`)}</span><span>${escHtml(r.theme || r.sector || "归因未核验")}</span></div>
             ${group.key === "capacity" ? `<div class="leader-card-meta"><span>成交 ${fmtNum(r.amt_yi, 2)}亿</span><span>流通市值 ${fmtNum(r.cap_yi, 2)}亿</span></div>` : group.key === "exchange" ? `<div class="leader-card-meta"><span>换手 ${fmtNum(r.turn, 2)}%</span><span>成交 ${fmtNum(r.amt_yi, 2)}亿</span></div>` : ""}
-            <ul class="leader-evidence-list">${(r.evidence || []).map(item => `<li>${escHtml(item)}</li>`).join("")}</ul>
-            <div class="hot-stock-sub">核验报价 ${escHtml(r.quote_asof || "时间未确认")}</div>
+            <details class="leader-evidence-details" data-leader-key="${escHtml(`evidence:${group.key}:${r.theme || ""}:${r.code}`)}"><summary data-leader-focus="${escHtml(`evidence:${group.key}:${r.theme || ""}:${r.code}`)}">候选依据</summary><ul class="leader-evidence-list">${(r.evidence || []).map(item => `<li>${escHtml(item)}</li>`).join("")}</ul><div class="hot-stock-sub">核验报价 ${escHtml(r.quote_asof || "时间未确认")}</div></details>
           </article>`).join("") : `<p class="leader-role-empty">${escHtml(!paused && (group.candidates || []).length ? "当前筛选下没有候选。" : noticeText)}</p>`}
+          <details class="leader-evidence-details leader-role-rule" data-leader-key="${escHtml(`rule:${group.key}`)}"><summary data-leader-focus="${escHtml(`rule:${group.key}`)}">判断口径与证据范围</summary><p>${escHtml(group.scope || "比较范围未提供")}</p><p>${escHtml(group.criteria || "规则未提供，不能确认角色")}</p><p>${escHtml(noticeText)}</p></details>
         </section>`;
       }).join(""));
       spot.onclick = e => {
