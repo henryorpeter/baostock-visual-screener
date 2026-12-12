@@ -24,6 +24,14 @@ vm.runInContext(source.slice(start, source.indexOf('  document.addEventListener(
 const row = {code:'sz.000001',name:'测试股票',sector:'行业A',role:'换手高度候选',lbc:1,max_lbc:7,current_lbc:0,board_label:'最高7板',price:19.99,pctChg:9.99,live_price:null,live_pct:null,quote_status:'date_mismatch',quote_asof:'2026-12-08 15:00:00',last_zt_date:'2026-12-09',zt_days:1,amt_yi:1.11,seal_yi:0.22,peak_amt_yi:23.45,peak_seal_yi:6.78};
 const data = {requested_days:5,days:1,trade_date:'2026-12-09',date_range:'2026-12-09',source:'东方财富涨停池',classification:'行业涨停聚类（非题材归因）',sample_dates:['2026-12-09'],missing_dates:['2026-12-10'],complete:false,notice:'上游日期缺失',items:[row],core_leaders:[row],sectors:[{sector:'行业A',count:1,active_days:1,is_mainline:false}],total_zt:200,today_zt:0,latest_day_zt:1,max_lbc:7,current_max_lbc:4,multi_board_cnt:1,leader_map:{[row.code]:{role:row.role}}};
 (async()=>{
+  const samples = Array.from({length: 23}, (_, i) => ({...row, code:'sz.'+String(i+1).padStart(6,'0'), sector:i%2?'行业B':'行业A'}));
+  state.leadersData = {...data, items:samples};
+  const codes = () => Array.from(element('leadersTableBody').innerHTML.matchAll(/class="hot-row" data-code="([^"]+)"/g), m => m[1]);
+  const pages = [1,2,3].flatMap(page => { state.leadersPage=page; context.renderLeaders(); return codes(); });
+  assert.deepEqual(pages, samples.map(r=>r.code), 'paging must preserve the complete ordered list');
+  state.leadersSector='行业A';context.renderLeaders();
+  assert.deepEqual(codes(),samples.filter(r=>r.sector==='行业A').slice(10).map(r=>r.code),'filter before paging, clamp a missing page');
+  state.leadersSector='';
   state.leadersData=data;context.renderLeaders();
   assert.match(element('leadersTableHead').innerHTML,/核验报价/,'partial multi-day data must retain the requested multi-day view');
   assert.doesNotMatch(element('leadersTableBody').innerHTML,/19\.99|9\.99%/,'historical values must not fill a missing current quote');

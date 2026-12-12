@@ -174,6 +174,7 @@
     leadersTimer: null,
     leadersPollGen: 0,
     leadersDays: 5,
+    leadersPage: 1,
     leadersSector: "",
     leadersOnly: false,
     leadersMulti: false,
@@ -891,6 +892,17 @@
     // Run Screen buttons
     $("btnRunScreen").addEventListener("click", runScreen);
     $("btnEmptyRunScreen").addEventListener("click", runScreen);
+    $("btnHomeMarket").addEventListener("click", () => switchView("market"));
+    $("homeSearch").addEventListener("click", () => {
+      searchInput.focus();
+      searchInput.select();
+    });
+    $("btnHomeEdit").addEventListener("click", (e) => {
+      e.stopPropagation();
+      const picker = $("stratPickerBtn");
+      picker.focus();
+      picker.click();
+    });
     $("btnEmptyWatchlist").addEventListener("click", () => {
       const tab = $("dockTabWatchlist");
       tab.click();
@@ -1461,21 +1473,24 @@
   function updateStrategyCountUI() {
     const n = state.selectedStrategies.size;
     $("stratSelectedCount").textContent = String(n);
-    const st = state.bootstrap?.status;
-    const stockTxt = st?.named ? `股票池 ${st.named.toLocaleString()} 只` : "本地行情";
-    const groupLabel = state.activeGroup ? `「${state.activeGroup}」${n} 套策略` : `已选 ${n} 套策略`;
-    $("emptySubtitle").innerHTML =
-      `${escHtml(stockTxt)} · ${escHtml(groupLabel)} · <kbd>/</kbd> 搜索个股`;
+    $("homeSelectedCount").textContent = n + " 套";
+    $("homeSelected").innerHTML = Array.from(state.selectedStrategies, s =>
+      `<li>${escHtml(shortStrat(s))}</li>`).join("");
+    $("btnEmptyRunScreen").disabled = !n || state.screenInFlight;
   }
 
   function renderEmptyQuickButtons() {
     const groups = state.bootstrap.strategy_groups;
     const host = $("emptyQuickGroups");
     host.innerHTML = Object.keys(groups)
-      .map((g) => `<button class="quick-pill" data-quick-group="${escHtml(g)}" type="button"><strong>${escHtml(g)}</strong><span>${groups[g].items.length} 套策略</span></button>`)
+      .map((g) => `<button class="quick-pill" data-quick-group="${escHtml(g)}" type="button" aria-label="扫描${escHtml(g)}，${groups[g].items.length} 套策略">
+        <span><strong>${escHtml(g)}</strong><small>${groups[g].items.length} 套</small></span>
+        <span class="quick-description">${escHtml(groups[g].desc)}</span><span class="quick-run" aria-hidden="true">扫描</span>
+      </button>`)
       .join("");
     host.querySelectorAll(".quick-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (state.screenInFlight) return;
         const g = btn.dataset.quickGroup;
         state.selectedStrategies = new Set(groups[g].items);
         syncStrategyUI();
@@ -1700,7 +1715,7 @@
       state.screenInFlight = false;
       clearInterval(elapsedTimer);
       btn.disabled = false;
-      emptyBtn.disabled = false;
+      emptyBtn.disabled = !state.selectedStrategies.size;
       $("screenSpinner").classList.add("hidden");
       $("screenBtnText").textContent = "开始选股";
       $("screenOverlay").classList.add("hidden");
@@ -1781,11 +1796,13 @@
     const isHot = state.dockTab === "hot";
     const isRadar = state.dockTab === "radar";
     const isCustom = isHot || isRadar;
+    const showStart = isSig && !state.scanStats && !state.currentCode;
+    $("homeStrategies").classList.toggle("hidden", !showStart);
     $("dockFilterBar").classList.toggle("hidden", !isSig);
-    $("dockSearchRow").classList.toggle("hidden", isCustom);
+    $("dockSearchRow").classList.toggle("hidden", isCustom || showStart);
     $("dockSummary").classList.toggle("hidden", !isSig || !state.scanStats);
-    $("dockListCols").classList.toggle("hidden", isCustom);
-    $("dockList").classList.toggle("hidden", isCustom);
+    $("dockListCols").classList.toggle("hidden", isCustom || showStart);
+    $("dockList").classList.toggle("hidden", isCustom || showStart);
     $("hotDockPanel").classList.toggle("hidden", !isHot);
     $("radarPanel").classList.toggle("hidden", !isRadar);
     if (!isSig) {
@@ -2049,22 +2066,63 @@
     if (state.view === "leaders" && state.leadersData) renderLeaders();
   }
 
-  function renderEmptyWatchlistRow() {
-    const row = $("emptyWatchlistRow");
-    const host = $("emptyWatchlistChips");
-    if (!state.watchlist.length) {
-      row.classList.add("hidden");
+  function renderHomeBreadth(snapshot, syncing) {
+    const host = $("homeBreadth");
+    const date = $("homeMarketDate");
+    const bins = snapshot?.bins;
+    const valid = !syncing && /^\d{4}-\d{2}-\d{2}$/.test(snapshot?.trade_date) && Array.isArray(bins) && bins.length === 11 &&
+      bins.every(n => Number.isSafeInteger(n) && n >= 0);
+    const total = valid ? bins.reduce((a, b) => a + b, 0) : 0;
+    if (!total) {
+      date.textContent = "";
+      host.removeAttribute("title");
+      host.textContent = syncing ? "行情同步中，完成后自动更新涨跌分布。" : "暂无可用的收盘日线，完成行情同步后可查看分布。";
       return;
     }
-    row.classList.remove("hidden");
-    $("btnEmptyWatchlist").textContent = `查看全部 (${state.watchlist.length})`;
+    const flat = bins[5];
+    const up = bins.slice(6).reduce((a, b) => a + b, 0);
+    const down = total - flat - up;
+    const histogram = (counts, labels, compact = false) => {
+      const peak = Math.max(...counts);
+      const middle = (counts.length - 1) / 2;
+      return `<ol class="home-histogram${compact ? " compact" : ""}" aria-label="各涨跌幅区间的股票数量（%）">
+        ${counts.map((n, i) => `<li class="${i < middle ? "loss" : i > middle ? "gain" : "flat"}" style="--share:${100 * n / peak}%">
+          <span>${n}</span><i aria-hidden="true"></i><small>${labels[i]}</small></li>`).join("")}
+      </ol>`;
+    };
+    const smallDown = bins[3] + bins[4], smallUp = bins[6] + bins[7];
+    date.textContent = `${snapshot.trade_date} · 日线 ${total.toLocaleString()} 只`;
+    host.title = "按本地收盘日线统计，排除停牌和缺失报价。区间边界计入远离零的一档。";
+    host.innerHTML = `<div class="home-ratio">
+        <span>上涨占比</span><strong>${(up * 100 / total).toFixed(2)}<small>%</small></strong>
+        <dl>${[["上涨", up, "up"], ["平盘", flat, ""], ["下跌", down, "down"]].map(([name, n, tone]) =>
+          `<div><dt>${name}</dt><dd class="${tone}">${n.toLocaleString()}</dd></div>`).join("")}</dl>
+      </div>
+      ${histogram(bins, ["≤−7%", "−7~−5", "−5~−3", "−3~−1", "−1~0", "平盘", "0~1", "1~3", "3~5", "5~7", "≥7%"])}
+      ${histogram([down - smallDown, smallDown, flat, smallUp, up - smallUp], ["≤−3%", "−3~0", "平盘", "0~3", "≥3%"], true)}`;
+  }
+
+  function renderEmptyWatchlistRow() {
+    const host = $("emptyWatchlistChips");
+    const count = state.watchlist.length;
+    $("homeWatchCount").textContent = count ? count + " 只" : "";
+    $("btnEmptyWatchlist").classList.toggle("hidden", !count);
+    $("emptyWatchlistRow").classList.toggle("is-empty", !count);
+    if (!count) {
+      host.textContent = "打开个股，点击股票名称旁的星标即可加入自选。";
+      return;
+    }
     host.innerHTML = state.watchlist.slice(0, 6).map(w => {
       const pct = w.date ? finiteNumber(w.pctChg) : null;
       const tone = pct ? pctClass(pct) : "";
+      const turn = w.date ? finiteNumber(w.turn) : null;
+      const amount = w.date ? finiteNumber(w.amount_yi) : null;
       return `<button class="watch-preview" data-open-code="${escHtml(w.code)}" data-open-name="${escHtml(w.name)}" type="button">
         <span><strong>${escHtml(w.name || w.code)}</strong><small>${escHtml(shortCode(w.code))}</small></span>
         <span class="${tone}">${w.date ? fmtNum(w.close) : "--"}</span>
         <span class="${tone}">${fmtPct(pct)}</span>
+        <span class="watch-turn">${turn === null ? "--" : fmtNum(turn) + "%"}</span>
+        <span class="watch-amount">${amount === null ? "--" : fmtNum(amount) + "亿"}</span>
         <span>${escHtml(w.date || "--")}</span></button>`;
     }).join("");
     host.querySelectorAll(".watch-preview").forEach((btn) => {
@@ -3032,6 +3090,7 @@
     syncBackButton();
     if (!opts.restoreHistory) rememberNavigation();
     $("emptyStage").classList.add("hidden");
+    if (!$("homeStrategies").classList.contains("hidden")) updateDockTabsUI();
     $("chartStage").classList.remove("hidden");
     if (state.tfOpen) {
       if (state.tfTimer) loadTermFlow(code);
@@ -6222,6 +6281,7 @@
   }
 
   function renderCacheStatus(status, autoSync, timesList) {
+    if (status || autoSync?.running) renderHomeBreadth(status?.distribution, autoSync?.running);
     if (status) {
       if (state.bootstrap) state.bootstrap.status = status;
       const shortDate = status.newest ? status.newest.slice(5) : "--";
@@ -6300,6 +6360,18 @@
           clearInterval(state.syncTimer);
           state.syncTimer = null;
           showToast(formatLastSyncSummary(data.auto_sync), Boolean(data.auto_sync.error));
+          const previous = state.watchlist;
+          if (previous.length) {
+            try {
+              const { items } = await apiJson("/api/watchlist");
+              if (state.watchlist === previous && Array.isArray(items)) {
+                setWatchlist(items);
+                if (state.dockTab === "watchlist") renderDockList();
+              }
+            } catch (_) {
+              showToast("自选股更新失败，请核对行情日期", true);
+            }
+          }
         }
       } finally {
         state.syncInFlight = false;
@@ -6357,7 +6429,10 @@
       state.leadersData = data;
       state.leadersLoadedAt = Date.now();
       state.leadersError = "";
-      if (!(data.sectors || []).some(x => x.sector === state.leadersSector)) state.leadersSector = "";
+      if (state.leadersSector && !(data.sectors || []).some(x => x.sector === state.leadersSector)) {
+        state.leadersSector = "";
+        state.leadersPage = 1;
+      }
       state.leaderMap = data.leader_map || {};
       if (state.view === "leaders" || !silent) {
         renderLeaders();
@@ -6621,6 +6696,39 @@
     };
   }
 
+  function pageLeaderRows(rows) {
+    const size = 10;
+    const pages = Math.ceil(rows.length / size);
+    const page = state.leadersPage = Math.max(1, Math.min(state.leadersPage || 1, pages));
+    const offset = (page - 1) * size;
+    const start = Math.max(1, Math.min(page - 2, pages - 4));
+    const numbers = Array.from({ length: Math.min(5, pages) }, (_, i) => start + i);
+    const controls = pages > 1 ? `<div>
+      <button type="button" data-page="${page - 1}" aria-label="上一页" ${page === 1 ? "disabled" : ""}>‹</button>
+      ${numbers.map(n => `<button type="button" data-page="${n}" aria-label="第 ${n} 页" ${page === n ? 'aria-current="page"' : ""}>${n}</button>`).join("")}
+      <button type="button" data-page="${page + 1}" aria-label="下一页" ${page === pages ? "disabled" : ""}>›</button>
+    </div>` : "";
+    const html = `<span aria-live="polite">共 ${rows.length} 只${pages > 1 ? ` · 第 ${page} / ${pages} 页` : ""}</span>${controls}`;
+    for (const id of ["leaderPagerTop", "leaderPagerBottom"]) {
+      const pager = $(id);
+      if (pager.leaderMarkup !== html) {
+        pager.innerHTML = html;
+        pager.leaderMarkup = html;
+      }
+      pager.classList.toggle("hidden", pages <= 1 && id === "leaderPagerBottom");
+      pager.onclick = e => {
+        const button = e.target.closest("button[data-page]");
+        if (!button || button.disabled || Number(button.dataset.page) === page) return;
+        state.leadersPage = Number(button.dataset.page);
+        renderLeaders();
+        const top = $("leaderPagerTop");
+        top.querySelector("[aria-current]").focus({ preventScroll: true });
+        top.scrollIntoView({ block: "nearest" });
+      };
+    }
+    return rows.slice(offset, offset + size);
+  }
+
   function renderLeaders() {
     const data = state.leadersData;
     const kpi = $("leadersKpi");
@@ -6674,11 +6782,10 @@
       const currentThemes = (data.themes || []).filter(x => finiteNumber(x.count) > 0).slice(0, 8);
       const themeLeaders = themeComplete ? (data.theme_leaders || []).filter(x => (!state.leadersMulti || finiteNumber(x.current_lbc) >= 2)) : [];
       renderLeaderEvidence(themesWrap, `
-        <div class="leaders-section-heading"><h3>题材前排</h3><span>${themeComplete ? "样本已核验" : "题材待核验"}</span></div>
+        <div class="leaders-section-heading"><h3>活跃题材</h3><span>${themeComplete ? "样本已核验" : "题材待核验"}</span></div>
         <details class="leader-evidence-details leaders-theme-notes" data-leader-key="theme:source"><summary data-leader-focus="theme:source">题材观察 · 来源与范围</summary><p>${escHtml(data.theme_source || "题材来源未核验")} · ${themeComplete ? "样本已核验" : state.leadersError ? "刷新未通过，暂停题材候选" : "样本不完整，暂停题材候选"}${data.theme_notice ? ` · ${escHtml(data.theme_notice)}` : ""} · 涨停原因是来源观点；封板时间先后不等于因果带动。</p></details>
-        <div class="auc-sectors">
-          <span class="auc-sec-label">${themeComplete ? "活跃题材：" : "已取得题材记录："}</span>
-          ${currentThemes.length ? currentThemes.map(t => `<span class="profile-chip">${escHtml(t.theme)} · 最新日${fmtNum(t.count, 0)}只 · 已核验${fmtNum(t.verified_count, 0)}只 · 活跃${fmtNum(t.active_days, 0)}/${fmtNum(t.sample_days, 0)}日${themeComplete && t.is_mainline ? " · 主线观察" : ""}</span>`).join("") : `<span class="page-sub">暂无符合规则的活跃题材</span>`}
+        <div class="leader-theme-stats">
+          ${currentThemes.length ? currentThemes.map(t => `<div class="leader-theme-stat"><strong>${escHtml(t.theme)}</strong>${themeComplete && t.is_mainline ? "<small>主线观察</small>" : ""}<span>最新 ${fmtNum(t.count, 0)} 只 · 核验 ${fmtNum(t.verified_count, 0)} 只 · 活跃 ${fmtNum(t.active_days, 0)}/${fmtNum(t.sample_days, 0)} 日</span></div>`).join("") : `<span class="page-sub">暂无符合规则的活跃题材</span>`}
         </div>
         ${themeLeaders.length ? `<div class="leaders-grid">${themeLeaders.map(r => `
           <article class="leader-card leader-evidence-card">
@@ -6723,25 +6830,20 @@
       kpi.classList.add("hidden");
     }
 
-    if (secWrap && secs.length) {
-      secWrap.classList.remove("hidden");
-      secWrap.innerHTML =
-        `<span class="auc-sec-label">行业聚类：</span>` +
-        `<button class="auc-sec-pill${state.leadersSector === "" ? " active" : ""}" data-sec="" type="button">展示 ${itemsAll.length} / ${data.total_zt ?? itemsAll.length}只</button>` +
-        secs
-          .map((s) => {
-            const lbl = isMulti ? `${s.sector} (${s.count}板次·${s.active_days}天)` : `${s.sector} (${s.count})`;
-            return `<button class="auc-sec-pill${state.leadersSector === s.sector ? " active" : ""}" data-sec="${escHtml(s.sector)}" type="button">${escHtml(lbl)}</button>`;
-          })
-          .join("");
-      secWrap.onclick = (e) => {
-        const b = e.target.closest(".auc-sec-pill");
-        if (!b) return;
-        state.leadersSector = b.dataset.sec || "";
+    if (secWrap) {
+      secWrap.classList.toggle("hidden", !secs.length);
+      const options = `<option value="">全部行业 · 展示 ${itemsAll.length} / ${data.total_zt ?? itemsAll.length}只</option>` +
+        secs.map(s => {
+          const label = isMulti ? `${s.sector} (${s.count}板次·${s.active_days}天)` : `${s.sector} (${s.count})`;
+          return `<option value="${escHtml(s.sector)}">${escHtml(label)}</option>`;
+        }).join("");
+      if (secWrap.innerHTML !== options) secWrap.innerHTML = options;
+      secWrap.value = state.leadersSector;
+      secWrap.onchange = () => {
+        state.leadersSector = secWrap.value;
+        state.leadersPage = 1;
         renderLeaders();
       };
-    } else if (secWrap) {
-      secWrap.classList.add("hidden");
     }
 
     const coreList = (rolesVerified ? data.core_leaders || [] : []).filter(
@@ -6839,6 +6941,7 @@
     if (state.leadersSector) rows = rows.filter((x) => x.sector === state.leadersSector);
     if (state.leadersOnly) rows = rows.filter((x) => visibleRoleTags(x).length);
     if (state.leadersMulti) rows = rows.filter((x) => boardHeight(x) >= 2);
+    rows = pageLeaderRows(rows);
 
     if (!rows.length) {
       tbody.innerHTML = `<tr><td colspan="7" class="hot-empty">${escHtml(data.notice || "当前筛选条件下暂无涨停标的")}</td></tr>`;
@@ -6849,7 +6952,7 @@
       .map((r) => {
         const lbcCls = boardHeight(r) >= 3 ? "lbc-high" : boardHeight(r) >= 2 ? "lbc-mid" : "";
         const roleTags = visibleRoleTags(r);
-        const roleBadge = roleTags.map(role => `<span class="leader-role-pill ${escHtml(r.role_cls || "role-sector")}" title="${escHtml(role === r.role ? r.leader_reason : "展示角色；具体口径见上方角色卡片")}">${escHtml(role)}</span>`).join("");
+        const roleBadge = roleTags.map(role => `<span class="leader-role-pill ${escHtml(r.role_cls || "role-sector")}" title="${escHtml(role === r.role ? r.leader_reason : "展示角色；具体口径见龙头观察")}">${escHtml(role)}</span>`).join("");
         const oneWordBadge =
           rolesVerified && r.is_auction_sealed && !r.role ? `<span class="leader-role-pill role-oneword">竞价封板（待核验）</span>` : "";
         const todayZtBadge = isMulti && r.today_zt ? `<span class="limit-pill limit-up">今日池内涨停</span>` : "";
@@ -6882,17 +6985,17 @@
                 </div>
               </td>
               <td><span class="profile-chip">${escHtml(r.sector)}</span></td>
-              <td class="num mono ${lCls}">
+              <td data-label="核验报价" class="num mono ${lCls}">
                 <div><strong>${fmtNum(lp, 2)}</strong></div>
                 <div class="hot-stock-sub ${lCls}" style="justify-content:flex-end">${lpct !== null && lpct !== undefined ? fmtPct(lpct) : "--"}</div>
                 <div class="hot-stock-sub" style="justify-content:flex-end">${escHtml(quoteStatusLabels[r.quote_status] || "报价未核验")}</div>
                 <div class="hot-stock-sub" style="justify-content:flex-end">${escHtml(r.quote_asof || r.quote_date || "报价未核验")}</div>
               </td>
-              <td class="num mono">
+              <td data-label="最近涨停" class="num mono">
                 <div>${escHtml((r.last_zt_date || "").slice(5) || "--")}</div>
                 <div class="hot-stock-sub" style="justify-content:flex-end">${r.zt_days || 1}次涨停</div>
               </td>
-              <td class="num mono">
+              <td data-label="峰值成交" class="num mono">
                 <div><strong>${fmtNum(r.peak_amt_yi, 2)}亿</strong></div>
                 <div class="hot-stock-sub" style="justify-content:flex-end">封 ${fmtNum(r.peak_seal_yi, 2)}亿</div>
               </td>
@@ -6924,12 +7027,12 @@
               </div>
             </td>
             <td><span class="profile-chip">${escHtml(r.sector)}</span></td>
-            <td class="num mono">
+            <td data-label="首封时间" class="num mono">
               <div><strong>${escHtml(r.first_seal || "--")}</strong></div>
               <div class="hot-stock-sub" style="justify-content:flex-end">${escHtml(openTxt)}</div>
             </td>
-            <td class="num mono"><strong>${fmtNum(r.seal_yi, 2)}亿</strong></td>
-            <td class="num mono">
+            <td data-label="封单额" class="num mono"><strong>${fmtNum(r.seal_yi, 2)}亿</strong></td>
+            <td data-label="成交额" class="num mono">
               <div><strong>${fmtNum(r.amt_yi, 2)}亿</strong></div>
               <div class="hot-stock-sub" style="justify-content:flex-end">换手 ${fmtNum(r.turn, 1)}%</div>
             </td>
@@ -6955,12 +7058,50 @@
   }
 
   document.addEventListener("DOMContentLoaded", () => {
+    $("leadersNav").addEventListener("click", e => {
+      const tab = e.target.closest("button[aria-controls]");
+      if (!tab) return;
+      const panel = tab.getAttribute("aria-controls");
+      for (const item of $("leadersNav").children) {
+        item.setAttribute("aria-pressed", String(item === tab));
+        $(item.getAttribute("aria-controls")).classList.toggle("hidden", item !== tab);
+      }
+      $("leadersIndustry").classList.toggle("hidden", panel !== "leadersOverview" && panel !== "leadersSamples");
+      $("btnLeadersOnly").classList.toggle("hidden", panel !== "leadersSamples");
+      $("btnLeadersMulti").classList.toggle("hidden", panel === "leadersProgress");
+    });
+    const saved = window.history.state?.leaderList;
+    if (saved && [1, 5, 10].includes(saved.days)) {
+      state.leadersDays = saved.days;
+      state.leadersPage = Number.isSafeInteger(saved.page) ? saved.page : 1;
+      state.leadersSector = typeof saved.sector === "string" ? saved.sector : "";
+      state.leadersOnly = saved.only === true;
+      state.leadersMulti = saved.multi === true;
+      $("leadersDaysSeg").querySelectorAll(".seg-btn").forEach(b => b.classList.toggle("active", Number(b.dataset.days) === saved.days));
+      $("btnLeadersOnly").classList.toggle("active", state.leadersOnly);
+      $("btnLeadersMulti").classList.toggle("active", state.leadersMulti);
+      Array.from($("leadersNav").children).find(b => b.getAttribute("aria-controls") === saved.panel)?.click();
+    }
+    const saveLeaderList = () => {
+      if (state.view !== "leaders") return;
+      const leaderList = {
+        panel: $("leadersNav").querySelector('[aria-pressed="true"]').getAttribute("aria-controls"),
+        days: state.leadersDays, page: state.leadersPage, sector: state.leadersSector,
+        only: state.leadersOnly, multi: state.leadersMulti,
+      };
+      window.history.replaceState({ ...window.history.state, leaderList }, "");
+    };
+    $("view-leaders").addEventListener("click", e => {
+      if (e.target.closest("#leadersNav, #leadersDaysSeg, #btnLeadersOnly, #btnLeadersMulti, button[data-page]")) saveLeaderList();
+    });
+    $("view-leaders").addEventListener("change", saveLeaderList);
     $("leadersDaysSeg")?.addEventListener("click", (e) => {
       const btn = e.target.closest(".seg-btn");
       if (!btn || !btn.dataset.days) return;
       const d = Number(btn.dataset.days);
       if (d === state.leadersDays) return;
       state.leadersDays = d;
+      state.leadersPage = 1;
       state.leadersSector = "";
       $("leadersDaysSeg").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.days) === d));
       loadLeaders(false);
@@ -6968,11 +7109,13 @@
     $("btnLeadersRefresh")?.addEventListener("click", () => loadLeaders(true));
     $("btnLeadersOnly")?.addEventListener("click", (e) => {
       state.leadersOnly = !state.leadersOnly;
+      state.leadersPage = 1;
       e.currentTarget.classList.toggle("active", state.leadersOnly);
       renderLeaders();
     });
     $("btnLeadersMulti")?.addEventListener("click", (e) => {
       state.leadersMulti = !state.leadersMulti;
+      state.leadersPage = 1;
       e.currentTarget.classList.toggle("active", state.leadersMulti);
       renderLeaders();
     });

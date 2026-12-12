@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=163" />
+  <link rel="stylesheet" href="/static/app.css?v=166" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=162" />
   <link rel="stylesheet" href="/static/board-desk.css?v=162" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=164" defer></script>
+  <script src="/static/app.js?v=168" defer></script>
   <script src="/static/board-desk.js?v=135" defer></script>
   <script src="/static/review-toolbox.js?v=155" defer></script>
 </head>
@@ -214,28 +214,28 @@
             <div class="screen-modal-stats mono" id="screenLiveStats">已扫描 0 只 · 命中 0 条信号</div>
           </div>
         </div>
-        <!-- Pre-Scan Placeholder (Instant startup, zero K-line overhead) -->
         <div class="empty-stage" id="emptyStage">
           <div class="empty-inner">
-            <div class="empty-heading">
-              <div>
-                <h1 class="empty-title">行情终端</h1>
-                <p class="empty-sub" id="emptySubtitle">选择策略扫描沪深 A 股，或按 <kbd>/</kbd> 搜索个股</p>
+            <section aria-labelledby="homeMarketTitle">
+              <header class="home-heading">
+                <h1 id="homeMarketTitle">涨跌分布</h1>
+                <span class="home-date" id="homeMarketDate"></span>
+                <button class="home-link" id="btnHomeMarket" type="button">盘面监控</button>
+              </header>
+              <div class="home-breadth" id="homeBreadth">正在读取本地日线…</div>
+            </section>
+            <section aria-labelledby="homeWatchTitle" id="emptyWatchlistRow">
+              <header class="home-heading">
+                <h2 id="homeWatchTitle">自选股</h2>
+                <span class="home-date" id="homeWatchCount"></span>
+                <button type="button" id="homeSearch" class="home-search">搜索个股 <kbd>/</kbd></button>
+                <button id="btnEmptyWatchlist" type="button" class="home-link">查看全部</button>
+              </header>
+              <div class="watch-preview watch-columns" aria-hidden="true">
+                <span>股票</span><span>日线价格</span><span>涨跌幅</span><span class="watch-turn">换手率</span><span class="watch-amount">成交额</span><span>行情日期</span>
               </div>
-              <button class="btn-primary btn-lg" id="btnEmptyRunScreen" type="button">扫描已选策略</button>
-            </div>
-            <div class="empty-quick-row">
-              <h2>快捷选股</h2>
-              <div class="empty-quick-groups" id="emptyQuickGroups"></div>
-            </div>
-            <div class="empty-wl-row hidden" id="emptyWatchlistRow">
-              <div class="empty-heading">
-                <h2>自选股</h2>
-                <button id="btnEmptyWatchlist" type="button" class="empty-more">查看全部</button>
-              </div>
-              <div class="watch-preview watch-columns" aria-hidden="true"><span>股票</span><span>日线价格</span><span>涨跌幅</span><span>行情日期</span></div>
               <div id="emptyWatchlistChips"></div>
-            </div>
+            </section>
           </div>
         </div>
 
@@ -480,6 +480,19 @@
           <input class="dock-search" id="dockSearchInput" type="text" placeholder="列表内过滤代码 / 简称" aria-label="过滤选股与自选列表" />
         </div>
 
+        <section class="home-strategies hidden" id="homeStrategies" aria-label="快捷选股">
+          <h2>快捷选股</h2>
+          <div id="emptyQuickGroups"></div>
+          <div class="home-selection">
+            <header class="home-heading">
+              <h2>已选策略</h2><span class="home-date" id="homeSelectedCount"></span>
+              <button class="home-link" id="btnHomeEdit" type="button">编辑</button>
+            </header>
+            <ul id="homeSelected"></ul>
+            <button class="btn-primary" id="btnEmptyRunScreen" type="button">扫描已选策略</button>
+          </div>
+        </section>
+
         <div class="dock-summary hidden" id="dockSummary"></div>
 
         <div class="list-cols" id="dockListCols">
@@ -577,6 +590,12 @@
           <p>角色为规则筛选候选；题材来源观点与封板先后不能证明因果带动。缺失数据不补算，周期总龙须有完整周期证据。</p>
         </details>
       </div>
+      <nav id="leadersNav" aria-label="主线龙头分页">
+        <button type="button" aria-controls="leadersOverview" aria-pressed="true">龙头观察</button>
+        <button type="button" aria-controls="leadersThemes" aria-pressed="false">题材前排</button>
+        <button type="button" aria-controls="leadersProgress" aria-pressed="false">晋级跟踪</button>
+        <button type="button" aria-controls="leadersSamples" aria-pressed="false">涨停样本</button>
+      </nav>
       <div class="leaders-toolbar">
           <div class="seg-mini" id="leadersDaysSeg" role="group" aria-label="主线统计周期">
             <button class="seg-btn active" data-days="5" type="button">近5日</button>
@@ -584,39 +603,47 @@
             <button class="seg-btn" data-days="1" type="button">最新涨停</button>
           </div>
         <div class="hot-head-actions">
-          <button class="btn-secondary" id="btnLeadersOnly" type="button" title="仅显示有明确规则依据的候选；不代表已确认题材龙头">仅看候选</button>
+          <label id="leadersIndustry"><select class="hidden" id="leadersSectors" aria-label="按行业筛选"></select></label>
+          <button class="btn-secondary hidden" id="btnLeadersOnly" type="button" title="仅显示有明确规则依据的候选；不代表已确认题材龙头">仅看候选</button>
           <button class="btn-secondary" id="btnLeadersMulti" type="button" title="仅显示样本内有 2 连板及以上记录的股票；不代表当前仍在连板">≥2板记录</button>
           <button class="btn-primary" id="btnLeadersRefresh" type="button">刷新</button>
         </div>
       </div>
 
       <p class="page-sub" id="leadersNotice" role="status">正在核验样本完整性…</p>
-      <div class="kpi-strip hidden" id="leadersKpi"></div>
-      <div class="leaders-section-heading"><h3>龙头观察</h3><span>身位 · 换手 · 容量 · 周期</span></div>
-      <div class="leaders-grid hidden" id="leadersSpotlight" aria-label="空间龙、换手龙、中军龙与周期总龙观察"></div>
-      <section id="leadersThemes" aria-label="题材领涨与带动观察"></section>
-      <section class="leaders-workflow hidden" id="leadersWorkflow" aria-label="主线研判五阶段"></section>
-      <section class="leaders-tournaments hidden" id="leadersTournaments" aria-label="题材晋级观察"></section>
-      <div class="leaders-section-heading leaders-table-heading"><h3>涨停样本</h3><span>按行业筛选 · 点击股票查看行情</span></div>
-      <div class="auc-sectors hidden" id="leadersSectors"></div>
-      <div class="hot-table-wrap" id="leadersTableWrap">
-        <table class="hot-table">
-          <thead id="leadersTableHead">
-            <tr>
-              <th style="width:104px">高度 / 涨停</th>
-              <th>股票与候选依据</th>
-              <th>所属行业</th>
-              <th class="num">核验报价 / 日期</th>
-              <th class="num">最近涨停</th>
-              <th class="num">样本峰值成交 / 封单</th>
-              <th class="col-act">自选</th>
-            </tr>
-          </thead>
-          <tbody id="leadersTableBody">
-            <tr><td colspan="7" class="hot-empty">正在核对沪深 A 股涨停池与候选依据…</td></tr>
-          </tbody>
-        </table>
-      </div>
+      <section id="leadersOverview">
+        <div class="kpi-strip hidden" id="leadersKpi"></div>
+        <div class="leaders-grid hidden" id="leadersSpotlight" aria-label="空间龙、换手龙、中军龙与周期总龙观察"></div>
+        <p class="page-sub leader-fallback">暂无可展示的龙头候选，请核对样本日期与筛选条件。</p>
+      </section>
+      <section id="leadersThemes" class="hidden" aria-label="题材领涨与带动观察"></section>
+      <section id="leadersProgress" class="hidden">
+        <section class="leaders-workflow hidden" id="leadersWorkflow" aria-label="主线研判五阶段"></section>
+        <section class="leaders-tournaments hidden" id="leadersTournaments" aria-label="题材晋级观察"></section>
+        <p class="page-sub leader-fallback">暂无已核验的晋级记录。</p>
+      </section>
+      <section id="leadersSamples" class="hidden">
+        <nav class="leader-pager" id="leaderPagerTop" aria-label="涨停样本分页"></nav>
+        <div class="hot-table-wrap" id="leadersTableWrap">
+          <table class="hot-table">
+            <thead id="leadersTableHead">
+              <tr>
+                <th style="width:104px">高度 / 涨停</th>
+                <th>股票与候选依据</th>
+                <th>所属行业</th>
+                <th class="num">核验报价 / 日期</th>
+                <th class="num">最近涨停</th>
+                <th class="num">样本峰值成交 / 封单</th>
+                <th class="col-act">自选</th>
+              </tr>
+            </thead>
+            <tbody id="leadersTableBody">
+              <tr><td colspan="7" class="hot-empty">正在核对沪深 A 股涨停池与候选依据…</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <nav class="leader-pager" id="leaderPagerBottom" aria-label="涨停样本底部分页"></nav>
+      </section>
     </div>
   </main>
 

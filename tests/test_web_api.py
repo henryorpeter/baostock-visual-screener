@@ -213,3 +213,65 @@ def test_kline_never_invents_ipo_limits_or_replaces_exact_amount(monkeypatch, co
     ticker = json.loads(asyncio.run(web.api_kline(req)).body)["ticker"]
     assert ticker["no_price_limit"] is unlimited and ticker["limit_up"] == upper
     assert ticker["amount"] == 100001.48
+
+
+@pytest.fixture
+def distribution_db(tmp_path, monkeypatch):
+    monkeypatch.setattr(web.db, "CACHE_DB", tmp_path / "distribution.sqlite3")
+    monkeypatch.setattr(web.db, "_CACHE_INIT_PATH", None)
+    web.db._init_cache()
+    web.db._invalidate_status_cache()
+
+    class SyncState:
+        running = False
+
+        def snapshot(self, local_status):
+            return {"running": self.running}
+
+    state = SyncState()
+    monkeypatch.setattr(web.sync, "get_sync_manager_singleton", lambda: state)
+    monkeypatch.setattr(web.sync, "fetch_index_quote", lambda *a: pytest.fail("network request"))
+    yield state
+    web.db._invalidate_status_cache()
+
+
+def test_distribution_bins_raw_pct_and_excludes_ineligible_quotes(distribution_db, monkeypatch):
+    day = "2026-12-11"
+    now = pd.Timestamp("2026-12-11 15:15", tz=web.sync._CHINA_TZ)
+    monkeypatch.setattr(web, "datetime", type("Clock", (), {"now": staticmethod(lambda tz: now)}))
+    changes = [-8, -7, -6.9999, -5, -4.9999, -3, -2.9999, -1, -0.9999, -0.0001,
+               0, 0.0001, 0.9999, 1, 2.9999, 3, 4.9999, 5, 6.9999, 7, 120]
+    rows = [(f"sh.{600000+i}", 10, 100, pct) for i, pct in enumerate(changes)]
+    rows += [("sh.000001", 10, 100, 1), ("sz.399001", 10, 100, -1),
+             ("sz.000001", 0, 100, 1), ("sz.000002", 10, 0, 1), ("sz.000003", 10, -1, 1),
+             ("sz.000004", 10, 100, None), ("sz.000005", 10, 100, "bad"),
+             ("sz.000006", 10, 100, float("inf")), ("sz.000007", 10, 100, -100),
+             ("sz.000008", "bad", 100, 1), ("sz.000009", 10, float("inf"), 1)]
+    with web.db.connect() as conn:
+        conn.executemany("INSERT INTO stock_names VALUES (?, 'test')", [(r[0],) for r in rows])
+        conn.executemany("INSERT INTO daily(date,code,close,volume,pctChg) VALUES (?,?,?,?,?)",
+                         [(day, *r) for r in rows] + [(day, "sz.300001", 10, 100, 1)])
+    for api in (web.api_bootstrap, web.api_sync_status):
+        status = json.loads(asyncio.run(api(None)).body)["status"]
+        assert status["distribution"] == {"trade_date": day, "bins": [2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2]}
+        assert status["newest"] == day and status["newest_named"] == len(rows)
+    distribution_db.running = True
+    assert json.loads(asyncio.run(web.api_sync_status(None)).body)["status"]["distribution"] is None
+
+
+def test_distribution_uses_one_closed_session_and_no_future_or_weekend_rows(distribution_db, monkeypatch):
+    now = pd.Timestamp("2026-12-11 12:00", tz=web.sync._CHINA_TZ)
+    monkeypatch.setattr(web, "datetime", type("Clock", (), {"now": staticmethod(lambda tz: now)}))
+
+    def status():
+        return json.loads(asyncio.run(web.api_sync_status(None)).body)["status"]
+
+    assert status()["distribution"] is None
+    with web.db.connect() as conn:
+        conn.execute("INSERT INTO stock_names VALUES ('sz.000001', 'test')")
+        conn.executemany("INSERT INTO daily(date,code,close,volume,pctChg) VALUES (?, 'sz.000001', 10, 100, ?)",
+                         [("2026-12-10", -7), ("2026-12-11", 7), ("2026-12-12", 0), ("2026-12-14", 0)])
+    assert status()["distribution"] == {"trade_date": "2026-12-10", "bins": [1] + [0] * 10}
+    now = pd.Timestamp("2026-12-12 16:00", tz=web.sync._CHINA_TZ)
+    assert status()["distribution"] == {"trade_date": "2026-12-11", "bins": [0] * 10 + [1]}
+    assert status()["newest"] == "2026-12-14"

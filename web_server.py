@@ -5,6 +5,7 @@
 """
 import argparse
 import asyncio
+from bisect import bisect_left, bisect_right
 from datetime import date, datetime, timedelta
 import json
 import math
@@ -12,6 +13,7 @@ import ipaddress
 from pathlib import Path
 import re
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -247,14 +249,52 @@ async def api_capabilities(_request):
                          "board_desk": board_desk.VERSION})
 
 
+def _closed_pct_distribution():
+    """只读最近一个已收盘日的本地股票池样本，缺失值不计作平盘。"""
+    now = datetime.now(sync._CHINA_TZ)
+    cutoff = now.date() if (now.hour, now.minute) >= (15, 15) else now.date() - timedelta(days=1)
+    through = cutoff.isoformat()
+    with db.connect(timeout=1) as conn:
+        conn.execute("BEGIN")
+        dates = conn.execute("SELECT DISTINCT date FROM daily WHERE date <= ? ORDER BY date DESC", (through,))
+        day = next((d for (d,) in dates if sync._valid_market_date(d, through)), None)
+        if not day:
+            return None
+        rows = conn.execute(
+            "SELECT d.code, d.pctChg FROM daily d JOIN stock_names s ON s.code=d.code "
+            "WHERE d.date=:day AND d.volume>0 AND d.volume<:inf AND d.close>0 AND d.close<:inf "
+            "AND d.pctChg > -100 AND d.pctChg<:inf",
+            {"day": day, "inf": math.inf},
+        )
+        bins = [0] * 11
+        for code, pct in rows:
+            if sync._norm_ashare_code(code) != code:
+                continue
+            # 分界点归入远离零的一档，保留原始精度。
+            if pct < 0:
+                bins[bisect_left((-7, -5, -3, -1), pct)] += 1
+            elif pct > 0:
+                bins[6 + bisect_right((1, 3, 5, 7), pct)] += 1
+            else:
+                bins[5] += 1
+    return {"trade_date": day, "bins": bins} if any(bins) else None
+
+
+def _local_sync_status():
+    status = db.cache_status()
+    status["db_name"] = db.CACHE_DB.name
+    auto = sync.get_sync_manager_singleton().snapshot(local_status=status)
+    try:
+        status["distribution"] = None if auto.get("running") else _closed_pct_distribution()
+    except sqlite3.Error:
+        status["distribution"] = None
+    return status, auto
+
+
 async def api_bootstrap(_request):
     def _gather():
-        local_status = db.cache_status()
-        local_status["db_name"] = db.CACHE_DB.name
-        mgr = sync.get_sync_manager_singleton()
-        auto_state = mgr.snapshot(local_status=local_status)
-        wl = _watchlist_with_quotes()
-        return local_status, auto_state, wl
+        local_status, auto_state = _local_sync_status()
+        return local_status, auto_state, _watchlist_with_quotes()
 
     local_status, auto_state, wl = await asyncio.to_thread(_gather)
     return JSONResponse({
@@ -1340,14 +1380,7 @@ async def api_sync_start(_request):
 
 
 async def api_sync_status(_request):
-    def _gather():
-        local_status = db.cache_status()
-        local_status["db_name"] = db.CACHE_DB.name
-        mgr = sync.get_sync_manager_singleton()
-        st = mgr.snapshot(local_status=local_status)
-        return local_status, st
-
-    local_status, st = await asyncio.to_thread(_gather)
+    local_status, st = await asyncio.to_thread(_local_sync_status)
     return JSONResponse({"status": local_status, "auto_sync": st})
 
 
