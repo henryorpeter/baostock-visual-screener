@@ -1198,6 +1198,18 @@ async def api_leaders(request):
     return JSONResponse(data)
 
 
+async def api_leader_evidence(request):
+    code, day = request.query_params.get("code"), request.query_params.get("date")
+    if not _valid_code(code) or not code.startswith(("sh.", "sz.")) or not _valid_date_str(day):
+        return JSONResponse({"error": "请提供有效沪深股票代码和交易日"}, status_code=400)
+    try:
+        return JSONResponse(await asyncio.to_thread(sync.fetch_leader_candidate_evidence, code, day))
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except Exception:
+        return JSONResponse({"error": "个股证据暂不可用，未沿用旧核验结果，请稍后重试"}, status_code=503)
+
+
 async def api_market_index(_request):
     """返回上证指数 (sh.000001) 实时行情摘要，供顶栏常驻实时跳动展示。"""
     data = await asyncio.to_thread(sync.fetch_index_quote, "sh.000001")
@@ -1639,6 +1651,7 @@ routes = [
     Route("/api/auction", api_auction),
     Route("/api/auction/stats", api_auction_stats),
     Route("/api/leaders", api_leaders),
+    Route("/api/leaders/evidence", api_leader_evidence),
     Route("/api/market/flow", api_market_flow),
     Route("/api/market/hotmap", api_market_hotmap),
     Route("/api/market/stock-flow/{code:path}", api_stock_flow),

@@ -178,6 +178,10 @@
     leadersOnly: false,
     leadersMulti: false,
     leaderMap: {},
+    leadersEvidenceCache: new Map(),
+    leadersEvidenceInflight: new Map(),
+    leadersEvidenceSeq: 0,
+    leadersEvidenceViewToken: 0,
     paperState: null,
     paperBtData: null,
     paperCurveMode: "live", // "live" | "backtest"
@@ -614,7 +618,10 @@
     if (state.view === "market" && view !== "market") {
       stopMarketFlowPolling();
     }
-    if (state.view === "leaders" && view !== "leaders") stopLeadersPolling();
+    if (state.view === "leaders" && view !== "leaders") {
+      state.leadersEvidenceViewToken = (state.leadersEvidenceViewToken || 0) + 1;
+      stopLeadersPolling();
+    }
     if (state.view === "paper" && view !== "paper") stopPaperPolling();
     state.view = view;
     if (changed && !restoreHistory) {
@@ -6381,11 +6388,229 @@
     if (focusKey) Array.from(host.querySelectorAll?.("[data-leader-focus]") || []).find(el => el.dataset.leaderFocus === focusKey)?.focus({ preventScroll: true });
   }
 
+  function leaderEvidenceKey(code, date) { return `${String(code || "")}::${String(date || "")}`; }
+
+  function leaderEvidenceDate(data = state.leadersData) { return data?.workflow?.evidence_date || data?.trade_date || ""; }
+
+  function leaderEvidenceContext() {
+    const data = state.leadersData || {};
+    return JSON.stringify([state.view, state.leadersDays, state.leadersSector, Boolean(state.leadersOnly), Boolean(state.leadersMulti), data.trade_date || "", leaderEvidenceDate(data), data.complete === true, data.theme_complete === true, Boolean(state.leadersError), state.leadersEvidenceViewToken || 0]);
+  }
+
+  function syncLeaderEvidenceContext() {
+    const data = state.leadersData || {};
+    const context = JSON.stringify([state.view, state.leadersDays, state.leadersSector, Boolean(state.leadersOnly), Boolean(state.leadersMulti), data.trade_date || "", leaderEvidenceDate(data), data.complete === true, data.theme_complete === true, Boolean(state.leadersError)]);
+    if (state.leadersEvidenceContext && state.leadersEvidenceContext !== context) {
+      state.leadersEvidenceViewToken = (state.leadersEvidenceViewToken || 0) + 1;
+      for (const [key, entry] of state.leadersEvidenceCache || []) if (entry.status === "loading") state.leadersEvidenceCache.delete(key);
+    }
+    state.leadersEvidenceContext = context;
+  }
+
+  function leaderDisplayValue(value) {
+    if (value === null || value === undefined || value === "") return "--";
+    if (typeof value === "object") {
+      try { return JSON.stringify(value); } catch (_) { return String(value); }
+    }
+    return String(value);
+  }
+
+  function leaderWorkflowStatus(value) {
+    return { observing: "有证据观察", partial: "部分证据", unavailable: "待核验", paused: "暂停" }[value] || "待核验";
+  }
+
+  function leaderCheckStatus(value) {
+    return { observed: "已观察", not_met: "未满足", unavailable: "待核验" }[value] || "待核验";
+  }
+
+  function leaderQuoteStatus(value) {
+    return { live: "盘中有效报价", snapshot: "收盘/休市快照", stale: "报价已过期", date_mismatch: "报价日期不符", conflict: "与涨停池冲突", unavailable: "报价未核验" }[value] || "报价未核验";
+  }
+
+  function leaderEvidenceTime(value) {
+    if (!value) return "时间未提供";
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
+  }
+
+  function renderLeaderEvidenceKey(host, key, cached) {
+    for (const slot of host?.querySelectorAll?.("[data-leader-evidence-slot]") || []) {
+      if (slot.dataset.evidenceKey === key) renderLeaderEvidenceSlot(slot, cached);
+    }
+  }
+
+  function renderLeaderEvidenceSlot(slot, cached) {
+    if (!slot) return;
+    if (!cached) {
+      slot.innerHTML = "";
+      return;
+    }
+    if (cached.status === "loading") {
+      slot.innerHTML = `<div class="leader-quote-evidence is-loading" role="status">正在核验竞价与分时…</div>`;
+      return;
+    }
+    if (cached.status === "error") {
+      slot.innerHTML = `<div class="leader-quote-evidence is-error" role="alert">${escHtml(cached.error || "核验失败，请重试")}</div>`;
+      return;
+    }
+    const result = cached.result || {};
+    const checks = Array.isArray(result.checks) ? result.checks : [];
+    const checkHtml = checks.length ? `<ul class="leader-quote-checks">${checks.map(check => `<li><span>${escHtml(leaderDisplayValue(check.label || check.key))}</span><b class="evidence-check-status">${escHtml(leaderCheckStatus(check.status))}</b><span>${escHtml(leaderDisplayValue(check.value))}</span>${check.notice ? `<small>${escHtml(leaderDisplayValue(check.notice))}</small>` : ""}</li>`).join("")}</ul>` : `<p>暂无明细核验项。</p>`;
+    slot.innerHTML = `<div class="leader-quote-evidence"><div class="leader-quote-evidence-head"><strong>核验结果：${escHtml(leaderWorkflowStatus(result.status))}</strong><span>报价 ${escHtml(leaderDisplayValue(result.quote_asof || "未提供"))}</span></div>${result.notice ? `<p>${escHtml(leaderDisplayValue(result.notice))}</p>` : ""}${checkHtml}<small class="hot-stock-sub">核验时间 ${escHtml(leaderEvidenceTime(cached.checkedAt || result.fetched_at))}</small></div>`;
+  }
+
+  function syncLeaderEvidenceButtons(host, key, entry) {
+    for (const button of host?.querySelectorAll?.(".leader-evidence-trigger") || []) {
+      if (leaderEvidenceKey(button.dataset.evidenceCode, button.dataset.evidenceDate) !== key) continue;
+      button.disabled = entry?.status === "loading";
+      button.textContent = entry?.status === "loading" ? "正在核验…" : entry?.status === "success" ? "重新核验竞价与分时" : entry?.status === "error" ? "重试核验竞价与分时" : "核验竞价与分时";
+    }
+  }
+
+  async function loadLeaderQuoteEvidence(button, force = false) {
+    const code = button?.dataset?.evidenceCode;
+    const date = button?.dataset?.evidenceDate;
+    const leaders = state.leadersData;
+    if (!code || !date || state.view !== "leaders" || leaders?.complete !== true || leaders?.theme_complete !== true || state.leadersError || leaderEvidenceDate(leaders) !== date) return;
+    const cache = state.leadersEvidenceCache || (state.leadersEvidenceCache = new Map());
+    const inflight = state.leadersEvidenceInflight || (state.leadersEvidenceInflight = new Map());
+    const key = leaderEvidenceKey(code, date);
+    const host = $("leadersTournaments");
+    const page = leaderEvidenceContext();
+    if (!force && cache.has(key) && cache.get(key)?.status === "success") {
+      renderLeaderEvidenceKey(host, key, cache.get(key));
+      return;
+    }
+    const pending = inflight.get(key);
+    if (pending && pending.context === page) return pending.promise;
+    cache.delete(key);
+    cache.set(key, { status: "loading" });
+    renderLeaderEvidenceKey(host, key, cache.get(key));
+    syncLeaderEvidenceButtons(host, key, cache.get(key));
+    const seq = state.leadersEvidenceSeq = (state.leadersEvidenceSeq || 0) + 1;
+    const isCurrent = () => page === leaderEvidenceContext() && inflight.get(key)?.seq === seq;
+    const promise = apiJson(`/api/leaders/evidence?code=${encodeURIComponent(code)}&date=${encodeURIComponent(date)}`)
+      .then(result => {
+        if (!isCurrent()) return;
+        if (result?.code !== code || result?.trade_date !== date) throw new Error("核验返回的股票或日期不符，未采用结果");
+        cache.set(key, { status: "success", result, checkedAt: Date.now() });
+        renderLeaderEvidenceKey($("leadersTournaments"), key, cache.get(key));
+        syncLeaderEvidenceButtons($("leadersTournaments"), key, cache.get(key));
+      })
+      .catch(err => {
+        if (!isCurrent()) return;
+        cache.set(key, { status: "error", error: err?.message || "核验失败" });
+        renderLeaderEvidenceKey($("leadersTournaments"), key, cache.get(key));
+        syncLeaderEvidenceButtons($("leadersTournaments"), key, cache.get(key));
+      })
+      .finally(() => {
+        if (inflight.get(key)?.seq !== seq) return;
+        inflight.delete(key);
+        if (cache.get(key)?.status === "loading") cache.delete(key);
+      });
+    inflight.set(key, { promise, context: page, seq });
+    return promise;
+  }
+
+  function renderLeaderWorkflow(host, data, verified) {
+    if (!host) return;
+    const workflow = data?.workflow;
+    if (!workflow || typeof workflow !== "object") { host.classList.add("hidden"); host.innerHTML = ""; return; }
+    host.classList.remove("hidden");
+    const stages = Array.isArray(workflow.stages) ? workflow.stages.slice(0, 5) : [];
+    const breadth = Array.isArray(workflow.market_breadth) ? workflow.market_breadth : [];
+    const status = verified ? leaderWorkflowStatus(workflow.status) : state.leadersError ? "刷新失败，结论已撤回" : "样本未完整，结论待核验";
+    const notice = verified ? workflow.notice || "五阶段按数据顺序核验，状态仅作流程记录。" : "完整行情与题材样本核验通过后显示当前结论。";
+    renderLeaderEvidence(host, `<div class="leaders-workflow-head"><div><h3>主线研判流程</h3><p class="page-sub">${escHtml(leaderDisplayValue(notice))}</p></div><span class="leader-role-status${verified ? " is-observing" : ""}">${escHtml(status)}</span></div><div class="leaders-workflow-stages">${stages.map((stage, index) => `<details class="leader-workflow-stage" data-leader-key="${escHtml(`workflow:${stage.key || index}`)}"><summary data-leader-focus="${escHtml(`workflow:${stage.key || index}`)}"><span class="workflow-stage-index">${index + 1}</span><strong>${escHtml(leaderDisplayValue(stage.title || stage.key || `阶段${index + 1}`))}</strong><span class="workflow-stage-status">${escHtml(verified ? leaderWorkflowStatus(stage.status) : "暂停")}</span><time>${escHtml(leaderDisplayValue(stage.time || "时间未提供"))}</time></summary><p>${escHtml(leaderDisplayValue(verified ? stage.summary || "阶段说明未提供" : "当前样本未完整核验，已撤回本阶段结论。"))}</p></details>`).join("")}</div>${breadth.length ? `<div class="leaders-breadth"><span class="auc-sec-label">${verified ? "市场宽度" : "历史样本宽度"}</span>${breadth.slice(-5).map(item => `<span class="profile-chip">${escHtml(leaderDisplayValue(item.date))} · 涨停 ${escHtml(leaderDisplayValue(item.limit_up_count))} · ${escHtml(leaderDisplayValue(item.multi_board_count))}只连板 · 最高${escHtml(leaderDisplayValue(item.highest_board))}板</span>`).join("")}</div>` : ""}`);
+  }
+
+  function renderLeaderTournamentCandidate(candidate, date, focusKey, cache, poolDate = date) {
+    const key = leaderEvidenceKey(candidate.code, date);
+    const cached = cache.get(key);
+    const hasDate = /^\d{4}-\d{2}-\d{2}$/.test(date);
+    const hasPoolDate = /^\d{4}-\d{2}-\d{2}$/.test(poolDate);
+    return `<article class="leader-tournament-candidate">
+      <div class="leader-card-top">
+        <button class="leader-stock-open" type="button" data-code="${escHtml(candidate.code)}" data-name="${escHtml(candidate.name)}" data-leader-focus="${escHtml(focusKey)}"><strong>${escHtml(leaderDisplayValue(candidate.name || candidate.code))}</strong><span class="leader-lbc-pill">${escHtml(leaderDisplayValue(candidate.current_lbc))}板</span></button>
+        <span class="leader-role-status">${escHtml(leaderDisplayValue(candidate.progression || "进程未提供"))}</span>
+      </div>
+      <div class="leader-card-meta"><span>前日 ${escHtml(leaderDisplayValue(candidate.previous_lbc))}板 · ${escHtml(leaderDisplayValue(candidate.board_type || "板型未提供"))}</span><span>首封 ${escHtml(leaderDisplayValue(candidate.first_seal || "--"))} · 炸板 ${escHtml(leaderDisplayValue(candidate.open_times))}次</span></div>
+      <div class="leader-pool-metrics"><span class="leader-metric-date">池指标 ${escHtml(leaderDisplayValue(candidate.pool_metrics_date || "日期未提供"))}</span><div class="leader-metric-values"><span>换手 <b>${escHtml(leaderDisplayValue(candidate.turn))}%</b></span><span>成交 <b>${escHtml(leaderDisplayValue(candidate.amt_yi))}亿</b></span><span>流通市值 <b>${escHtml(leaderDisplayValue(candidate.cap_yi))}亿</b></span></div></div>
+      <div class="hot-stock-sub leader-candidate-quote">报价核验 ${escHtml(leaderDisplayValue(candidate.quote_asof || "时间未确认"))} · ${escHtml(leaderQuoteStatus(candidate.quote_status))}</div>
+      <div class="leader-tournament-actions">
+        <button type="button" class="btn-secondary leader-evidence-trigger" data-evidence-code="${escHtml(candidate.code)}" data-evidence-date="${escHtml(date)}" data-leader-focus="${escHtml(`check:${focusKey}`)}" ${hasDate ? "" : "disabled"}>${cached?.status === "success" ? "重新核验竞价与分时" : "核验竞价与分时"}</button>
+        <button type="button" class="btn-secondary leader-review-trigger" data-leader-review-tab="abnormal" data-review-code="${escHtml(candidate.code)}" data-review-date="${escHtml(poolDate)}" data-leader-focus="${escHtml(`abnormal:${focusKey}`)}" ${hasPoolDate ? "" : "disabled"}>异动核验</button>
+        <button type="button" class="btn-secondary leader-review-trigger" data-leader-review-tab="dragon" data-review-code="${escHtml(candidate.code)}" data-review-date="${escHtml(poolDate)}" data-leader-focus="${escHtml(`dragon:${focusKey}`)}" ${hasPoolDate ? "" : "disabled"}>龙虎榜</button>
+        <span class="hot-stock-sub">${cached?.status === "success" ? `已核验 ${escHtml(leaderEvidenceTime(cached.checkedAt || cached.result?.fetched_at))}` : "按需请求，不自动刷新"}</span>
+      </div>
+      <div data-leader-evidence-slot data-evidence-key="${escHtml(key)}"></div>
+    </article>`;
+  }
+
+  function renderLeaderOpeningList(title, rows) {
+    if (!Array.isArray(rows) || !rows.length) return "";
+    return `<div class="leader-tournament-section"><b>${escHtml(title)}</b><div class="leader-ladder-row">${rows.map(item => `<span class="profile-chip">${escHtml(leaderDisplayValue(item.name || item.code))} · 首封 ${escHtml(leaderDisplayValue(item.first_seal || "--"))}</span>`).join("")}</div></div>`;
+  }
+
+  function renderLeaderTournaments(host, data, verified) {
+    if (!host) return;
+    const tournaments = verified && Array.isArray(data?.workflow?.tournaments) ? data.workflow.tournaments : [];
+    syncLeaderEvidenceContext();
+    if (!tournaments.length) { host.classList.add("hidden"); host.innerHTML = ""; host.onclick = null; return; }
+    host.classList.remove("hidden");
+    const poolDate = /^\d{4}-\d{2}-\d{2}$/.test(data.trade_date || "") ? data.trade_date : "";
+    const evidenceDate = /^\d{4}-\d{2}-\d{2}$/.test(leaderEvidenceDate(data)) ? leaderEvidenceDate(data) : "";
+    const cache = state.leadersEvidenceCache || (state.leadersEvidenceCache = new Map());
+    const tournamentHtml = tournaments.map((tournament, ti) => {
+      const history = Array.isArray(tournament.history) ? tournament.history : [];
+      const ladder = Array.isArray(tournament.ladder) ? tournament.ladder : [];
+      const gaps = Array.isArray(tournament.ladder_gaps) ? tournament.ladder_gaps : [];
+      const candidates = Array.isArray(tournament.candidates) ? tournament.candidates : [];
+      const detailKey = `tournament:${tournament.theme || ti}`;
+      return `<details class="leader-tournament" data-leader-key="${escHtml(detailKey)}">
+        <summary data-leader-focus="${escHtml(detailKey)}"><strong>${escHtml(leaderDisplayValue(tournament.theme || "题材未命名"))}</strong><span class="workflow-stage-status">${escHtml(leaderWorkflowStatus(tournament.status))}</span><span>${escHtml(leaderDisplayValue(tournament.scope || "范围未提供"))}</span></summary>
+        <div class="leader-tournament-body">
+          ${tournament.notice ? `<p class="page-sub">${escHtml(leaderDisplayValue(tournament.notice))}</p>` : ""}
+          ${history.length ? `<div class="leader-tournament-section"><b>逐日涨停</b><div class="leader-ladder-row">${history.map(item => `<span class="profile-chip">${escHtml(leaderDisplayValue(item.date))} · ${escHtml(leaderDisplayValue(item.count))}只 · 最高${escHtml(leaderDisplayValue(item.highest_board))}板</span>`).join("")}</div></div>` : ""}
+          <div class="leader-tournament-section"><b>当前梯队 · ${escHtml(leaderDisplayValue(tournament.ladder_status || "梯队状态未提供"))}</b><div class="leader-ladder-row">
+            ${ladder.length ? ladder.map(item => `<span class="profile-chip">${escHtml(leaderDisplayValue(item.boards))}板：${escHtml(leaderDisplayValue(item.count))}只</span>`).join("") : '<span class="page-sub">暂无已核验梯队</span>'}
+            ${gaps.length ? `<span class="leader-ladder-gap">梯队缺口：${gaps.map(g => escHtml(leaderDisplayValue(g))).join("、")}</span>` : ""}
+          </div></div>
+          ${renderLeaderOpeningList("最早封板观察", tournament.opening_leaders)}
+          ${renderLeaderOpeningList("最早换手封板观察", tournament.exchange_opening_leaders)}
+          ${candidates.length ? `<div class="leader-tournament-section"><b>候选进程</b><div class="leader-tournament-candidates">${candidates.map(candidate => renderLeaderTournamentCandidate(candidate, evidenceDate, `tournament:${tournament.theme || ""}:${candidate.code || ""}`, cache, poolDate)).join("")}</div></div>` : '<p class="leader-role-empty">当前暂无候选记录。</p>'}
+        </div>
+      </details>`;
+    }).join("");
+    renderLeaderEvidence(host, `<div class="leaders-tournament-head"><div><h3>题材晋级观察</h3><p class="page-sub">只展示逐日样本与当前梯队；未在最新池不代表已淘汰。</p></div><span class="leader-role-status is-observing">题材池 ${escHtml(poolDate || "日期未核验")} · 个股核验 ${escHtml(evidenceDate || "日期未核验")}</span></div><div class="leaders-tournament-list">${tournamentHtml}</div>`);
+    for (const slot of host.querySelectorAll?.("[data-leader-evidence-slot]") || []) renderLeaderEvidenceSlot(slot, cache.get(slot.dataset.evidenceKey));
+    for (const [key, entry] of cache) syncLeaderEvidenceButtons(host, key, entry);
+    host.onclick = e => {
+      const evidence = e.target.closest(".leader-evidence-trigger");
+      if (evidence) {
+        e.stopPropagation();
+        const key = leaderEvidenceKey(evidence.dataset.evidenceCode, evidence.dataset.evidenceDate);
+        loadLeaderQuoteEvidence(evidence, state.leadersEvidenceCache?.get(key)?.status === "success");
+        return;
+      }
+      const review = e.target.closest(".leader-review-trigger");
+      if (review) {
+        e.stopPropagation();
+        document.dispatchEvent(new CustomEvent("kr-review-open", { detail: { tab: review.dataset.leaderReviewTab, code: review.dataset.reviewCode, date: review.dataset.reviewDate } }));
+        return;
+      }
+      const stock = e.target.closest(".leader-stock-open");
+      if (stock) { e.stopPropagation(); openLeaderStock(stock.dataset.code, stock.dataset.name); }
+    };
+  }
+
   function renderLeaders() {
     const data = state.leadersData;
     const kpi = $("leadersKpi");
     const secWrap = $("leadersSectors");
     const spot = $("leadersSpotlight");
+    const workflowWrap = $("leadersWorkflow");
+    const tournamentWrap = $("leadersTournaments");
     const thead = $("leadersTableHead");
     const tbody = $("leadersTableBody");
     const meta = $("leadersMeta");
@@ -6415,6 +6640,9 @@
     const candidateSummary = heightCandidates.slice(0, 2).map(x => `${x.name} ${x.current_lbc}板`).join(" · ") + (heightCandidates.length > 2 ? ` 等${heightCandidates.length}只并列` : "");
     const quoteStatusLabels = {live:"盘中有效报价",snapshot:"收盘/休市快照",stale:"报价已过期",date_mismatch:"报价日期不符",conflict:"与涨停池冲突",unavailable:"报价未核验"};
     const boardHeight = x => Number((isMulti ? x.max_lbc : x.current_lbc) ?? x.lbc) || 0;
+
+    renderLeaderWorkflow(workflowWrap, data, themesVerified);
+    renderLeaderTournaments(tournamentWrap, data, themesVerified);
 
     const themesWrap = $("leadersThemes");
     if (themesWrap) {

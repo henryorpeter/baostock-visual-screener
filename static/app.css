@@ -4355,6 +4355,121 @@ textarea:focus-visible {
   overflow-wrap: anywhere;
 }
 
+.leaders-workflow,
+.leaders-tournaments {
+  margin: 0 0 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-panel);
+}
+
+.leaders-workflow-head,
+.leaders-tournament-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.leaders-workflow h3,
+.leaders-tournament-head h3 { margin: 0; font-size: 15px; line-height: 1.5; }
+.leaders-workflow .page-sub,
+.leaders-tournament-head .page-sub { margin: 3px 0 0; }
+
+.leaders-workflow-stages {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.leader-workflow-stage,
+.leader-tournament {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+}
+
+.leader-workflow-stage summary,
+.leader-tournament > summary {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  min-height: 42px;
+  padding: 8px 10px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12px;
+}
+
+.leader-workflow-stage summary::-webkit-details-marker,
+.leader-tournament > summary::-webkit-details-marker { display: none; }
+.leader-workflow-stage summary::after,
+.leader-tournament > summary::after { content: "＋"; color: var(--text-muted); }
+.leader-workflow-stage[open] summary::after,
+.leader-tournament[open] > summary::after { content: "−"; }
+.leader-workflow-stage summary:focus-visible,
+.leader-tournament > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.workflow-stage-index { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 50%; background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 700; }
+.workflow-stage-status { color: var(--text-secondary); font-size: 11px; white-space: nowrap; }
+.leader-workflow-stage time { color: var(--text-muted); font-size: 10px; white-space: nowrap; }
+.leader-workflow-stage summary time { grid-column: 2; grid-row: 2; }
+.leader-workflow-stage summary .workflow-stage-status { grid-column: 3; grid-row: 1; }
+.leader-workflow-stage summary::after { grid-column: 3; grid-row: 2; text-align: right; }
+.leader-workflow-stage p { margin: 0; padding: 0 10px 10px 36px; color: var(--text-secondary); font-size: 11px; line-height: 1.65; overflow-wrap: anywhere; }
+.leaders-breadth { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
+
+.leaders-tournament-list { display: grid; gap: 8px; }
+.leader-tournament > summary { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto; }
+.leader-tournament > summary strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.leader-tournament > summary > span:nth-of-type(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); text-align: right; }
+.leader-tournament-body { padding: 0 12px 12px; }
+.leader-tournament-section { padding-top: 10px; border-top: 1px solid var(--border); }
+.leader-tournament-section + .leader-tournament-section { margin-top: 10px; }
+.leader-tournament-section > b { display: block; margin-bottom: 6px; color: var(--text-primary); font-size: 12px; }
+.leader-ladder-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.leader-ladder-gap { color: var(--gold); font-size: 11px; }
+.leader-tournament-candidates { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 8px; }
+.leader-tournament-candidate { min-width: 0; padding: 9px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-panel); }
+.leader-tournament-candidate .leader-card-meta { align-items: flex-start; flex-wrap: wrap; line-height: 1.5; }
+.leader-pool-metrics { margin: 8px 0; padding: 8px 9px; border-radius: 6px; background: var(--bg-elevated); }
+.leader-metric-date { display: block; margin-bottom: 5px; color: var(--text-muted); font-size: 11px; line-height: 1.5; }
+.leader-metric-values { display: flex; flex-wrap: wrap; gap: 5px 14px; color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
+.leader-metric-values b { color: var(--text-primary); font-weight: 500; }
+.leader-candidate-quote { margin-top: 6px; line-height: 1.6; overflow-wrap: anywhere; }
+.leader-tournament-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.leader-evidence-trigger { min-height: 32px; padding: 5px 9px; font-size: 12px; }
+.leader-review-trigger { min-height: 32px; padding: 5px 8px; font-size: 11px; }
+.leader-quote-evidence { margin-top: 8px; padding: 8px 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg-elevated); color: var(--text-secondary); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+.leader-quote-evidence.is-loading { color: var(--accent); }
+.leader-quote-evidence.is-error { color: var(--down); }
+.leader-quote-evidence-head { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; color: var(--text-primary); }
+.leader-quote-evidence p { margin: 4px 0; }
+.leader-quote-checks { margin: 5px 0; padding: 0; list-style: none; }
+.leader-quote-checks li { display: grid; grid-template-columns: minmax(70px, .8fr) auto minmax(80px, 1fr); gap: 5px; align-items: baseline; padding: 3px 0; border-top: 1px solid var(--border); }
+.leader-quote-checks li small { grid-column: 1 / -1; color: var(--text-muted); }
+.evidence-check-status { font-size: 10px; color: var(--text-secondary); }
+
+@media (max-width: 900px) {
+  .leaders-workflow-stages { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 600px) {
+  .leaders-workflow,
+  .leaders-tournaments { padding: 11px; }
+  .leaders-workflow-head,
+  .leaders-tournament-head { flex-direction: column; gap: 4px; }
+  .leaders-workflow-stages { grid-template-columns: 1fr; }
+  .leader-tournament-candidates { grid-template-columns: 1fr; }
+  .leader-quote-evidence { font-size: 12px; line-height: 1.7; }
+  .leader-quote-checks li { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; padding: 7px 0; }
+  .leader-quote-checks li > span:last-of-type { grid-column: 1 / -1; color: var(--text-primary); }
+  .leader-quote-checks li small { font-size: 11px; line-height: 1.65; }
+}
+
 .leaders-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));

@@ -16,7 +16,7 @@ const context = vm.createContext({state, $:element, document:{hidden:false},
   finiteNumber, escHtml:v=>String(v ?? ''), shortCode:v=>v, pctClass:()=>'',
   fmtNum:(v,d=2)=>finiteNumber(v) === null ? '--' : Number(v).toFixed(d), fmtPct:v=>finiteNumber(v) === null ? '--' : Number(v).toFixed(2)+'%',
   setTimeout(fn){timers.set(++nextTimer,fn);return nextTimer;}, clearTimeout(id){timers.delete(id);},
-  apiJson:async()=>{requests++;if(response instanceof Error)throw response;return response;}, showToast(){},
+  apiJson:async(url)=>{requests++;if(typeof response==='function')return response(url);if(response instanceof Error)throw response;return response;}, showToast(){},
 });
 const start = source.indexOf('  function stopLeadersPolling()');
 vm.runInContext(source.slice(source.indexOf('  function escHtml('), source.indexOf('  function safeHexColor(')),context);
@@ -108,6 +108,129 @@ const data = {requested_days:5,days:1,trade_date:'2026-12-09',date_range:'2026-1
   assert.equal(detail.open,true,'polling must retain expanded evidence');
   assert.equal(restoredFocus,true,'polling must retain keyboard focus without scrolling');
   context.document.activeElement=null;
+
+  data.workflow={status:'observing',notice:'核验链路<script>不执行</script>',
+    stages:['竞价','开盘','盘中','尾盘','复盘'].map((title,index)=>({key:String(index),title,time:`09:${20+index}`,status:['observing','partial','unavailable','paused','observing'][index],summary:`阶段事实${index}<img src=x>`})),
+    market_breadth:[{date:'2026-12-08',limit_up_count:0,multi_board_count:null,highest_board:3},{date:'2026-12-09',limit_up_count:23,multi_board_count:8,highest_board:4}],
+    tournaments:[{theme:'测试题材<script>',status:'observing',scope:'同题材已核验涨停池',notice:'比较范围<范围>',history:[{date:'2026-12-08',count:1,highest_board:2},{date:'2026-12-09',count:3,highest_board:3}],ladder:[{boards:3,count:1},{boards:1,count:2}],ladder_gaps:[2],ladder_status:'缺少2板梯队',opening_leaders:[{code:candidate.code,name:'最早封板',first_seal:'09:31:00'}],exchange_opening_leaders:[{code:candidate.code,name:'最早换手板',first_seal:'09:35:00'}],candidates:[{...candidate,previous_lbc:2,progression:'2进3',board_type:'换手板',first_seal:'09:35:00',open_times:0,quote_status:'snapshot',pool_metrics_date:'2026-12-09'},{...candidate,code:'sz.000003',name:'历史候选',current_lbc:0,previous_lbc:2,progression:'未在最新池',pool_metrics_date:'2026-12-08'}]}]};
+  const workflowRequests=requests;
+  context.renderLeaders();
+  assert.equal(requests,workflowRequests,'rendering and polling must not automatically request per-stock evidence');
+  assert.equal((element('leadersWorkflow').innerHTML.match(/class="leader-workflow-stage"/g)||[]).length,5);
+  for(const label of ['有证据观察','部分证据','待核验','暂停']) assert.match(element('leadersWorkflow').innerHTML,new RegExp(label));
+  assert.doesNotMatch(element('leadersWorkflow').innerHTML,/>observing<|>partial<|>unavailable<|>paused<|确认通过/);
+  assert.match(element('leadersWorkflow').innerHTML,/阶段事实0&lt;img.*历史|阶段事实0&lt;img.*市场宽度/s);
+  assert.match(element('leadersWorkflow').innerHTML,/涨停 0 · --只连板/,'unknown breadth must not become zero');
+  assert.doesNotMatch(element('leadersWorkflow').innerHTML,/<script>|<img/);
+  assert.match(element('leadersTournaments').innerHTML,/逐日涨停.*2026-12-08.*1只.*当前梯队.*3板：1只.*梯队缺口：2.*最早封板观察.*最早换手封板观察/s);
+  assert.match(element('leadersTournaments').innerHTML,/前日 2板.*炸板 0次.*未在最新池/s);
+  assert.match(element('leadersTournaments').innerHTML,/池指标 2026-12-08.*报价核验 2026-12-11 15:00:00/s,'pool metrics must keep their historical date separate from quote verification');
+  assert.match(element('leadersTournaments').innerHTML,/收盘\/休市快照/,'candidate quote status must be readable Chinese');
+  const stableCandidateFocus=`tournament:测试题材&lt;script&gt;:${candidate.code}`;
+  assert.ok(element('leadersTournaments').innerHTML.includes(`data-leader-focus="${stableCandidateFocus}"`),'candidate focus identity must use theme and code');
+  data.workflow.tournaments[0].candidates.reverse();context.renderLeaders();
+  assert.ok(element('leadersTournaments').innerHTML.includes(`data-leader-focus="${stableCandidateFocus}"`),'candidate focus identity must survive reordered rows');
+  assert.ok(element('leadersTournaments').innerHTML.includes(`data-leader-focus="check:${stableCandidateFocus}"`),'evidence button focus must derive from the stable stock identity');
+  assert.match(context.renderLeaderTournamentCandidate({...candidate,pool_metrics_date:null},data.trade_date,'test',new Map()),/池指标 日期未提供/,'unknown pool date must not inherit the quote date');
+  data.workflow.tournaments[0].candidates.reverse();context.renderLeaders();
+  assert.doesNotMatch(element('leadersTournaments').innerHTML,/<script>|<范围>/);
+  data.theme_complete=false;context.renderLeaders();
+  assert.doesNotMatch(element('leadersWorkflow').innerHTML,/阶段事实/,'incomplete theme data must withdraw dynamic stage conclusions');
+  assert.equal(element('leadersTournaments').innerHTML,'','incomplete theme data must withdraw theme tournaments');
+  data.theme_complete=true;context.renderLeaders();
+
+  const quoteEvidenceHost=element('leadersTournaments');
+  const evidenceKey=context.leaderEvidenceKey(candidate.code,data.trade_date);
+  const secondKey=context.leaderEvidenceKey('sz.000003',data.trade_date);
+  const evidenceSlots=new Map([[evidenceKey,{dataset:{evidenceKey},innerHTML:''}],[secondKey,{dataset:{evidenceKey:secondKey},innerHTML:''}]]);
+  const evidenceButton={dataset:{evidenceCode:candidate.code,evidenceDate:data.trade_date}};
+  const secondButton={dataset:{evidenceCode:'sz.000003',evidenceDate:data.trade_date}};
+  const duplicateSlot={dataset:{evidenceKey},innerHTML:''};
+  quoteEvidenceHost.querySelectorAll=selector=>selector==='[data-leader-evidence-slot]'?[...evidenceSlots.values(),duplicateSlot]:selector==='.leader-evidence-trigger'?[evidenceButton,secondButton]:[];
+  let reviewRequest;
+  context.CustomEvent=class {constructor(type,options){this.type=type;this.detail=options.detail;}};
+  context.document.dispatchEvent=event=>{reviewRequest=event;};
+  quoteEvidenceHost.onclick({target:{closest:selector=>selector==='.leader-review-trigger'?{dataset:{leaderReviewTab:'abnormal',reviewCode:candidate.code,reviewDate:data.trade_date}}:null},stopPropagation(){}});
+  assert.equal(reviewRequest.type,'kr-review-open');
+  assert.deepEqual(JSON.parse(JSON.stringify(reviewRequest.detail)),{tab:'abnormal',code:candidate.code,date:data.trade_date},'review links must retain the candidate code and exact sample date');
+  let finishEvidence;
+  response=()=>new Promise(resolve=>{finishEvidence=resolve;});
+  const evidenceRequests=requests;
+  const firstEvidence=context.loadLeaderQuoteEvidence(evidenceButton);
+  const duplicateEvidence=context.loadLeaderQuoteEvidence(evidenceButton);
+  assert.equal(requests,evidenceRequests+1,'same code and date must share an in-flight request');
+  assert.match(evidenceSlots.get(evidenceKey).innerHTML,/正在核验/);
+  context.renderLeaders();
+  assert.equal(requests,evidenceRequests+1,'leader refresh must retain loading UI without a second evidence request');
+  const evidenceResult={code:candidate.code,trade_date:data.trade_date,quote_asof:'2026-12-09 15:00:00',status:'observing',notice:'只核验事实<script>',checks:[{key:'auction',label:'竞价<img>',status:'observed',value:'事实值<script>',notice:'范围说明<范围>'},{key:'threshold',label:'阈值观察',status:'not_met',value:0},{key:'missing',label:'缺失项',status:'unavailable',value:null}]};
+  finishEvidence(evidenceResult);await Promise.all([firstEvidence,duplicateEvidence]);
+  assert.match(evidenceSlots.get(evidenceKey).innerHTML,/事实值&lt;script&gt;.*核验时间/s);
+  assert.match(evidenceSlots.get(evidenceKey).innerHTML,/有证据观察.*已观察.*未满足.*待核验/s);
+  assert.doesNotMatch(evidenceSlots.get(evidenceKey).innerHTML,/>observing<|>observed<|>not_met<|>unavailable<|确认通过/);
+  assert.equal(duplicateSlot.innerHTML,evidenceSlots.get(evidenceKey).innerHTML,'same stock in several themes must receive the same evidence result');
+  assert.doesNotMatch(evidenceSlots.get(evidenceKey).innerHTML,/<script>|<img>|<范围>/,'all evidence text must be escaped');
+  assert.equal(evidenceButton.disabled,false);
+  const cachedRequests=requests;await context.loadLeaderQuoteEvidence(evidenceButton);
+  assert.equal(requests,cachedRequests,'code and date cache must reuse an explicit successful check');
+  response=evidenceResult;
+  quoteEvidenceHost.onclick({target:{closest:selector=>selector==='.leader-evidence-trigger'?evidenceButton:null},stopPropagation(){}});
+  assert.equal(requests,cachedRequests+1,'manual retry button must refresh an existing successful check');
+  await state.leadersEvidenceInflight.get(evidenceKey).promise;
+  response=new Error('核验接口超时');
+  const failedEvidence=context.loadLeaderQuoteEvidence(evidenceButton,true);
+  assert.doesNotMatch(evidenceSlots.get(evidenceKey).innerHTML,/事实值/,'retry must withdraw old evidence before the request');
+  await failedEvidence;
+  assert.match(evidenceSlots.get(evidenceKey).innerHTML,/核验接口超时/);
+  assert.doesNotMatch(evidenceSlots.get(evidenceKey).innerHTML,/事实值/,'failed retry must not revive old evidence');
+  response={...evidenceResult,trade_date:'2026-12-08'};await context.loadLeaderQuoteEvidence(evidenceButton,true);
+  assert.match(evidenceSlots.get(evidenceKey).innerHTML,/股票或日期不符/,'wrong-date evidence must be rejected');
+
+  const parallelResolvers=new Map();
+  response=url=>new Promise(resolve=>parallelResolvers.set(url.includes('sz.000003')?'second':'first',resolve));
+  const parallelFirst=context.loadLeaderQuoteEvidence(evidenceButton,true),parallelSecond=context.loadLeaderQuoteEvidence(secondButton,true);
+  parallelResolvers.get('second')({...evidenceResult,code:'sz.000003'});await parallelSecond;
+  parallelResolvers.get('first')(evidenceResult);await parallelFirst;
+  assert.equal(state.leadersEvidenceCache.get(evidenceKey).status,'success','checking another stock must not invalidate the first stock request');
+  assert.equal(state.leadersEvidenceCache.get(secondKey).status,'success');
+
+  for(const mode of ['filter','date','page']) {
+    response=()=>new Promise(resolve=>{finishEvidence=resolve;});
+    const late=context.loadLeaderQuoteEvidence(evidenceButton,true);
+    if(mode==='filter') state.leadersSector='另一个行业';
+    if(mode==='date') data.trade_date='2026-12-10';
+    if(mode==='page') state.view='hot';
+    context.renderLeaders();
+    finishEvidence({...evidenceResult,notice:`迟到${mode}`});await late;
+    assert.notEqual(state.leadersEvidenceCache.get(evidenceKey)?.status,'success',`late evidence must not cross ${mode}`);
+    assert.doesNotMatch(evidenceSlots.get(evidenceKey).innerHTML,new RegExp(`迟到${mode}`));
+    state.leadersSector='';data.trade_date='2026-12-09';state.view='leaders';context.renderLeaders();
+  }
+  response=evidenceResult;await context.loadLeaderQuoteEvidence(evidenceButton,true);
+  data.workflow.evidence_date='2026-12-10';context.renderLeaders();
+  assert.match(element('leadersTournaments').innerHTML,/题材池 2026-12-09 · 个股核验 2026-12-10/,'pool and stock verification dates must remain explicit and independent');
+  assert.match(element('leadersTournaments').innerHTML,/data-evidence-date="2026-12-10"/);
+  assert.match(element('leadersTournaments').innerHTML,/data-review-date="2026-12-09"/,'review tools must keep the original pool date');
+  const newEvidenceButton={dataset:{evidenceCode:candidate.code,evidenceDate:'2026-12-10'}};
+  const newEvidenceKey=context.leaderEvidenceKey(candidate.code,'2026-12-10');
+  evidenceSlots.set(newEvidenceKey,{dataset:{evidenceKey:newEvidenceKey},innerHTML:''});
+  const oldDateRequests=requests;await context.loadLeaderQuoteEvidence(evidenceButton,true);
+  assert.equal(requests,oldDateRequests,'old evidence date must be rejected even when the pool date still matches');
+  response=url=>{assert.match(url,/date=2026-12-10/);return {...evidenceResult,trade_date:'2026-12-10'};};
+  await context.loadLeaderQuoteEvidence(newEvidenceButton);
+  assert.equal(state.leadersEvidenceCache.get(newEvidenceKey).status,'success','a new verification day must have its own cache');
+  assert.equal(state.leadersEvidenceCache.get(evidenceKey).result.trade_date,'2026-12-09','historical cached evidence must retain its original date');
+  response=()=>new Promise(resolve=>{finishEvidence=resolve;});
+  const lateEvidenceDate=context.loadLeaderQuoteEvidence(newEvidenceButton,true);
+  data.workflow.evidence_date='2026-12-11';context.renderLeaders();
+  finishEvidence({...evidenceResult,trade_date:'2026-12-10',notice:'迟到核验日期'});await lateEvidenceDate;
+  assert.notEqual(state.leadersEvidenceCache.get(newEvidenceKey)?.status,'success','a late response must not cross a verification-date change');
+  delete data.workflow.evidence_date;context.renderLeaders();
+  response=evidenceResult;await context.loadLeaderQuoteEvidence(evidenceButton,true);
+  state.leadersError='行情刷新失败';context.renderLeaders();
+  assert.equal(element('leadersTournaments').innerHTML,'','failed refresh must withdraw dynamic tournaments and evidence');
+  assert.doesNotMatch(element('leadersWorkflow').innerHTML,/阶段事实|>有证据观察</,'failed refresh must withdraw dynamic workflow conclusions');
+  state.leadersError='';context.renderLeaders();
+
   data.complete=false;
   context.renderLeaders();
   assert.match(element('leadersSpotlight').innerHTML,/暂停认定/);
@@ -137,5 +260,5 @@ const data = {requested_days:5,days:1,trade_date:'2026-12-09',date_range:'2026-1
   await first();assert.equal(requests,before+1);assert(timers.has(state.leadersTimer));
   const stale=timers.get(state.leadersTimer);context.stopLeadersPolling();await stale();assert.equal(requests,before+1,'cancelled poll must not send another request');
   context.document.hidden=true;context.startLeadersPolling();assert.equal(state.leadersTimer,null);
-  console.log('leaders UI: multi-role evidence, followers, disclosure/focus preservation, stale withdrawal and polling passed');
+  console.log('leaders UI: roles, workflow/tournaments, on-demand evidence/cache, stale withdrawal, focus and polling passed');
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -1,5 +1,6 @@
 """Auction evidence migration checks against disposable databases only."""
 from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 import shutil
 import sqlite3
@@ -74,6 +75,23 @@ def test_raw_auction_observations_survive_restart_without_polluting_candidate_st
     assert db.auction_observations_load(day) == {row["code"]: {k: v for k, v in row.items() if k != "code"}}
     assert db.auction_observations_load("2000-01-01") == {}
     assert not db.auction_log_stats() and not db.auction_log_day_codes(day)
+
+
+@pytest.mark.parametrize("amount,previous,ratio", [
+    ("15000000.14", "187500001.75", "8"),
+    ("15000000.09", "100000000.60", "15"),
+])
+def test_auction_ledger_currency_roundtrip_preserves_exact_ratio_boundaries(auction_db, amount, previous, ratio):
+    day = datetime.now(db._CHINA_TZ).date().isoformat()
+    original = Decimal(amount)
+    row = dict(code="sh.600001", open=10.5, prev_close=10.,
+               auc_amt_wan=float(original) / 10000)
+    db.auction_log_save(day, [row], source="trades_0925")
+    snapshots = {row["code"]: dict(date=day, open=10.5, prev_close=10.)}
+    restored = db.auction_log_verified_amounts(day, snapshots=snapshots)[row["code"]]
+    assert Decimal(str(restored)) == original
+    assert Decimal(str(restored)) * 100 / Decimal(previous) == Decimal(ratio)
+    assert db.auction_log_verified_amounts(day, snapshots={row["code"]: dict(date=day, open=10.51, prev_close=10.)}) == {}
 
 
 @pytest.mark.parametrize("change", [

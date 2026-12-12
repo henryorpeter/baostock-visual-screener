@@ -8,6 +8,7 @@ import json
 import math
 import re
 import socket
+import sqlite3
 import threading
 import time
 import urllib.parse
@@ -5583,6 +5584,7 @@ def _attach_leader_themes(result, pools, sessions, today_s, force):
     result["theme_complete"] = result["complete"] and len(reasons) == len(sessions)
     if latest not in reasons:
         result["theme_notice"] = "最新交易日题材原因未核验，未用行业分类替代题材主线。"
+        _attach_leader_workflow(result, pools, sessions, {})
         return
     rows = {row["code"]: row for row in result["items"]}
     grouped, mismatches = {}, 0
@@ -5646,10 +5648,129 @@ def _attach_leader_themes(result, pools, sessions, today_s, force):
         result["theme_notice"] = (f"题材样本未完全核验（{len(reasons)}/{len(sessions)}日，{mismatches}处池成分差异），暂停题材龙头认定。")
     elif not leaders:
         result["theme_notice"] = "目前没有同时满足共同题材、活跃持续性和当前连板身位的题材领涨候选。"
+    _attach_leader_workflow(result, pools, sessions, grouped)
+
+
+def _attach_leader_workflow(result, pools, sessions, grouped):
+    """Point-in-time pool progression; missing observations never establish a cycle leader."""
+    verified = bool(result.get("complete") and result.get("theme_complete"))
+    workflow = {"status": "observing" if verified else "paused", "market_breadth": [], "tournaments": [],
+                "evidence_date": result.get("trade_date", ""),
+                "notice": "按交易日核验题材晋级，不使用事后涨幅倒推买点；数值区间是观察条件，不是胜率或买入指令。"
+                          + (" 样本缺失或题材未核验，暂停晋级判断。" if not verified else "")}
+    result["workflow"] = workflow
+    stages = [
+        ("premarket", "题材与周期", "08:30–09:15", "partial",
+         "展示已核验涨停池数量与高度变化；缺少完整催化公告、跌停池和高位亏损效应，不能确认题材级别或冰点/主升/退潮。"),
+        ("auction", "竞价候选", "09:15–09:25", "unavailable",
+         "展开个股按需核验3%–7%高开、竞价原始成交额/前一交易日全天原始成交额8%–15%。9:20后不能撤单不等于已成交；盘后封单不能冒充9:25封单。"),
+        ("opening", "开盘突围", "09:30–10:30", "observing",
+         "分别展示同题材最早首封与明确换手/T字板最早首封，同刻并列；缺少任一成员的可比时间时不宣布最早。早封不保证次日溢价。"),
+        ("divergence", "分歧与晋级", "相邻交易日", "partial",
+         "保留前日题材成员，核验连板晋级、未在最新池和梯队断层；分钟采样只观察均线位置，不能证明真实承接、快速回封或板块因果带动。"),
+        ("review", "盘后复核", "收盘后", "partial",
+         "逐日复核梯队；龙虎榜与异动使用原模块按股查询。公告未自动排雷，席位名称不代表资金真实身份；触及严重异动数值条件不等于自动停牌。"),
+    ]
+    workflow["stages"] = [{"key": key, "title": title, "time": clock,
+                            "status": status if verified else "paused", "summary": summary}
+                           for key, title, clock, status, summary in stages]
+    parsed = {ds: {it["code"]: it for row in pools.get(ds, [])
+                   if (it := _parse_zt_row(row, set(), {}))} for ds in sessions if ds in pools}
+    fmt = lambda ds: f"{ds[:4]}-{ds[4:6]}-{ds[6:8]}"
+    for ds in reversed(sessions):
+        if ds not in parsed:
+            continue
+        values = list(parsed[ds].values())
+        workflow["market_breadth"].append({"date": fmt(ds), "limit_up_count": len(values),
+            "multi_board_count": sum(row["lbc"] >= 2 for row in values),
+            "highest_board": max((row["lbc"] for row in values), default=0)})
+    if not verified or not sessions:
+        return result
+    latest, previous = sessions[0], sessions[1] if len(sessions) >= 2 else ""
+    items = {row["code"]: row for row in result["items"]}
+    previous_pool = parsed.get(previous, {})
+    for theme, history in grouped.items():
+        current_codes, previous_codes = history.get(latest, set()), history.get(previous, set())
+        if max(len(current_codes), len(previous_codes)) < 2:
+            continue
+        current = [items[code] for code in sorted(current_codes) if code in items and items[code]["latest_zt"]]
+        complete_quotes = (len(current) == len(current_codes)
+                           and all(row["quote_status"] in ("live", "snapshot") for row in current))
+        ladder_counts = {}
+        for row in current:
+            if row["quote_status"] in ("live", "snapshot"):
+                height = row["current_lbc"]
+                ladder_counts[height] = ladder_counts.get(height, 0) + 1
+        top = max(ladder_counts, default=0)
+        gaps = [height for height in range(1, top) if height not in ladder_counts] if complete_quotes else []
+        candidates = []
+        for code in sorted(current_codes | previous_codes):
+            row = items.get(code)
+            if row is None:
+                continue
+            old = previous_pool.get(code) if code in previous_codes else None
+            sealed = bool(code in current_codes and row["latest_zt"])
+            quote_ok = row["quote_status"] in ("live", "snapshot")
+            if not previous or previous not in parsed:
+                progression = "前日样本不足，未核验晋级"
+            elif not quote_ok:
+                progression = "报价未核验"
+            elif not sealed:
+                progression = "报价与涨停池冲突，当前封板未确认" if code in current_codes else "未在最新涨停池，不能据此判定退潮"
+            elif not old:
+                progression = "新进入题材涨停样本"
+            elif row["current_lbc"] == old["lbc"] + 1:
+                progression = "连板晋级"
+            else:
+                progression = "仍在最新涨停池"
+            candidate = {key: row.get(key) for key in ("code", "name", "quote_status", "quote_asof", "turn", "amt_yi", "cap_yi")}
+            candidate.update(pool_metrics_date=row.get("last_zt_date", ""),
+                             current_lbc=row["current_lbc"] if sealed else 0,
+                             previous_lbc=old["lbc"] if old else None,
+                             progression=progression, board_type=row.get("board_type", "") if sealed else "",
+                             first_seal=row["first_seal"] if sealed else "", open_times=row["open_times"] if sealed else None)
+            candidates.append(candidate)
+        candidates.sort(key=lambda row: (-row["current_lbc"], row["code"]))
+        def earliest(rows):
+            if (not complete_quotes or not rows
+                    or any(not isinstance(row["first_seal"], str)
+                           or not re.fullmatch(r"(?:09|10|11|13|14|15):[0-5][0-9]:[0-5][0-9]", row["first_seal"])
+                           or not ("09:25:00" <= row["first_seal"] <= "11:30:00" or "13:00:00" <= row["first_seal"] <= "15:00:00")
+                           for row in rows)):
+                return []
+            first = min(row["first_seal"] for row in rows)
+            return [{key: row[key] for key in ("code", "name", "first_seal")}
+                    for row in rows if row["first_seal"] == first and first <= "10:30:00"]
+        exchange = [row for row in current if row.get("board_type") in ("换手板", "T字板")
+                    and row["turn"] is not None and row["turn"] > 0]
+        # Unknown board types can hide an earlier exchange board, so do not select a runner-up.
+        exchange_complete = all(row.get("board_type") in ("换手板", "T字板", "一字板")
+                                and (row.get("board_type") == "一字板" or row["turn"] is not None and row["turn"] > 0)
+                                for row in current)
+        daily = [{"date": fmt(ds), "count": len(history.get(ds, set())),
+                  "highest_board": max((parsed[ds][code]["lbc"] for code in history.get(ds, set()) if code in parsed[ds]), default=0)}
+                 for ds in reversed(sessions) if ds in parsed]
+        workflow["tournaments"].append({"theme": theme, "status": "observing" if complete_quotes else "paused",
+            "scope": "同花顺逐日题材涨停子样本，不含未涨停成员",
+            "notice": "题材首次出现仅指所选窗口；前日成员未在最新池不等于资金已出逃。仅剩一只封板也不能证明唯一总龙。"
+                      + (" 报价未完整核验，暂停最早封板与完整梯队认定。" if not complete_quotes else "")
+                      + (" 最早换手观察的板型或换手证据不全，未比较。" if not exchange_complete else ""),
+            "history": daily, "ladder": [{"boards": height, "count": ladder_counts[height]} for height in sorted(ladder_counts, reverse=True)],
+            "ladder_gaps": gaps, "ladder_status": "报价未完整核验" if not complete_quotes else
+                "暂无当前封板梯队" if not top else "仅首板，尚无接力梯队" if top == 1 else
+                "存在梯队缺口" if gaps else "涨停样本内梯队连续（不等于题材健康）",
+            "opening_leaders": earliest(current), "exchange_opening_leaders": earliest(exchange) if exchange_complete else [],
+            "candidates": candidates})
+    workflow["tournaments"].sort(key=lambda row: (-row["history"][-1]["count"], row["theme"]))
+    if not any(row["opening_leaders"] for row in workflow["tournaments"]):
+        next(stage for stage in workflow["stages"] if stage["key"] == "opening")["status"] = "unavailable"
+    return result
 
 
 def _attach_leader_roles(result):
     """Display independent roles without changing the primary role used by trading."""
+    if "workflow" not in result:
+        _attach_leader_workflow(result, {}, [], {})
     scopes = {
         "height": "最新样本日全市场涨停池",
         "exchange": "活跃题材当日涨停样本内，按实际板型比较",
@@ -5843,12 +5964,13 @@ def _build_market_leaders(days, force):
         snaps = _fetch_tencent_snapshots([it["code"] for it in items], timeout=3, attempts=1) if items else {}
     except Exception:
         snaps = {}
+    quote_now = datetime.now(_CHINA_TZ)
     conflicts, verified = 0, 0
     for it in items:
         it["multi_tag"] = f"{len(pools)}个可用样本日内{it['zt_days']}次涨停"
         sn = snaps.get(it["code"]) or {}
         price, pct = _num_or_none(sn.get("close"), 4), _num_or_none(sn.get("pctChg"), 4)
-        meta = _snapshot_quote_metadata(sn, fmt(latest), now=now)
+        meta = _snapshot_quote_metadata(sn, fmt(latest), now=quote_now)
         it.update({key: meta[key] for key in ("quote_date", "quote_asof", "quote_status")})
         if meta["quote_status"] not in ("live", "snapshot"):
             continue
@@ -5932,6 +6054,11 @@ def _build_market_leaders(days, force):
                        "lbc": it["current_lbc"], "board_label": it["board_label"], "reason": it["leader_reason"],
                        "quote_asof": it["quote_asof"]} for it in core if it["today_zt"]}})
     _attach_leader_themes(result, pools, sessions, today_s, force)
+    evidence_now = datetime.now(_CHINA_TZ)
+    if "09:25" <= evidence_now.strftime("%H:%M") < "09:30" and any(
+            _leader_evidence_quote(snap, code, evidence_now.date().isoformat(), evidence_now)["quote_status"] == "auction"
+            for code, snap in snaps.items()):
+        result["workflow"]["evidence_date"] = evidence_now.date().isoformat()
     return _attach_leader_roles(result)
 
 
@@ -5949,3 +6076,206 @@ def fetch_market_leaders(force=False, days=5):
         with _LEADERS_LOCK:
             _LEADERS_CACHE[days] = (time.monotonic(), result)
         return result
+
+
+def _leader_evidence_quote(snapshot, code, day, now):
+    """Only this evidence path accepts a fresh, executed post-auction snapshot."""
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    meta = _snapshot_quote_metadata(snapshot, day, now=now)
+    if (snapshot.get("code", code) != code
+            or any(isinstance(snapshot.get(key), bool) for key in ("close", "prev_close", "pctChg"))):
+        return {**meta, "quote_status": "invalid"}
+    if meta["quote_status"] != "stale":
+        return meta
+    stamp = _quote_stamp(snapshot.get("quote_ts"), now=now)
+    try:
+        values = [snapshot[key] for key in ("open", "high", "low", "close", "amount", "volume")]
+        if (stamp and day == now.date().isoformat() == snapshot.get("date")
+                and stamp.weekday() < 5 and "09:25" <= now.strftime("%H:%M") < "09:30"
+                and "09:25" <= stamp.strftime("%H:%M") < "09:30"
+                and 0 <= (now - stamp).total_seconds() <= 120
+                and all(not isinstance(v, bool) and math.isfinite(float(v)) and float(v) > 0 for v in values)
+                and all(Decimal(str(v)) == Decimal(str(values[0])) for v in values[1:4])
+                and abs(float(values[4]) / float(values[0]) - float(values[5])) <= 100.01):
+            meta["quote_status"] = "auction"
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    return meta
+
+
+def _leader_candidate_checks(code, day, snapshot, intraday, previous_date, previous,
+                             auction_amount=None, auction_source="", *, expected_previous_date=""):
+    """Independent observations, never a synthesized buy score or a leadership verdict."""
+    now = datetime.now(_CHINA_TZ)
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    previous = previous if isinstance(previous, dict) else {}
+    intraday = intraday if isinstance(intraday, dict) else {}
+    meta = _leader_evidence_quote(snapshot, code, day, now)
+    quote_ok = meta["quote_status"] in ("live", "snapshot", "auction")
+    def number(value):
+        try:
+            value = None if isinstance(value, bool) else float(value)
+            return value if value is not None and math.isfinite(value) else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+    opening, basis = number(snapshot.get("open")), number(snapshot.get("prev_close"))
+    checks = []
+    def add(key, label, status, value, notice):
+        checks.append(dict(key=key, label=label, status=status, value=value, notice=notice))
+    opening_pct = (opening / basis - 1) * 100 if quote_ok and opening and basis and opening > 0 and basis > 0 else None
+    # Compare monetary values before display rounding; these are user-selected observation intervals.
+    opening_match = (Decimal(str(basis)) * Decimal("1.03") <= Decimal(str(opening))
+                     <= Decimal(str(basis)) * Decimal("1.07")) if opening_pct is not None else False
+    add("opening", "高开观察区间", "unavailable" if opening_pct is None else "observed" if opening_match else "not_met",
+        f"高开{opening_pct:.4f}%" if opening_pct is not None else "开盘或参考昨收未核验",
+        "3%–7%仅为所选观察区间，不是收益保证；开盘涨停不代表全天一字板。")
+    prev_amount = number((previous or {}).get("amount"))
+    amount = number(auction_amount)
+    previous_ok = bool(expected_previous_date and previous_date == expected_previous_date and previous_date < day
+                       and (previous or {}).get("code", code) == code and (previous or {}).get("date", previous_date) == previous_date)
+    amount_ok = (quote_ok and previous_ok and prev_amount is not None and prev_amount > 0
+                 and amount is not None and amount > 0
+                 and auction_source in ("snapshot_0925", "trends_0925", "trades_0925", "verified_ledger"))
+    if meta["quote_status"] == "auction" and auction_source == "snapshot_0925":
+        amount_ok = bool(amount_ok and number(snapshot.get("amount")) == amount)
+    if amount_ok:
+        raw_amount, raw_previous = Decimal(str(amount)), Decimal(str(prev_amount))
+        ratio = raw_amount * 100 / raw_previous
+        match = raw_previous * Decimal("0.08") <= raw_amount <= raw_previous * Decimal("0.15")
+        add("auction_ratio", "竞价成交额 / 昨日全天额", "observed" if match else "not_met",
+            f"{ratio:.6f}%（竞价{amount:.2f}元 / {previous_date}全天{prev_amount:.2f}元）",
+            f"原始金额比较8%–15%区间，未用取整展示数重算；来源{auction_source}。不是封单或净流入。")
+    else:
+        add("auction_ratio", "竞价成交额 / 昨日全天额", "unavailable", "原始竞价成交额或严格前一交易日日线未核验",
+            "仅接受带日期的09:25撮合后实际成交金额；不以09:30量、价格×取整手数或盘后封单补算。")
+    previous_close, previous_open = number((previous or {}).get("close")), number((previous or {}).get("open"))
+    previous_high, previous_pct = number((previous or {}).get("high")), number((previous or {}).get("pctChg"))
+    if (previous_ok and opening_pct is not None and previous_close and previous_close > 0
+            and previous_open and previous_open > 0 and previous_high and previous_high >= previous_close
+            and previous_pct is not None and previous.get("pctChg_available") is not False):
+        weak = previous_pct <= 1.5 or previous_close < previous_open or previous_high / previous_close - 1 >= .03
+        add("weak_to_strong", "昨日弱势与今日高开观察", "observed" if weak and opening_pct > 0 else "not_met",
+            f"昨日涨跌{previous_pct:.4f}%；今日开盘{opening_pct:+.4f}%",
+            "只比较昨日收盘结构与今日开盘，不等于分歧日承接、弱转强成功或回封确认。")
+    else:
+        add("weak_to_strong", "昨日弱势与今日高开观察", "unavailable", "相邻交易日日线或开盘证据不足",
+            "前日缺失不使用更早一天替代。")
+    points = intraday.get("points") or []
+    intraday_quote = intraday.get("quote") or {}
+    intraday_quote = dict(intraday_quote) if isinstance(intraday_quote, dict) else {}
+    intraday_quote["prev_close"] = (intraday or {}).get("prev_close", intraday_quote.get("prev_close"))
+    minute_meta = _snapshot_quote_metadata(intraday_quote, day, now=now)
+    valid_points, last_minute = [], ""
+    minute_ok = (quote_ok and (intraday or {}).get("code") == code and (intraday or {}).get("date") == day
+                 and intraday_quote.get("code", code) == code
+                 and intraday.get("quote_ts") == intraday_quote.get("quote_ts")
+                 and minute_meta["quote_status"] in ("live", "snapshot")
+                 and number(intraday_quote.get("prev_close")) == basis)
+    if not isinstance(points, list):
+        minute_ok, points = False, []
+    for point in points:
+        if not isinstance(point, dict):
+            minute_ok = False
+            break
+        hm = point.get("hhmm", "")
+        price, average = number(point.get("price")), number(point.get("avg"))
+        if (not isinstance(hm, str) or not re.fullmatch(r"(?:09|10|11|13|14|15):[0-5][0-9]", hm)
+                or not ("09:30" <= hm <= "11:30" or "13:00" <= hm <= "15:00") or hm <= last_minute
+                or price is None or price <= 0 or average is None or average <= 0):
+            minute_ok = False
+            break
+        valid_points.append((hm, price, average))
+        last_minute = hm
+    stamp = _quote_stamp(intraday_quote.get("quote_ts"), now=now)
+    if not valid_points or stamp is None:
+        minute_ok = False
+    else:
+        quote_hm = min(stamp.strftime("%H:%M"), "15:00")
+        if "11:30" < quote_hm < "13:00":
+            quote_hm = "11:30"
+        lag = (datetime.strptime(quote_hm, "%H:%M") - datetime.strptime(last_minute, "%H:%M")).total_seconds()
+        minute_ok = bool(minute_ok and 0 <= lag <= 60)
+    if minute_ok:
+        above = sum(price >= average for _, price, average in valid_points)
+        add("vwap", "分钟采样与成交均价", "observed",
+            f"{valid_points[0][0]}–{last_minute}共{len(valid_points)}个有效采样，{above}个价格不低于VWAP；末点{valid_points[-1][1]:.3f} / 均价{valid_points[-1][2]:.3f}",
+            "仅为源提供的分钟采样；没有分钟最低价和逐笔订单，不能断言未破均线、承接强或快速回封。")
+    else:
+        add("vwap", "分钟采样与成交均价", "unavailable", "分时日期、报价时刻、分钟顺序或VWAP未完整核验",
+            "不把is_live标签、缺失均价、过期或错日分时当作承接证据。")
+    for key, label, notice in (
+        ("catalyst", "催化级别与业务贴合", "来源题材标签不是发行人公告，尚未逐条核验政策原文、主营贡献及催化时间。"),
+        ("disclosure", "减持、解禁与筹码风险", "没有完整公告及持仓成本分布，不能显示已排雷或假设没有风险。"),
+        ("limit_orders", "09:25一字与封单共识", "未保存完整题材成员的09:25委托队列与流通市值，无法核验3只一字、最大封单和封单市值比。"),
+        ("leadership", "抗分歧与板块号召力", "后封先后与分钟均线不足以证明因果带动；需完整成员分时、逐笔委托和分歧阶段证据，暂不授予总龙结论。"),
+    ):
+        add(key, label, "unavailable", "证据不足，待核验", notice)
+    return {"code": code, "trade_date": day, "quote_asof": meta["quote_asof"],
+            "status": "observing" if quote_ok else "paused", "checks": checks,
+            "notice": "每项独立核验，不合成为买入分数；缺项不会按通过处理。结果只对应所示日期与报价时刻。"}
+
+
+def fetch_leader_candidate_evidence(code, day):
+    """Read-only, on-demand evidence for one stock; never scan or trade the universe."""
+    now = datetime.now(_CHINA_TZ)
+    if not isinstance(code, str) or not re.fullmatch(r"(?:sh|sz)\.[0-9]{6}", code):
+        raise ValueError("股票代码无效")
+    try:
+        if not isinstance(day, str) or datetime.strptime(day, "%Y-%m-%d").date().isoformat() != day:
+            raise ValueError()
+        sessions = _leader_sessions(2, now)
+    except (ValueError, TypeError):
+        raise ValueError("无法核验所选交易日") from None
+    auction_day = day == now.date().isoformat() and "09:25" <= now.strftime("%H:%M") < "09:30"
+    if not sessions or day.replace("-", "") != sessions[0] and not auction_day:
+        raise ValueError("只核验最新已确认交易日，请刷新主线龙头后重试；未用今日分时填补历史日期")
+    prior_sessions = [ds for ds in sessions if ds < day.replace("-", "")]
+    expected_previous = datetime.strptime(prior_sessions[0], "%Y%m%d").date().isoformat() if prior_sessions else ""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        quote_future = pool.submit(_fetch_tencent_snapshots, [code], timeout=3, attempts=1)
+        minute_future = pool.submit(fetch_intraday_minute, code, include_auction=False)
+        try:
+            snapshot = (quote_future.result() or {}).get(code) or {}
+        except Exception:
+            snapshot = {}
+        try:
+            intraday = minute_future.result()
+        except Exception:
+            intraday = None
+    now = datetime.now(_CHINA_TZ)
+    meta = _leader_evidence_quote(snapshot, code, day, now)
+    if day.replace("-", "") != sessions[0] and meta["quote_status"] != "auction":
+        raise ValueError("未取得当日有效的09:25撮合后快照，未将今日假定为交易日")
+    try:
+        previous_date, previous_map = db.prev_day_summary(day)
+        previous = previous_map.get(code) or {}
+        observations = db.auction_observations_load(day)
+        amount = db.auction_log_verified_amounts(day, snapshots={code: snapshot}).get(code)
+        source = "verified_ledger" if amount is not None else ""
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        previous_date, previous, observations, amount, source = "", {}, {}, None, ""
+    observation = observations.get(code) or {}
+    if meta["quote_status"] == "auction":
+        amount, source = snapshot["amount"], "snapshot_0925"
+    try:
+        stamp = _quote_stamp(observation.get("quote_ts"), now=now)
+        observed_amount = observation.get("amount")
+        if (stamp and stamp.date().isoformat() == day and "09:25" <= stamp.strftime("%H:%M") < "09:30"
+                and snapshot.get("date") == day and isinstance(observed_amount, (int, float))
+                and not isinstance(observed_amount, bool) and math.isfinite(observed_amount) and observed_amount > 0
+                and all(round(float(observation[key]), 2) == round(float(snapshot[key]), 2)
+                        for key in ("open", "prev_close"))):
+            amount, source = observed_amount, "snapshot_0925"
+    except (TypeError, ValueError, KeyError):
+        pass
+    if amount is None and meta["quote_status"] in ("live", "snapshot", "auction"):
+        opening, basis = snapshot.get("open"), snapshot.get("prev_close")
+        amount = fetch_auction_amount(code, day, opening, basis)
+        source = "trends_0925" if amount is not None else ""
+        if amount is None:
+            amount = fetch_tencent_auction_amount(code, day, opening, basis)
+            source = "trades_0925" if amount is not None else ""
+    result = _leader_candidate_checks(code, day, snapshot, intraday, previous_date, previous, amount, source,
+                                      expected_previous_date=expected_previous)
+    result["fetched_at"] = datetime.now(_CHINA_TZ).isoformat(timespec="seconds")
+    return result

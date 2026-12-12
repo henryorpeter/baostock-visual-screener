@@ -1776,6 +1776,12 @@ def test_update_cache_ex_div_full_range_and_sina_amount(isolated_db, monkeypatch
 
 
 def test_multi_day_leaders_and_orderbook_live_resilience(monkeypatch):
+    class LeaderClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            fixed = datetime(2026, 12, 11, 16, 0, tzinfo=sync._CHINA_TZ)
+            return fixed.astimezone(tz) if tz else fixed.replace(tzinfo=None)
+    monkeypatch.setattr(sync, "datetime", LeaderClock)
     # 1. 多日主线（days=5）聚合验证
     sync._LEADERS_CACHE.clear()
     sync._ZT_DAY_CACHE.clear()

@@ -4,15 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=154" />
+  <link rel="stylesheet" href="/static/app.css?v=155" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=127" />
   <link rel="stylesheet" href="/static/board-desk.css?v=132" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=154" defer></script>
+  <script src="/static/app.js?v=155" defer></script>
   <script src="/static/board-desk.js?v=135" defer></script>
-  <script src="/static/review-toolbox.js?v=128" defer></script>
+  <script src="/static/review-toolbox.js?v=155" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -591,6 +591,8 @@
       </div>
 
       <p class="page-sub" id="leadersNotice" role="status">正在核验样本完整性…</p>
+      <section class="leaders-workflow hidden" id="leadersWorkflow" aria-label="主线研判五阶段"></section>
+      <section class="leaders-tournaments hidden" id="leadersTournaments" aria-label="题材晋级观察"></section>
       <div class="kpi-strip hidden" id="leadersKpi"></div>
       <div class="auc-sectors hidden" id="leadersSectors"></div>
       <div class="leaders-grid hidden" id="leadersSpotlight" aria-label="空间龙、换手龙、中军龙与周期总龙观察"></div>

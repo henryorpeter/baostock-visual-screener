@@ -458,6 +458,35 @@
   function init() {
     bindLauncher();
     const dialog = $("reviewDialog");
+    document.addEventListener?.("kr-review-open", async event => {
+      const target = event.detail || {};
+      if (!["abnormal", "dragon"].includes(target.tab) || !/^(?:sh|sz|bj)[.][0-9]{6}$/.test(target.code || "") || !/^\d{4}-\d{2}-\d{2}$/.test(target.date || "")) return;
+      const request = (state.openRequest || 0) + 1;
+      state.openRequest = request;
+      state.tab = target.tab;
+      state.date = target.date;
+      if (target.tab === "abnormal") {
+        state.abnormalQuery = target.code;
+        if (state.calc.code !== target.code) {
+          state.calc.normal_reset = ""; state.calc.severe_reset = ""; state.calc.events = "";
+          state.calc.index_change = "0";
+        }
+        state.calc.code = target.code;
+        state.calc.date = target.date;
+      }
+      if (!dialog.open) dialog.showModal();
+      await loadTab();
+      if (request !== state.openRequest || state.tab !== target.tab || state.date !== target.date || !dialog.open || !state.data) return;
+      if (target.tab === "dragon") {
+        if (state.data.trade_date !== target.date) {
+          state.detail++;
+          $("reviewSourceStatus").textContent = "榜单日期不符，未展示指定股票的旧数据";
+          $("reviewContent").innerHTML = empty("指定日期的龙虎榜未核验，请重新选择日期。", true);
+          return;
+        }
+        selectDragon(target.code.split(".")[1]);
+      }
+    });
     $("reviewClose").addEventListener("click", close);
     dialog.addEventListener("close", () => {
       window.history.replaceState({ ...window.history.state, krReview: { open:false, tab:state.tab, date:state.date } }, "");

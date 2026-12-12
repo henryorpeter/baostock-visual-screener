@@ -1,6 +1,7 @@
 """SQLite 持久化存储层：日线缓存、股票池字典、自选观察池与应用配置。"""
 from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import math
 from pathlib import Path
@@ -640,6 +641,7 @@ def prev_day_summary(before_date):
             "amount": amt_f,
             "turn": float(turn) if turn not in (None, "") else None,
             "pctChg": pct_f,
+            "pctChg_available": pct not in (None, "") and math.isfinite(pct_f),
             "gain_5d": round(gain_5d, 2) if gain_5d is not None else None,
         }
     return prev_date, data
@@ -737,7 +739,16 @@ def auction_log_verified_amounts(day, *, snapshots=None):
                     continue
             except (TypeError, ValueError, KeyError):
                 continue
-        result[code] = amount * 10000
+        # The ledger stores ten-thousand yuan; binary multiplication can move an
+        # exact 8% or 15% boundary across the rule. Restore currency at fen precision.
+        try:
+            amount_yuan = (Decimal(str(amount)) * Decimal("10000")).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if amount_yuan <= 0:
+                continue
+            result[code] = float(amount_yuan)
+        except (InvalidOperation, ValueError, OverflowError):
+            continue
     return result
 
 
