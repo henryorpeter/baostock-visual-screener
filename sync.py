@@ -1,6 +1,6 @@
 """全市场行情同步引擎：交易日预检、批量截面日更、历史并发回补与收盘自动调度。"""
 from collections import OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from functools import lru_cache
@@ -94,7 +94,8 @@ def _quote_stamp(raw, now=None):
     if not isinstance(raw, str) or len(raw) != 14 or not raw.isascii() or not raw.isdigit():
         return None
     try:
-        stamp = datetime.strptime(raw, "%Y%m%d%H%M%S").replace(tzinfo=_CHINA_TZ)
+        stamp = datetime(int(raw[:4]), int(raw[4:6]), int(raw[6:8]),
+                         int(raw[8:10]), int(raw[10:12]), int(raw[12:]), tzinfo=_CHINA_TZ)
     except ValueError:
         return None
     current = now or datetime.now(_CHINA_TZ)
@@ -1817,8 +1818,9 @@ def _inactive_snapshot(code, snap, day):
     return snap.get("status") == "S" and _closed_snapshot(snap, day)
 
 
-def _fetch_tencent_snapshots(codes, progress=None, progress_range=(0.05, 0.55), *, timeout=15, attempts=2):
-    """8 路并发批量拉取全市场最新交易日截面行情（每次 300 只）。"""
+def _fetch_tencent_snapshots(codes, progress=None, progress_range=(0.05, 0.55), *, timeout=15, attempts=2,
+                             on_batch=None, max_pending=None):
+    """复用连接池批量拉取行情（每批 300 只），可限制在途批数并即时处理已完成批次。"""
     code_list = [item[0] if isinstance(item, (tuple, list)) else item for item in codes]
     batches = [code_list[offset:offset + 300] for offset in range(0, len(code_list), 300)]
 
@@ -1950,18 +1952,32 @@ def _fetch_tencent_snapshots(codes, progress=None, progress_range=(0.05, 0.55), 
             snapshots.update(_fetch_batch(batches[0]))
         except Exception:
             pass
+        if snapshots and on_batch is not None:
+            on_batch(snapshots)
         if progress is not None:
             progress.progress(p_end, text=f"批量行情截面 1/1 批（共 {len(snapshots):,} 只）")
         return snapshots
-    futures = [_IO_POOL.submit(_fetch_batch, b) for b in batches]
-    for idx, future in enumerate(as_completed(futures), 1):
-        try:
-            snapshots.update(future.result())
-        except Exception:
-            pass
-        if progress is not None:
-            ratio = p_start + (p_end - p_start) * (idx / total_batches)
-            progress.progress(ratio, text=f"批量行情截面 {idx}/{total_batches} 批（共 {len(snapshots):,} 只）")
+    limit = len(batches) if max_pending is None else max(1, int(max_pending))
+    pending = {_IO_POOL.submit(_fetch_batch, batch) for batch in batches[:limit]}
+    remaining = iter(batches[limit:])
+    completed = 0
+    while pending:
+        done, pending = wait(pending, return_when=FIRST_COMPLETED)
+        for future in done:
+            try:
+                batch = future.result()
+            except Exception:
+                batch = {}
+            snapshots.update(batch)
+            if batch and on_batch is not None:
+                on_batch(batch)
+            completed += 1
+            if progress is not None:
+                ratio = p_start + (p_end - p_start) * (completed / total_batches)
+                progress.progress(ratio, text=f"批量行情截面 {completed}/{total_batches} 批（共 {len(snapshots):,} 只）")
+            next_batch = next(remaining, None)
+            if next_batch is not None:
+                pending.add(_IO_POOL.submit(_fetch_batch, next_batch))
     return snapshots
 
 
@@ -2679,8 +2695,8 @@ def get_sync_manager_singleton():
 # ==================== 盘中大单与拉升异动雷达（默认关闭 · 双模式） ====================
 
 _RADAR_TAG_PRIORITY = {"蓄势吸筹": 0, "放量点火": 1, "急速拉升": 2, "冲板扫货": 3}
-_RADAR_FOCUS_INTERVAL = 3.0   # 与行情源约 3 秒刷新节拍对齐
-_RADAR_ALL_INTERVAL = 8.0     # 全市场约 18 批并发请求，8 秒一轮兼顾速度与防限流
+_RADAR_FOCUS_INTERVAL = 1.0
+_RADAR_ALL_INTERVAL = 1.0     # 目标周期；单轮串行调度、最多 6 个在途批次，慢网时不叠加下一轮
 _RADAR_HORIZONS = (("p5", 300.0), ("p15", 900.0), ("p30", 1800.0))
 _RADAR_MAX_RETRACE_PCT = 0.4  # 距窗口内最高价回落超过 0.4% 视为冲高回落，不报
 _RADAR_TRACK_TTL = 21600.0
@@ -2797,7 +2813,7 @@ def _calc_rush_score(
 
 
 class IntradayRadar:
-    """盘中大资金异动与急速拉升双模式雷达：默认关闭，支持「精准盯盘(3s)」与「全市场(8s)」。
+    """盘中异动雷达：默认关闭，盯盘与全市场均以 1 秒为目标周期，失败自动退避。
 
     判定依据：行情快照的累计成交额、外盘/内盘（主动买卖）增量、精确涨停价与均价，
     并把每条信号写入复盘表，跟踪 5/15/30 分钟及尾盘表现用于校准阈值。
@@ -2818,6 +2834,11 @@ class IntradayRadar:
         self._last_poll = ""
         self._error = ""
         self._fail_streak = 0
+        self._generation = 0
+        self._scan_seconds = 0.0
+        self._interval_sec = _RADAR_FOCUS_INTERVAL
+        self._received_count = 0
+        self._fresh_count = 0
         self._status_text = "已关闭（默认不占后台资源）"
         self._seq = 0
         self._active_day = ""
@@ -2825,7 +2846,6 @@ class IntradayRadar:
         self._history = {}       # code -> deque[(mono, price, pct, amount, outer, inner, quote_ts, bid_strong)]
         self._cooldown = {}      # code -> (last_alert_mono, priority)
         self._seen_changes = OrderedDict()  # (tm, code, t) -> None，秒级异动流去重
-        self._last_snap_mono = 0.0
         self._day_hits = {}      # code -> {"count": int, "max_prio": int, "tags": set[str]}
         self._alerts = deque(maxlen=120)
         self._tracking = {}      # uid -> {"code", "t0", "done", "pclose_px", "pclose_at", "pclose_dirty"}
@@ -2858,6 +2878,7 @@ class IntradayRadar:
         persist_auto = None
         persist_delta = None
         with self._lock:
+            previous = (self._enabled, self._scope, self._min_delta_wan, self._exclude_st, tuple(self._focus_codes))
             reset_hist = False
             if auto_all is not None:
                 self._auto_all = bool(auto_all)
@@ -2893,6 +2914,11 @@ class IntradayRadar:
             if reset_hist:
                 self._history.clear()
                 self._rounds = 0
+                self._interval_sec = _RADAR_FOCUS_INTERVAL if self._scope == "focus" else _RADAR_ALL_INTERVAL
+                self._scan_seconds = 0.0
+                self._received_count = self._fresh_count = 0
+            if previous != (self._enabled, self._scope, self._min_delta_wan, self._exclude_st, tuple(self._focus_codes)):
+                self._generation += 1
             should_run = self._enabled or self._auto_all
             running_now = self._enabled
             if should_run:
@@ -2957,7 +2983,7 @@ class IntradayRadar:
             self._all_universe_cache = (now_m, all_codes)
         return all_codes
 
-    def _process_snapshots(self, snaps, now_mono=None, now_dt=None):
+    def _process_snapshots(self, snaps, now_mono=None, now_dt=None, *, generation=None, count_round=True, coverage=None):
         """纯内存滑动窗口增量检测（供后台轮询及单元测试直接调用），返回本轮新异动列表。"""
         now_mono = time.monotonic() if now_mono is None else float(now_mono)
         now_dt = now_dt or datetime.now(_CHINA_TZ)
@@ -2971,11 +2997,13 @@ class IntradayRadar:
         hot_dual_codes, hot_single_codes = _cached_hot_code_sets(today_str)
 
         with self._lock:
+            if generation is not None and (generation != self._generation or not self._enabled):
+                return []
             if self._active_day and today_str != self._active_day:
                 self._reset_day_state_locked(today_str)
             else:
                 self._active_day = today_str
-            self._rounds += 1
+            self._rounds += int(count_round)
             min_delta_yuan = float(self._min_delta_wan) * 10000.0
             exclude_st = self._exclude_st
             scope = self._scope
@@ -2985,6 +3013,8 @@ class IntradayRadar:
                 quote_meta = _snapshot_quote_metadata(snap, today_str, now=now_dt)
                 if quote_meta["quote_status"] != "live":
                     continue
+                if coverage is not None:
+                    coverage["fresh"] += 1
                 price = float(snap.get("close") or 0.0)
                 pct = float(snap.get("pctChg") or 0.0)
                 amt = float(snap.get("amount") or 0.0)
@@ -3052,8 +3082,10 @@ class IntradayRadar:
 
                 hist = self._history.get(code)
                 if hist is None:
-                    hist = deque(maxlen=80)
+                    hist = deque(maxlen=240)  # 1 秒采样时仍需完整保留 3 分钟窗口
                     self._history[code] = hist
+                while len(hist) > 1 and now_mono - hist[1][0] > 200.0:
+                    hist.popleft()
                 prev_price = hist[-1][1] if hist else price
                 hist.append((now_mono, price, pct, amt, outer, inner, qts, bid_strong))
 
@@ -3250,7 +3282,7 @@ class IntradayRadar:
                 rows.append({**row, "date": row.get("date") or source_day})
         return rows
 
-    def _ingest_live_changes(self, rows, now_mono, now_dt, focus_set):
+    def _ingest_live_changes(self, rows, now_mono, now_dt, focus_set, *, quotes=None, generation=None):
         """将秒级盘口异动流过滤去重并写入雷达列表（不等待基线、2秒级出信号）。"""
         if not rows:
             return 0
@@ -3265,14 +3297,17 @@ class IntradayRadar:
         if not dated_rows:
             return 0
         codes = [f"{'sh' if row.get('m') == 1 else 'sz'}.{row.get('c')}" for row in dated_rows]
-        try:
-            quotes = _fetch_tencent_snapshots(list(dict.fromkeys(codes)), timeout=3, attempts=1)
-        except Exception:
-            quotes = {}
+        if quotes is None:
+            try:
+                quotes = _fetch_tencent_snapshots(list(dict.fromkeys(codes)), timeout=3, attempts=1)
+            except Exception:
+                quotes = {}
         new_alerts = []
         immediate_hits = []
 
         with self._lock:
+            if generation is not None and (generation != self._generation or not self._enabled):
+                return 0
             if self._active_day and today_str != self._active_day:
                 self._reset_day_state_locked(today_str)
             else:
@@ -3456,6 +3491,9 @@ class IntradayRadar:
         return len(new_alerts)
 
     def _loop(self):
+        stream_future = None
+        stream_generation = None
+        stream_after = 0.0
         while True:
             self._wake.clear()
             now_dt = datetime.now(_CHINA_TZ)
@@ -3473,6 +3511,7 @@ class IntradayRadar:
                     self._status_text = "开盘自动开启 · 正在建立全市场基线…"
                 enabled = self._enabled
                 scope = self._scope
+                generation = self._generation
             if not enabled:
                 self._wake.wait(timeout=30.0)
                 continue
@@ -3506,50 +3545,72 @@ class IntradayRadar:
             base_interval = _RADAR_FOCUS_INTERVAL if scope == "focus" else _RADAR_ALL_INTERVAL
             t_start = time.monotonic()
             try:
-                # 1. 优先拉取服务端秒级异动流（~200ms，2.5秒一轮，无需等基线即可出信号）
+                # 异动流单请求在途；无可核验日期时降低探测频率，不能阻塞快照扫描。
+                if stream_future is None and t_start >= stream_after:
+                    stream_future = _LIVE_POOL.submit(self._fetch_live_changes)
+                    stream_generation = generation
+
+                coverage = {"fresh": 0}
+
+                def process_batch(batch):
+                    self._process_snapshots(batch, time.monotonic(), datetime.now(_CHINA_TZ),
+                                            generation=generation, count_round=False, coverage=coverage)
+
+                snaps = _fetch_tencent_snapshots(targets, progress=None, timeout=2, attempts=1,
+                                                 max_pending=6, on_batch=process_batch)
+                received_at = datetime.now(_CHINA_TZ)
+                if not snaps:
+                    raise RuntimeError("未获取到有效实时快照")
+                fresh_count = coverage["fresh"]
+                if not fresh_count:
+                    raise RuntimeError("快照时间或价格校验未通过")
+
                 if scope == "focus":
                     focus_set = set(targets)
                 else:
                     with self._lock:
                         focus_set = set(self._focus_codes)
-                live_ok = False
-                try:
-                    live_rows = self._fetch_live_changes()
-                    if live_rows:
-                        self._ingest_live_changes(live_rows, time.monotonic(), now_dt, focus_set)
-                        live_ok = True
-                except Exception:
-                    live_ok = False
-
-                # 2. 按原周期并行执行腾讯快照监测（支撑蓄势吸筹、5/15/30m 复盘追踪及兜底检测）
-                now_m = time.monotonic()
-                if (now_m - self._last_snap_mono) >= base_interval or not live_ok:
-                    snaps = _fetch_tencent_snapshots(targets, progress=None)
-                    if snaps:
-                        self._process_snapshots(snaps, time.monotonic(), now_dt)
-                        self._last_snap_mono = time.monotonic()
-                    elif not live_ok:
-                        raise RuntimeError("未获取到实时快照与异动流")
+                if stream_future is not None and stream_future.done():
+                    try:
+                        live_rows = stream_future.result()
+                        current_rows = [row for row in live_rows if isinstance(row, dict)
+                                        and str(row.get("date") or "").replace("-", "") == received_at.strftime("%Y%m%d")]
+                        if stream_generation == generation and current_rows:
+                            self._ingest_live_changes(current_rows, time.monotonic(), received_at, focus_set,
+                                                      quotes=snaps, generation=generation)
+                        stream_after = time.monotonic() + (base_interval if current_rows else 30.0)
+                    except Exception:
+                        stream_after = time.monotonic() + 30.0
+                    stream_future = None
 
                 with self._lock:
-                    self._fail_streak = 0
-                    self._error = ""
-                    mode_lbl = "精准盯盘" if scope == "focus" else "全市场极速雷达"
-                    if live_ok:
-                        self._status_text = f"{mode_lbl} · 秒级异动流 2.5秒/轮（{len(targets):,} 只）"
-                    elif self._rounds < 3:
-                        self._status_text = f"{mode_lbl} · 建立基线 {self._rounds}/2（{len(targets)} 只）"
-                    else:
-                        self._status_text = f"{mode_lbl} · 监测 {len(targets):,} 只 · {int(base_interval)}秒/轮"
-                poll_pace = 2.5 if live_ok else base_interval
-                wait_sec = max(0.4, poll_pace - (time.monotonic() - t_start))
+                    if generation != self._generation or not self._enabled:
+                        continue
+                    self._rounds += 1
+                    self._scan_seconds = time.monotonic() - t_start
+                    self._received_count, self._fresh_count = len(snaps), fresh_count
+                    partial = len(snaps) < len(targets) * .98 or fresh_count < len(targets) * .8
+                    self._fail_streak = self._fail_streak + 1 if partial else 0
+                    self._interval_sec = min(30.0, base_interval * 2 ** min(self._fail_streak, 5))
+                    self._error = f"本轮有效报价：{fresh_count:,}/{len(targets):,}，自动退避" if partial else ""
+                    mode_lbl = "盯盘" if scope == "focus" else "全市"
+                    self._status_text = (f"{mode_lbl} {len(targets):,}只 · 目标{self._interval_sec:g}秒"
+                                         f" · 耗时{self._scan_seconds:.2f}秒")
+                    if partial:
+                        self._status_text += " · 部分覆盖"
+                wait_sec = max(0.1, self._interval_sec - (time.monotonic() - t_start))
             except Exception as exc:
                 with self._lock:
+                    if generation != self._generation or not self._enabled:
+                        continue
                     self._fail_streak += 1
                     fail_streak = self._fail_streak
+                    self._scan_seconds = time.monotonic() - t_start
+                    self._received_count = self._fresh_count = 0
+                    self._interval_sec = min(30.0, base_interval * 2 ** min(fail_streak, 5))
                     self._error = f"拉取波动，已自动退避重试（{exc}）"
                     self._status_text = f"网络抖动 · 自动降速退避中（第 {fail_streak} 次）"
-                wait_sec = min(30.0, 10.0 * fail_streak)
+                wait_sec = max(0.1, self._interval_sec - (time.monotonic() - t_start))
 
             self._wake.wait(timeout=wait_sec)
 
@@ -3569,7 +3630,10 @@ class IntradayRadar:
                 "scope": self._scope,
                 "min_delta_wan": self._min_delta_wan,
                 "exclude_st": self._exclude_st,
-                "interval_sec": int(_RADAR_FOCUS_INTERVAL if self._scope == "focus" else _RADAR_ALL_INTERVAL),
+                "interval_sec": self._interval_sec,
+                "scan_seconds": round(self._scan_seconds, 3),
+                "received_count": self._received_count,
+                "fresh_count": self._fresh_count,
                 "monitored_count": self._monitored_count,
                 "trading_active": trading,
                 "rounds": self._rounds,

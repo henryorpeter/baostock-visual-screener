@@ -5276,7 +5276,7 @@
       if (res.radar) {
         applyRadarState(res.radar, true);
         if (patch.enabled === true) {
-          showToast(res.radar.scope === "focus" ? "已开启盯盘雷达（3秒/轮）" : "已开启沪深 A 股雷达（8秒/轮）");
+          showToast(res.radar.scope === "focus" ? "已开启盯盘雷达（目标1秒扫描）" : "已开启沪深 A 股雷达（目标1秒扫描）");
         } else if (patch.enabled === false) {
           showToast("已关闭盘中异动雷达");
         }
@@ -5295,18 +5295,18 @@
 
   function startRadarPolling() {
     if (state.radarTimer) return;
-    // 1.5 秒增量拉取（仅返回比已知 id 更新的异动），配合后端 2.5 秒服务端异动流实现秒级弹窗
+    // 仅读取内存增量；不触发行情抓取，慢请求由 radarInFlight 阻止重叠。
     state.radarTimer = setInterval(() => {
       if (!document.hidden && state.radar.enabled) {
         refreshRadarStatus(false);
       }
-    }, 1500);
+    }, 500);
   }
 
   async function refreshRadarStatus(silent = false) {
     if (state.radarInFlight) return;
     state.radarInFlight = true;
-    const seq = ++state.radarReqSeq;
+    const seq = state.radarReqSeq;
     try {
       const url = state.radarInit ? `/api/radar/status?since=${state.radarLastAlertId}` : "/api/radar/status";
       const snap = await apiJson(url);
@@ -5474,6 +5474,7 @@
     statusBar.classList.toggle("live", Boolean(r.enabled));
     const pollSuffix = r.enabled && r.last_poll ? ` · ${r.last_poll}` : "";
     statusBar.textContent = (r.status_text || "已关闭 · 默认不占资源") + pollSuffix;
+    statusBar.title = `目标扫描周期${r.interval_sec || 1}秒；单轮耗时${r.scan_seconds ?? "--"}秒；返回${r.received_count ?? "--"}只，当日有效报价${r.fresh_count ?? "--"}只。${r.error || ""}`;
 
     const filterBar = $("radarFilterBar");
     const host = $("radarAlertList");
@@ -5524,7 +5525,7 @@
         ? `<div class="dock-empty">当前分类暂无信号，可切回「全部」查看</div>`
         : r.enabled
           ? `<div class="dock-empty">雷达运行中，等待有效异动…<br/>已自动排除封板、冲高回落与均价下方信号</div>`
-          : `<div class="dock-empty">盘中异动雷达默认关闭<br/>点左上角「开启」开始监测 · 盯盘 3s / 全市 8s</div>`;
+          : `<div class="dock-empty">盘中异动雷达默认关闭<br/>点左上角「开启」开始监测 · 目标1秒扫描，网络异常自动退避</div>`;
       return;
     }
 
