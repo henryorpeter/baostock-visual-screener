@@ -1,6 +1,8 @@
 """发布前后端安全回归：仅在本机 ASGI 内调用，不访问外部站点。"""
 import asyncio
+import base64
 import csv
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -16,11 +18,11 @@ if str(ROOT) not in sys.path:
 import web_server as web
 
 
-def _request(method="POST", path="/api/export", body=b"{}", headers=None, server="127.0.0.1", chunks=None):
+def _request(method="POST", path="/api/export", body=b"{}", headers=None, server="127.0.0.1", chunks=None, scheme="http"):
     raw_headers = [(b"host", b"localhost:8506"), (b"content-type", b"application/json")]
     if headers:
         raw_headers = [(k.encode(), v.encode()) for k, v in headers]
-    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "scheme": "http",
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "scheme": scheme,
              "method": method, "path": path, "raw_path": path.encode(), "query_string": b"",
              "headers": raw_headers, "server": (server, 8506), "client": ("127.0.0.1", 1)}
     blocks = iter(chunks if chunks is not None else [body])
@@ -37,9 +39,9 @@ def _request(method="POST", path="/api/export", body=b"{}", headers=None, server
     return Request(scope, receive), done
 
 
-def _call(method="GET", path="/", body=None, headers=None, server="127.0.0.1"):
+def _call(method="GET", path="/", body=None, headers=None, server="127.0.0.1", scheme="http"):
     async def run():
-        request, done = _request(method, path, json.dumps(body or {}).encode(), headers, server)
+        request, done = _request(method, path, json.dumps(body or {}).encode(), headers, server, scheme=scheme)
         messages = []
         async def send(message):
             messages.append(message)
@@ -79,6 +81,127 @@ def test_host_origin_and_csp_boundaries(monkeypatch):
     assert _call("POST", "/api/export", headers=[("host", "localhost:8506"), ("origin", "http://localhost:8506"), ("content-type", "application/json")])[0] == 200
     st_empty, _, raw_empty = _call("POST", "/api/export", {"format": "csv", "signals": []})
     assert st_empty == 200 and raw_empty.decode("utf-8-sig").startswith("策略,代码,名称,")
+
+
+def test_saved_remote_host_accepts_https_same_origin_only(monkeypatch, tmp_path):
+    path = tmp_path / "allowed-hosts.txt"
+    monkeypatch.setattr(web, "_ALLOWED_HOSTS_FILE", path)
+    assert web._saved_allowed_hosts() == set()
+    path.write_text("MARKET.example\n", encoding="utf-8")
+    monkeypatch.setattr(web, "_ALLOWED_HOSTS", web._saved_allowed_hosts())
+    headers = [("host", "market.example"), ("origin", "https://market.example"),
+               ("sec-fetch-site", "same-origin"), ("content-type", "application/json")]
+    assert _call("POST", "/api/export", {"signals": []}, headers=headers, scheme="https")[0] == 200
+    assert _call("POST", "/api/export", headers=headers)[0] == 403
+    headers[1] = ("origin", "https://attacker.example")
+    assert _call("POST", "/api/export", headers=headers, scheme="https")[0] == 403
+    assert _call(headers=[("host", "other.example")], scheme="https")[0] == 400
+    for invalid in ("*", "https://market.example", "market.example:443", "market.example,*.example"):
+        path.write_text(invalid, encoding="utf-8")
+        with pytest.raises(Exception, match="allowed-hosts"):
+            web._saved_allowed_hosts()
+
+
+def test_remote_login_protects_pages_apis_and_preserves_launcher_probes(monkeypatch, tmp_path):
+    path = tmp_path / "remote-auth.json"
+    monkeypatch.setattr(web, "_REMOTE_AUTH_FILE", path)
+    assert web._saved_remote_access() == (None, None)
+    credentials = b"trader:generated-192-bit-token-for-test"
+    path.write_text(json.dumps({"credential_sha256": hashlib.sha256(credentials).hexdigest()}), encoding="utf-8")
+    monkeypatch.setattr(web, "_REMOTE_AUTH_DIGEST", web._saved_remote_access()[0])
+    status, headers, _ = _call()
+    assert status == 303 and headers[b"location"] == b"/login" and b"www-authenticate" not in headers
+    for target in ("/static/app.js", "/api/search", "/api/paper/state", "/api/access/session"):
+        status, headers, _ = _call(path=target)
+        assert status == 401 and b"www-authenticate" not in headers and headers[b"cache-control"] == b"no-store"
+    for target in ("/api/health", "/api/capabilities", "/login", "/static/login.js"):
+        assert _call(path=target)[0] == 200
+    headers = [("host", "localhost:8506"), ("authorization", "Basic " + base64.b64encode(credentials).decode())]
+    assert _call(headers=headers)[0] == 200
+    assert _call("POST", "/api/export", {"signals": []}, headers=headers)[0] == 200
+    assert _call("POST", "/api/export", headers=headers + [("origin", "https://attacker.example")])[0] == 403
+    assert _call(headers=headers + [("authorization", headers[1][1])])[0] == 400
+    for invalid in ("Basic %%%", "Bearer token", "Basic " + "x" * 513, "Basic " + base64.b64encode(b"trader:wrong").decode()):
+        assert _call(path="/api/search", headers=[("host", "localhost:8506"), ("authorization", invalid)])[0] == 401
+    for invalid in ({}, [], {"credential_sha256": "x" * 64}):
+        path.write_text(json.dumps(invalid), encoding="utf-8")
+        with pytest.raises(ValueError, match="远程登录配置无效"):
+            web._saved_remote_access()
+
+
+def test_mobile_form_login_and_signed_cookie_boundaries(monkeypatch):
+    digest = hashlib.sha256(b"trader:generated-192-bit-token-for-test").digest()
+    monkeypatch.setattr(web, "_REMOTE_AUTH_DIGEST", digest)
+    monkeypatch.setattr(web, "_REMOTE_HTTPS_AUTHORITY", ("market.example", 443))
+    monkeypatch.setattr(web, "_ALLOWED_HOSTS", {"market.example", "other.example"})
+    now = 1800000000
+    monkeypatch.setattr(web.time, "time", lambda: now)
+    headers = [("host", "market.example"), ("origin", "https://market.example"),
+               ("sec-fetch-site", "same-origin"), ("content-type", "application/json")]
+    credentials = {"username": " trader ", "password": "\ngenerated-192-bit-token-for-test\n"}
+    for wrong in ({}, {"username": 1, "password": []}, dict(credentials, password="wrong")):
+        status, result_headers, _ = _call("POST", "/api/access/login", wrong, headers=headers)
+        assert status == 401 and b"set-cookie" not in result_headers and b"www-authenticate" not in result_headers
+    cross_site = [(k, "https://attacker.example" if k == "origin" else v) for k, v in headers]
+    assert _call("POST", "/api/access/login", credentials, headers=cross_site)[0] == 403
+    status, result_headers, raw = _call("POST", "/api/access/login", credentials, headers=headers)
+    assert status == 200 and json.loads(raw) == {"ok": True}
+    cookie_header = result_headers[b"set-cookie"].decode()
+    assert all(flag in cookie_header for flag in ("HttpOnly", "SameSite=strict", "Secure", "Max-Age=43200", "Path=/"))
+    assert "Domain=" not in cookie_header and "generated" not in cookie_header
+    cookie = cookie_header.split(";", 1)[0]
+    authenticated = headers + [("cookie", cookie)]
+    assert _call(path="/api/access/session", headers=authenticated)[0] == 200
+    assert _call("POST", "/api/export", {"signals": []}, headers=authenticated)[0] == 200
+    assert _call("POST", "/api/export", headers=cross_site + [("cookie", cookie)])[0] == 403
+    for host in ("other.example", "market.example:444"):
+        assert _call(path="/api/access/session", headers=[("host", host), ("cookie", cookie)], scheme="https")[0] == 401
+    for invalid in ("kline_access=bad", cookie[:-1] + ("0" if cookie[-1] != "0" else "1"), "kline_access=" + "x" * 10000):
+        assert _call(path="/api/access/session", headers=[("host", "market.example"), ("cookie", invalid)])[0] == 401
+    now += web._REMOTE_SESSION_SECONDS
+    assert _call(path="/api/access/session", headers=authenticated)[0] == 401
+    now -= web._REMOTE_SESSION_SECONDS
+    monkeypatch.setattr(web, "_REMOTE_AUTH_DIGEST", hashlib.sha256(b"rotated").digest())
+    assert _call(path="/api/access/session", headers=authenticated)[0] == 401
+
+
+def test_local_form_login_and_disabled_login(monkeypatch):
+    monkeypatch.setattr(web, "_REMOTE_AUTH_DIGEST", None)
+    assert _call(path="/login")[0] == 303
+    assert _call("POST", "/api/access/login")[0] == 404
+    monkeypatch.setattr(web, "_REMOTE_AUTH_DIGEST", hashlib.sha256(b"trader:generated-token").digest())
+    status, headers, _ = _call("POST", "/api/access/login", {"username": "trader", "password": "generated-token"})
+    assert status == 200 and b"Secure" not in headers[b"set-cookie"]
+    cookie = headers[b"set-cookie"].decode().split(";", 1)[0]
+    assert _call(path="/api/access/session", headers=[("host", "localhost:8506"), ("cookie", cookie)])[0] == 200
+    assert _call("POST", "/api/access/login", {"password": "x" * 5000})[0] == 413
+
+
+def test_https_tunnel_origin_is_limited_to_configured_authority_on_loopback(monkeypatch, tmp_path):
+    path = tmp_path / "remote-auth.json"
+    monkeypatch.setattr(web, "_REMOTE_AUTH_FILE", path)
+    credentials = b"trader:generated-192-bit-token-for-test"
+    config = {"credential_sha256": hashlib.sha256(credentials).hexdigest(), "public_origin": "https://market.example"}
+    path.write_text(json.dumps(config), encoding="utf-8")
+    digest, authority = web._saved_remote_access()
+    monkeypatch.setattr(web, "_REMOTE_AUTH_DIGEST", digest)
+    monkeypatch.setattr(web, "_REMOTE_HTTPS_AUTHORITY", authority)
+    monkeypatch.setattr(web, "_ALLOWED_HOSTS", {"market.example", "other.example"})
+    headers = [("host", "market.example"), ("origin", "https://market.example"),
+               ("authorization", "Basic " + base64.b64encode(credentials).decode()), ("sec-fetch-site", "same-origin")]
+    assert _call("POST", "/api/export", {"signals": []}, headers=headers)[0] == 200
+    assert _call("POST", "/api/export", headers=headers, server="192.168.1.8")[0] == 403
+    headers[0] = ("host", "market.example:80")
+    assert _call("POST", "/api/export", headers=headers)[0] == 403
+    headers[0], headers[1] = ("host", "other.example"), ("origin", "https://other.example")
+    assert _call("POST", "/api/export", headers=headers)[0] == 403
+    headers[0], headers[1] = ("host", "market.example"), ("origin", "https://attacker.example")
+    assert _call("POST", "/api/export", headers=headers)[0] == 403
+    for invalid in ("http://market.example", "https://market.example/", "https://user@market.example", "https://*.example", "https://market.example:0", 123):
+        config["public_origin"] = invalid
+        path.write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(ValueError, match="远程访问地址必须"):
+            web._saved_remote_access()
 
 
 def test_chunked_body_limit_stops_reading_and_rejects_invalid_numbers():

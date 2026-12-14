@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>登录 · KLineRadar</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; min-height: 100svh; display: grid; place-items: center; padding: 28px 20px; background: #0c1016; color: #e9edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; }
+    main { width: 100%; max-width: 380px; }
+    .brand { margin: 0 0 40px; font-size: 14px; font-weight: 650; letter-spacing: .06em; color: #aab4c3; }
+    h1 { margin: 0 0 12px; font-size: 28px; font-weight: 600; letter-spacing: -.02em; }
+    .hint { margin: 0 0 32px; color: #8e9aad; font-size: 14px; line-height: 1.7; }
+    label { display: block; margin: 0 0 10px; color: #bdc7d6; font-size: 14px; }
+    input, button { font: inherit; }
+    input { width: 100%; min-height: 50px; border: 1px solid #303a48; border-radius: 8px; background: #141b25; color: #f3f5f9; padding: 12px 14px; font-size: 16px; outline: none; }
+    input:focus { border-color: #8ca6c6; box-shadow: 0 0 0 3px #8ca6c61a; }
+    .field { margin-bottom: 22px; }
+    .password { position: relative; }
+    .password input { padding-right: 70px; }
+    .reveal { position: absolute; right: 4px; top: 4px; min-height: 42px; min-width: 60px; background: transparent; border: 0; border-radius: 6px; color: #bcc9d9; cursor: pointer; font-size: 14px; }
+    .submit { width: 100%; min-height: 50px; border: 0; border-radius: 8px; background: #e0e7f0; color: #101722; font-weight: 650; cursor: pointer; }
+    button:focus-visible { outline: 2px solid #94b9e6; outline-offset: 3px; }
+    button:disabled { opacity: .55; cursor: wait; }
+    #message { min-height: 44px; margin: 14px 0 0; color: #e9a39f; font-size: 13px; line-height: 1.6; }
+    footer { margin-top: 24px; border-top: 1px solid #202a37; padding-top: 20px; color: #738095; font-size: 12px; line-height: 1.8; }
+  </style>
+  <script src="/static/login.js?v=1" defer></script>
+</head>
+<body>
+  <main>
+    <p class="brand">KLineRadar / 交易终端</p>
+    <h1>登录交易台</h1>
+    <p class="hint">输入专用访问账号，查看行情与交易台。</p>
+    <form id="loginForm" method="post" action="/api/access/login">
+      <div class="field">
+        <label for="username">访问账号</label>
+        <input id="username" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required maxlength="256" value="trader">
+      </div>
+      <div class="field">
+        <label for="password">访问密码</label>
+        <div class="password">
+          <input id="password" name="password" type="password" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" required maxlength="256">
+          <button class="reveal" id="revealPassword" type="button" aria-controls="password" aria-pressed="false">显示</button>
+        </div>
+      </div>
+      <button class="submit" id="submitLogin" type="submit" disabled>登录</button>
+      <p id="message" role="alert" aria-live="polite"></p>
+      <noscript>请开启浏览器 JavaScript 后登录。</noscript>
+    </form>
+    <footer>使用专用访问账号，与花生壳账号无关。<br>登录有效期为 12 小时，请保管好访问密码。</footer>
+  </main>
+</body>
+</html>

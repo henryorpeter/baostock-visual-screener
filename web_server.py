@@ -5,8 +5,12 @@
 """
 import argparse
 import asyncio
+import base64
 from bisect import bisect_left, bisect_right
+import binascii
 from datetime import date, datetime, timedelta
+import hashlib
+import hmac
 import json
 import math
 import ipaddress
@@ -25,8 +29,8 @@ import numpy as np
 import pandas as pd
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
-from starlette.requests import ClientDisconnect
-from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 import uvicorn
@@ -55,6 +59,15 @@ _MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MB 请求体上限，防止大包内存�
 _MAX_EXPORT_ROWS = 10000
 _MAX_WATCHLIST_SIZE = 500
 _ALLOWED_HOSTS = set()
+_ALLOWED_HOSTS_FILE = Path(__file__).with_name(".runtime") / "allowed-hosts.txt"
+_REMOTE_AUTH_FILE = Path(__file__).with_name(".runtime") / "remote-auth.json"
+_REMOTE_AUTH_DIGEST = None
+_REMOTE_HTTPS_AUTHORITY = None
+_REMOTE_SESSION_SECONDS = 12 * 60 * 60
+_LOGIN_LOCK = threading.Lock()
+_LOGIN_FAILS = {}  # ip -> list[monotonic timestamps]
+_LOGIN_WINDOW_SECONDS = 60.0
+_LOGIN_MAX_FAILS = 10
 _CSP_HEADER = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
@@ -231,6 +244,74 @@ def _watchlist_with_quotes():
 
 async def api_index(_request):
     return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+def _remote_session_signature(expires, hostname, port):
+    message = f"kline-login-v1:{hostname}:{port}:{expires}".encode("utf-8")
+    return hmac.new(_REMOTE_AUTH_DIGEST, message, hashlib.sha256).hexdigest()
+
+
+def _login_rate_limited(client_ip):
+    now = time.monotonic()
+    with _LOGIN_LOCK:
+        stamps = [t for t in _LOGIN_FAILS.get(client_ip, ()) if now - t < _LOGIN_WINDOW_SECONDS]
+        if stamps:
+            _LOGIN_FAILS[client_ip] = stamps
+        else:
+            _LOGIN_FAILS.pop(client_ip, None)
+        return len(stamps) >= _LOGIN_MAX_FAILS
+
+
+def _record_login_failure(client_ip):
+    now = time.monotonic()
+    with _LOGIN_LOCK:
+        stamps = [t for t in _LOGIN_FAILS.get(client_ip, ()) if now - t < _LOGIN_WINDOW_SECONDS]
+        stamps.append(now)
+        _LOGIN_FAILS[client_ip] = stamps
+        if len(_LOGIN_FAILS) > 256:
+            _LOGIN_FAILS.pop(next(iter(_LOGIN_FAILS)))
+
+
+def _clear_login_failures(client_ip):
+    with _LOGIN_LOCK:
+        _LOGIN_FAILS.pop(client_ip, None)
+
+
+async def api_access_page(_request):
+    if _REMOTE_AUTH_DIGEST is None:
+        return RedirectResponse("/", status_code=303)
+    return FileResponse(STATIC_DIR / "login.html", headers={"Cache-Control": "no-store"})
+
+
+async def api_access_login(request):
+    if _REMOTE_AUTH_DIGEST is None:
+        return JSONResponse({"error": "当前未启用访问登录"}, status_code=404)
+    client_ip = (request.client.host if request.client else "") or "unknown"
+    if _login_rate_limited(client_ip):
+        return JSONResponse({"error": "登录尝试过于频繁，请 1 分钟后再试"}, status_code=429)
+    body, error = await _read_json_dict(request, max_bytes=4096)
+    if error:
+        return JSONResponse({"error": error[0]}, status_code=error[1])
+    username, password = body.get("username"), body.get("password")
+    valid_fields = all(isinstance(v, str) and 0 < len(v) <= 256 for v in (username, password))
+    # These are generated access credentials; ignore whitespace introduced by copying.
+    digest = hashlib.sha256(f"{username.strip()}:{password.strip()}".encode("utf-8")).digest() if valid_fields else b""
+    if not hmac.compare_digest(digest, _REMOTE_AUTH_DIGEST):
+        _record_login_failure(client_ip)
+        return JSONResponse({"error": "账号或密码不正确，请检查是否完整复制"}, status_code=401)
+    _clear_login_failures(client_ip)
+    secure = request.url.scheme == "https"
+    expires = str(int(time.time()) + _REMOTE_SESSION_SECONDS)
+    hostname = (request.url.hostname or "").rstrip(".").lower()
+    signature = _remote_session_signature(expires, hostname, request.url.port or (443 if secure else 80))
+    response = JSONResponse({"ok": True})
+    response.set_cookie("kline_access", expires + "." + signature, max_age=_REMOTE_SESSION_SECONDS,
+                        secure=secure, httponly=True, samesite="strict")
+    return response
+
+
+async def api_access_session(_request):
+    return JSONResponse({"ok": True})
 
 
 async def api_health(_request):
@@ -1696,6 +1777,9 @@ async def _handle_unexpected_error(_request, exc):
 
 routes = [
     Route("/", api_index),
+    Route("/login", api_access_page),
+    Route("/api/access/login", api_access_login, methods=["POST"]),
+    Route("/api/access/session", api_access_session),
     Route("/api/health", api_health),
     Route("/api/capabilities", api_capabilities),
     Route("/api/bootstrap", api_bootstrap),
@@ -1779,12 +1863,19 @@ class _SecurityMiddleware:
         if sum(k.lower() == b"host" for k, _ in headers) != 1:
             await _reject("无效的 Host 请求头", 400)
             return
-        if sum(k.lower() == b"origin" for k, _ in headers) > 1 or sum(k.lower() == b"sec-fetch-site" for k, _ in headers) > 1:
+        if any(sum(k.lower() == key for k, _ in headers) > 1
+               for key in (b"origin", b"sec-fetch-site", b"authorization")):
             await _reject("检测到重复的安全请求头", 400)
             return
         try:
             host_url = urlparse("//" + hdrs.get(b"host", ""))
             hostname = (host_url.hostname or "").rstrip(".").lower()
+            # Some local tunnels terminate TLS without forwarding its scheme.
+            # Trust only the configured HTTPS authority arriving over loopback.
+            server_host = str((scope.get("server") or ("", 0))[0]).lower()
+            if (_REMOTE_HTTPS_AUTHORITY is not None and server_host in ("127.0.0.1", "::1") and
+                    (hostname, host_url.port or 443) == _REMOTE_HTTPS_AUTHORITY):
+                scope = dict(scope, scheme="https")
             default_port = 443 if scope.get("scheme") == "https" else 80
             host_port = host_url.port if host_url.port is not None else default_port
             if not hostname or host_port == 0 or host_url.username is not None or host_url.password is not None or host_url.path or host_url.query or host_url.fragment:
@@ -1799,6 +1890,40 @@ class _SecurityMiddleware:
             return
 
         method = scope.get("method", "GET").upper()
+        # Health/build metadata must remain readable by the local launcher.
+        path = scope.get("path", "")
+        public_probe = method in ("GET", "HEAD") and path in ("/api/health", "/api/capabilities", "/login", "/static/login.js")
+        login_request = method == "POST" and path == "/api/access/login"
+        if _REMOTE_AUTH_DIGEST is not None and not (public_probe or login_request):
+            token = Request(scope).cookies.get("kline_access", "")
+            session_ok = False
+            if re.fullmatch(r"[0-9]{10,12}\.[0-9a-f]{64}", token):
+                expires, signature = token.split(".")
+                remaining = int(expires) - int(time.time())
+                session_ok = (0 < remaining <= _REMOTE_SESSION_SECONDS and hmac.compare_digest(
+                    signature, _remote_session_signature(expires, hostname, host_port)))
+            scheme, _, token = hdrs.get(b"authorization", "").partition(" ")
+            credential_digest = b""
+            client_ip = ((scope.get("client") or ("", 0))[0] or "unknown")
+            if scheme.lower() == "basic" and token and len(token) <= 512:
+                if _login_rate_limited(client_ip):
+                    response = JSONResponse({"error": "登录尝试过于频繁，请 1 分钟后再试"}, status_code=429,
+                                            headers={"Cache-Control": "no-store"})
+                    await response(scope, receive, _send_with_headers)
+                    return
+                try:
+                    credential_digest = hashlib.sha256(base64.b64decode(token, validate=True)).digest()
+                except (ValueError, binascii.Error):
+                    pass
+            if not session_ok and not hmac.compare_digest(credential_digest, _REMOTE_AUTH_DIGEST):
+                if scheme.lower() == "basic":
+                    _record_login_failure(client_ip)
+                response = (RedirectResponse("/login", status_code=303, headers={"Cache-Control": "no-store"})
+                            if method in ("GET", "HEAD") and not path.startswith(("/api/", "/static/"))
+                            else JSONResponse({"error": "请先登录交易终端"}, status_code=401,
+                                              headers={"Cache-Control": "no-store"}))
+                await response(scope, receive, _send_with_headers)
+                return
         is_mutating = method in ("POST", "PUT", "PATCH", "DELETE")
         if scope.get("path", "").startswith("/api/") or is_mutating:
             sfs = hdrs.get(b"sec-fetch-site", "").lower()
@@ -1864,9 +1989,43 @@ def _parse_allowed_hosts(value):
     return hosts
 
 
+def _saved_allowed_hosts():
+    try:
+        return _parse_allowed_hosts(_ALLOWED_HOSTS_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+
+
+def _saved_remote_access():
+    try:
+        config = json.loads(_REMOTE_AUTH_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, None
+    digest = config.get("credential_sha256") if isinstance(config, dict) else None
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("远程登录配置无效，请重新生成至少 24 字节的随机访问口令")
+    authority = None
+    origin = config.get("public_origin")
+    if origin is not None:
+        try:
+            parsed = urlparse(origin)
+            hostname = (parsed.hostname or "").rstrip(".").lower()
+            if (parsed.scheme != "https" or not hostname or parsed.username is not None or
+                    parsed.password is not None or parsed.path or parsed.params or parsed.query or parsed.fragment or
+                    parsed.port == 0):
+                raise ValueError("invalid origin")
+            _parse_allowed_hosts(hostname)
+            authority = (hostname, parsed.port or 443)
+        except (TypeError, AttributeError, ValueError, argparse.ArgumentTypeError) as exc:
+            raise ValueError("远程访问地址必须是完整的 HTTPS 来源地址，不含路径或账号") from exc
+    # The credential is a generated high-entropy token, never a user-chosen password.
+    return bytes.fromhex(digest), authority
+
+
 def run_server(host="127.0.0.1", port=8506, open_browser=False, allowed_hosts=None, log_config=uvicorn.config.LOGGING_CONFIG):
-    global _ALLOWED_HOSTS
-    _ALLOWED_HOSTS = set(allowed_hosts or ())
+    global _ALLOWED_HOSTS, _REMOTE_AUTH_DIGEST, _REMOTE_HTTPS_AUTHORITY
+    _ALLOWED_HOSTS = _saved_allowed_hosts() if allowed_hosts is None else set(allowed_hosts)
+    _REMOTE_AUTH_DIGEST, _REMOTE_HTTPS_AUTHORITY = _saved_remote_access()
     _ensure_utf8_stdio()
     # Acquire the real listening port before any scheduler or trader can run.
     with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM) as listener:
@@ -1897,7 +2056,7 @@ if __name__ == "__main__":
     parser.add_argument("--host", default="127.0.0.1", help="监听地址（如需局域网手机访问可传 0.0.0.0）")
     parser.add_argument("--port", type=int, default=8506)
     parser.add_argument("--open", action="store_true", help="自动打开浏览器")
-    parser.add_argument("--allowed-hosts", type=_parse_allowed_hosts, default=set(), help="显式允许的反向代理域名或别名，逗号分隔，不含协议/端口")
+    parser.add_argument("--allowed-hosts", type=_parse_allowed_hosts, default=None, help="显式允许的反向代理域名或别名，逗号分隔，不含协议/端口；默认读取 .runtime/allowed-hosts.txt")
     args = parser.parse_args()
     print(f"KLineRadar running at http://localhost:{args.port}")
     run_server(host=args.host, port=args.port, open_browser=args.open, allowed_hosts=args.allowed_hosts)

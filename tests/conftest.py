@@ -16,6 +16,9 @@ def sandbox_cache(tmp_path_factory):
     # Even code running after a per-test fixture tears down must not open the user's cache.
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(db, "CACHE_DB", tmp_path_factory.mktemp("kline") / "fallback.sqlite3")
+        access_dir = tmp_path_factory.mktemp("access")
+        patch.setattr("web_server._ALLOWED_HOSTS_FILE", access_dir / "allowed-hosts.txt")
+        patch.setattr("web_server._REMOTE_AUTH_FILE", access_dir / "remote-auth.json")
         yield
 
 
