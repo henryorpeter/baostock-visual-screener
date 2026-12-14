@@ -42,8 +42,8 @@ echo ====================================================
 echo  正在启动 KLineRadar A股选股与看盘终端...
 echo  本机访问: http://127.0.0.1:%PORT%
 echo ====================================================
-rem 校验依赖版本；已有本项目实例直接打开；其他程序占用时明确报错，绝不强杀。
-"%PY_EXE%" launcher.py --port %PORT% --prepare
+rem 校验依赖版本；已有最新版直接打开；若为本目录旧版 KLineRadar 则自动替换；其他程序占用时明确报错，绝不强杀。
+"%PY_EXE%" launcher.py --port %PORT% --prepare --replace-stale
 set "KR_EXIT=%ERRORLEVEL%"
 pause
 exit /b %KR_EXIT%

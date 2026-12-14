@@ -101,3 +101,27 @@ def test_source_revision_detects_python_and_frontend_changes(monkeypatch):
         before = launcher.source_revision()
         (task_root / "stock_cache.sqlite3").write_bytes(b"dynamic")
         assert launcher.source_revision() == before
+
+
+def test_launcher_replace_stale_restarts_only_verified_own_server(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(launcher, "running_instance", lambda port: "ours")
+    monkeypatch.setattr(launcher, "capabilities", lambda port: {"build_revision": "old-rev"})
+    monkeypatch.setattr(launcher, "_stop_stale_own_server", lambda port: calls.append(("stop", port)) or True)
+    monkeypatch.setattr(launcher, "prepare_environment", lambda: calls.append("prepare"))
+    monkeypatch.setitem(sys.modules, "web_server", SimpleNamespace(run_server=lambda **kw: calls.append(("run", kw))))
+    assert launcher.main(["--prepare", "--replace-stale", "--no-browser"]) == 0
+    assert calls == [("stop", 8506), "prepare", ("run", {"port": 8506, "open_browser": False})]
+    assert "已自动关闭旧进程" in capsys.readouterr().out
+
+    # If stale process cannot be verified as our workspace server, refuse safely without launching.
+    calls.clear()
+    monkeypatch.setattr(launcher, "_stop_stale_own_server", lambda port: False)
+    assert launcher.main(["--prepare", "--replace-stale", "--no-browser"]) == 1
+    assert calls == []
+    assert "端口 8506 仍在运行旧版本" in capsys.readouterr().err
+
+    # Unrelated service on port must never trigger _stop_stale_own_server.
+    monkeypatch.setattr(launcher, "running_instance", lambda port: "other")
+    monkeypatch.setattr(launcher, "_stop_stale_own_server", lambda port: (_ for _ in ()).throw(AssertionError("must not touch other")))
+    assert launcher.main(["--prepare", "--replace-stale", "--no-browser"]) == 1
