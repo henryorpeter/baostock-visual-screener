@@ -1460,8 +1460,17 @@ def _ths_turnover(code, cache_bucket, period="last"):
         return {}
 
 
+_EM_TURNOVER_OFFLINE_UNTIL = 0.0
+_EM_TURNOVER_LOCK = threading.Lock()
+
+
 @lru_cache(maxsize=128)
 def _em_turnover(code, start, end, cache_bucket):
+    global _EM_TURNOVER_OFFLINE_UNTIL
+    now = time.monotonic()
+    with _EM_TURNOVER_LOCK:
+        if now < _EM_TURNOVER_OFFLINE_UNTIL:
+            return {}
     try:
         frame = _history_eastmoney(code, start, end, timeout=3, retries=1)
         return {
@@ -1469,6 +1478,8 @@ def _em_turnover(code, start, end, cache_bucket):
             for row in frame.itertuples(index=False) if np.isfinite(row.turn) and row.turn >= 0
         }
     except (RuntimeError, ValueError, TypeError, KeyError):
+        with _EM_TURNOVER_LOCK:
+            _EM_TURNOVER_OFFLINE_UNTIL = time.monotonic() + 60.0
         return {}
 
 
@@ -1526,15 +1537,29 @@ def fetch_kline_daily_stats(code, days, latest_volume=None):
     missing = days.difference(result)
     if not missing:
         return result
-    ths = dict(_ths_turnover(code, bucket))
-    years = {day[:4] for day in missing.difference(ths) if day < today}
-    year_futures = [
-        _LIVE_POOL.submit(_ths_turnover, code, bucket if year == today[:4] else bucket // 720, year)
-        for year in years
-    ]
-    for future in as_completed(year_futures):
-        for day, row in future.result().items():
-            ths.setdefault(day, row)
+    hist_years = {day[:4] for day in missing if day[:4] < today[:4]}
+    if not hist_years:
+        ths = dict(_ths_turnover(code, bucket))
+    else:
+        f_last = _LIVE_POOL.submit(_ths_turnover, code, bucket)
+        year_futures = [
+            _LIVE_POOL.submit(_ths_turnover, code, bucket // 720, year)
+            for year in hist_years
+        ]
+        ths = dict(f_last.result())
+        for future in as_completed(year_futures):
+            for day, row in future.result().items():
+                ths.setdefault(day, row)
+    # 若当年较早日期不在 last.js 窗口内，补拉当年全年文件。
+    extra_years = {day[:4] for day in missing.difference(ths) if day < today and day[:4] not in hist_years}
+    if extra_years:
+        extra_futures = [
+            _LIVE_POOL.submit(_ths_turnover, code, bucket if year == today[:4] else bucket // 720, year)
+            for year in extra_years
+        ]
+        for future in as_completed(extra_futures):
+            for day, row in future.result().items():
+                ths.setdefault(day, row)
     result.update({day: (turn, "同花顺公开日线口径", amount)
                    for day, (turn, source, volume, amount) in ths.items()
                    if day in missing and usable(day, volume)})

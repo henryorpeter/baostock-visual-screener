@@ -1,5 +1,5 @@
 """纯 NumPy 向量化技术指标、20 套选股策略引擎、历史胜率速验与外部软件导出工具。"""
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict
 from datetime import datetime, timedelta, timezone
 from itertools import groupby
@@ -25,7 +25,7 @@ _PULLBACK_STRATEGIES = frozenset(("上升趋势跌停反包", "涨停洗盘策�
 LIVE_ANALYSIS_VERSION = "snapshot-analysis-v1"
 
 
-def _snapshot_error(q, now):
+def _snapshot_error(q, now, *, _ctx=None):
     if not isinstance(q, dict) or not q:
         return "缺少快照"
     keys = ("open", "high", "low", "close", "prev_close", "volume", "amount", "turn", "pctChg")
@@ -47,33 +47,52 @@ def _snapshot_error(q, now):
     try:
         if not isinstance(raw, str) or len(raw) != 14 or not raw.isascii() or not raw.isdigit():
             raise ValueError()
-        stamp = datetime.strptime(raw, "%Y%m%d%H%M%S").replace(tzinfo=now.tzinfo)
+        stamp = datetime(
+            int(raw[0:4]), int(raw[4:6]), int(raw[6:8]),
+            int(raw[8:10]), int(raw[10:12]), int(raw[12:14]),
+            tzinfo=now.tzinfo,
+        )
     except ValueError:
         return "快照时间无效"
-    if stamp > now or q.get("date") != stamp.date().isoformat() or stamp.strftime("%H:%M") < "09:30":
+    raw_hm = raw[8:10] + ":" + raw[10:12]
+    raw_date = f"{raw[0:4]}-{raw[4:6]}-{raw[6:8]}"
+    if stamp > now or q.get("date") != raw_date or raw_hm < "09:30":
         return "快照日期或时间不匹配"
-    if stamp.date() != now.date():
-        if (now.weekday() < 5 and now.strftime("%H:%M") >= "09:30"
-                or not 0 <= (now.date() - stamp.date()).days <= 7 or stamp.strftime("%H:%M") < "15:00"):
-            return "未取得当日行情"
+    if _ctx is not None:
+        now_date, now_weekday, now_hm, cutoff_min = _ctx
     else:
+        now_date = now.date()
+        now_weekday = now.weekday()
+        now_hm = now.strftime("%H:%M")
         cutoff = now
-        if "11:30" <= now.strftime("%H:%M") < "13:00":
+        if "11:30" <= now_hm < "13:00":
             cutoff = now.replace(hour=11, minute=30, second=0, microsecond=0)
-        elif now.strftime("%H:%M") >= "15:00":
+        elif now_hm >= "15:00":
             cutoff = now.replace(hour=15, minute=0, second=0, microsecond=0)
-        if stamp < cutoff - timedelta(seconds=120):
-            return "快照过期"
+        cutoff_min = cutoff - timedelta(seconds=120)
+    if stamp.date() != now_date:
+        if (now_weekday < 5 and now_hm >= "09:30"
+                or not 0 <= (now_date - stamp.date()).days <= 7 or raw_hm < "15:00"):
+            return "未取得当日行情"
+    elif stamp < cutoff_min:
+        return "快照过期"
     return ""
 
 
 def merge_live_market(frames, snapshots, now, history_date):
     """Build read-only analysis bars from verified cumulative snapshots; never persist unfinished bars."""
     now = now or datetime.now(timezone(timedelta(hours=8)))
+    now_hm = now.strftime("%H:%M")
+    cutoff = now
+    if "11:30" <= now_hm < "13:00":
+        cutoff = now.replace(hour=11, minute=30, second=0, microsecond=0)
+    elif now_hm >= "15:00":
+        cutoff = now.replace(hour=15, minute=0, second=0, microsecond=0)
+    ctx = (now.date(), now.weekday(), now_hm, cutoff - timedelta(seconds=120))
     accepted, skipped = {}, Counter()
     for code in frames:
         q = snapshots.get(code)
-        error = _snapshot_error(q, now)
+        error = _snapshot_error(q, now, _ctx=ctx)
         if error:
             skipped[error] += 1
         elif q.get("code", code) != code:
@@ -81,33 +100,37 @@ def merge_live_market(frames, snapshots, now, history_date):
         else:
             accepted[code] = q
     day = max((q["date"] for q in accepted.values()), default="")
-    cuts = {code: bisect_left(item[0], day) for code, item in frames.items()} if day else {}
     history_day = history_date
     merged, used = {}, {}
+    fields = ("open", "high", "low", "close", "volume", "amount", "turn", "pctChg")
     for code, q in accepted.items():
         if q["date"] != day:
             skipped["快照不属于最新交易日"] += 1
             continue
-        item, cut = frames[code], cuts[code]
-        if len(item[0]) and str(item[0][-1]) > day:
+        item = frames[code]
+        dates = item[0]
+        cut = bisect_left(dates, day)
+        if len(dates) and str(dates[-1]) > day:
             skipped["快照早于已有日线"] += 1
             continue
         if not history_day:
             skipped["无法独立确认前一交易日"] += 1
             continue
-        if not cut or str(item[0][cut-1]) != history_day:
+        if not cut or str(dates[cut - 1]) != history_day:
             skipped["历史日线尚未更新"] += 1
             continue
-        last_close = float(item[4][cut-1])
+        last_close = float(item[4][cut - 1])
         if not math.isfinite(last_close) or abs(last_close - q["prev_close"]) > .00501:
             skipped["昨收或复权口径不一致"] += 1
             continue
         columns = []
-        for values, field in zip(item[1:], ("open", "high", "low", "close", "volume", "amount", "turn", "pctChg")):
-            values = np.append(values[:cut], q[field])
-            values.setflags(write=False)
-            columns.append(values)
-        merged[code] = (tuple(item[0][:cut]) + (day,), *columns)
+        for values, field in zip(item[1:], fields):
+            out = np.empty(cut + 1, dtype=np.float64)
+            out[:cut] = values[:cut]
+            out[cut] = q[field]
+            out.setflags(write=False)
+            columns.append(out)
+        merged[code] = (dates[:cut] + (day,), *columns)
         used[code] = q
     stamps = sorted(q["quote_ts"] for q in used.values())
     closed = bool(stamps) and all(s[8:12] >= "1500" for s in stamps)
@@ -121,14 +144,50 @@ def merge_live_market(frames, snapshots, now, history_date):
     }
 
 
+def _slice_market_arrays(data, start, end):
+    """从已缓存的超集窗口零拷贝切出 [start, end]，避免重复扫描 SQLite。"""
+    sliced = {}
+    for code, item in data.items():
+        dates = item[0]
+        if not dates:
+            continue
+        lo = 0 if dates[0] >= start else bisect_left(dates, start)
+        hi = len(dates) if dates[-1] <= end else bisect_right(dates, end)
+        if lo >= hi:
+            continue
+        if lo == 0 and hi == len(dates):
+            sliced[code] = item
+        else:
+            sliced[code] = (dates[lo:hi], *(col[lo:hi] for col in item[1:]))
+    return sliced
+
+
+def _find_superset_locked(db_path, start, end, db_rows, db_newest, db_rev):
+    for (c_db, c_start, c_end, c_rows, c_newest, c_rev), c_data in reversed(_ARRAY_CACHE.items()):
+        if (c_db == db_path and c_rows == db_rows and c_newest == db_newest and c_rev == db_rev
+                and c_start <= start and c_end >= end):
+            return c_data
+    return None
+
+
 def load_market_arrays(start, end, db_rows, db_newest, db_rev="0"):
-    """纯 Python 线程安全 LRU 缓存版全市场 NumPy 数组加载（不依赖 Streamlit 装饰器内部属性）。"""
-    key = (str(db.CACHE_DB.resolve()), start, end, db_rows, db_newest, db_rev)
+    """纯 Python 线程安全 LRU 缓存版全市场 NumPy 数组加载（支持超集窗口零拷贝复用）。"""
+    db_path = str(db.CACHE_DB.resolve())
+    key = (db_path, start, end, db_rows, db_newest, db_rev)
     with _ARRAY_CACHE_LOCK:
         cached = _ARRAY_CACHE.get(key)
         if cached is not None:
             _ARRAY_CACHE.move_to_end(key)
             return cached
+        superset = _find_superset_locked(db_path, start, end, db_rows, db_newest, db_rev)
+    if superset is not None:
+        data = _slice_market_arrays(superset, start, end)
+        with _ARRAY_CACHE_LOCK:
+            _ARRAY_CACHE[key] = data
+            _ARRAY_CACHE.move_to_end(key)
+            while len(_ARRAY_CACHE) > 4:
+                _ARRAY_CACHE.popitem(last=False)
+        return data
     # ponytail: serialize cold loads to bound peak memory; split by key if cold-load contention matters.
     with _ARRAY_LOAD_LOCK:
         with _ARRAY_CACHE_LOCK:
@@ -136,30 +195,76 @@ def load_market_arrays(start, end, db_rows, db_newest, db_rev="0"):
             if cached is not None:
                 _ARRAY_CACHE.move_to_end(key)
                 return cached
-        data = _load_market_arrays_raw(start, end)
+            superset = _find_superset_locked(db_path, start, end, db_rows, db_newest, db_rev)
+        data = _slice_market_arrays(superset, start, end) if superset is not None else _load_market_arrays_raw(start, end)
         with _ARRAY_CACHE_LOCK:
             _ARRAY_CACHE[key] = data
             _ARRAY_CACHE.move_to_end(key)
-            while len(_ARRAY_CACHE) > 3:
+            while len(_ARRAY_CACHE) > 4:
                 _ARRAY_CACHE.popitem(last=False)
         return data
 
 
+def warm_market_cache(lookback_days=420):
+    """启动后后台静默预热全市场内存缓存，覆盖选股、精选与 60~120 日回测窗口。"""
+    try:
+        db_rows, db_newest, db_rev = db._cache_version()
+        if not db_newest or not db_rows:
+            return
+        start = (pd.Timestamp(db_newest) - pd.Timedelta(days=int(lookback_days))).strftime("%Y-%m-%d")
+        today = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+        load_market_arrays(start, max(db_newest, today), db_rows, db_newest, db_rev)
+    except Exception:
+        pass
+
+
+def _trim_indicators(feat):
+    if feat is None:
+        return None
+    o, h, l, c, v, amt, pct, ma5, ma10, ma20, ma25, ma60, rsi, macd, sig, k_arr, d_arr, vol_ma5, vol_ma20 = feat
+    n = len(c)
+    valid = ~(np.isnan(ma25) | np.isnan(rsi) | np.isnan(macd) | np.isnan(sig) | np.isnan(k_arr) | np.isnan(d_arr))
+    if not valid[-1]:
+        return None
+    if valid[24:].all():
+        if n - 24 < 3:
+            return None
+        sl = slice(24, None)
+        return tuple(arr[sl] for arr in feat)
+    if int(valid.sum()) < 3:
+        return None
+    return tuple(arr[valid] for arr in feat)
+
+
+_UNSET = object()
+
+
 def _cached_indicators(code, item, trim=True):
     _, o, h, l, c, v, amt, _, pct = item
-    key = (code, id(c), trim)
+    key = (code, id(c))
     with _ARRAY_CACHE_LOCK:
         cached = _FEAT_CACHE.get(key)
         if cached is not None and cached[0] is c:
             _FEAT_CACHE.move_to_end(key)
-            return cached[1]
-    feat = _fast_indicators_np(o, h, l, c, v, amt, pct, trim=trim)
+            full_feat, trimmed_feat = cached[1], cached[2]
+            if not trim:
+                return full_feat
+            if trimmed_feat is not _UNSET:
+                return trimmed_feat
+        else:
+            full_feat = _UNSET
+    if full_feat is _UNSET:
+        full_feat = _fast_indicators_np(o, h, l, c, v, amt, pct, trim=False)
+    trimmed_feat = _trim_indicators(full_feat) if trim else _UNSET
     with _ARRAY_CACHE_LOCK:
-        _FEAT_CACHE[key] = (c, feat)
+        prev = _FEAT_CACHE.get(key)
+        if prev is not None and prev[0] is c and prev[2] is not _UNSET and trimmed_feat is _UNSET:
+            trimmed_feat = prev[2]
+        _FEAT_CACHE[key] = (c, full_feat, trimmed_feat)
         _FEAT_CACHE.move_to_end(key)
         while len(_FEAT_CACHE) > 12000:
             _FEAT_CACHE.popitem(last=False)
-    return feat
+    return trimmed_feat if trim else full_feat
 
 
 STRATEGIES = {
@@ -263,10 +368,16 @@ def _load_market_arrays_raw(start, end):
     return market
 
 
+_BOARD_LIMIT_FN = None
+
+
 def _limit_pct_threshold(code, name="", trade_date=None):
     """策略阈值比当日板块限制低0.5个百分点；不作为实际涨跌停价格。"""
-    from sync import _board_limit_ratio
-    return round(_board_limit_ratio(code, name, trade_date) * 100 - .5, 1)
+    global _BOARD_LIMIT_FN
+    if _BOARD_LIMIT_FN is None:
+        from sync import _board_limit_ratio
+        _BOARD_LIMIT_FN = _board_limit_ratio
+    return round(_BOARD_LIMIT_FN(code, name, trade_date) * 100 - .5, 1)
 
 
 def _strategy_limit_context(code, name, dates, pct):
@@ -296,6 +407,13 @@ def _rolling_mean_1d(arr, window):
     return out
 
 
+def _rolling_mean_from_cs(cs, n, window):
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n >= window:
+        out[window - 1:] = (cs[window:] - cs[:-window]) / float(window)
+    return out
+
+
 def _ema_1d(arr, span):
     n = len(arr)
     if n == 0:
@@ -304,13 +422,13 @@ def _ema_1d(arr, span):
         return pd.Series(arr).ewm(span=span, adjust=False).mean().to_numpy(dtype=np.float64)
     alpha = 2.0 / (span + 1.0)
     one_minus = 1.0 - alpha
-    out = np.empty(n, dtype=np.float64)
-    val = float(arr[0])
-    out[0] = val
+    vals = arr.tolist()
+    val = vals[0]
+    out = [val] * n
     for idx in range(1, n):
-        val = alpha * float(arr[idx]) + one_minus * val
+        val = alpha * vals[idx] + one_minus * val
         out[idx] = val
-    return out
+    return np.asarray(out, dtype=np.float64)
 
 
 def _fast_indicators_np(o, h, l, c, v, amt, pct, trim=True):
@@ -319,11 +437,21 @@ def _fast_indicators_np(o, h, l, c, v, amt, pct, trim=True):
     if n < 27:
         return None
 
-    ma5 = _rolling_mean_1d(c, 5)
-    ma10 = _rolling_mean_1d(c, 10)
-    ma20 = _rolling_mean_1d(c, 20)
-    ma25 = _rolling_mean_1d(c, 25)
-    ma60 = _rolling_mean_1d(c, 60)
+    if np.isnan(c).any():
+        ma5 = _rolling_mean_1d(c, 5)
+        ma10 = _rolling_mean_1d(c, 10)
+        ma20 = _rolling_mean_1d(c, 20)
+        ma25 = _rolling_mean_1d(c, 25)
+        ma60 = _rolling_mean_1d(c, 60)
+    else:
+        cs_c = np.empty(n + 1, dtype=np.float64)
+        cs_c[0] = 0.0
+        np.cumsum(c, out=cs_c[1:])
+        ma5 = _rolling_mean_from_cs(cs_c, n, 5)
+        ma10 = _rolling_mean_from_cs(cs_c, n, 10)
+        ma20 = _rolling_mean_from_cs(cs_c, n, 20)
+        ma25 = _rolling_mean_from_cs(cs_c, n, 25)
+        ma60 = _rolling_mean_from_cs(cs_c, n, 60)
 
     # Wilder RSI 与看盘图表一致，避免策略金叉与图表读数采用不同算法。
     diff = np.diff(c)
@@ -351,54 +479,46 @@ def _fast_indicators_np(o, h, l, c, v, amt, pct, trim=True):
     else:
         low9 = np.full(n, np.nan, dtype=np.float64)
         high9 = np.full(n, np.nan, dtype=np.float64)
-        low9[8:] = np.min(np.lib.stride_tricks.sliding_window_view(l, 9), axis=1)
-        high9[8:] = np.max(np.lib.stride_tricks.sliding_window_view(h, 9), axis=1)
+        l3 = np.minimum(np.minimum(l[:-2], l[1:-1]), l[2:])
+        low9[8:] = np.minimum(np.minimum(l3[:-6], l3[3:-3]), l3[6:])
+        h3 = np.maximum(np.maximum(h[:-2], h[1:-1]), h[2:])
+        high9[8:] = np.maximum(np.maximum(h3[:-6], h3[3:-3]), h3[6:])
 
     diff_hl = high9 - low9
-    k_arr = np.full(n, np.nan, dtype=np.float64)
+    rsv_arr = np.full(n, np.nan, dtype=np.float64)
     valid_hl = (~np.isnan(diff_hl)) & (diff_hl != 0.0) & (~np.isnan(c))
-    k_arr[valid_hl] = 100.0 * (c[valid_hl] - low9[valid_hl]) / diff_hl[valid_hl]
-    k_arr[(~np.isnan(diff_hl)) & (diff_hl == 0.0) & (~np.isnan(c))] = 50.0
+    rsv_arr[valid_hl] = 100.0 * (c[valid_hl] - low9[valid_hl]) / diff_hl[valid_hl]
+    rsv_arr[(~np.isnan(diff_hl)) & (diff_hl == 0.0) & (~np.isnan(c))] = 50.0
 
-    d_arr = np.full(n, np.nan, dtype=np.float64)
+    k_list = rsv_arr.tolist()
+    d_list = [float("nan")] * n
     k_prev = d_prev = 50.0
-    for idx, rsv in enumerate(k_arr):
-        rsv = float(rsv)
-        if math.isfinite(rsv):
+    _isfinite = math.isfinite
+    for idx, rsv in enumerate(k_list):
+        if _isfinite(rsv):
             k_prev = (2.0 * k_prev + rsv) / 3.0
             d_prev = (2.0 * d_prev + k_prev) / 3.0
-            k_arr[idx], d_arr[idx] = k_prev, d_prev
+            k_list[idx] = k_prev
+            d_list[idx] = d_prev
+    k_arr = np.asarray(k_list, dtype=np.float64)
+    d_arr = np.asarray(d_list, dtype=np.float64)
 
-    vol_ma5 = _rolling_mean_1d(v, 5)
-    vol_ma20 = _rolling_mean_1d(v, 20)
+    if np.isnan(v).any():
+        vol_ma5 = _rolling_mean_1d(v, 5)
+        vol_ma20 = _rolling_mean_1d(v, 20)
+    else:
+        cs_v = np.empty(n + 1, dtype=np.float64)
+        cs_v[0] = 0.0
+        np.cumsum(v, out=cs_v[1:])
+        vol_ma5 = _rolling_mean_from_cs(cs_v, n, 5)
+        vol_ma20 = _rolling_mean_from_cs(cs_v, n, 20)
 
+    full_feat = (o, h, l, c, v, amt, pct, ma5, ma10, ma20, ma25, ma60,
+                 rsi, macd, sig, k_arr, d_arr, vol_ma5, vol_ma20)
     if not trim:
         # Backtests use original bar indices. Trimming 24 warm-up rows here shifts signals into the future.
-        return (o, h, l, c, v, amt, pct, ma5, ma10, ma20, ma25, ma60,
-                rsi, macd, sig, k_arr, d_arr, vol_ma5, vol_ma20)
-
-    valid = ~(np.isnan(ma25) | np.isnan(rsi) | np.isnan(macd) | np.isnan(sig) | np.isnan(k_arr) | np.isnan(d_arr))
-    if not valid[-1]:
-        return None
-    if valid[24:].all():
-        if n - 24 < 3:
-            return None
-        sl = slice(24, None)
-        return (
-            o[sl], h[sl], l[sl], c[sl], v[sl], amt[sl], pct[sl],
-            ma5[sl], ma10[sl], ma20[sl], ma25[sl], ma60[sl],
-            rsi[sl], macd[sl], sig[sl], k_arr[sl], d_arr[sl],
-            vol_ma5[sl], vol_ma20[sl],
-        )
-
-    if int(valid.sum()) < 3:
-        return None
-    return (
-        o[valid], h[valid], l[valid], c[valid], v[valid], amt[valid], pct[valid],
-        ma5[valid], ma10[valid], ma20[valid], ma25[valid], ma60[valid],
-        rsi[valid], macd[valid], sig[valid], k_arr[valid], d_arr[valid],
-        vol_ma5[valid], vol_ma20[valid],
-    )
+        return full_feat
+    return _trim_indicators(full_feat)
 
 
 def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None, recent_limit=None):
@@ -418,14 +538,12 @@ def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None
         elif name == "涨停回马枪策略":
             if c[-1] > o[-1] and c[-1] > ma5[-1] and v[-1] < vol_ma20[-1]:
                 if recent_limit is None:
-                    ret = np.nan_to_num(pct, nan=0.0)
-                    recent_limit = bool((ret[-11:-1] >= limit_pct).any())
+                    recent_limit = bool((pct[-11:-1] >= limit_pct).any())
                 ok = recent_limit
         elif name == "涨停横盘策略":
             if len(c) >= 6 and c[-1] > 0:
                 if recent_limit is None:
-                    ret = np.nan_to_num(pct, nan=0.0)
-                    recent_limit = bool((ret[-11:-1] >= limit_pct).any())
+                    recent_limit = bool((pct[-11:-1] >= limit_pct).any())
                 ok = (
                     recent_limit
                     and (np.std(c[-5:], ddof=1) / c[-1] < 0.04)

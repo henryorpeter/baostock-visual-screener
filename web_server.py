@@ -408,10 +408,14 @@ def _run_screen_core(body, emit=None):
     _report(10, f"正在加载本地行情缓存（{len(selected):,} 只股票）…", 0, len(selected), 0)
     lookback_start = min(start_dt, end_dt - timedelta(days=210))
     db_rows, db_newest, db_rev = version
+    need_live_snaps = live and end_str >= today_dt.isoformat()
+    f_snaps = paper_trader._PICK_IO_POOL.submit(sync._fetch_tencent_snapshots, selected) if need_live_snaps else None
     frames = engine.load_market_arrays(
         lookback_start.strftime("%Y-%m-%d"), end_str, db_rows, db_newest, db_rev
     )
     if not frames:
+        if f_snaps is not None:
+            f_snaps.cancel()
         return None, ("本地没有所选日期区间的行情缓存，请先同步行情", 400)
 
     snapshots = {}
@@ -419,10 +423,10 @@ def _run_screen_core(body, emit=None):
     analysis = {"mode": "historical", "date": max(str(f[0][-1]) for f in frames.values() if len(f[0])),
                 "source": "本地日线", "available": True, "used": len(frames), "skipped": {},
                 "generated_at": paper_trader._now_cn().strftime("%Y-%m-%d %H:%M:%S"), "notice": "已收盘日线分析"}
-    if live and end_str >= today_dt.isoformat():
+    if need_live_snaps:
         _report(18, f"正在获取 {len(selected):,} 只股票的最新快照并核验时间、量额和复权口径…", 0, len(selected), 0)
         try:
-            raw_snapshots = sync._fetch_tencent_snapshots(selected)
+            raw_snapshots = f_snaps.result() if f_snaps is not None else sync._fetch_tencent_snapshots(selected)
         except Exception:
             raw_snapshots = {}
         history_day = sync._live_history_day(raw_snapshots, paper_trader._now_cn())
@@ -757,14 +761,21 @@ def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info)
         base_kline = _merge_live_bar_into_kline(base_kline, live_info["quote"], interval, already_resampled=use_ext)
     kdf = charts._resample_kline(base_kline, interval, already_resampled=use_ext)
     analysis = patterns.analyze_kline(kdf, interval=interval)
-    bars = []
-    for row in kdf.itertuples(index=False):
-        rec = {"time": row.time}
-        for col in _KLINE_EXPORT_COLS[1:]:
-            val = getattr(row, col, None)
-            nd = 0 if col in _KLINE_VOL_COLS else (4 if col in _KLINE_4D_COLS else (2 if col in _KLINE_2D_COLS else 3))
-            rec[col] = _clean_num(val, nd)
-        bars.append(rec)
+    times = kdf["time"].tolist()
+    n = len(times)
+    col_data = {}
+    for col in _KLINE_EXPORT_COLS[1:]:
+        nd = 0 if col in _KLINE_VOL_COLS else (4 if col in _KLINE_4D_COLS else (2 if col in _KLINE_2D_COLS else 3))
+        if col in kdf.columns:
+            arr = kdf[col].to_numpy(dtype=np.float64, copy=False)
+            rounded = np.round(arr, nd)
+            finite = np.isfinite(rounded).tolist()
+            vals = rounded.tolist()
+            col_data[col] = [v if ok else None for v, ok in zip(vals, finite)]
+        else:
+            col_data[col] = [None] * n
+    cols = _KLINE_EXPORT_COLS[1:]
+    bars = [{"time": times[i], **{col: col_data[col][i] for col in cols}} for i in range(n)]
     return bars, analysis
 
 
@@ -950,15 +961,20 @@ async def api_kline(request):
         if (isinstance(row.turn_source, str) and _clean_num(row.turn) is not None
                 and sync._same_daily_volume(row.volume, volumes.get(day))):
             local_turns[day] = (float(row.turn), row.turn_source)
-    turn_days = {day for day, vol in volumes.items() if vol and vol > 0 and day not in local_turns}
+    recent_days = set(base_kline["date"].tail(160).dt.strftime("%Y-%m-%d")) if interval == "日线" else set()
+    turn_days = {day for day in recent_days if (volumes.get(day) or 0) > 0 and day not in local_turns}
     if is_live:
         turn_days.discard(ticker_date)
-    elif volumes[ticker_date] and _clean_num(latest_amt) is None:
+    elif volumes[ticker_date] and (ticker_date not in local_turns or _clean_num(latest_amt) is None):
         turn_days.add(ticker_date)
+    stats_task = (
+        _optional_source(sync.fetch_kline_daily_stats, code, turn_days, volumes, default={})
+        if turn_days else asyncio.sleep(0, result={})
+    )
     (bars, analysis), wl_rows, daily_stats = await asyncio.gather(
         asyncio.to_thread(_build_kline_bars, base_kline, interval, use_ext, use_live_ticker, live_info),
         asyncio.to_thread(db.watchlist_load),
-        _optional_source(sync.fetch_kline_daily_stats, code, turn_days, volumes, default={}),
+        stats_task,
     )
     provider_turns = {day: (turn, source) for day, (turn, source, _) in daily_stats.items()}
     amount_src = daily_stats.get(ticker_date)
@@ -1927,6 +1943,9 @@ def run_server(host="127.0.0.1", port=8506, open_browser=False, allowed_hosts=No
         sync.get_sync_manager_singleton()
         sync.get_radar_singleton().apply_saved_autostart()
         paper_trader.get_manager().ensure_background()
+        warm_timer = threading.Timer(1.5, engine.warm_market_cache)
+        warm_timer.daemon = True
+        warm_timer.start()
         if open_browser:
             threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
         config = uvicorn.Config(web_app, host=host, port=port, log_level="warning", limit_concurrency=64,

@@ -1328,3 +1328,36 @@ def test_position_refresh_reads_atomic_ledger_during_background_fill(paper_db, m
     assert following["metrics"]["cash"] == 98994.99
     assert len(following["positions"]) == len(following["trades"]) == 1
     assert following["metrics"]["total_equity"] == 99994.99
+
+
+def test_load_market_arrays_superset_slice_matches_raw_query(paper_db):
+    _seed_synthetic_market(days=110)
+    ver = db._cache_version()
+    full = pt.engine.load_market_arrays("2025-01-01", "2026-12-31", *ver)
+    assert full
+    any_dates = next(iter(full.values()))[0]
+    sub_start, sub_end = any_dates[20], any_dates[-10]
+    sliced = pt.engine.load_market_arrays(sub_start, sub_end, *ver)
+    direct = pt.engine._load_market_arrays_raw(sub_start, sub_end)
+    assert set(sliced.keys()) == set(direct.keys())
+    for code in direct:
+        assert sliced[code][0] == direct[code][0]
+        for col_i in range(1, 9):
+            np.testing.assert_allclose(sliced[code][col_i], direct[code][col_i], equal_nan=True)
+
+
+def test_drawing_arrays_fast_path_matches_dataframe_path():
+    rng = np.random.default_rng(42)
+    n = 160
+    dates = pd.bdate_range("2026-01-01", periods=n)
+    close = 10.0 + np.cumsum(rng.normal(0.02, 0.25, n))
+    close = np.maximum(close, 2.0)
+    open_ = close * (1.0 + rng.normal(0.0, 0.01, n))
+    high = np.maximum(open_, close) * (1.0 + rng.uniform(0.002, 0.025, n))
+    low = np.minimum(open_, close) * (1.0 - rng.uniform(0.002, 0.025, n))
+    vol = rng.uniform(5e5, 5e6, n)
+    vol[10] = np.nan  # Exercise NaN-volume OBV parity
+    df = pd.DataFrame({"date": dates, "open": open_, "high": high, "low": low, "close": close, "volume": vol})
+    fast = pt._evaluate_drawing_arrays(open_, high, low, close, vol, float(close[-1]), 5.0)
+    slow = pt._evaluate_drawing_context(df, float(close[-1]), 5.0)
+    assert fast == slow

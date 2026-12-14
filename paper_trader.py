@@ -28,6 +28,8 @@ import sync
 _CHINA_TZ = timezone(timedelta(hours=8))
 _PICK_IO_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="paper-io")
 _BACKTEST_LOCK = threading.Lock()
+_ORIG_ANALYZE_KLINE = patterns.analyze_kline
+_ORIG_RESAMPLE_KLINE = charts._resample_kline
 PICK_RANKING_RULE = "规则积分降序 → 命中策略数降序 → 分析时点成交额降序 → 股票代码升序（完全同条件时固定顺序）"
 EXECUTION_VERSION = "strategy-score-v1"
 TAIL_EXIT_MODE = "tail-nextday-v1"
@@ -547,11 +549,17 @@ def _at_limit(code, name, pct_chg, price, quoted_limit, trade_date, side, no_pri
     if quoted_limit is not None:
         return bool(_finite(quoted_limit) and quoted_limit > 0 and _finite(price)
                     and abs(price - quoted_limit) <= .00501)
-    ratio = side * sync._board_limit_ratio(code, name, trade_date)
     if _finite(price) and price > 0 and _finite(prev_close) and prev_close > 0:
+        # 最小涨跌停幅度为 ST 5%，远未触及 4.5% 时直接短路避免高频 Decimal 构造。
+        if side > 0 and price < prev_close * 1.045:
+            return False
+        if side < 0 and price > prev_close * 0.955:
+            return False
+        ratio = side * sync._board_limit_ratio(code, name, trade_date)
         if abs(price - prev_close * (1 + ratio)) > .01001:
             return False
         return bool(abs(price - sync._price_limit(prev_close, ratio)) <= .00501)
+    ratio = side * sync._board_limit_ratio(code, name, trade_date)
     return bool(_finite(pct_chg) and abs(float(pct_chg) - ratio * 100) <= .00501)
 
 
@@ -703,31 +711,7 @@ def send_wechat_notify(title, content, cfg=None):
 
 # ==================== 画线结构评估（严格截断至 as_of_date，零未来函数） ====================
 
-def _evaluate_drawing_context(df_cut, price, stop_loss_pct):
-    """基于截至当日的 K 线运行 patterns.analyze_kline，给出避坑过滤、结构加分及动态支撑止损/阻力止盈。"""
-    out = {
-        "reject": False,
-        "reject_reason": "",
-        "score_delta": 0.0,
-        "tags": [],
-        "support": None,
-        "resistance": None,
-        "stop_loss": round(price * (1.0 - stop_loss_pct / 100.0), 2),
-        "take_profit": None,
-        "note": "",
-    }
-    if df_cut is None or len(df_cut) < 35 or price <= 0:
-        out.update(reject=True, reject_reason="画线所需行情不足，未通过风控")
-        return out
-    try:
-        kdf = charts._resample_kline(df_cut.tail(220), "日线", already_resampled=True, for_drawing=True)
-        if len(kdf) < 35:
-            raise ValueError("画线所需有效行情不足")
-        ana = patterns.analyze_kline(kdf, interval="日线", for_drawing=True)
-    except Exception:
-        out.update(reject=True, reject_reason="画线计算失败，未通过风控")
-        return out
-
+def _score_drawing_analysis(ana, n_bars, price, stop_loss_pct, out):
     # 1. 水平支撑与阻力
     supports = []
     resistances = []
@@ -762,17 +746,17 @@ def _evaluate_drawing_context(df_cut, price, stop_loss_pct):
     divergences = list(ana.get("divergences") or [])
     volume_div = (ana.get("volume") or {}).get("divergence")
     if volume_div:
-        divergences.append({"kind": volume_div, "i2": len(kdf) - 1})
+        divergences.append({"kind": volume_div, "i2": n_bars - 1})
     for div in divergences:
         kind = str(div.get("kind") or "").lower()
         idx_end = div.get("i2")
         if "bear" in kind or "顶" in str(div.get("label") or ""):
-            if idx_end is None or idx_end >= len(kdf) - 6:
+            if idx_end is None or idx_end >= n_bars - 6:
                 out["reject"] = True
                 out["reject_reason"] = "近期出现顶背离"
                 return out
         elif "bull" in kind or "底" in str(div.get("label") or ""):
-            if idx_end is None or idx_end >= len(kdf) - 8:
+            if idx_end is None or idx_end >= n_bars - 8:
                 out["score_delta"] += 9.0
                 out["tags"].append("底背离共振")
 
@@ -822,7 +806,7 @@ def _evaluate_drawing_context(df_cut, price, stop_loss_pct):
     sigs = chan.get("signals") or []
     for sig in sigs[-3:]:
         s_idx = sig.get("idx")
-        if s_idx is not None and s_idx < len(kdf) - 6:
+        if s_idx is not None and s_idx < n_bars - 6:
             continue
         lbl = str(sig.get("label") or "")
         if "买" in lbl:
@@ -841,6 +825,68 @@ def _evaluate_drawing_context(df_cut, price, stop_loss_pct):
         note_parts.append(f"阻{out['resistance']:.2f}")
     out["note"] = " · ".join(note_parts)
     return out
+
+
+def _evaluate_drawing_arrays(open_arr, high_arr, low_arr, close_arr, vol_arr, price, stop_loss_pct):
+    """纯 NumPy 画线风控快路径（日期已升序，跳过 DataFrame 构建，与 _evaluate_drawing_context 等价）。"""
+    out = {
+        "reject": False,
+        "reject_reason": "",
+        "score_delta": 0.0,
+        "tags": [],
+        "support": None,
+        "resistance": None,
+        "stop_loss": round(price * (1.0 - stop_loss_pct / 100.0), 2),
+        "take_profit": None,
+        "note": "",
+    }
+    if close_arr is None or len(close_arr) < 35 or price <= 0:
+        out.update(reject=True, reject_reason="画线所需行情不足，未通过风控")
+        return out
+    try:
+        ana = patterns.analyze_kline_arrays(open_arr, high_arr, low_arr, close_arr, vol_arr, interval="日线")
+    except Exception:
+        out.update(reject=True, reject_reason="画线计算失败，未通过风控")
+        return out
+    return _score_drawing_analysis(ana, ana.get("_n_bars", len(close_arr)), price, stop_loss_pct, out)
+
+
+def _evaluate_drawing_context(df_cut, price, stop_loss_pct):
+    """基于截至当日的 K 线运行 patterns.analyze_kline，给出避坑过滤、结构加分及动态支撑止损/阻力止盈。"""
+    out = {
+        "reject": False,
+        "reject_reason": "",
+        "score_delta": 0.0,
+        "tags": [],
+        "support": None,
+        "resistance": None,
+        "stop_loss": round(price * (1.0 - stop_loss_pct / 100.0), 2),
+        "take_profit": None,
+        "note": "",
+    }
+    if df_cut is None or len(df_cut) < 35 or price <= 0:
+        out.update(reject=True, reject_reason="画线所需行情不足，未通过风控")
+        return out
+    try:
+        kdf = charts._resample_kline(df_cut.tail(220), "日线", already_resampled=True, for_drawing=True)
+        if len(kdf) < 35:
+            raise ValueError("画线所需有效行情不足")
+        ana = patterns.analyze_kline(kdf, interval="日线", for_drawing=True)
+    except Exception:
+        out.update(reject=True, reject_reason="画线计算失败，未通过风控")
+        return out
+    return _score_drawing_analysis(ana, len(kdf), price, stop_loss_pct, out)
+
+
+_ORIG_EVAL_DRAWING = _evaluate_drawing_context
+
+
+def _can_use_fast_drawing():
+    return (
+        _evaluate_drawing_context is _ORIG_EVAL_DRAWING
+        and patterns.analyze_kline is _ORIG_ANALYZE_KLINE
+        and charts._resample_kline is _ORIG_RESAMPLE_KLINE
+    )
 
 
 # ==================== 3 层漏斗精选好票 ====================
@@ -878,8 +924,48 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
     universe = db.cache_universe_load()
     if not universe:
         return {"date": newest, "items": [], "rejected": [], "summary": "本地暂无股票池缓存，请先同步行情"}
+
+    def _load_auction_today():
+        # 优先复用内存缓存与 SQLite auction_log，避免冷启动拖慢选股
+        with sync._AUCTION_LOCK:
+            for _, (_, cached_auc) in sync._AUCTION_CACHE.items():
+                if cached_auc and cached_auc.get("trade_date") == _now_cn().date().isoformat() and cached_auc.get("items"):
+                    return cached_auc.get("items") or []
+        try:
+            with db.connect(timeout=10) as conn:
+                rows = conn.execute(
+                    "SELECT code, pattern, auc_score FROM auction_log WHERE day = ? ORDER BY auc_score DESC",
+                    (_now_cn().date().isoformat(),),
+                ).fetchall()
+            if rows:
+                return [{"code": r[0], "pattern": r[1] or "竞价强票", "auc_score": r[2]} for r in rows]
+        except Exception:
+            pass
+        return []
+
+    # 实时精选时与本地缓存加载并发启动腾讯全市场快照与五大外部模块，彻底隐藏网络等待。
+    live_futures = None
+    f_snaps = None
+    io_deadline = 0.0
+    if live:
+        io_deadline = time.monotonic() + 8.0
+        f_snaps = _PICK_IO_POOL.submit(sync._fetch_tencent_snapshots, universe)
+        live_futures = (
+            _PICK_IO_POOL.submit(sync.fetch_hot_ranks, False),
+            _PICK_IO_POOL.submit(sync.fetch_market_leaders, False, 5),
+            _PICK_IO_POOL.submit(sync.fetch_market_flow, "industry", "net", False),
+            _PICK_IO_POOL.submit(sync.fetch_market_flow, "stock", "net", False),
+            _PICK_IO_POOL.submit(_load_auction_today),
+        )
+
+    def _cancel_live_futures():
+        for fut in (f_snaps, *(live_futures or ())):
+            if fut is not None:
+                fut.cancel()
+
     frames = engine.load_market_arrays(start_dt, _now_cn().date().isoformat() if live else newest, db_rows, db_newest, db_rev)
     if not frames:
+        _cancel_live_futures()
         return {"date": newest, "items": [], "rejected": [], "summary": f"{newest} 区间暂无日线缓存"}
 
     live_snaps = {}
@@ -892,7 +978,7 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
                 "notice": "已收盘日线分析"}
     if live:
         try:
-            raw_snapshots = sync._fetch_tencent_snapshots(universe)
+            raw_snapshots = f_snaps.result() if f_snaps is not None else sync._fetch_tencent_snapshots(universe)
         except Exception:
             raw_snapshots = {}
         history_day = sync._live_history_day(raw_snapshots, _now_cn())
@@ -903,6 +989,7 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
         if analysis["skipped"]:
             data_warnings.append("已跳过：" + "；".join(f"{reason}{count}只" for reason, count in analysis["skipped"].items()))
         if not frames:
+            _cancel_live_futures()
             return {"date": newest, "items": [], "rejected": [], "analysis": analysis, "data_warnings": data_warnings,
                     "summary": "未取得可用于最新分析的有效行情，已停止本次精选；可查看原因或同步历史数据后重试"}
 
@@ -929,6 +1016,7 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
         min_amount=float(c.get("min_amount_yi", 1.0)),
     )
     if raw_df is None or raw_df.empty:
+        _cancel_live_futures()
         return {"date": newest, "items": [], "rejected": [], "analysis": analysis, "data_warnings": data_warnings,
                 "summary": f"{newest} 最新分析暂无满足初筛条件的标的"}
 
@@ -970,10 +1058,11 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
     cands.sort(key=_pick_sort_key)
     shortlist = cands[:28]
     if not shortlist:
+        _cancel_live_futures()
         return {"date": newest, "items": [], "rejected": [], "analysis": analysis, "data_warnings": data_warnings,
                 "summary": f"{newest} 初筛标的均已涨停或不可买"}
 
-    # 第三层：并发拉取全站五大模块实时上下文（盘面监控 + 主线龙头 + 竞价选股 + 人气热榜 + 实时快照）
+    # 第三层：收取此前并发拉取的全站五大模块实时上下文（盘面监控 + 主线龙头 + 竞价选股 + 人气热榜）
     hot_dual = set()
     hot_single_top = set()
     leader_map = {}
@@ -985,28 +1074,9 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
     auction_map = {}
     market_context = None
 
-
-    def _load_auction_today():
-        # 优先复用内存缓存与 SQLite auction_log，避免冷启动拖慢选股
-        with sync._AUCTION_LOCK:
-            for _, (_, cached_auc) in sync._AUCTION_CACHE.items():
-                if cached_auc and cached_auc.get("trade_date") == _now_cn().date().isoformat() and cached_auc.get("items"):
-                    return cached_auc.get("items") or []
-        try:
-            with db.connect(timeout=10) as conn:
-                rows = conn.execute(
-                    "SELECT code, pattern, auc_score FROM auction_log WHERE day = ? ORDER BY auc_score DESC",
-                    (_now_cn().date().isoformat(),),
-                ).fetchall()
-            if rows:
-                return [{"code": r[0], "pattern": r[1] or "竞价强票", "auc_score": r[2]} for r in rows]
-        except Exception:
-            pass
-        return []
-
     if live:
         # One shared deadline includes all providers. Executor context exit used to wait for timed-out jobs.
-        deadline = time.monotonic() + 8.0
+        deadline = max(io_deadline, time.monotonic() + 2.0)
 
         def _result(future, label, require_current=False):
             try:
@@ -1028,12 +1098,7 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
                 data_warnings.append(f"{label}数据缺失或超时")
                 return {}
 
-        pool = _PICK_IO_POOL
-        f_hot = pool.submit(sync.fetch_hot_ranks, False)
-        f_ldr = pool.submit(sync.fetch_market_leaders, False, 5)
-        f_mflow_ind = pool.submit(sync.fetch_market_flow, "industry", "net", False)
-        f_mflow_stk = pool.submit(sync.fetch_market_flow, "stock", "net", False)
-        f_auc = pool.submit(_load_auction_today)
+        f_hot, f_ldr, f_mflow_ind, f_mflow_stk, f_auc = live_futures
 
         try:
             hot = _result(f_hot, "人气热榜")
@@ -1172,9 +1237,12 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
 
         if use_draw:
             dates, op, hi, lo, cl, vol, *_ = frames[code]
-            df_cut = pd.DataFrame({"date": dates[-220:], "open": op[-220:], "high": hi[-220:],
-                                   "low": lo[-220:], "close": cl[-220:], "volume": vol[-220:]})
-            di = _evaluate_drawing_context(df_cut, price, stop_loss_pct)
+            if _can_use_fast_drawing():
+                di = _evaluate_drawing_arrays(op[-220:], hi[-220:], lo[-220:], cl[-220:], vol[-220:], price, stop_loss_pct)
+            else:
+                df_cut = pd.DataFrame({"date": dates[-220:], "open": op[-220:], "high": hi[-220:],
+                                       "low": lo[-220:], "close": cl[-220:], "volume": vol[-220:]})
+                di = _evaluate_drawing_context(df_cut, price, stop_loss_pct)
             if di["reject"]:
                 rejected.append({"code": code, "name": ent["name"], "reason": di["reject_reason"]})
                 continue
@@ -2272,6 +2340,15 @@ def _replay_turnover_coverage(frames, sim_days):
             "low_days": sum(2 * valid < total for total, valid in by_day.values())}
 
 
+@lru_cache(maxsize=4)
+def _backtest_st_days(warmup_start, newest, db_path, version):
+    with db.connect(timeout=30) as conn:
+        return frozenset(conn.execute(
+            "SELECT code,date FROM daily WHERE +date BETWEEN ? AND ? AND isST='1'",
+            (warmup_start, newest),
+        ))
+
+
 @lru_cache(maxsize=2)
 def _run_backtest_cached(days, config_json, db_path, version, newest):
     c = json.loads(config_json)
@@ -2279,7 +2356,9 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
         raise ValueError("本地暂无日线数据，请先同步行情后再运行历史回放")
 
     # 往前多取 240 个日历日作为指标预热窗口
-    warmup_start = (pd.Timestamp(newest) - pd.Timedelta(days=int(days * 1.7 + 220))).strftime("%Y-%m-%d")
+    warmup_ts = pd.Timestamp(newest) - pd.Timedelta(days=int(days * 1.7 + 220))
+    warmup_start = warmup_ts.strftime("%Y-%m-%d")
+    warmup_prev = (warmup_ts - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
     strategies = [s for s in (c.get("strategies") or DEFAULT_STRATEGIES) if s in engine.STRATEGIES]
     if not strategies:
         strategies = list(DEFAULT_STRATEGIES)
@@ -2292,21 +2371,13 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
 
     with db.connect(timeout=30) as conn:
         name_map = dict(conn.execute("SELECT code, name FROM stock_names").fetchall())
-        trade_days = [
-            r[0] for r in conn.execute(
-                "SELECT DISTINCT date FROM daily WHERE date >= ? AND date <= ? ORDER BY date ASC",
-                (warmup_start, newest),
-            ).fetchall()
-        ]
+        trade_days = _known_trade_days(conn, warmup_prev, newest)
         if len(trade_days) < 15:
             raise ValueError("本地交易日数量不足，至少需要 15 个交易日")
         sim_days = trade_days[-days:]
         sim_start = sim_days[0]
 
-        st_days = set(conn.execute(
-            "SELECT code,date FROM daily WHERE +date BETWEEN ? AND ? AND isST='1'",
-            (warmup_start, newest),
-        ))
+    st_days = _backtest_st_days(warmup_start, newest, db_path, version)
     st_codes = {code for code, _ in st_days}
     frames = engine.load_market_arrays(warmup_start, newest, *version)
     if not frames:
@@ -2326,7 +2397,7 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
         if feat is None:
             continue
         # A suspension placeholder is neither an opening quote nor a new valuation.
-        dmap = {str(d): i for i, d in enumerate(dates) if 0 < v[i] < math.inf}
+        dmap = {d if type(d) is str else str(d): i for i, d in enumerate(dates) if 0 < v[i] < math.inf}
         stock_data[code] = (name, dates, o, h, l, cl, v, amt, turn, pct, feat)
         day_index_by_code[code] = dmap
 
@@ -2521,7 +2592,14 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
             if not eval_strats:
                 continue
             lim = engine._limit_pct_threshold(code, rule_name, day_s)
-            sliced = tuple(arr[: idx + 1] for arr in feat)
+            end_i = idx + 1
+            sliced = (
+                feat[0][:end_i], feat[1][:end_i], feat[2][:end_i], feat[3][:end_i],
+                feat[4][:end_i], feat[5][:end_i], feat[6][:end_i], feat[7][:end_i],
+                feat[8][:end_i], feat[9][:end_i], feat[10][:end_i], feat[11][:end_i],
+                feat[12][:end_i], feat[13][:end_i], feat[14][:end_i], feat[15][:end_i],
+                feat[16][:end_i], feat[17][:end_i], feat[18][:end_i],
+            )
             if code in st_codes:
                 previous_day = str(dates[idx - 1])
                 previous_limit = engine._limit_pct_threshold(code, "ST" if (code, previous_day) in st_days else "", previous_day)
@@ -2565,19 +2643,27 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
 
         day_hits.sort(key=_pick_sort_key)
         # Same 28-candidate limit as selection; drawings only see data through day_s.
+        fast_draw = _can_use_fast_drawing()
         filtered = []
         for cand in day_hits[:28]:
             if use_draw:
                 tup = stock_data[cand["code"]]
                 idx = cand["idx"]
                 lo_i = max(0, idx - 179)
-                df_cut = pd.DataFrame({
-                    "date": pd.to_datetime(tup[1][lo_i: idx + 1]),
-                    "open": tup[2][lo_i: idx + 1], "high": tup[3][lo_i: idx + 1],
-                    "low": tup[4][lo_i: idx + 1], "close": tup[5][lo_i: idx + 1],
-                    "volume": tup[6][lo_i: idx + 1],
-                })
-                di = _evaluate_drawing_context(df_cut, cand["price"], stop_loss_pct)
+                if fast_draw:
+                    di = _evaluate_drawing_arrays(
+                        tup[2][lo_i: idx + 1], tup[3][lo_i: idx + 1],
+                        tup[4][lo_i: idx + 1], tup[5][lo_i: idx + 1],
+                        tup[6][lo_i: idx + 1], cand["price"], stop_loss_pct,
+                    )
+                else:
+                    df_cut = pd.DataFrame({
+                        "date": pd.to_datetime(tup[1][lo_i: idx + 1]),
+                        "open": tup[2][lo_i: idx + 1], "high": tup[3][lo_i: idx + 1],
+                        "low": tup[4][lo_i: idx + 1], "close": tup[5][lo_i: idx + 1],
+                        "volume": tup[6][lo_i: idx + 1],
+                    })
+                    di = _evaluate_drawing_context(df_cut, cand["price"], stop_loss_pct)
                 if di["reject"]:
                     continue
                 cand["score"] += di["score_delta"]

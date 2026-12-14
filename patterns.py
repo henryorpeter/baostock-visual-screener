@@ -2492,3 +2492,94 @@ def analyze_kline(kdf, interval="日线", for_drawing=False):
         "volume": volume_diag,
         "summary": summary,
     }
+
+
+def _np_ema_alpha(arr, alpha):
+    n = len(arr)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    vals = arr.tolist()
+    one_minus = 1.0 - alpha
+    val = vals[0]
+    out = [val] * n
+    for i in range(1, n):
+        val = alpha * vals[i] + one_minus * val
+        out[i] = val
+    return np.asarray(out, dtype=np.float64)
+
+
+def _np_roll_mean(arr, window):
+    n = len(arr)
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n < window:
+        return out
+    if np.isnan(arr).any():
+        win = np.lib.stride_tricks.sliding_window_view(arr, window)
+        out[window - 1:] = np.mean(win, axis=1)
+        return out
+    cs = np.empty(n + 1, dtype=np.float64)
+    cs[0] = 0.0
+    np.cumsum(arr, out=cs[1:])
+    out[window - 1:] = (cs[window:] - cs[:-window]) / float(window)
+    return out
+
+
+def analyze_kline_arrays(open_arr, high_arr, low_arr, close_arr, vol_arr, interval="日线"):
+    """纯 NumPy 画线风控分析（免去 DataFrame/日期解析开销，结果与 analyze_kline(for_drawing=True) 一致）。"""
+    o = np.asarray(open_arr, dtype=np.float64)
+    h = np.asarray(high_arr, dtype=np.float64)
+    l = np.asarray(low_arr, dtype=np.float64)
+    c = np.asarray(close_arr, dtype=np.float64)
+    v = np.asarray(vol_arr, dtype=np.float64)
+    valid_ohlc = np.isfinite(o) & np.isfinite(h) & np.isfinite(l) & np.isfinite(c)
+    if not valid_ohlc.all():
+        h, l, c, v = h[valid_ohlc], l[valid_ohlc], c[valid_ohlc], v[valid_ohlc]
+    n = len(c)
+    if n < 35 or float(c[-1]) <= 0:
+        raise ValueError("画线所需有效行情不足")
+    v = np.where(np.isfinite(v) & (v >= 0), v, np.nan)
+
+    dif = _np_ema_alpha(c, 2.0 / 13.0) - _np_ema_alpha(c, 2.0 / 27.0)
+    dea = _np_ema_alpha(dif, 2.0 / 10.0)
+    macd_hist = (dif - dea) * 2.0
+
+    prev_c = np.empty(n, dtype=np.float64)
+    prev_c[0] = np.nan
+    prev_c[1:] = c[:-1]
+    tr = np.fmax.reduce([h - l, np.abs(h - prev_c), np.abs(l - prev_c)])
+    atr_arr = _np_ema_alpha(tr, 1.0 / 14.0)
+    atr_arr[:13] = np.nan
+    fallback_atr = max(float(np.nanmedian(h - l)), float(c[-1]) * 0.015, 0.01)
+    atr_arr = np.where(np.isfinite(atr_arr) & (atr_arr > 0), atr_arr, fallback_atr)
+    atr_now = float(atr_arr[-1])
+
+    vma5 = _np_roll_mean(v, 5)
+    vma10 = _np_roll_mean(v, 10)
+    dc = np.empty(n, dtype=np.float64)
+    dc[0] = 0.0
+    dc[1:] = c[1:] - c[:-1]
+    signed_v = np.sign(dc) * v
+    if np.isnan(signed_v).any():
+        # Match pandas cumsum skipping NaN (leaving NaN at NaN positions)
+        mask_nan = np.isnan(signed_v)
+        obv = np.cumsum(np.where(mask_nan, 0.0, signed_v))
+        obv[mask_nan] = np.nan
+    else:
+        obv = np.cumsum(signed_v)
+    obv_ma30 = _np_roll_mean(obv, 30)
+
+    sr = _detect_sr(h, l, c, atr_now, 0, interval)
+    trendlines, channel = _detect_trend_and_channel(h, l, c, atr_arr, atr_now, 0, interval)
+    box = _detect_box(h, l, c, atr_now, 0, interval)
+    chan = _detect_chanlun(h, l, macd_hist, dif, 0)
+    volume_diag = _analyze_volume(c, h, l, v, vma5, vma10, obv, obv_ma30)
+    _attach_breakout_volume(box, v, vma5, vma10, 0)
+    return {
+        "sr": sr,
+        "trendlines": trendlines,
+        "channel": channel,
+        "box": box,
+        "chan": chan,
+        "volume": volume_diag,
+        "_n_bars": n,
+    }
