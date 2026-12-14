@@ -740,12 +740,14 @@ def send_wechat_notify(title, content, cfg=None):
     token = str(c.get("notify_token") or "").strip()
     if not token:
         return False, "未配置微信推送 Token / Webhook"
+    direct_proxies = {"http": None, "https": None, "all": None}
     try:
         if channel == "pushplus":
             resp = requests.post(
                 "https://www.pushplus.plus/send",
                 json={"token": token, "title": title[:80], "content": content,
                       "template": "html" if content.startswith('<section data-klr-notice="1"') else "markdown"},
+                proxies=direct_proxies,
                 timeout=10,
             )
             resp.raise_for_status()
@@ -757,6 +759,7 @@ def send_wechat_notify(title, content, cfg=None):
             resp = requests.post(
                 f"https://sctapi.ftqq.com/{token}.send",
                 data={"title": title[:80], "desp": content},
+                proxies=direct_proxies,
                 timeout=10,
             )
             resp.raise_for_status()
@@ -770,6 +773,7 @@ def send_wechat_notify(title, content, cfg=None):
             resp = requests.post(
                 token,
                 json={"msgtype": "markdown", "markdown": {"content": f"### {title}\n{content}"}},
+                proxies=direct_proxies,
                 timeout=10,
             )
             resp.raise_for_status()

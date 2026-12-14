@@ -6015,7 +6015,6 @@
           btn.disabled = false;
           btn.textContent = "刷新";
         }
-        pageEl?.classList.remove("is-loading");
       }
     }
   }

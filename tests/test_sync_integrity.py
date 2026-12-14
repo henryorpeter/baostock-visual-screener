@@ -648,6 +648,27 @@ def test_incomplete_mini_chart_is_retried_after_close(clock, monkeypatch):
     assert sync.fetch_intraday_mini_batch([CODE])[CODE]["prices"][-1] == 10.8
 
 
+def test_direct_http_session_and_urllib_bypass_dead_vpn_proxy(monkeypatch):
+    # Reset thread-local session so a fresh one is constructed under polluted proxy env.
+    if hasattr(sync._THREAD_LOCAL, "http_session"):
+        delattr(sync._THREAD_LOCAL, "http_session")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1")
+    sess = sync._http_session()
+    assert sess.trust_env is False
+    # Verify _urllib_json uses _DIRECT_URL_OPENER first without invoking default proxy opener.
+    called = []
+    class _FakeResp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b'{"ok": true}'
+    monkeypatch.setattr(sync._DIRECT_URL_OPENER, "open", lambda req, timeout=4.5: (called.append("direct"), _FakeResp())[1])
+    monkeypatch.setattr(sync.urllib.request, "urlopen", lambda *a, **k: pytest.fail("must not hit proxy urlopen when direct succeeds"))
+    assert sync._urllib_json("https://push2ex.eastmoney.com/test", {"a": "1,2"}, "https://quote.eastmoney.com/") == {"ok": True}
+    assert called == ["direct"]
+
+
 def test_radar_never_scores_expired_intraday_rank_cache(clock, monkeypatch):
     row = {"code": CODE, "quote_date": "2026-12-11", "quote_status": "live"}
     ranks = {"available": True, "stale": False, "trade_date": "2026-12-11", "dual": [row]}

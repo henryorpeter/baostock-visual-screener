@@ -877,6 +877,7 @@ def push_wechat(result, sendkey, strategy_names):
     response = requests.post(
         f"https://sctapi.ftqq.com/{key}.send",
         data={"title": f"KLineRadar选股 {datetime.now(timezone(timedelta(hours=8))).date():%Y-%m-%d}", "desp": "\n".join(lines)},
+        proxies={"http": None, "https": None, "all": None},
         timeout=15,
     )
     response.raise_for_status()

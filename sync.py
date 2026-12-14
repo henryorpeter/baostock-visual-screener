@@ -51,9 +51,11 @@ def _mark_baostock_down():
 
 
 def _http_session():
+    """Domestic A-share endpoints connect directly by default so toggling a VPN never breaks quotes."""
     session = getattr(_THREAD_LOCAL, "http_session", None)
     if session is None:
         session = requests.Session()
+        session.trust_env = False
         adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
@@ -63,15 +65,19 @@ def _http_session():
 
 
 def _direct_http_session():
-    session = getattr(_THREAD_LOCAL, "direct_http_session", None)
+    return _http_session()
+
+
+def _proxy_http_session():
+    session = getattr(_THREAD_LOCAL, "proxy_http_session", None)
     if session is None:
         session = requests.Session()
-        session.trust_env = False
+        session.trust_env = True
         adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
         session.headers.update({"User-Agent": "Mozilla/5.0"})
-        _THREAD_LOCAL.direct_http_session = session
+        _THREAD_LOCAL.proxy_http_session = session
     return session
 
 
@@ -273,28 +279,34 @@ def _curl_json(url, params, referer, timeout=6):
 def _https_json(url, params, referer, timeout=12, retries=3):
     error = None
     session = _http_session()
-    use_direct = False
-    for attempt in range(retries):
+    # 东财 WAF 会直接断开 %2C 编码逗号的请求，保留原始 , : + ! 字符
+    req_url = f"{url}?{urllib.parse.urlencode(params, safe=',:+!')}" if params else url
+    for attempt in range(max(1, retries)):
         try:
             headers = {"Referer": referer}
             if attempt > 0:
                 headers["Connection"] = "close"
-            req_session = _direct_http_session() if use_direct else session
-            # 东财 WAF 会直接断开 %2C 编码逗号的请求，保留原始 , : + ! 字符
-            req_url = f"{url}?{urllib.parse.urlencode(params, safe=',:+!')}" if params else url
-            response = req_session.get(req_url, headers=headers, timeout=timeout)
+            response = session.get(req_url, headers=headers, timeout=timeout)
             response.raise_for_status()
             return response.json()
         except (requests.RequestException, ValueError) as exc:
             error = exc
-            if isinstance(exc, requests.exceptions.ProxyError):
-                use_direct = True
             if attempt < retries - 1:
                 time.sleep(0.3 * (attempt + 1))
     if "eastmoney.com" in url:
         try:
             return _curl_json(url, params, referer, timeout=min(timeout, 6))
         except Exception as exc:
+            error = exc
+    # Only try system proxy if direct connection failed and a system proxy is configured (e.g. corporate intranet).
+    if urllib.request.getproxies():
+        try:
+            response = _proxy_http_session().get(
+                req_url, headers={"Referer": referer, "Connection": "close"}, timeout=min(timeout, 5),
+            )
+            response.raise_for_status()
+            return response.json()
+        except (requests.RequestException, ValueError) as exc:
             error = exc
     raise RuntimeError(f"HTTPS 行情备用源请求失败：{error}")
 
@@ -623,10 +635,11 @@ _CCA_OFFLINE_UNTIL = 0.0
 _CCA_FAIL_STREAK = 0
 _CCA_FENSHI_URL = "https://push2ex.eastmoney.com/getStockFenShi"
 _CCA_UT = "7eea3edcaed734bea9cbfc24409ed989"
+_DIRECT_URL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _urllib_json(url, params, referer, timeout=4.5):
-    """使用标准库 urllib（按系统代理短连接请求；保留逗号不转义以兼容 push2ex 多类型参数）。"""
+    """直连标准库 urllib 短连接请求（绕过失效 VPN 代理，保留逗号不转义；仅直连失败且存在系统代理时回退）。"""
     qs = urllib.parse.urlencode(params, safe=",")
     req = urllib.request.Request(
         f"{url}?{qs}",
@@ -635,8 +648,14 @@ def _urllib_json(url, params, referer, timeout=4.5):
             "Referer": referer,
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with _DIRECT_URL_OPENER.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except OSError:
+        if not urllib.request.getproxies():
+            raise
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
 
 
 def fetch_intraday_auction_curve(code, trade_date=None):
@@ -908,7 +927,7 @@ def fetch_live_orderbook(code):
             raw = r.content.decode("gbk", errors="ignore")
         except Exception:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=2.5) as resp:
+            with _DIRECT_URL_OPENER.open(req, timeout=2.5) as resp:
                 raw = resp.read().decode("gbk", errors="ignore")
         m = re.search(rf'v_{sym}="([^"]*)"', raw)
         return m.group(1).split("~") if m else []
@@ -4939,7 +4958,7 @@ def _fetch_ths_hot(limit=100):
         {"stock_type": "a", "type": "hour", "list_type": "normal"},
         "https://eq.10jqka.com.cn/",
         timeout=6,
-        retries=1,
+        retries=2,
     )
     items = ((payload or {}).get("data") or {}).get("stock_list") or []
     out = []
