@@ -68,6 +68,9 @@ def _direct_http_session():
     return _http_session()
 
 
+_PROXY_DEAD_UNTIL = 0.0
+
+
 def _proxy_http_session():
     session = getattr(_THREAD_LOCAL, "proxy_http_session", None)
     if session is None:
@@ -299,13 +302,17 @@ def _https_json(url, params, referer, timeout=12, retries=3):
         except Exception as exc:
             error = exc
     # Only try system proxy if direct connection failed and a system proxy is configured (e.g. corporate intranet).
-    if urllib.request.getproxies():
+    global _PROXY_DEAD_UNTIL
+    if urllib.request.getproxies() and time.monotonic() >= _PROXY_DEAD_UNTIL:
         try:
             response = _proxy_http_session().get(
-                req_url, headers={"Referer": referer, "Connection": "close"}, timeout=min(timeout, 5),
+                req_url, headers={"Referer": referer, "Connection": "close"}, timeout=min(timeout, 3.0),
             )
             response.raise_for_status()
             return response.json()
+        except requests.exceptions.ProxyError as exc:
+            _PROXY_DEAD_UNTIL = time.monotonic() + 15.0
+            error = exc
         except (requests.RequestException, ValueError) as exc:
             error = exc
     raise RuntimeError(f"HTTPS 行情备用源请求失败：{error}")
@@ -652,10 +659,14 @@ def _urllib_json(url, params, referer, timeout=4.5):
         with _DIRECT_URL_OPENER.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except OSError:
-        if not urllib.request.getproxies():
+        if not urllib.request.getproxies() or time.monotonic() < _PROXY_DEAD_UNTIL:
             raise
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except OSError:
+            _PROXY_DEAD_UNTIL = time.monotonic() + 15.0
+            raise
 
 
 def fetch_intraday_auction_curve(code, trade_date=None):
