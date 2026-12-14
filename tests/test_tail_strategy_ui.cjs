@@ -10,16 +10,16 @@ function element(id) {
   if (!elements.has(id)) elements.set(id, {textContent:"", value:"", disabled:false, attrs:{}, dataset:{}, error:"",
     classList:{toggle(){},add(){},remove(){}}, setAttribute(k,v){this.attrs[k]=v;}, addEventListener(type,fn){if(type==="close")this.onclose=fn;else this[type]=fn;},
     hasAttribute(name){return name==="data-market-time" && id==="ptTailExitTime";},
-    setCustomValidity(error){this.error=error;}, reportValidity(){return !this.error && this.value!=="" && (this.type!=="number" || (Number(this.value)>=.1 && Number(this.value)<=this.max));},
+    setCustomValidity(error){this.error=error;}, reportValidity(){const lo=this.min??.1;return !this.error && this.value!=="" && (this.type!=="number" || (Number(this.value)>=lo && Number(this.value)<=this.max));},
     focus(){assert.equal(this.disabled,false,"必须先恢复入口按钮再归还焦点");this.focused=true;}, showModal(){this.open=true;}, close(){this.open=false;this.onclose?.();}});
   return elements.get(id);
 }
-const defaults={enabled:false, tail_nextday_enabled:false, tail_buy_start:"14:45", tail_buy_end:"14:55",
-  tail_exit_time:"14:50", tail_profit_activate_pct:2, tail_profit_drawdown_pct:.7, tail_strategies:["海龟突破策略"]};
+const defaults={enabled:false, max_positions:3, tail_nextday_enabled:false, tail_buy_start:"14:45", tail_buy_end:"14:55",
+  tail_exit_time:"14:50", tail_profit_activate_pct:2, tail_profit_drawdown_pct:.7, tail_reserve_slots:1, tail_reserve_cash_pct:30, tail_strategies:["海龟突破策略"]};
 for(const [id,min,max] of [["ptTailBuyStart","14:30","14:55"],["ptTailBuyEnd","14:31","14:56"],["ptTailExitTime","09:30","14:56"]]) {
   element(id).dataset={wheelTime:"",min,max};
 }
-for(const [id,max] of [["ptTailProfitActivate",30],["ptTailProfitDrawdown",10]]) Object.assign(element(id),{type:"number",max});
+for(const [id,min,max] of [["ptTailProfitActivate",.1,30],["ptTailProfitDrawdown",.1,10],["ptTailReserveSlots",0,20],["ptTailReserveCashPct",0,100]]) Object.assign(element(id),{type:"number",min,max});
 const state = {view:"paper", paperActionBusy:false, paperTailError:"", paperTailSaving:false,
   paperTailSelectedStrats:new Set(), paperSelectedStrats:new Set(["普通策略"]), paperState:{config:{...defaults}, runtime:{}}};
 const context = vm.createContext({state, $:element, document:{hidden:false}, window:{},
@@ -63,7 +63,7 @@ function resolve(index) {
   await element("btnPtTailEnable").click();
   assert.equal(requests.length,1,"重复点击不得并发写入配置");
   assert.deepEqual(requests[0].payload,{tail_strategies:["海龟突破策略"],tail_buy_start:"14:35",tail_buy_end:"14:55",tail_exit_time:"14:50",
-    tail_profit_activate_pct:2,tail_profit_drawdown_pct:.7,tail_nextday_enabled:true});
+    tail_profit_activate_pct:2,tail_profit_drawdown_pct:.7,tail_reserve_slots:1,tail_reserve_cash_pct:30,tail_nextday_enabled:true});
   assert.equal(element("btnPtTailEnable").disabled,true);
   assert.equal(element("btnPtTailEnable").textContent,"开启中…");
   assert.equal(element("btnPtTailEnable").attrs["aria-busy"],"true");
@@ -104,7 +104,7 @@ function resolve(index) {
   assert.equal(replay.disabled,false);
   await element("btnPtTailEnable").click();
   assert.equal(requests.length,2,"无效时间禁止开启或保存");
-  for(const [id,value] of [["ptTailBuyStart","14:29"],["ptTailBuyEnd","14:35"],["ptTailExitTime","11:30"],["ptTailProfitDrawdown","0"]]) {
+  for(const [id,value] of [["ptTailBuyStart","14:29"],["ptTailBuyEnd","14:35"],["ptTailExitTime","11:30"],["ptTailProfitDrawdown","0"],["ptTailReserveSlots","5"],["ptTailReserveSlots","1.5"],["ptTailReserveCashPct","105"]]) {
     context.syncPaperTailForm(state.paperState.config);
     element(id).value=value;
     await element("btnPtTailSave").click();

@@ -9317,7 +9317,7 @@
     if (!cfg) return;
     const enabled = Boolean(cfg.tail_nextday_enabled);
     for (const chip of $("ptTailStrategyChips")?.querySelectorAll?.("button") || []) chip.disabled = Boolean(state.paperTailSaving);
-    for (const id of ["ptTailBuyStart", "ptTailBuyEnd", "ptTailExitTime", "ptTailProfitActivate", "ptTailProfitDrawdown", "btnPtTailSettings", "btnPtTailClose"]) {
+    for (const id of ["ptTailBuyStart", "ptTailBuyEnd", "ptTailExitTime", "ptTailProfitActivate", "ptTailProfitDrawdown", "ptTailReserveSlots", "ptTailReserveCashPct", "btnPtTailSettings", "btnPtTailClose"]) {
       if ($(id)) $(id).disabled = Boolean(state.paperTailSaving);
     }
     for (const [id, inactive, label, pending] of [["btnPtTailEnable", enabled, enabled ? "已开启" : "开启战法", "开启中…"],
@@ -9338,17 +9338,22 @@
       }
     }
     const summary = $("ptTailSummary");
+    const rSlots = Number(cfg.tail_reserve_slots ?? 1);
+    const rCashPct = Number(cfg.tail_reserve_cash_pct ?? 30);
+    const pct = value => Number(value).toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+    const quotaText = (rSlots > 0 || rCashPct > 0)
+      ? `预留 ${rSlots > 0 ? `${rSlots}只` : "名额不限"} / ${rCashPct > 0 ? `${pct(rCashPct)}%资金` : "资金不限"}`
+      : "共用账户名额与资金";
     if (summary) {
-      const pct = value => Number(value).toLocaleString("zh-CN", { maximumFractionDigits: 2 });
-      summary.textContent = `${cfg.tail_buy_start ?? "14:45"} 起至 ${cfg.tail_buy_end ?? "14:55"} 前按战法专属策略买入；下一交易日未扣费浮盈达到 ${pct(cfg.tail_profit_activate_pct ?? 2)}% 后跟踪已观察高点，回落 ${pct(cfg.tail_profit_drawdown_pct ?? 1)}% 卖出，${cfg.tail_exit_time ?? "14:50"} 起尝试退出。`;
+      summary.textContent = `${cfg.tail_buy_start ?? "14:45"} 起至 ${cfg.tail_buy_end ?? "14:55"} 前按战法专属策略买入；下一交易日未扣费浮盈达到 ${pct(cfg.tail_profit_activate_pct ?? 2)}% 后跟踪已观察高点，回落 ${pct(cfg.tail_profit_drawdown_pct ?? 1)}% 卖出，${cfg.tail_exit_time ?? "14:50"} 起尝试退出。配额：${quotaText}（关闭自动释放）。`;
     }
     for (const id of ["ptTailFeedback", "ptTailCardFeedback"]) {
       const feedback = $(id);
       if (!feedback) continue;
       feedback.textContent = state.paperTailError || (state.paperTailSaving ? (state.paperTailSaving === "btnPtTailEnable"
         ? "正在开启战法，成功后将自动返回交易台…" : state.paperTailSaving === "btnPtTailDisable" ? "正在关闭战法…" : "正在保存选股与参数…")
-        : enabled ? "已独立开启 · 无需开启普通策略 · 共用账户资金"
-          : "已关闭 · 本战法自动买卖暂停，持仓与退出计划保留");
+        : enabled ? `已独立开启 · 无需开启普通策略 · ${quotaText}`
+          : "已关闭 · 本战法自动买卖暂停，预留额度已释放，持仓与退出计划保留");
       feedback.classList.toggle("is-error", Boolean(state.paperTailError));
       feedback.setAttribute("role", state.paperTailError ? "alert" : "status");
     }
@@ -9361,7 +9366,9 @@
     renderPaperStrategyChips(cfg.tail_strategies || [], true);
     const fields = { ptTailBuyStart: cfg.tail_buy_start ?? "14:45", ptTailBuyEnd: cfg.tail_buy_end ?? "14:55",
       ptTailExitTime: cfg.tail_exit_time ?? "14:50", ptTailProfitActivate: cfg.tail_profit_activate_pct ?? 2,
-      ptTailProfitDrawdown: cfg.tail_profit_drawdown_pct ?? 1 };
+      ptTailProfitDrawdown: cfg.tail_profit_drawdown_pct ?? 1,
+      ptTailReserveSlots: cfg.tail_reserve_slots ?? 1, ptTailReserveCashPct: cfg.tail_reserve_cash_pct ?? 30 };
+    if ($("ptTailReserveSlots") && cfg.max_positions) $("ptTailReserveSlots").max = String(cfg.max_positions);
     for (const [id, value] of Object.entries(fields)) {
       const input = $(id);
       if (input) { input.value = String(value); input.setCustomValidity(""); }
@@ -9369,12 +9376,23 @@
   }
 
   function paperTailParameters() {
-    for (const id of ["ptTailBuyStart", "ptTailBuyEnd", "ptTailExitTime", "ptTailProfitActivate", "ptTailProfitDrawdown"]) {
+    const maxPos = Number(state.paperState?.config?.max_positions ?? 20);
+    for (const id of ["ptTailBuyStart", "ptTailBuyEnd", "ptTailExitTime", "ptTailProfitActivate", "ptTailProfitDrawdown", "ptTailReserveSlots", "ptTailReserveCashPct"]) {
       const input = $(id);
       if (!input) return null;
       input.setCustomValidity("");
       if (input.dataset.wheelTime !== undefined) {
         input.setCustomValidity(window.KrTimeWheel?.timeError(input.value, input) ?? "时间选择组件未加载，请刷新页面重试");
+      } else if (id === "ptTailReserveSlots") {
+        const val = Number(input.value);
+        if (input.value === "" || !Number.isInteger(val) || val < 0 || val > maxPos) {
+          input.setCustomValidity(`预留名额需为 0–${maxPos} 的整数`);
+        }
+      } else if (id === "ptTailReserveCashPct") {
+        const val = Number(input.value);
+        if (input.value === "" || !Number.isFinite(val) || val < 0 || val > 100) {
+          input.setCustomValidity("预留资金比例需为 0%–100% 之间的有效数值");
+        }
       }
       if (!input.reportValidity()) return null;
     }
@@ -9386,7 +9404,9 @@
     if (!state.paperTailSelectedStrats.size) { showToast("爱坤战法至少选择一套策略", true); return null; }
     return { tail_strategies: Array.from(state.paperTailSelectedStrats), tail_buy_start: $("ptTailBuyStart").value, tail_buy_end: $("ptTailBuyEnd").value,
       tail_exit_time: $("ptTailExitTime").value, tail_profit_activate_pct: Number($("ptTailProfitActivate").value),
-      tail_profit_drawdown_pct: Number($("ptTailProfitDrawdown").value) };
+      tail_profit_drawdown_pct: Number($("ptTailProfitDrawdown").value),
+      tail_reserve_slots: Number($("ptTailReserveSlots").value),
+      tail_reserve_cash_pct: Number($("ptTailReserveCashPct").value) };
   }
 
   async function savePaperTailStrategy(enabled) {
@@ -9443,6 +9463,21 @@
     $("ptPosBarFill").style.width = `${posPct}%`;
     $("ptKpiPosPct").textContent = rawPosPct === null ? "--" : `${posPct.toFixed(1)}%`;
 
+    const q = metrics.quota;
+    const quotaEl = $("ptKpiQuota");
+    if (quotaEl) {
+      if (q && q.active) {
+        const pendingFree = q.ord_count > q.ord_slots_max || (q.reserve_cash_pct > 0 && q.locked_tail_cash + 1 < q.locked_tail_cash_target);
+        quotaEl.textContent = pendingFree
+          ? `普通可用 ${fmtYuan(q.ord_cash)} · 爱坤目标预留 ${fmtYuan(q.locked_tail_cash_target)}（待普通持仓腾出）`
+          : `普通可用 ${fmtYuan(q.ord_cash)} · 爱坤预留 ${fmtYuan(q.tail_cash)}`;
+        quotaEl.classList.remove("hidden");
+      } else {
+        quotaEl.textContent = "";
+        quotaEl.classList.add("hidden");
+      }
+    }
+
     const drawdown = finiteNumber(metrics.max_drawdown_pct);
     $("ptKpiDd").textContent = drawdown === null ? "--" : fmtPct(-Math.abs(drawdown));
     $("ptKpiFees").textContent = `费用 ${fmtYuan(metrics.total_fees)}`;
@@ -9455,7 +9490,9 @@
     }
 
     const maxPos = cfg?.max_positions ?? 5;
-    $("ptKpiHold").textContent = `${fmtNum(metrics.positions_count, 0)} / ${maxPos} 只`;
+    $("ptKpiHold").textContent = q && q.active
+      ? `${fmtNum(metrics.positions_count, 0)}/${maxPos}只 (普${q.ord_count}/${q.ord_slots_max}·坤${q.tail_count}/${q.tail_slots_max})`
+      : `${fmtNum(metrics.positions_count, 0)} / ${maxPos} 只`;
     const uPnl = finiteNumber(metrics.unrealized_pnl);
     const uEl = $("ptKpiUnreal");
     uEl.textContent = `浮盈 ${fmtYuan(uPnl, true)}`;

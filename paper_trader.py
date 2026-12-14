@@ -54,6 +54,8 @@ DEFAULT_CONFIG = {
     "tail_profit_activate_pct": 2.0,
     "tail_profit_drawdown_pct": 1.0,
     "tail_exit_time": "14:50",
+    "tail_reserve_slots": 1,
+    "tail_reserve_cash_pct": 30.0,
     "initial_cash": 100000.0,
     "max_positions": 5,
     "max_pos_pct": 20.0,
@@ -139,7 +141,9 @@ def _size_buy(price, cfg, cash, remaining, stop_loss=None, take_profit=None, lim
     equity = cash + sum(p["shares"] * px for p, px in remaining)
     if not _finite(equity) or equity <= 0:
         return dict(denied, reasons=["账户可用资金不足"])
-    budget = min(cash, equity * float(cfg["max_pos_pct"]) / 100)
+    spendable = cfg.get("_spendable_cash")
+    avail_cash = cash if spendable is None else max(0.0, min(cash, float(spendable)))
+    budget = min(avail_cash, equity * float(cfg["max_pos_pct"]) / 100)
     entry = min(_slippage_price(price, cfg["slippage_bps"]), limit_up)
     star = code.startswith(("sh.688", "sh.689"))
     minimum = 200 if star else 100
@@ -151,6 +155,10 @@ def _size_buy(price, cfg, cash, remaining, stop_loss=None, take_profit=None, lim
             break
         shares -= 100
     if shares < minimum:
+        if spendable is not None and avail_cash + 1e-6 < cash:
+            if cfg.get("_budget_mode") == "tail":
+                return dict(denied, reasons=[f"爱坤战法专属资金预算（¥{avail_cash:,.2f}）不足以买入{minimum}股并支付费用"])
+            return dict(denied, reasons=[f"扣除爱坤战法预留资金后，普通可用现金（¥{avail_cash:,.2f}）不足以买入{minimum}股并支付费用"])
         return dict(denied, reasons=[f"可用现金或单股仓位预算不足以买入{minimum}股并支付费用"])
     stop = stop_loss if _finite(stop_loss) and 0 < stop_loss < entry * .99 else entry * (1 - float(cfg["stop_loss_pct"]) / 100)
     target = take_profit if _finite(take_profit) and take_profit > entry * 1.01 else None
@@ -361,7 +369,65 @@ def _tail_config_error(cfg):
         value = cfg.get(key, DEFAULT_CONFIG[key])
         if not _finite(value) or not lo <= value <= hi:
             return f"{label}需为 {lo:g}%–{hi:g}% 之间的有效数值"
+    slots = cfg.get("tail_reserve_slots", DEFAULT_CONFIG["tail_reserve_slots"])
+    if isinstance(slots, bool) or not isinstance(slots, int) or not 0 <= slots <= 20:
+        return "爱坤战法预留持仓名额需为 0–20 之间的整数"
+    max_pos = cfg.get("max_positions")
+    if isinstance(max_pos, int) and not isinstance(max_pos, bool) and slots > max_pos:
+        return f"爱坤战法预留持仓名额不能超过账户最大持仓数（{max_pos} 只）"
+    cash_pct = cfg.get("tail_reserve_cash_pct", DEFAULT_CONFIG["tail_reserve_cash_pct"])
+    if not _finite(cash_pct) or not 0.0 <= float(cash_pct) <= 100.0:
+        return "爱坤战法预留资金比例需为 0%–100% 之间的有效数值"
     return ""
+
+
+def _mode_quota(cfg, cash, remaining, *, mode="ordinary", tail_enabled=None):
+    """Compute mode-specific available slots and spendable cash under single-account reservation."""
+    max_positions = max(1, int(cfg.get("max_positions", DEFAULT_CONFIG["max_positions"])))
+    active = bool(cfg.get("tail_nextday_enabled")) if tail_enabled is None else bool(tail_enabled)
+    raw_slots = cfg.get("tail_reserve_slots", DEFAULT_CONFIG["tail_reserve_slots"])
+    raw_pct = cfg.get("tail_reserve_cash_pct", DEFAULT_CONFIG["tail_reserve_cash_pct"])
+    reserve_slots = min(max(0, int(raw_slots)), max_positions) if active and isinstance(raw_slots, int) and not isinstance(raw_slots, bool) else 0
+    reserve_pct = min(100.0, max(0.0, float(raw_pct))) if active and _finite(raw_pct) else 0.0
+
+    tail_count = sum(1 for p, _ in remaining if p.get("exit_plan"))
+    ord_count = len(remaining) - tail_count
+    tail_mv = sum(p["shares"] * px for p, px in remaining if p.get("exit_plan"))
+    ord_mv = sum(p["shares"] * px for p, px in remaining if not p.get("exit_plan"))
+    equity = max(0.0, cash + tail_mv + ord_mv)
+
+    total_free_slots = max(0, max_positions - len(remaining))
+    unfilled_tail_slots = max(0, reserve_slots - tail_count) if reserve_slots > 0 else 0
+    tail_target_cash = (equity * reserve_pct / 100.0) if reserve_pct > 0 and equity > 0 else 0.0
+    locked_tail_cash_target = max(0.0, tail_target_cash - tail_mv) if reserve_pct > 0 else 0.0
+
+    ord_slots_free = max(0, total_free_slots - unfilled_tail_slots)
+    ord_cash = max(0.0, round(cash - locked_tail_cash_target, 2))
+
+    # When a tail quota (>0) is active, Tail also respects its own slot/cash cap so neither side starves the other.
+    tail_slots_free = min(total_free_slots, unfilled_tail_slots) if reserve_slots > 0 else total_free_slots
+    tail_cash = min(cash, round(locked_tail_cash_target, 2)) if reserve_pct > 0 else round(cash, 2)
+
+    slots_free, spendable_cash = (tail_slots_free, tail_cash) if mode == "tail" else (ord_slots_free, ord_cash)
+    return {
+        "active": active and (reserve_slots > 0 or reserve_pct > 0),
+        "reserve_slots": reserve_slots,
+        "reserve_cash_pct": round(reserve_pct, 2),
+        "tail_target_cash": round(tail_target_cash, 2),
+        "locked_tail_cash": round(min(cash, locked_tail_cash_target), 2),
+        "locked_tail_cash_target": round(locked_tail_cash_target, 2),
+        "ord_cash": ord_cash,
+        "tail_cash": round(tail_cash, 2),
+        "ord_slots_max": max(0, max_positions - reserve_slots),
+        "tail_slots_max": reserve_slots if reserve_slots > 0 else max_positions,
+        "ord_count": ord_count,
+        "tail_count": tail_count,
+        "ord_slots_free": ord_slots_free,
+        "tail_slots_free": tail_slots_free,
+        "slots_free": slots_free,
+        "spendable_cash": spendable_cash,
+        "equity": round(equity, 2),
+    }
 
 
 def _tail_quote_error(quote, now):
@@ -501,6 +567,12 @@ def save_config(patch):
             merged[k] = v
         if patch.get("clear_token") is True:
             merged["notify_token"] = ""
+        if ("max_positions" in patch and "tail_reserve_slots" not in patch
+                and isinstance(merged.get("tail_reserve_slots"), int)
+                and not isinstance(merged.get("tail_reserve_slots"), bool)):
+            norm_max = _clamp_int(merged.get("max_positions"), cur["max_positions"], 1, 20)
+            if merged["tail_reserve_slots"] > norm_max:
+                merged["tail_reserve_slots"] = norm_max
         error = _tail_config_error(merged)
         if error:
             raise ValueError(error)
@@ -1470,7 +1542,14 @@ class PaperTradingManager:
             previous = get_config()
             switches = ("enabled", "tail_nextday_enabled")
             enabling = isinstance(patch, dict) and any(patch.get(key) is True for key in switches)
-            error = _tail_config_error({**previous, **patch}) if isinstance(patch, dict) else ""
+            merged = {**previous, **patch} if isinstance(patch, dict) else previous
+            if (isinstance(patch, dict) and "max_positions" in patch and "tail_reserve_slots" not in patch
+                    and isinstance(merged.get("tail_reserve_slots"), int)
+                    and not isinstance(merged.get("tail_reserve_slots"), bool)):
+                norm_max = _clamp_int(merged.get("max_positions"), previous["max_positions"], 1, 20)
+                if merged["tail_reserve_slots"] > norm_max:
+                    merged["tail_reserve_slots"] = norm_max
+            error = _tail_config_error(merged) if isinstance(patch, dict) else ""
             if error:
                 raise ValueError(error)
             if enabling:
@@ -1791,7 +1870,11 @@ class PaperTradingManager:
                 if error:
                     return False, f"持仓{p['name']}估值未通过：{error}"
             pairs = [(p, quotes[p["code"]]["price"]) for p in positions]
-            plan = _buy_approval(item, q, cfg, acct["cash"], pairs)
+            quota = _mode_quota(cfg, acct["cash"], pairs, mode="ordinary")
+            if quota["slots_free"] <= 0:
+                return False, f"已为爱坤战法预留 {quota['reserve_slots']} 个仓位名额（当前普通持仓上限 {quota['ord_slots_max']} 只），可在爱坤战法中调整预留"
+            buy_cfg = {**cfg, "_spendable_cash": quota["spendable_cash"], "_budget_mode": "ordinary"}
+            plan = _buy_approval(item, q, buy_cfg, acct["cash"], pairs)
             if not plan["allowed"]:
                 return False, "；".join(plan["reasons"])
             name, strategy, score = item["name"], item["strategy_main"], item["score"]
@@ -1909,6 +1992,7 @@ class PaperTradingManager:
             raise ValueError("无效执行模式")
         with self._lock:
             cfg = get_config()
+            tail_enabled = bool(cfg.get("tail_nextday_enabled"))
             tail = mode == "tail"
             label = "爱坤战法" if tail else "普通策略"
             runtime = self._tail_runtime if tail else {"last_run_at": self._last_run_at, "last_run_msg": self._last_run_msg}
@@ -2039,8 +2123,14 @@ class PaperTradingManager:
                 db.paper_update_high_waters(hw_updates)
 
             # 2. 若有空仓位，运行精选好票并自动建仓
-            slots_free = int(cfg["max_positions"]) - len(remaining)
+            quota = _mode_quota(cfg, cash, remaining, mode=mode, tail_enabled=tail_enabled)
+            slots_free = quota["slots_free"]
             held_codes = {p["code"] for p, _ in remaining}
+            if allow_buy and slots_free <= 0 and len(remaining) < int(cfg["max_positions"]) and quota["active"]:
+                if tail:
+                    actions.append(f"爱坤战法已达专属名额上限（{quota['tail_count']}/{quota['tail_slots_max']} 只）")
+                else:
+                    actions.append(f"已为爱坤战法预留 {quota['reserve_slots']} 个名额（普通持仓上限 {quota['ord_slots_max']} 只）")
             tail_error = _tail_buy_error(cfg, _now_cn())
             if allow_buy and slots_free > 0 and tail_error:
                 actions.append(tail_error)
@@ -2078,7 +2168,9 @@ class PaperTradingManager:
                     if error:
                         actions.append(f"跳过{item['name']}：{error}")
                         continue
-                    plan = _buy_approval(item, q, cfg, cash, remaining)
+                    buy_quota = _mode_quota(cfg, cash, remaining, mode=mode, tail_enabled=tail_enabled)
+                    buy_cfg = {**cfg, "_spendable_cash": buy_quota["spendable_cash"], "_budget_mode": mode}
+                    plan = _buy_approval(item, q, buy_cfg, cash, remaining)
                     if not plan["allowed"]:
                         actions.append(f"跳过{item['name']}：" + "；".join(plan["reasons"]))
                         continue
@@ -2268,6 +2360,7 @@ class PaperTradingManager:
         metrics["unrealized_pnl"] = round(unrealized_total, 2)
         metrics["position_pct"] = pos_ratio
         metrics["positions_count"] = len(enriched_pos)
+        metrics["quota"] = _mode_quota(cfg, acct["cash"], [(p, p["current_price"]) for p in enriched_pos], mode="ordinary")
 
         return {
             "config": public_config(cfg),

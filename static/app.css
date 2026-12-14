@@ -7763,6 +7763,11 @@ textarea:focus-visible {
   font-size: 12px;
   color: var(--text-secondary);
 }
+.pt-quota-sub {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
 
 .pt-stat-sub.up { color: var(--up); font-weight: 600; }
 .pt-stat-sub.down { color: var(--down); font-weight: 600; }

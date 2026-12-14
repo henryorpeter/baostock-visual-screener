@@ -56,7 +56,8 @@ def tail_env(monkeypatch):
                                      quote["limit_up"], quote["limit_down"], code=item["code"]))
     pt.save_config({"enabled": True, "tail_nextday_enabled": True, "tail_buy_start": "14:45",
                     "tail_buy_end": "14:55", "tail_profit_activate_pct": 2., "tail_profit_drawdown_pct": 1.,
-                    "tail_exit_time": "14:50", "max_positions": 1, "min_score": 1,
+                    "tail_exit_time": "14:50", "tail_reserve_slots": 0, "tail_reserve_cash_pct": 0.,
+                    "max_positions": 1, "min_score": 1,
                     "initial_cash": 100000., "slippage_bps": 0., "trailing_activate_pct": 8.,
                     "trailing_drop_pct": 2.5, "notify_enabled": False})
     try:
@@ -472,3 +473,73 @@ def test_duplicate_tail_strategies_cannot_inflate_scores(tail_env):
     strategy = pt.DEFAULT_STRATEGIES[0]
     with pytest.raises(ValueError):
         pt.save_config({"tail_strategies": [strategy, strategy]})
+
+
+def test_tail_quota_reservation_protects_slots_and_cash_both_ways(tail_env, monkeypatch):
+    pt.save_config({"initial_cash": 30000., "max_positions": 3, "max_pos_pct": 45.,
+                    "tail_reserve_slots": 1, "tail_reserve_cash_pct": 30.})
+    db.paper_account_reset(30000.)
+    candidates = [dict(tail_env.item, code=c, name=f"标的{i}", score=120. - i)
+                  for i, c in enumerate(["sh.600001", "sh.600002", "sh.600003", "sh.600004"], 1)]
+    monkeypatch.setattr(pt, "select_good_stocks", lambda **kw: {"date": "2026-12-11", "items": list(candidates)})
+    monkeypatch.setattr(tail_env.manager, "refresh_picks", lambda **kw: {"date": "2026-12-11", "items": list(candidates)})
+
+    # Ordinary buys at most 2 stocks and leaves at least 30% (9,000) cash for Tail.
+    tail_env.now = _time("2026-12-11 10:30:00")
+    tail_env.manager.run_cycle(mode="ordinary")
+    ord_positions = db.paper_positions_load()
+    assert len(ord_positions) == 2 and all(not p["exit_plan"] for p in ord_positions)
+    assert db.paper_account_get()["cash"] >= 9000. - 1.
+
+    # Manual buy (ordinary path) must also respect the reserved slot.
+    ok, msg = tail_env.manager.manual_buy("sh.600003")
+    assert not ok and "预留" in msg
+
+    # At 14:45, Tail uses its reserved slot and reserved 30% cash without touching Ordinary's slots.
+    tail_env.now = _time("2026-12-11 14:45:00")
+    tail_env.manager.run_cycle(mode="tail")
+    all_positions = db.paper_positions_load()
+    assert len(all_positions) == 3
+    tail_pos = [p for p in all_positions if p["exit_plan"]]
+    assert len(tail_pos) == 1 and tail_pos[0]["code"] == "sh.600003"
+    assert tail_pos[0]["shares"] * tail_pos[0]["cost_price"] <= 9000. + 1e-6
+
+
+def test_tail_quota_auto_releases_when_disabled_and_never_double_locks(tail_env, monkeypatch):
+    pt.save_config({"initial_cash": 30000., "max_positions": 3, "max_pos_pct": 45.,
+                    "tail_reserve_slots": 1, "tail_reserve_cash_pct": 30.})
+    db.paper_account_reset(30000.)
+    candidates = [dict(tail_env.item, code=c, name=f"标的{i}", score=120. - i)
+                  for i, c in enumerate(["sh.600001", "sh.600002", "sh.600003"], 1)]
+    monkeypatch.setattr(pt, "select_good_stocks", lambda **kw: {"date": "2026-12-11", "items": list(candidates)})
+
+    # Tail buys 1 stock (~8,900) first; Ordinary must still get 2 full slots without double-locking cash.
+    tail_env.now = _time("2026-12-11 14:45:00")
+    tail_env.manager.run_cycle(mode="tail")
+    assert len([p for p in db.paper_positions_load() if p["exit_plan"]]) == 1
+    tail_env.manager.run_cycle(mode="ordinary")
+    positions = db.paper_positions_load()
+    assert len(positions) == 3
+    assert len([p for p in positions if not p["exit_plan"]]) == 2
+
+    # When Tail is turned off on a fresh account, reservation is inactive and Ordinary gets all 3 slots.
+    db.paper_account_reset(30000.)
+    pt.save_config({"tail_nextday_enabled": False})
+    tail_env.now = _time("2026-12-11 10:30:00")
+    tail_env.manager.run_cycle(mode="ordinary")
+    assert len(db.paper_positions_load()) == 3
+
+
+@pytest.mark.parametrize("bad", [{"tail_reserve_slots": -1}, {"tail_reserve_slots": 1.5},
+                                 {"tail_reserve_slots": True}, {"tail_reserve_slots": 4},
+                                 {"tail_reserve_cash_pct": -1.}, {"tail_reserve_cash_pct": 101.},
+                                 {"tail_reserve_cash_pct": float("nan")}])
+def test_tail_quota_validation_and_max_positions_clamp(tail_env, bad):
+    pt.save_config({"max_positions": 3, "tail_reserve_slots": 2, "tail_reserve_cash_pct": 30.})
+    before = pt.get_config()
+    with pytest.raises(ValueError):
+        pt.save_config(bad)
+    assert pt.get_config() == before
+    # Lowering max_positions without touching tail_reserve_slots safely clamps instead of deadlocking.
+    updated = pt.save_config({"max_positions": 1})
+    assert updated["max_positions"] == 1 and updated["tail_reserve_slots"] == 1
