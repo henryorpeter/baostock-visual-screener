@@ -4661,15 +4661,17 @@ textarea:focus-visible {
 .leaders-page :is(button, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .leaders-page :is(button, summary) { touch-action: manipulation; scroll-margin-block: 24px; }
 
-/* 4-Column Role-Coded Spotlight Matrix */
+/* Balanced Two-Tier Role-Coded Spotlight Board:
+   Row 1: 空间龙 | 中军龙 | 周期总龙 (3 compact core columns)
+   Row 2: 换手龙 (full-width horizontal multi-column grid, all candidates visible in one screen) */
 #leadersSpotlight {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-  align-items: start;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  align-items: stretch;
 }
 #leadersSpotlight .leader-role-group {
   min-width: 0;
-  padding: 12px 14px 10px;
+  padding: 13px 15px 10px;
   border: 1px solid var(--border);
   border-top: 2px solid var(--border-strong);
   border-radius: 6px;
@@ -4678,20 +4680,35 @@ textarea:focus-visible {
   flex-direction: column;
 }
 #leadersSpotlight .leader-role-group[data-leader-role="height"] {
+  order: 1;
   border-top-color: var(--up);
   background: linear-gradient(180deg, rgba(237, 97, 112, 0.07) 0%, var(--bg-panel) 64px);
 }
-#leadersSpotlight .leader-role-group[data-leader-role="exchange"] {
-  border-top-color: var(--gold);
-  background: linear-gradient(180deg, rgba(217, 155, 38, 0.07) 0%, var(--bg-panel) 64px);
-}
 #leadersSpotlight .leader-role-group[data-leader-role="capacity"] {
+  order: 2;
   border-top-color: var(--accent);
   background: linear-gradient(180deg, rgba(56, 189, 248, 0.07) 0%, var(--bg-panel) 64px);
 }
 #leadersSpotlight .leader-role-group[data-leader-role="cycle"] {
+  order: 3;
   border-top-color: var(--leader-cycle);
   background: linear-gradient(180deg, rgba(167, 139, 250, 0.07) 0%, var(--bg-panel) 64px);
+}
+#leadersSpotlight .leader-role-group[data-leader-role="exchange"] {
+  order: 4;
+  grid-column: 1 / -1;
+  border-top-color: var(--gold);
+  background: linear-gradient(180deg, rgba(217, 155, 38, 0.07) 0%, var(--bg-panel) 64px);
+}
+.leader-role-candidates {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+#leadersSpotlight .leader-role-group[data-leader-role="exchange"] .leader-role-candidates {
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
 }
 
 .leader-role-group h3 {
@@ -4736,11 +4753,13 @@ textarea:focus-visible {
   line-height: 1.6;
 }
 .leader-role-candidate {
-  padding: 8px 8px 6px;
-  margin: 0 -6px 6px;
+  padding: 9px 11px 7px;
+  margin: 0;
   border: 1px solid var(--border);
   border-radius: 5px;
   background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
   transition: border-color 0.12s ease, background 0.12s ease;
 }
 .leader-role-candidate:hover {
@@ -5384,7 +5403,7 @@ textarea:focus-visible {
 }
 
 /* Responsive Breakpoints */
-@media (max-width: 1160px) {
+@media (max-width: 1024px) {
   #leadersSpotlight { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 960px) {

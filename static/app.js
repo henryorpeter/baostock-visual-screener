@@ -6866,17 +6866,20 @@
         const status = paused ? "暂停认定" : group.key === "cycle" ? "周期未确认" : group.status === "observing" && candidates.length ? "观察候选" : "证据不足";
         const noticeText = !rolesVerified ? "本轮数据核验未通过，暂停角色候选；请重新刷新。" : paused ? group.notice || "题材样本未完整核验，暂停此类角色候选。" : group.notice || "当前证据不足，暂不列入候选。";
         return `<section class="leader-role-group" data-leader-role="${escHtml(group.key)}">
-          <div class="leader-card-top"><h3>${escHtml(group.title)}</h3><span class="leader-role-status${status === "观察候选" ? " is-observing" : ""}">${status}</span></div>
+          <div class="leader-card-top"><h3>${escHtml(group.title)}</h3><span class="leader-role-status${status === "观察候选" ? " is-observing" : ""}">${status}${candidates.length ? ` · ${candidates.length}只` : ""}</span></div>
           <p class="leader-role-scope">${escHtml({height:"全市场涨停池 · 当前身位",exchange:"题材涨停样本 · 明确换手板型",capacity:"题材涨停子样本 · 容量观察",cycle:"区间核心观察 · 周期未确认"}[group.key] || "比较范围待核验")}</p>
-          ${candidates.length ? candidates.map(r => {
+          ${candidates.length ? `<div class="leader-role-candidates">${candidates.map(r => {
             const lbcCls = Number(r.current_lbc) >= 3 ? " lbc-high" : Number(r.current_lbc) >= 2 ? " lbc-mid" : "";
+            const metricsHtml = group.key === "capacity"
+              ? `<div class="leader-cand-metrics"><span>成交 ${fmtNum(r.amt_yi, 2)}亿</span><span>流通市值 ${fmtNum(r.cap_yi, 2)}亿</span></div>`
+              : `<div class="leader-cand-metrics"><span>换手 ${fmtNum(r.turn, 2)}%</span><span>成交 ${fmtNum(r.amt_yi, 2)}亿</span></div>`;
             return `<article class="leader-role-candidate">
             <button class="leader-stock-open" type="button" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}" data-leader-focus="${escHtml(`role:${group.key}:${r.theme || ""}:${r.code}`)}"><span class="leader-cand-title"><strong>${escHtml(r.name)}</strong><code class="leader-cand-code">${escHtml(shortCode(r.code))}</code></span><span class="leader-lbc-pill${lbcCls}">${fmtNum(r.current_lbc, 0)}板</span></button>
             <div class="leader-card-meta"><span>${escHtml(group.key === "cycle" ? "区间核心观察" : r.role || `${group.title}候选`)}</span><span class="leader-theme-tag">${escHtml(r.theme || r.sector || "归因未核验")}</span></div>
-            ${group.key === "capacity" ? `<div class="leader-cand-metrics"><span>成交 ${fmtNum(r.amt_yi, 2)}亿</span><span>流通市值 ${fmtNum(r.cap_yi, 2)}亿</span></div>` : group.key === "exchange" ? `<div class="leader-cand-metrics"><span>换手 ${fmtNum(r.turn, 2)}%</span><span>成交 ${fmtNum(r.amt_yi, 2)}亿</span></div>` : ""}
+            ${metricsHtml}
             <details class="leader-evidence-details" data-leader-key="${escHtml(`evidence:${group.key}:${r.theme || ""}:${r.code}`)}"><summary data-leader-focus="${escHtml(`evidence:${group.key}:${r.theme || ""}:${r.code}`)}">候选依据</summary><ul class="leader-evidence-list">${(r.evidence || []).map(item => `<li>${escHtml(item)}</li>`).join("")}</ul><div class="hot-stock-sub">核验报价 ${escHtml(r.quote_asof || "时间未确认")}</div></details>
           </article>`;
-          }).join("") : !rolesVerified ? "" : `<p class="leader-role-empty">${escHtml(!paused && (group.candidates || []).length ? "当前筛选下没有候选。" : noticeText)}</p>`}
+          }).join("")}</div>` : !rolesVerified ? "" : `<p class="leader-role-empty">${escHtml(!paused && (group.candidates || []).length ? "当前筛选下没有候选。" : noticeText)}</p>`}
           <details class="leader-evidence-details leader-role-rule" data-leader-key="${escHtml(`rule:${group.key}`)}"><summary data-leader-focus="${escHtml(`rule:${group.key}`)}">判断口径与证据范围</summary><p>${escHtml(group.scope || "比较范围未提供")}</p><p>${escHtml(group.criteria || "规则未提供，不能确认角色")}</p><p>${escHtml(noticeText)}</p></details>
         </section>`;
       }).join(""));
