@@ -4661,6 +4661,10 @@ textarea:focus-visible {
   gap: 10px;
   align-items: stretch;
 }
+#leadersSpotlight .leader-evidence-details,
+#leadersSpotlight .leader-role-rule {
+  display: none;
+}
 #leadersSpotlight .leader-role-group {
   min-width: 0;
   padding: 0;
