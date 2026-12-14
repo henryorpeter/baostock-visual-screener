@@ -580,33 +580,37 @@
   <main class="view" id="view-leaders">
     <div class="page-wrap leaders-page">
       <div class="page-head leaders-page-head">
-        <div>
+        <div class="leaders-title-row">
           <h2 class="page-title">主线龙头</h2>
           <p class="leaders-dateline" id="leadersDateline">正在核验交易日</p>
         </div>
         <details class="leaders-data-notes">
           <summary>数据与口径</summary>
-          <p class="page-sub" id="leadersMeta">正在核对数据日期与候选依据</p>
-          <p>角色为规则筛选候选；题材来源观点与封板先后不能证明因果带动。缺失数据不补算，周期总龙须有完整周期证据。</p>
+          <div class="leaders-notes-body">
+            <p class="page-sub" id="leadersMeta">正在核对数据日期与候选依据</p>
+            <p>角色为规则筛选候选；题材来源观点与封板先后不能证明因果带动。缺失数据不补算，周期总龙须有完整周期证据。</p>
+          </div>
         </details>
       </div>
-      <nav id="leadersNav" aria-label="主线龙头分页">
-        <button type="button" aria-controls="leadersOverview" aria-pressed="true">龙头观察</button>
-        <button type="button" aria-controls="leadersThemes" aria-pressed="false">题材前排</button>
-        <button type="button" aria-controls="leadersProgress" aria-pressed="false">晋级跟踪</button>
-        <button type="button" aria-controls="leadersSamples" aria-pressed="false">涨停样本</button>
-      </nav>
-      <div class="leaders-toolbar">
+      <div class="leaders-command-bar">
+        <nav id="leadersNav" aria-label="主线龙头分页">
+          <button type="button" aria-controls="leadersOverview" aria-pressed="true">龙头观察</button>
+          <button type="button" aria-controls="leadersThemes" aria-pressed="false">题材前排</button>
+          <button type="button" aria-controls="leadersProgress" aria-pressed="false">晋级跟踪</button>
+          <button type="button" aria-controls="leadersSamples" aria-pressed="false">涨停样本</button>
+        </nav>
+        <div class="leaders-toolbar">
           <div class="seg-mini" id="leadersDaysSeg" role="group" aria-label="主线统计周期">
             <button class="seg-btn active" data-days="5" type="button">近5日</button>
             <button class="seg-btn" data-days="10" type="button">近10日</button>
             <button class="seg-btn" data-days="1" type="button">最新涨停</button>
           </div>
-        <div class="hot-head-actions">
-          <label id="leadersIndustry"><select class="hidden" id="leadersSectors" aria-label="按行业筛选"></select></label>
-          <button class="btn-secondary hidden" id="btnLeadersOnly" type="button" title="仅显示有明确规则依据的候选；不代表已确认题材龙头">仅看候选</button>
-          <button class="btn-secondary" id="btnLeadersMulti" type="button" title="仅显示样本内有 2 连板及以上记录的股票；不代表当前仍在连板">≥2板记录</button>
-          <button class="btn-primary" id="btnLeadersRefresh" type="button">刷新</button>
+          <div class="hot-head-actions">
+            <label id="leadersIndustry"><select class="hidden" id="leadersSectors" aria-label="按行业筛选"></select></label>
+            <button class="btn-secondary hidden" id="btnLeadersOnly" type="button" title="仅显示有明确规则依据的候选；不代表已确认题材龙头">仅看候选</button>
+            <button class="btn-secondary" id="btnLeadersMulti" type="button" title="仅显示样本内有 2 连板及以上记录的股票；不代表当前仍在连板">≥2板记录</button>
+            <button class="btn-primary" id="btnLeadersRefresh" type="button">刷新</button>
+          </div>
         </div>
       </div>
 
