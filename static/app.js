@@ -6003,6 +6003,7 @@
           btn.disabled = false;
           btn.textContent = "刷新";
         }
+        pageEl?.classList.remove("is-loading");
       }
     }
   }
@@ -6419,9 +6420,13 @@
     const seq = ++state.leadersReqSeq;
     state.leadersLoading = true;
     const btn = $("btnLeadersRefresh");
-    if (btn && !silent) {
-      btn.disabled = true;
-      btn.textContent = "刷新中…";
+    const pageEl = document.querySelector?.("#view-leaders .leaders-page");
+    if (!silent) {
+      pageEl?.classList.add("is-loading");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "刷新中…";
+      }
     }
     try {
       const days = state.leadersDays || 5;
@@ -6455,6 +6460,7 @@
           btn.disabled = false;
           btn.textContent = "刷新";
         }
+        pageEl?.classList.remove("is-loading");
       }
     }
   }
@@ -7011,14 +7017,28 @@
 
     const ladderWrap = $("leadersLadder");
     const ladder = data.board_ladder;
-    const ladderRungs = rolesVerified && ladder && Array.isArray(ladder.rungs) ? ladder.rungs : [];
+    const rawRungs = rolesVerified && ladder && Array.isArray(ladder.rungs) ? ladder.rungs : [];
+    const ladderRungs = state.leadersSector
+      ? rawRungs
+          .map(rung => {
+            const stocks = (rung.stocks || []).filter(st => st.sector === state.leadersSector);
+            return { ...rung, count: stocks.length, stocks };
+          })
+          .filter(rung => rung.count > 0)
+      : rawRungs;
     if (ladderWrap && ladderRungs.length) {
+      const multiTotal = state.leadersSector
+        ? ladderRungs.reduce((sum, r) => sum + r.count, 0)
+        : (ladder.multi_board_total ?? 0);
+      const ladderStat = state.leadersSector
+        ? `${state.leadersSector} · 连板 ${multiTotal}只`
+        : `连板 ${multiTotal}只 · 首板 ${ladder.first_board_count ?? 0}只`;
       ladderWrap.classList.remove("hidden");
       ladderWrap.innerHTML = `
         <div class="leaders-panel-head">
           <div class="leaders-panel-title">
             <h3>连板天梯</h3>
-            <span class="leader-role-status is-observing">连板 ${ladder.multi_board_total ?? 0}只 · 首板 ${ladder.first_board_count ?? 0}只</span>
+            <span class="leader-role-status is-observing">${escHtml(ladderStat)}</span>
           </div>
           <span class="leaders-panel-sub">按当前封板高度从高到低排列，点击任意标的直达 K 线</span>
         </div>

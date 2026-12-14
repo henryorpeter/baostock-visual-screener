@@ -39,6 +39,7 @@ def isolated_leaders(monkeypatch):
     monkeypatch.setattr(sync, "_LEADER_SESSION_CACHE", None)
     monkeypatch.setattr(sync, "_LEADER_THEME_CACHE", {})
     monkeypatch.setattr(sync, "_SENTIMENT_POOL_CACHE", {})
+    monkeypatch.setattr(sync, "_TREND_MIDCAP_CACHE", {})
     monkeypatch.setattr(sync, "_fetch_sentiment_pools", lambda *a, **kw: {"zb_count": None, "dt_count": None})
     monkeypatch.setattr(sync, "_fetch_trend_midcaps", lambda *a, **kw: [])
     monkeypatch.setattr(sync, "fetch_hot_ranks", lambda **kw: {"dual": [], "ths": [], "em": []})
@@ -605,3 +606,32 @@ def test_sentiment_cycle_board_ladder_and_turnover_health(monkeypatch):
     # At 2 boards in AI, healthy 18% turnover (000666) must rank ahead of overheated 38% (000888).
     assert [c["code"] for c in ex_group["candidates"]] == ["sz.000666", "sz.000888"]
     assert [c["turn_health_label"] for c in ex_group["candidates"]] == ["健康换手", "过热高换"]
+
+
+def test_bse_rows_in_zt_pool_do_not_break_history_or_completeness(monkeypatch):
+    bse = pool_row("920304", m=0, n="迪尔化工", p=18500, zdp=30., lbc=1)
+    st = pool_row("000001", m=0, n="*ST测试", p=5000, zdp=5., lbc=1)
+    valid = [pool_row("000721", lbc=2), pool_row("000888", lbc=1)]
+    pools = {"20261211": valid + [bse], "20261210": valid + [bse, st]}
+    reasons = {
+        ds: {
+            "sz.000721": {"reason": "机器人", "themes": ["机器人"], "board_type": "换手板", "source_date": ds, "price": 11.},
+            "sz.000888": {"reason": "机器人", "themes": ["机器人"], "board_type": "换手板", "source_date": ds, "price": 11.},
+        }
+        for ds in pools
+    }
+    assert sync._confirmed_history_pool("20261210", pools["20261210"], reasons["20261210"]) is True
+    # Corrupt non-BSE rows must still fail confirmation and completeness.
+    bad_code = pool_row("999999", m=0, n="坏代码")
+    assert sync._confirmed_history_pool("20261210", valid + [bad_code], reasons["20261210"]) is False
+    market(monkeypatch, pools, {"sz.000721": quote("000721"), "sz.000888": quote("000888")})
+    monkeypatch.setattr(sync, "_fetch_leader_themes", lambda ds, *a: reasons.get(ds))
+    result = sync._build_market_leaders(2, True)
+    assert result["complete"] is True and result["theme_complete"] is True
+    assert result["missing_dates"] == [] and result["days"] == 2
+    assert {it["code"] for it in result["items"]} == {"sz.000721", "sz.000888"}
+    # Introducing a genuinely corrupt SH/SZ row must still invalidate completeness.
+    corrupt_pools = {"20261211": valid + [pool_row("000999", p=0)], "20261210": valid + [bse]}
+    market(monkeypatch, corrupt_pools, {"sz.000721": quote("000721"), "sz.000888": quote("000888")})
+    broken = sync._build_market_leaders(2, True)
+    assert broken["complete"] is False and "字段异常" in broken["notice"]

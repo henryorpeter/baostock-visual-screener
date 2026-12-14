@@ -4404,6 +4404,11 @@ textarea:focus-visible {
   padding-top: 16px;
   padding-bottom: 84px;
 }
+.leaders-page.is-loading > section {
+  opacity: 0.52;
+  transition: opacity 0.15s ease;
+  pointer-events: none;
+}
 [data-theme="light"] .leaders-page {
   --leader-emphasis: #9a5b08;
   --leader-cycle: #6d28d9;

@@ -5756,6 +5756,7 @@ _ZT_POOL_URL = "https://push2ex.eastmoney.com/getTopicZTPool"
 _ZB_POOL_URL = "https://push2ex.eastmoney.com/getTopicZBPool"
 _DT_POOL_URL = "https://push2ex.eastmoney.com/getTopicDTPool"
 _SENTIMENT_POOL_CACHE = {}
+_TREND_MIDCAP_CACHE = {}  # day_iso -> (monotonic, top_codes, ma5_map, prof_map, snaps)
 
 
 def _fetch_sentiment_pools(day_s, today_s, force=False):
@@ -5908,59 +5909,76 @@ def _compute_sentiment_and_ladder(result, pools, sessions, active, sentiment_cou
     }
 
 
-def _fetch_trend_midcaps(day_iso, active_codes, mainline_sectors, mainline_themes):
+def _fetch_trend_midcaps(day_iso, active_codes, mainline_sectors, mainline_themes, force=False):
     """Identify unsealed large-cap trend midcaps (≥100亿 float cap, ≥20亿 turnover, ≥+3%, above MA5)."""
-    try:
-        if not db.CACHE_DB.exists():
-            return []
-        with db.connect(timeout=5) as conn:
-            row = conn.execute("SELECT MAX(date) FROM daily").fetchone()
-            last_day = row[0] if row else None
-            if not last_day:
-                return []
-            top_codes = [
-                r[0] for r in conn.execute(
-                    "SELECT code FROM daily WHERE date = ? AND amount >= 8e8 ORDER BY amount DESC LIMIT 280",
-                    (last_day,),
-                ).fetchall()
-                if r[0] not in active_codes
-            ]
-            if not top_codes:
-                return []
-            days5 = [
-                r[0] for r in conn.execute(
-                    "SELECT DISTINCT date FROM daily WHERE date <= ? ORDER BY date DESC LIMIT 5",
-                    (last_day,),
-                ).fetchall()
-            ]
-            ph_d = ",".join("?" * len(days5))
-            ph_c = ",".join("?" * len(top_codes))
-            ma5_map = dict(conn.execute(
-                f"SELECT code, AVG(close) FROM daily WHERE date IN ({ph_d}) AND code IN ({ph_c}) GROUP BY code",
-                days5 + top_codes,
-            ).fetchall())
-            prof_map = {}
-            for code, ind_j, con_j in conn.execute(
-                f"SELECT code, industries_json, concepts_json FROM stock_profile WHERE code IN ({ph_c})",
-                top_codes,
-            ).fetchall():
-                try:
-                    prof_map[code] = (json.loads(ind_j or "[]"), json.loads(con_j or "[]"))
-                except ValueError:
-                    prof_map[code] = ([], [])
-    except Exception:
-        return []
+    cached_bundle = None
+    with _LEADERS_LOCK:
+        entry = _TREND_MIDCAP_CACHE.get(day_iso)
+        if not force and entry and time.monotonic() - entry[0] < _LEADERS_TTL:
+            cached_bundle = entry[1:]
+        elif force:
+            _TREND_MIDCAP_CACHE.pop(day_iso, None)
 
-    try:
-        snaps = _fetch_tencent_snapshots(top_codes, timeout=3.5, attempts=1)
-    except Exception:
-        return []
+    if cached_bundle is not None:
+        top_codes, ma5_map, prof_map, snaps = cached_bundle
+    else:
+        try:
+            if not db.CACHE_DB.exists():
+                return []
+            with db.connect(timeout=5) as conn:
+                row = conn.execute("SELECT MAX(date) FROM daily").fetchone()
+                last_day = row[0] if row else None
+                if not last_day:
+                    return []
+                top_codes = [
+                    r[0] for r in conn.execute(
+                        "SELECT code FROM daily WHERE date = ? AND amount >= 8e8 ORDER BY amount DESC LIMIT 280",
+                        (last_day,),
+                    ).fetchall()
+                ]
+                if not top_codes:
+                    return []
+                days5 = [
+                    r[0] for r in conn.execute(
+                        "SELECT DISTINCT date FROM daily WHERE date <= ? ORDER BY date DESC LIMIT 5",
+                        (last_day,),
+                    ).fetchall()
+                ]
+                ph_d = ",".join("?" * len(days5))
+                ph_c = ",".join("?" * len(top_codes))
+                ma5_map = dict(conn.execute(
+                    f"SELECT code, AVG(close) FROM daily WHERE date IN ({ph_d}) AND code IN ({ph_c}) GROUP BY code",
+                    days5 + top_codes,
+                ).fetchall())
+                prof_map = {}
+                for code, ind_j, con_j in conn.execute(
+                    f"SELECT code, industries_json, concepts_json FROM stock_profile WHERE code IN ({ph_c})",
+                    top_codes,
+                ).fetchall():
+                    try:
+                        prof_map[code] = (json.loads(ind_j or "[]"), json.loads(con_j or "[]"))
+                    except ValueError:
+                        prof_map[code] = ([], [])
+        except Exception:
+            return []
+
+        try:
+            snaps = _fetch_tencent_snapshots(top_codes, timeout=3.5, attempts=1)
+        except Exception:
+            return []
+        if snaps:
+            with _LEADERS_LOCK:
+                _TREND_MIDCAP_CACHE[day_iso] = (time.monotonic(), top_codes, ma5_map, prof_map, snaps)
+                while len(_TREND_MIDCAP_CACHE) > 4:
+                    _TREND_MIDCAP_CACHE.pop(next(iter(_TREND_MIDCAP_CACHE)))
 
     now = datetime.now(_CHINA_TZ)
     sec_set = {s for s in (mainline_sectors or []) if s and s != "其他"}
     thm_set = {t for t in (mainline_themes or []) if t}
     out = []
     for code in top_codes:
+        if code in active_codes:
+            continue
         sn = snaps.get(code)
         if not sn or sn.get("is_delisted"):
             continue
@@ -6108,6 +6126,18 @@ def _fetch_zt_pool_day(day_s, today_s, force=False):
     return None
 
 
+def _is_excluded_zt_row(row):
+    """Skip ST/退 and Beijing Stock Exchange (北交所) rows outside HS/SZ scope; keep corrupt rows for validation."""
+    if not isinstance(row, dict):
+        return False
+    name = str(row.get("n") or "").strip()
+    if "ST" in name.upper() or "退" in name:
+        return True
+    sym, mkt = str(row.get("c") or "").strip(), row.get("m")
+    return (not isinstance(mkt, bool) and mkt == 0 and len(sym) == 6
+            and sym.isascii() and sym.isdigit() and sym.startswith(("43", "83", "87", "88", "92")))
+
+
 def _parse_zt_row(row, hot_dual_codes, hot_rank_map):
     sym, mkt = str(row.get("c") or "").strip(), row.get("m")
     if (isinstance(mkt, bool) or mkt not in (0, 1) or len(sym) != 6 or not sym.isascii() or not sym.isdigit()
@@ -6226,10 +6256,13 @@ def _fetch_leader_themes(day_s, today_s, force=False):
 
 def _confirmed_history_pool(day, rows, records):
     """Only reuse a whole closed pool if the independent dated feed confirms every code and price."""
-    if not records or not isinstance(rows, list) or len(rows) != len(records):
+    if not records or not isinstance(rows, list):
+        return False
+    eligible = [row for row in rows if not _is_excluded_zt_row(row)]
+    if len(eligible) != len(records):
         return False
     seen = set()
-    for row in rows:
+    for row in eligible:
         item = _parse_zt_row(row, set(), {}) if isinstance(row, dict) else None
         if not item or item["code"] in seen or item["price"] <= 0:
             return False
@@ -6252,8 +6285,12 @@ def _restore_leader_history(sessions, pools, reasons):
             if records and all(r.get("price") is not None for r in records.values()):
                 missing.append(day)
         elif _confirmed_history_pool(day, rows, records):
-            confirmed[day] = sorted(rows, key=lambda row: (row["m"], str(row["c"])))
-        elif len(rows) != len(records) or any(r.get("price") is not None for r in records.values()):
+            confirmed[day] = sorted(
+                (row for row in rows if not _is_excluded_zt_row(row)),
+                key=lambda row: (row["m"], str(row["c"])),
+            )
+        elif (sum(not _is_excluded_zt_row(row) for row in rows) != len(records)
+              or any(r.get("price") is not None for r in records.values())):
             # A positive but inconsistent response is not an outage. Never mask it with the archive.
             del pools[day]
             with _LEADERS_LOCK:
@@ -6665,7 +6702,7 @@ def _build_market_leaders(days, force):
         for row in pools.get(ds, []):
             it = _parse_zt_row(row, set(), {})
             if not it:
-                if isinstance(row, dict) and ("ST" in str(row.get("n", "")).upper() or "退" in str(row.get("n", ""))):
+                if _is_excluded_zt_row(row):
                     continue
                 invalid += 1
                 continue
@@ -6806,6 +6843,7 @@ def _build_market_leaders(days, force):
             {it["code"] for it in active},
             [s["sector"] for s in sectors if s.get("is_mainline")],
             [t["theme"] for t in result.get("themes", []) if t.get("is_mainline")],
+            force=force,
         )
         if result["complete"] else []
     )
