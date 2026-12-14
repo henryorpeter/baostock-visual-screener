@@ -10,7 +10,7 @@
   white-space: nowrap;
 }
 .btn-review-nav svg {
-  color: var(--accent);
+  color: var(--up);
   flex-shrink: 0;
 }
 .review-dialog {
