@@ -4590,34 +4590,20 @@ textarea:focus-visible {
   background: var(--up-soft);
 }
 
-/* Compact Ticker-Tape KPI Strip */
+/* Institutional Ticker-Tape KPI Strip (matte surface, hairline dividers, zero rainbow chrome) */
 #leadersKpi {
-  margin: 0 0 14px;
+  margin: 0 0 10px;
   border: 1px solid var(--border);
   background: var(--bg-panel);
-  border-radius: 6px;
+  border-radius: 3px;
   overflow: hidden;
 }
 #leadersKpi .kpi-cell {
-  position: relative;
   min-width: 0;
-  padding: 13px 16px 13px 18px;
-  gap: 4px;
+  padding: 12px 16px;
+  gap: 3px;
   border-right: 1px solid var(--border);
 }
-#leadersKpi .kpi-cell::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 12px;
-  bottom: 12px;
-  width: 2px;
-  border-radius: 1px;
-  background: var(--border-strong);
-}
-#leadersKpi .kpi-cell:nth-child(1)::before { background: var(--gold); }
-#leadersKpi .kpi-cell:nth-child(2)::before { background: var(--up); }
-#leadersKpi .kpi-cell:nth-child(4)::before { background: var(--accent); }
 #leadersKpi .kpi-cell:last-child { border-right: 0; }
 #leadersKpi .kpi-label {
   color: var(--text-muted);
@@ -4626,10 +4612,10 @@ textarea:focus-visible {
 }
 #leadersKpi .kpi-val {
   font-family: var(--font-mono);
-  font-size: 20px;
+  font-size: 21px;
   font-weight: 700;
-  line-height: 1.25;
-  letter-spacing: -0.01em;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
   color: var(--text-primary);
   overflow-wrap: anywhere;
 }
@@ -4637,7 +4623,7 @@ textarea:focus-visible {
   color: var(--up);
 }
 #leadersKpi .hot-stock-sub {
-  color: var(--text-secondary);
+  color: var(--text-muted);
   font-size: 11.5px;
   white-space: nowrap;
   overflow: hidden;
@@ -4661,59 +4647,79 @@ textarea:focus-visible {
 .leaders-page :is(button, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .leaders-page :is(button, summary) { touch-action: manipulation; scroll-margin-block: 24px; }
 
-/* Balanced Two-Tier Role-Coded Spotlight Board:
-   Row 1: 空间龙 | 中军龙 | 周期总龙 (3 compact core columns)
-   Row 2: 换手龙 (full-width horizontal multi-column grid, all candidates visible in one screen) */
+/* Two-Tier Institutional Hairline-Ledger Board:
+   Row 1: 空间龙 | 中军龙 | 周期总龙
+   Row 2: 换手龙 (full-width hairline grid)
+   Flat matte surfaces, zero gradient washes, zero nested card-in-card borders. */
 #leadersSpotlight {
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
+  gap: 10px;
   align-items: stretch;
 }
 #leadersSpotlight .leader-role-group {
   min-width: 0;
-  padding: 13px 15px 10px;
+  padding: 0;
   border: 1px solid var(--border);
-  border-top: 2px solid var(--border-strong);
-  border-radius: 6px;
+  border-radius: 3px;
   background: var(--bg-panel);
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
-#leadersSpotlight .leader-role-group[data-leader-role="height"] {
-  order: 1;
-  border-top-color: var(--up);
-  background: linear-gradient(180deg, rgba(237, 97, 112, 0.07) 0%, var(--bg-panel) 64px);
-}
-#leadersSpotlight .leader-role-group[data-leader-role="capacity"] {
-  order: 2;
-  border-top-color: var(--accent);
-  background: linear-gradient(180deg, rgba(56, 189, 248, 0.07) 0%, var(--bg-panel) 64px);
-}
-#leadersSpotlight .leader-role-group[data-leader-role="cycle"] {
-  order: 3;
-  border-top-color: var(--leader-cycle);
-  background: linear-gradient(180deg, rgba(167, 139, 250, 0.07) 0%, var(--bg-panel) 64px);
-}
+#leadersSpotlight .leader-role-group[data-leader-role="height"] { order: 1; }
+#leadersSpotlight .leader-role-group[data-leader-role="capacity"] { order: 2; }
+#leadersSpotlight .leader-role-group[data-leader-role="cycle"] { order: 3; }
 #leadersSpotlight .leader-role-group[data-leader-role="exchange"] {
   order: 4;
   grid-column: 1 / -1;
-  border-top-color: var(--gold);
-  background: linear-gradient(180deg, rgba(217, 155, 38, 0.07) 0%, var(--bg-panel) 64px);
 }
+#leadersSpotlight .leader-role-group > .leader-card-top {
+  padding: 11px 16px 3px;
+  background: var(--bg-elevated);
+}
+#leadersSpotlight .leader-role-group > .leader-role-scope {
+  margin: 0;
+  padding: 0 16px 10px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+}
+#leadersSpotlight .leader-role-group h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--text-primary);
+}
+#leadersSpotlight .leader-role-group h3::before {
+  content: "";
+  width: 3px;
+  height: 12px;
+  border-radius: 1px;
+  background: var(--border-strong);
+  flex-shrink: 0;
+}
+#leadersSpotlight .leader-role-group[data-leader-role="height"] h3::before { background: var(--up); }
+#leadersSpotlight .leader-role-group[data-leader-role="exchange"] h3::before { background: var(--gold); }
+#leadersSpotlight .leader-role-group[data-leader-role="capacity"] h3::before { background: var(--accent); }
+#leadersSpotlight .leader-role-group[data-leader-role="cycle"] h3::before { background: var(--text-muted); }
+
 .leader-role-candidates {
   display: grid;
   grid-template-columns: 1fr;
-  gap: 8px;
-  margin-bottom: 6px;
+  gap: 1px;
+  background: var(--border);
+  margin-bottom: 0;
 }
 #leadersSpotlight .leader-role-group[data-leader-role="exchange"] .leader-role-candidates {
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fill, minmax(256px, 1fr));
 }
 
 .leader-role-group h3 {
   margin: 0;
-  font-size: 14.5px;
+  font-size: 14px;
   font-weight: 700;
   line-height: 1.35;
   color: var(--text-primary);
@@ -4721,55 +4727,60 @@ textarea:focus-visible {
 .leader-role-status {
   display: inline-flex;
   align-items: center;
-  padding: 2px 7px;
-  border-radius: 3px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--text-muted);
-  font-size: 11px;
-  font-weight: 600;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
   white-space: nowrap;
 }
 .leader-role-status.is-observing {
-  background: var(--down-soft);
-  border-color: rgba(34, 184, 126, 0.34);
-  color: var(--down);
+  color: var(--text-secondary);
+}
+.leader-role-status.is-observing::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--down);
 }
 .leader-role-scope {
-  margin: 5px 0 8px;
+  margin: 4px 0 8px;
   color: var(--text-muted);
   font-size: 11.5px;
-  line-height: 1.5;
+  line-height: 1.45;
   overflow-wrap: anywhere;
 }
 .leader-role-empty {
-  margin: 10px 0;
-  padding: 10px;
-  border-radius: 4px;
-  background: var(--bg-base);
-  border: 1px dashed var(--border);
+  margin: 0;
+  padding: 16px 14px;
+  background: transparent;
+  border: 0;
   color: var(--text-muted);
   font-size: 12px;
-  line-height: 1.6;
+  line-height: 1.65;
 }
 .leader-role-candidate {
-  padding: 9px 11px 7px;
+  padding: 13px 16px 10px;
   margin: 0;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  background: var(--bg-elevated);
+  border: 0;
+  border-radius: 0;
+  background: var(--bg-panel);
   display: flex;
   flex-direction: column;
-  transition: border-color 0.12s ease, background 0.12s ease;
+  gap: 5px;
+  transition: background 0.1s ease;
 }
 .leader-role-candidate:hover {
-  border-color: var(--border-strong);
   background: var(--bg-hover);
 }
 .leader-cand-title {
   display: inline-flex;
   align-items: baseline;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
 }
 .leader-cand-code {
@@ -4778,27 +4789,29 @@ textarea:focus-visible {
   color: var(--text-muted);
 }
 .leader-theme-tag {
-  padding: 1px 6px;
-  border-radius: 3px;
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--text-secondary);
-  font-size: 11px;
-  max-width: 130px;
+  font-size: 11.5px;
+  font-weight: 500;
+  max-width: 140px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .leader-cand-metrics {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-  margin-top: 6px;
-  padding: 5px 8px;
-  border-radius: 4px;
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
-  font-size: 11.5px;
+  display: flex;
+  align-items: baseline;
+  gap: 16px;
+  margin-top: 3px;
+  padding: 5px 0 2px;
+  border-top: 1px solid var(--border);
+  border-inline: 0;
+  border-bottom: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 12px;
   color: var(--text-primary);
   font-weight: 500;
   font-family: var(--font-mono);
@@ -4806,15 +4819,16 @@ textarea:focus-visible {
 .leader-role-group .leader-role-rule {
   margin-top: auto;
   border-top: 1px solid var(--border);
-  padding-top: 4px;
+  padding: 5px 16px 7px;
+  background: var(--bg-panel);
 }
 .leader-role-group .leader-stock-open strong {
-  font-size: 15px;
+  font-size: 15.5px;
   font-weight: 700;
 }
 .leader-role-candidate > .leader-evidence-details > summary {
-  min-height: 26px;
-  padding: 4px 0 2px;
+  min-height: 24px;
+  padding: 2px 0;
   font-size: 11.5px;
 }
 
@@ -4836,14 +4850,15 @@ textarea:focus-visible {
 }
 .leader-theme-stat {
   padding: 10px 12px;
-  border-radius: 5px;
+  border-radius: 3px;
   border: 1px solid var(--border);
   background: var(--bg-panel);
   overflow-wrap: anywhere;
 }
 .leader-theme-stat.is-mainline {
-  border-color: var(--up-border);
-  background: linear-gradient(180deg, var(--up-soft), var(--bg-panel) 65%);
+  border-color: var(--border-strong);
+  border-left: 2px solid var(--up);
+  background: var(--bg-panel);
 }
 .leader-theme-stat-top {
   display: flex;
@@ -4920,7 +4935,7 @@ textarea:focus-visible {
 .leaders-page .hot-stock-name { font-weight: 700; font-size: 13.5px; }
 .leaders-page .hot-stock-sub { font-size: 11.5px; line-height: 1.5; }
 #leadersIndustry:has(.hidden),
-#leadersSpotlight:not(.hidden) + .leader-fallback,
+#leadersSpotlight:not(.hidden) ~ .leader-fallback,
 #leadersProgress:has(section:not(.hidden)) .leader-fallback { display: none; }
 .leader-fallback { padding: 24px 0; }
 .leader-pager {
@@ -5377,103 +5392,114 @@ textarea:focus-visible {
   border: 1px solid rgba(167, 139, 250, 0.34);
 }
 
+/* Crisp Typographic Board-Height Callout (zero muddy translucent box) */
 .leader-lbc-pill {
   display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  align-items: baseline;
+  justify-content: flex-end;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 700;
-  padding: 2px 8px;
-  border-radius: 3px;
-  background: var(--bg-active);
-  border: 1px solid var(--border-strong);
-  color: var(--text-primary);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  letter-spacing: -0.02em;
   white-space: nowrap;
 }
 .leader-lbc-pill.lbc-high {
-  background: var(--up-soft);
-  border-color: var(--up-border);
   color: var(--up);
+  font-weight: 800;
 }
 .leader-lbc-pill.lbc-mid {
-  background: var(--leader-gold-soft);
-  border-color: rgba(217, 155, 38, 0.38);
   color: var(--leader-emphasis);
+  font-weight: 700;
+}
+#leadersSpotlight .leader-lbc-pill,
+#leadersLadder .leader-lbc-pill {
+  font-size: 15px;
+  line-height: 1;
+}
+#leadersSpotlight .leader-lbc-pill.lbc-high,
+#leadersLadder .leader-lbc-pill.lbc-high {
+  font-size: 19px;
+}
+#leadersSpotlight .leader-lbc-pill.lbc-mid,
+#leadersLadder .leader-lbc-pill.lbc-mid {
+  font-size: 17px;
 }
 
-/* Turnover Health Badges on Exchange Dragons */
+/* Clean Inline Turnover Health Indicator (no pill box) */
 .leader-meta-left {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 .leader-turn-pill {
   display: inline-flex;
   align-items: center;
-  padding: 1px 6px;
-  border-radius: 3px;
-  font-size: 10.5px;
-  font-weight: 600;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 11px;
+  font-weight: 500;
   white-space: nowrap;
 }
-.leader-turn-pill.is-healthy {
-  background: var(--down-soft);
-  color: var(--down);
-  border: 1px solid rgba(34, 184, 126, 0.34);
+.leader-turn-pill::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
 }
-.leader-turn-pill.is-hot {
-  background: var(--up-soft);
-  color: var(--up);
-  border: 1px solid var(--up-border);
-}
-.leader-turn-pill.is-low {
-  background: var(--bg-active);
-  color: var(--text-muted);
-  border: 1px solid var(--border-strong);
-}
+.leader-turn-pill.is-healthy { color: var(--down); }
+.leader-turn-pill.is-hot { color: var(--up); }
+.leader-turn-pill.is-low { color: var(--text-muted); }
 
-/* Sentiment Cycle Gauge Bar */
+/* Market Sentiment Tape (matte ledger bar, vertical hairline separators) */
 .leaders-sentiment-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px 16px;
-  margin: 0 0 12px;
-  padding: 9px 14px;
+  gap: 8px 14px;
+  margin: 0 0 10px;
+  padding: 8px 14px;
   background: var(--bg-panel);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 3px;
 }
 .sent-phase {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 4px 10px;
-  border-radius: 4px;
-  border: 1px solid var(--border-strong);
-  background: var(--bg-elevated);
+  padding: 0 12px 0 0;
+  border: 0;
+  border-right: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
 }
 .sent-phase strong { font-size: 13px; font-weight: 700; }
 .sent-phase small { font-size: 11px; color: var(--text-muted); }
-.sent-phase-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); }
-.sent-phase.is-up { border-color: var(--up-border); background: var(--up-soft); color: var(--up); }
+.sent-phase-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); }
+.sent-phase.is-up { color: var(--up); }
 .sent-phase.is-up .sent-phase-dot { background: var(--up); }
-.sent-phase.is-warn { border-color: rgba(217, 155, 38, 0.42); background: var(--leader-gold-soft); color: var(--leader-emphasis); }
+.sent-phase.is-warn { color: var(--leader-emphasis); }
 .sent-phase.is-warn .sent-phase-dot { background: var(--gold); }
-.sent-phase.is-down { border-color: rgba(34, 184, 126, 0.38); background: var(--down-soft); color: var(--down); }
+.sent-phase.is-down { color: var(--down); }
 .sent-phase.is-down .sent-phase-dot { background: var(--down); }
-.sent-phase.is-flat { border-color: rgba(56, 189, 248, 0.34); background: var(--leader-accent-soft); color: var(--accent); }
+.sent-phase.is-flat { color: var(--accent); }
 .sent-phase.is-flat .sent-phase-dot { background: var(--accent); }
 .sent-metrics {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px 16px;
+  gap: 6px 14px;
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 12px;
 }
 .sent-metric {
   display: inline-flex;
@@ -5485,89 +5511,101 @@ textarea:focus-visible {
 .sent-metric b.up { color: var(--up); }
 .sent-metric b.warn { color: var(--leader-emphasis); }
 .sent-metric b.down { color: var(--down); }
-.sent-metric small { font-size: 11px; color: var(--text-secondary); }
+.sent-metric small { font-size: 11px; color: var(--text-muted); }
 .sent-note {
   font-size: 11px;
   color: var(--text-muted);
   margin-left: auto;
 }
 
-/* Shared Panel Head for Trend Midcaps & Board Ladder */
+/* Trend Midcaps & Board Ladder (same flat hairline-ledger discipline) */
 .leaders-trend-midcaps,
 .leaders-ladder {
-  margin-top: 12px;
-  padding: 13px 15px 14px;
+  margin-top: 10px;
+  padding: 0;
   background: var(--bg-panel);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 3px;
+  overflow: hidden;
 }
-.leaders-trend-midcaps { border-top: 2px solid var(--accent); }
-.leaders-ladder { border-top: 2px solid var(--up); }
 .leaders-panel-head {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px 12px;
-  margin-bottom: 10px;
+  padding: 10px 14px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 0;
 }
 .leaders-panel-title {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
 }
 .leaders-panel-title h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   margin: 0;
-  font-size: 14.5px;
+  font-size: 14px;
   font-weight: 700;
   color: var(--text-primary);
 }
+.leaders-trend-midcaps .leaders-panel-title h3::before,
+.leaders-ladder .leaders-panel-title h3::before {
+  content: "";
+  width: 3px;
+  height: 12px;
+  border-radius: 1px;
+}
+.leaders-trend-midcaps .leaders-panel-title h3::before { background: var(--accent); }
+.leaders-ladder .leaders-panel-title h3::before { background: var(--up); }
 .leaders-panel-sub {
   font-size: 11.5px;
   color: var(--text-muted);
 }
 
-/* Unsealed Trend Midcaps Horizontal Grid */
+/* Unsealed Trend Midcaps Hairline Grid */
 .trend-midcap-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 9px;
+  grid-template-columns: repeat(auto-fill, minmax(248px, 1fr));
+  gap: 1px;
+  background: var(--border);
 }
 .trend-midcap-card {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 9px 11px;
-  border-radius: 5px;
-  border: 1px solid var(--border);
-  background: var(--bg-elevated);
+  gap: 5px;
+  padding: 11px 14px;
+  border: 0;
+  border-radius: 0;
+  background: var(--bg-panel);
   color: var(--text-primary);
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.12s ease, background 0.12s ease;
+  transition: background 0.1s ease;
 }
 .trend-midcap-card:hover {
-  border-color: var(--accent);
   background: var(--bg-hover);
 }
 .trend-midcap-top {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
 }
-.trend-midcap-top strong { font-size: 14px; font-weight: 700; }
-.trend-midcap-pct { font-size: 13.5px; font-weight: 700; }
+.trend-midcap-top strong { font-size: 14.5px; font-weight: 700; }
+.trend-midcap-pct { font-size: 15px; font-weight: 700; letter-spacing: -0.02em; }
 .trend-midcap-meta {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 4px 7px;
-  border-radius: 4px;
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
+  align-items: baseline;
+  gap: 12px;
+  padding: 0;
+  border: 0;
+  background: transparent;
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--text-muted);
@@ -5575,44 +5613,49 @@ textarea:focus-visible {
 .trend-midcap-meta b { color: var(--text-primary); font-weight: 600; }
 .trend-midcap-foot {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
   font-size: 11.5px;
-  color: var(--text-secondary);
+  color: var(--text-muted);
 }
 .trend-mainline-pill {
-  padding: 1px 6px;
-  border-radius: 3px;
-  background: var(--up-soft);
-  border: 1px solid var(--up-border);
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--up);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
 }
 
-/* Vertical Board Ladder */
+/* Vertical Board Ladder (clean hairline rows, zero card nesting) */
 .ladder-rows {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 0;
 }
 .ladder-row {
   display: grid;
-  grid-template-columns: 78px minmax(0, 1fr);
-  align-items: start;
-  gap: 10px;
-  padding: 8px 10px;
-  border-radius: 5px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
+  grid-template-columns: 76px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: 0;
+  background: var(--bg-panel);
+}
+.ladder-row + .ladder-row {
+  border-top: 1px solid var(--border);
 }
 .ladder-rung-badge {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 3px;
-  padding-top: 2px;
+  gap: 2px;
+  padding-right: 10px;
+  border-right: 1px solid var(--border);
 }
 .ladder-rung-badge small {
   font-family: var(--font-mono);
@@ -5622,36 +5665,34 @@ textarea:focus-visible {
 .ladder-rung-stocks {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 6px 14px;
 }
 .ladder-stock-chip {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
   gap: 6px;
-  padding: 5px 9px;
-  border-radius: 4px;
-  border: 1px solid var(--border);
-  background: var(--bg-panel);
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: 12.5px;
+  font-size: 13px;
   cursor: pointer;
-  transition: border-color 0.12s ease, background 0.12s ease;
+  transition: background 0.1s ease;
 }
 .ladder-stock-chip:hover {
-  border-color: var(--up-border);
   background: var(--bg-hover);
 }
 .ladder-stock-chip strong { font-weight: 700; }
 .ladder-chip-theme {
-  padding: 0 5px;
-  border-radius: 3px;
-  background: var(--bg-elevated);
-  color: var(--leader-emphasis);
-  font-size: 11px;
+  padding: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
 }
 .ladder-chip-meta {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-muted);
 }
 
@@ -8915,18 +8956,3 @@ textarea:focus-visible {
 @media (max-width: 340px) {
   .pt-tail-card .pt-sparrow-entry { min-height: 96px; }
 }
-
-/* 龙头观察：各类按实际候选数展开，板数和题材对齐在同一右边线。 */
-.leader-role-group { padding: 12px 16px 4px; }
-.leader-role-group h3 { font-size: 15px; font-weight: 600; }
-.leader-role-scope { margin: 3px 0 8px; }
-.leader-role-candidate { padding: 2px 0; }
-.leader-role-group .leader-stock-open strong { font-size: 18px; line-height: 1.35; }
-.leader-role-candidate .leader-lbc-pill { padding-inline: 0; font-size: 16px; white-space: nowrap; }
-.leader-role-candidate .leader-card-meta { line-height: 1.65; overflow-wrap: anywhere; }
-.leader-role-candidate .leader-card-meta > :last-child { text-align: right; }
-.leader-role-group .leader-role-rule { padding-top: 0; }
-.leader-role-group .leader-evidence-details > summary { min-height: 44px; padding-block: 11px; }
-.leader-role-candidate .leader-evidence-details > summary { color: var(--text-primary); font-size: 13px; font-weight: 500; }
-.leader-role-candidate .leader-evidence-list { margin: 0 0 6px; font-size: 13px; }
-.leader-role-candidate .leader-evidence-details[open] { padding-bottom: 8px; }
