@@ -711,16 +711,23 @@ def test_intraday_minute_api_and_live_ticker_sync(isolated_db, monkeypatch):
     import json
     import web_server
 
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            fixed = datetime(2026, 12, 11, 10, 30, tzinfo=sync._CHINA_TZ)
+            return fixed.astimezone(tz) if tz else fixed.replace(tzinfo=None)
+    monkeypatch.setattr(sync, "datetime", Clock)
+    monkeypatch.setattr(web_server, "datetime", Clock)
     # 模拟本地库只存到前一天，而今日盘中腾讯分时已返回新价格 14.47
     df_local = _make_ohlcv(n=40, seed=5, start="2026-09-01", code="sh.600722")
-    df_local["date"] = pd.bdate_range(end=pd.Timestamp(datetime.now(sync._CHINA_TZ).date()) - pd.Timedelta(days=1), periods=40)
+    df_local["date"] = pd.bdate_range(end=pd.Timestamp(Clock.now(sync._CHINA_TZ).date()) - pd.Timedelta(days=1), periods=40)
     df_local.loc[df_local.index[-1], ["open", "high", "low", "close"]] = [13.0, 13.3, 12.9, 13.15]
     db._cache_write(df_local)
     db.cache_universe_save(pd.DataFrame([{"code": "sh.600722", "code_name": "金牛化工"}]))
     web_server._get_universe_cached(force=True)
 
-    today_compact = datetime.now().strftime("%Y%m%d")
-    today_iso = datetime.now().strftime("%Y-%m-%d")
+    today_compact = Clock.now().strftime("%Y%m%d")
+    today_iso = Clock.now().strftime("%Y-%m-%d")
     qt_arr = [""] * 40
     qt_arr[1] = "金牛化工"
     qt_arr[3] = "14.47"
@@ -775,6 +782,10 @@ def test_intraday_minute_api_and_live_ticker_sync(isolated_db, monkeypatch):
     assert kl["ticker"]["close"] == 14.47 and kl["ticker"]["date"] == today_iso
     assert kl["bars"][-1]["time"] == today_iso and kl["bars"][-1]["close"] == 14.47
     assert kl["bars"][-1]["open"] == 13.0 and kl["bars"][-1]["high"] == 14.47 and kl["bars"][-1]["low"] == 12.88
+
+    monkeypatch.setattr(sync, "fetch_intraday_minute", lambda *a, **k: None)
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/intraday/sh.600722")
+    assert st == 503 and "error" in json.loads(raw) and "points" not in json.loads(raw)
 
 
 def test_kline_slow_optional_source_returns_verified_local_bars(isolated_db, monkeypatch):

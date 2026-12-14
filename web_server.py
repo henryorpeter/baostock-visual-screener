@@ -1108,7 +1108,7 @@ async def api_intraday(request):
         asyncio.to_thread(db.watchlist_load),
     )
     if live is None:
-        return JSONResponse({"error": f"暂无法获取 {code} 的实时分时数据（可能离线或暂不支持该板块）"}, status_code=404)
+        return JSONResponse({"error": f"暂无法获取 {code} 的有效分时行情，请稍后重试"}, status_code=503)
 
     name_map = dict(await asyncio.to_thread(_get_universe_cached))
     name = live.get("name") or name_map.get(code, code)

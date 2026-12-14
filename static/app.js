@@ -3050,7 +3050,7 @@
         state.view === "terminal" &&
         state.currentCode &&
         !document.hidden &&
-        state.intradayData?.is_live &&
+        (!state.intradayCtx || state.intradayData?.is_live) &&
         !state.intradayInFlight
       ) {
         loadIntraday(state.currentCode, state.currentName, true);
@@ -3523,9 +3523,9 @@
         stopIntradayPolling();
       }
     } catch (err) {
-      if (seq === state.klineReqSeq && !silent) {
-        clearPriceChart(`分时行情加载失败：${err.message}`);
-        showToast(err.message, true);
+      if (seq === state.klineReqSeq && state.interval === "分时" && code === state.currentCode) {
+        if (!silent) clearPriceChart(`分时行情暂不可用，正在重试：${err.message}`);
+        if (!state.intradayTimer) startIntradayPolling();
       }
     } finally {
       if (intraSeq === state.intradayReqSeq) state.intradayInFlight = false;

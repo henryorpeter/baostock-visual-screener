@@ -1126,10 +1126,13 @@ def fetch_intraday_minute(code, include_auction=True):
     # 科创板(688/689)成交量单位已是股，其余板块单位为手(×100转股)
     vol_mult = _tx_vol_mult(symbol)
     raw_mins = mnode.get("data") or []
+    if not isinstance(raw_mins, list):
+        return None
     points = []
     prev_cum_shares = prev_cum_amount = 0.0
     previous_minute = ""
-    for row in raw_mins:
+    quote_minute = stamp.hour * 60 + stamp.minute
+    for row_index, row in enumerate(raw_mins):
         parts = str(row).split()
         if len(parts) < 3:
             continue
@@ -1148,12 +1151,19 @@ def fetch_intraday_minute(code, include_auction=True):
             continue
         if cum_amt is not None and not math.isfinite(cum_amt):
             cum_amt = None
+        if hhmm_raw > raw_ts[8:12]:
+            # The final live bucket uses its end label (10:21 at 10:20:52).
+            # Keep completed points; the timestamped quote supplies the current price.
+            row_minute = int(hhmm_raw[:2]) * 60 + int(hhmm_raw[2:])
+            if row_index == len(raw_mins) - 1 and row_minute == quote_minute + 1:
+                continue
+            return None
         if cum_amt is not None:
             if cum_amt < prev_cum_amount:
                 return None
             prev_cum_amount = cum_amt
         cum_shares = cum_vol_raw * vol_mult
-        if hhmm_raw <= previous_minute or cum_shares < prev_cum_shares or hhmm_raw > raw_ts[8:12]:
+        if hhmm_raw <= previous_minute or cum_shares < prev_cum_shares:
             return None
         previous_minute = hhmm_raw
         bar_vol = cum_shares - prev_cum_shares
@@ -1193,6 +1203,8 @@ def fetch_intraday_minute(code, include_auction=True):
             limit_down = _price_limit(prev_close, -ratio)
     amp = ((high_p - low_p) / prev_close * 100.0) if (high_p is not None and low_p is not None and prev_close) else 0.0
     amount_yuan = amt_wan * 10000.0 if amt_wan is not None else None
+    quote_volume = _qt_float(6)
+    total_shares = quote_volume * vol_mult if quote_volume is not None and quote_volume >= 0 else prev_cum_shares
 
     now_dt = datetime.now(_CHINA_TZ)
     today_s = now_dt.strftime("%Y-%m-%d")
@@ -1239,7 +1251,7 @@ def fetch_intraday_minute(code, include_auction=True):
             "amp": amp,
             "turn": turn,
             "amount": amount_yuan,
-            "volume": prev_cum_shares,
+            "volume": total_shares,
             "no_price_limit": no_price_limit,
             "limit_up": limit_up,
             "limit_down": limit_down,

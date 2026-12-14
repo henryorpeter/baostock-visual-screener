@@ -8,13 +8,19 @@ const element = id => {
   if (!elements.has(id)) elements.set(id, {textContent:"", classList:{add(){},remove(){}},style:{}});
   return elements.get(id);
 };
+const timers = new Map();
+let timerId = 0;
 const context = vm.createContext({
   console, document:{hidden:false,getElementById:element},
-  localStorage:{getItem(){return null;}}, clearInterval(){},
+  localStorage:{getItem(){return null;}},
+  setInterval(fn,ms){timers.set(++timerId,{fn,ms});return timerId;},
+  clearInterval(id){timers.delete(id);},
 });
 const load = (start,end) => vm.runInContext(source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start))),context);
 load("  const $ =", "  const PREFS_KEY");
 load("  function stopIntradayPolling(", "  function startIntradayPolling(");
+load("  function startIntradayPolling(", "  async function openStock(");
+load("  async function loadIntraday(", "  // 行情源可能同时返回上午收盘");
 load("  const INTRADAY_SLOTS =", "  function renderIntradayLegendBar(");
 vm.runInContext("this.state=state; this.slots=INTRADAY_SLOTS;",context);
 const data = () => ({code:"sz.000001",date:"2026-12-11",is_live:true,quote_time:"09:31:59",prev_close:10,
@@ -89,5 +95,37 @@ for (const overrides of [{date:"2026-12-10"},{code:"sh.600519"},{quote_time:"25:
   context.state.lastLiveOb=quote({date:"2026-12-10",quote_time:"15:00:00"});
   await context.pollLiveOrderbook();
   assert.equal(rendered,2,"跨日遗留盘口不能阻止新交易日的有效更新");
+  context.stopIntradayPolling();
+  context.state.intradayData={...data(),is_live:false};
+  context.state.intradayCtx=null;
+  let toastCount=0, chartCount=0, emptyMessage='';
+  context.showToast=()=>toastCount++;
+  context.clearPriceChart=message=>{emptyMessage=message;context.state.intradayCtx=null;};
+  context.setChartLoading=()=>{};
+  context.renderTickerStrip=()=>{};
+  context.renderIntradayChart=packet=>{chartCount++;context.state.intradayCtx={code:packet.code,date:packet.date};};
+  context.apiJson=async()=>{throw new Error('provider unavailable');};
+  await context.loadIntraday('sz.000001','测试股');
+  assert.match(emptyMessage,/正在重试/);
+  assert.equal(toastCount,0,'分时图已显示错误时，不应叠加底部报错弹框');
+  assert.equal(timers.size,2,'首次失败也应启动现有的盘口及曲线刷新');
+  assert.equal(context.state.intradayInFlight,false);
+  const retry=Array.from(timers.values()).find(t=>t.ms===4000);
+  context.apiJson=async()=>data();
+  retry.fn();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(chartCount,1,'数据恢复后应自动渲染分时图，无需重新点选股票');
+  assert.equal(context.state.intradayData.code,'sz.000001');
+  assert.equal(toastCount,0);
+  // An old stock's failed request must not erase a newer selection or start its polling.
+  context.stopIntradayPolling();
+  let rejectOld;
+  context.apiJson=()=>new Promise((_,reject)=>{rejectOld=reject;});
+  const oldRequest=context.loadIntraday('sz.000001','测试股',true);
+  context.state.currentCode='sh.600547';
+  rejectOld(new Error('old request failed'));
+  await oldRequest;
+  assert.equal(timers.size,0);
+  assert.equal(chartCount,1);
   console.log("Intraday quote day, monotonic time, minute alignment and missing-data checks passed");
 })().catch(error=>{console.error(error);process.exitCode=1;});

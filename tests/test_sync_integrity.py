@@ -473,6 +473,42 @@ def test_minute_data_rejects_missing_dates_and_inconsistent_sequences(clock, mon
         assert result is None
 
 
+@pytest.mark.parametrize("code,multiplier", [(CODE, 100), ("sh.688433", 1)])
+@pytest.mark.parametrize("quote_hm,minute_hm", [("1020", "1021"), ("1059", "1100"), ("1300", "1301")])
+def test_live_minute_endpoint_omits_only_the_unfinished_end_label(clock, monkeypatch, code, multiplier, quote_hm, minute_hm):
+    monkeypatch.setattr(sync, "_INTRADAY_CACHE", OrderedDict())
+    monkeypatch.setattr(sync, "_INTRADAY_OFFLINE_UNTIL", 0.)
+    qt = quote("20261211" + quote_hm + "52")
+    qt[2], qt[6] = code.split(".")[1], "300"
+    sym = code.replace(".", "")
+    minute = {"date": "20261211", "data": ["0930 10 100 100000", "0931 10.5 200 205000",
+                                                   minute_hm + " 10.5 300 310000"]}
+    monkeypatch.setattr(sync, "_ifzq_json", lambda *a, **k: {"data": {sym: {"data": minute, "qt": {sym: qt}}}})
+    result = sync.fetch_intraday_minute(code, include_auction=False)
+    assert result is not None, "the provider's unfinished end-labelled bucket must not discard valid minutes"
+    assert [pt["hhmm"] for pt in result["points"]] == ["09:30", "09:31"]
+    assert [pt["vol"] for pt in result["points"]] == [100 * multiplier, 100 * multiplier]
+    assert result["quote_ts"] == qt[30] and result["quote"]["close"] == 10.5
+    assert result["quote"]["volume"] == 300 * multiplier, "ticker volume comes from the timestamped quote"
+    # A later refresh completes this bucket; retain it once its label is no longer ahead.
+    qt[30] = "20261211" + minute_hm + "01"
+    sync._INTRADAY_CACHE.clear()
+    result = sync.fetch_intraday_minute(code, include_auction=False)
+    assert result["points"][-1]["hhmm"] == minute_hm[:2] + ":" + minute_hm[2:]
+    assert result["points"][-1]["vol"] == 100 * multiplier
+
+
+@pytest.mark.parametrize("labels", [["1022"], ["1021", "1022"], ["1021", "1020"]])
+def test_minute_endpoint_still_rejects_unexplained_future_sequences(clock, monkeypatch, labels):
+    monkeypatch.setattr(sync, "_INTRADAY_CACHE", OrderedDict())
+    monkeypatch.setattr(sync, "_INTRADAY_OFFLINE_UNTIL", 0.)
+    qt = quote("20261211102052")
+    minute = {"date": "20261211", "data": ["0930 10 100 100000"] + [
+        f"{label} 10.5 {200 + i * 100} {205000 + i * 105000}" for i, label in enumerate(labels)]}
+    monkeypatch.setattr(sync, "_ifzq_json", lambda *a, **k: {"data": {"sh600001": {"data": minute, "qt": {"sh600001": qt}}}})
+    assert sync.fetch_intraday_minute(CODE, include_auction=False) is None
+
+
 def test_latest_tick_endpoint_is_never_relabelled_as_historical_auction(clock, monkeypatch):
     monkeypatch.setattr(sync, "_CCA_CACHE", OrderedDict())
     monkeypatch.setattr(sync, "_CCA_OFFLINE_UNTIL", 0.)
