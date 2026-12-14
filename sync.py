@@ -5753,6 +5753,253 @@ _ZT_DAY_CACHE = {}   # requested yyyymmdd -> (monotonic, complete historical poo
 _ZT_QDATE_CACHE = {} # requested yyyymmdd -> provider dataset date; never the pool date
 _LEADERS_TTL = 20.0
 _ZT_POOL_URL = "https://push2ex.eastmoney.com/getTopicZTPool"
+_ZB_POOL_URL = "https://push2ex.eastmoney.com/getTopicZBPool"
+_DT_POOL_URL = "https://push2ex.eastmoney.com/getTopicDTPool"
+_SENTIMENT_POOL_CACHE = {}
+
+
+def _fetch_sentiment_pools(day_s, today_s, force=False):
+    """Fetch verified broken limit-up (炸板) and limit-down (跌停) counts for `day_s`."""
+    if not re.fullmatch(r"\d{8}", str(day_s or "")) or day_s > today_s:
+        return {"zb_count": None, "dt_count": None}
+    ttl = 21600 if day_s < today_s else _LEADERS_TTL
+    with _LEADERS_LOCK:
+        cached = _SENTIMENT_POOL_CACHE.get(day_s)
+        if not force and cached and time.monotonic() - cached[0] < ttl:
+            return dict(cached[1])
+        _SENTIMENT_POOL_CACHE.pop(day_s, None)
+
+    def _count(url, sort):
+        try:
+            payload = _urllib_json(url, {
+                "ut": _CCA_UT, "dpt": "wz.ztzt", "Pageindex": "0",
+                "pagesize": "1", "sort": sort, "date": day_s,
+            }, "https://quote.eastmoney.com/", timeout=3.0)
+            if not isinstance(payload, dict) or payload.get("rc") != 0:
+                return None
+            node = payload.get("data")
+            if not isinstance(node, dict):
+                return None
+            qdate = str(node.get("qdate") or "")
+            if qdate and qdate != day_s:
+                return None
+            tc = node.get("tc")
+            if isinstance(tc, bool) or not isinstance(tc, int) or not 0 <= tc <= 10000:
+                return None
+            return tc
+        except (OSError, ValueError, TypeError, requests.RequestException):
+            return None
+
+    f_zb = _IO_POOL.submit(_count, _ZB_POOL_URL, "fbt:asc")
+    f_dt = _IO_POOL.submit(_count, _DT_POOL_URL, "fund:asc")
+    out = {"zb_count": f_zb.result(), "dt_count": f_dt.result()}
+    if out["zb_count"] is not None or out["dt_count"] is not None:
+        with _LEADERS_LOCK:
+            _SENTIMENT_POOL_CACHE[day_s] = (time.monotonic(), dict(out))
+            while len(_SENTIMENT_POOL_CACHE) > 25:
+                _SENTIMENT_POOL_CACHE.pop(next(iter(_SENTIMENT_POOL_CACHE)))
+    return out
+
+
+def _turnover_health(turn):
+    """Classify turnover into A-share relay bands: <5% 偏缩量, 5%–30% 健康换手, >30% 过热高换."""
+    if turn is None or isinstance(turn, bool) or not math.isfinite(float(turn)) or float(turn) <= 0:
+        return "unknown", ""
+    val = float(turn)
+    if val < 5.0:
+        return "low", "偏缩量"
+    if val <= 30.0:
+        return "healthy", "健康换手"
+    return "hot", "过热高换"
+
+
+def _compute_sentiment_and_ladder(result, pools, sessions, active, sentiment_counts):
+    """Compute verified sentiment cycle metrics (炸板率/跌停/连板晋级率) and vertical board ladder."""
+    zt_count = len(active)
+    max_lbc = max((it["current_lbc"] for it in active), default=0)
+    zb_count = (sentiment_counts or {}).get("zb_count")
+    dt_count = (sentiment_counts or {}).get("dt_count")
+    zb_rate = (
+        round(100.0 * zb_count / (zt_count + zb_count), 1)
+        if zb_count is not None and (zt_count + zb_count) > 0
+        else (0.0 if zb_count == 0 else None)
+    )
+
+    promo_overall = promo_1to2 = promo_2to3 = promo_high = None
+    if len(sessions) >= 2 and sessions[0] in pools and sessions[1] in pools:
+        prev_parsed = {}
+        for raw in pools[sessions[1]]:
+            it = _parse_zt_row(raw, set(), {})
+            if it:
+                prev_parsed[it["code"]] = it["lbc"]
+        active_lbc = {it["code"]: it["current_lbc"] for it in active}
+
+        def _tier(pred):
+            base = [c for c, lbc in prev_parsed.items() if pred(lbc)]
+            if not base:
+                return None
+            hit = sum(1 for c in base if active_lbc.get(c) == prev_parsed[c] + 1)
+            return {"from": len(base), "to": hit, "rate": round(100.0 * hit / len(base), 1)}
+
+        promo_overall = _tier(lambda lbc: lbc >= 1)
+        promo_1to2 = _tier(lambda lbc: lbc == 1)
+        promo_2to3 = _tier(lambda lbc: lbc == 2)
+        promo_high = _tier(lambda lbc: lbc >= 3)
+
+    if not result.get("complete"):
+        phase, tone = "样本待核验", "muted"
+    elif (dt_count is not None and dt_count >= 25) or (zt_count < 25 and max_lbc <= 2):
+        phase, tone = "冰点防御", "down"
+    elif (zb_rate is not None and zb_rate >= 42.0) or (dt_count is not None and dt_count >= 12):
+        phase, tone = "分歧加剧", "warn"
+    elif zt_count >= 75 and max_lbc >= 5 and (zb_rate is None or zb_rate < 30.0):
+        phase, tone = "高潮防分化", "up"
+    elif zt_count >= 45 and max_lbc >= 3:
+        phase, tone = "活跃发酵", "up"
+    else:
+        phase, tone = "结构修复", "flat"
+
+    result["sentiment"] = {
+        "phase": phase,
+        "phase_tone": tone,
+        "zt_count": zt_count,
+        "zb_count": zb_count,
+        "zb_rate": zb_rate,
+        "dt_count": dt_count,
+        "max_lbc": max_lbc,
+        "promo_overall": promo_overall,
+        "promo_1to2": promo_1to2,
+        "promo_2to3": promo_2to3,
+        "promo_high": promo_high,
+        "notice": "基于核验涨停/炸板/跌停池及相邻日连板晋级率的数值观察，非买卖指令。",
+    }
+
+    by_board = {}
+    first_board_cnt = 0
+    for it in active:
+        lbc = int(it.get("current_lbc") or 0)
+        if lbc <= 1:
+            first_board_cnt += 1
+            continue
+        th_key, th_label = _turnover_health(it.get("turn"))
+        tags = it.get("theme_tags") or []
+        by_board.setdefault(lbc, []).append({
+            "code": it["code"],
+            "name": it["name"],
+            "sector": it.get("sector") or "",
+            "theme": tags[0] if tags else (it.get("sector") or ""),
+            "current_lbc": lbc,
+            "board_type": it.get("board_type") or "",
+            "turn": it.get("turn"),
+            "turn_health": th_key,
+            "turn_health_label": th_label,
+            "amt_yi": it.get("amt_yi"),
+            "first_seal": it.get("first_seal") or "",
+            "role_tags": list(it.get("role_tags") or []),
+        })
+    rungs = []
+    for boards in sorted(by_board, reverse=True):
+        stocks = sorted(by_board[boards], key=lambda x: (x["first_seal"] or "99:99:99", -(x["amt_yi"] or 0.0), x["code"]))
+        rungs.append({"boards": boards, "count": len(stocks), "stocks": stocks})
+    result["board_ladder"] = {
+        "rungs": rungs,
+        "multi_board_total": sum(r["count"] for r in rungs),
+        "first_board_count": first_board_cnt,
+    }
+
+
+def _fetch_trend_midcaps(day_iso, active_codes, mainline_sectors, mainline_themes):
+    """Identify unsealed large-cap trend midcaps (≥100亿 float cap, ≥20亿 turnover, ≥+3%, above MA5)."""
+    try:
+        if not db.CACHE_DB.exists():
+            return []
+        with db.connect(timeout=5) as conn:
+            row = conn.execute("SELECT MAX(date) FROM daily").fetchone()
+            last_day = row[0] if row else None
+            if not last_day:
+                return []
+            top_codes = [
+                r[0] for r in conn.execute(
+                    "SELECT code FROM daily WHERE date = ? AND amount >= 8e8 ORDER BY amount DESC LIMIT 280",
+                    (last_day,),
+                ).fetchall()
+                if r[0] not in active_codes
+            ]
+            if not top_codes:
+                return []
+            days5 = [
+                r[0] for r in conn.execute(
+                    "SELECT DISTINCT date FROM daily WHERE date <= ? ORDER BY date DESC LIMIT 5",
+                    (last_day,),
+                ).fetchall()
+            ]
+            ph_d = ",".join("?" * len(days5))
+            ph_c = ",".join("?" * len(top_codes))
+            ma5_map = dict(conn.execute(
+                f"SELECT code, AVG(close) FROM daily WHERE date IN ({ph_d}) AND code IN ({ph_c}) GROUP BY code",
+                days5 + top_codes,
+            ).fetchall())
+            prof_map = {}
+            for code, ind_j, con_j in conn.execute(
+                f"SELECT code, industries_json, concepts_json FROM stock_profile WHERE code IN ({ph_c})",
+                top_codes,
+            ).fetchall():
+                try:
+                    prof_map[code] = (json.loads(ind_j or "[]"), json.loads(con_j or "[]"))
+                except ValueError:
+                    prof_map[code] = ([], [])
+    except Exception:
+        return []
+
+    try:
+        snaps = _fetch_tencent_snapshots(top_codes, timeout=3.5, attempts=1)
+    except Exception:
+        return []
+
+    now = datetime.now(_CHINA_TZ)
+    sec_set = {s for s in (mainline_sectors or []) if s and s != "其他"}
+    thm_set = {t for t in (mainline_themes or []) if t}
+    out = []
+    for code in top_codes:
+        sn = snaps.get(code)
+        if not sn or sn.get("is_delisted"):
+            continue
+        name = str(sn.get("name") or "")
+        if "ST" in name.upper() or "退" in name:
+            continue
+        meta = _snapshot_quote_metadata(sn, day_iso, now=now)
+        if meta["quote_status"] not in ("live", "snapshot"):
+            continue
+        cl = _num_or_none(sn.get("close"), 4)
+        pct = _num_or_none(sn.get("pctChg"), 4)
+        amt = _num_or_none(sn.get("amount"), 2)
+        turn = _num_or_none(sn.get("turn"), 4)
+        lu = _num_or_none(sn.get("limit_up"), 4)
+        if not (cl and cl > 0 and pct is not None and pct >= 3.0 and amt and amt >= 20e8 and turn and turn > 0):
+            continue
+        if lu and cl >= lu - 0.005:
+            continue
+        cap_yi = (amt / (turn / 100.0)) / 1e8
+        ma5 = ma5_map.get(code)
+        if cap_yi < 100.0 or (ma5 and math.isfinite(ma5) and cl < ma5):
+            continue
+        inds, concepts = prof_map.get(code, ([], []))
+        matched_tag = next((c for c in concepts if c in thm_set), "") or next((i for i in inds if i in sec_set), "")
+        sector_label = matched_tag or (inds[0] if inds else (concepts[0] if concepts else ""))
+        out.append({
+            "code": code,
+            "name": name or code,
+            "price": round(cl, 2),
+            "pctChg": round(pct, 2),
+            "amt_yi": round(amt / 1e8, 2),
+            "cap_yi": round(cap_yi, 1),
+            "turn": round(turn, 2),
+            "sector": sector_label,
+            "mainline_match": matched_tag,
+            "quote_asof": meta["quote_asof"],
+        })
+    out.sort(key=lambda x: (0 if x["mainline_match"] else 1, -x["amt_yi"], x["code"]))
+    return out[:8]
 
 
 def _fmt_hhmmss_int(val):
@@ -6267,9 +6514,11 @@ def _attach_leader_roles(result):
             group.update(status="paused", notice="交易日或涨停池样本不完整，暂停角色认定。")
         return result
 
-    def add(key, row, role, evidence, theme=""):
+    def add(key, row, role, evidence, theme="", extra=None):
         view = {field: row.get(field) for field in ("code", "name", "sector", "current_lbc", "turn", "amt_yi", "cap_yi", "quote_asof", "first_seal")}
         view.update(role=role, theme=theme, evidence=evidence)
+        if extra:
+            view.update(extra)
         groups[key]["candidates"].append(view)
         if role not in row["role_tags"]:
             row["role_tags"].append(role)
@@ -6298,8 +6547,11 @@ def _attach_leader_roles(result):
             top_height = max((row["current_lbc"] for row in eligible), default=0)
             for row in eligible:
                 if row["current_lbc"] == top_height:
-                    add("exchange", row, "换手龙候选", [f"同花顺原始板型：{row['board_type']}；换手率{row['turn']:.2f}%",
-                                                    f"{theme['theme']}合格换手样本最高{top_height}板（同高度并列）"], theme["theme"])
+                    th_key, th_label = _turnover_health(row["turn"])
+                    th_note = f"（{th_label}，参考健康区间 5%–30%）" if th_label else ""
+                    add("exchange", row, "换手龙候选", [f"同花顺原始板型：{row['board_type']}；换手率{row['turn']:.2f}%{th_note}",
+                                                    f"{theme['theme']}合格换手样本最高{top_height}板（同高度并列）"],
+                        theme["theme"], extra={"turn_health": th_key, "turn_health_label": th_label})
             if any(row[field] is None or row[field] <= 0 for row in current for field in ("amt_yi", "cap_yi")):
                 capacity_missing.append(theme["theme"])
                 continue
@@ -6312,12 +6564,16 @@ def _attach_leader_roles(result):
                     add("capacity", row, "中军龙观察", [f"{theme['theme']}当日涨停样本{len(current)}只，成交额并列第1（同额并列）",
                                                     f"涨停池成交额{top_amount:.2f}亿元，占该子样本{100 * top_amount / total_amount:.1f}%",
                                                     f"流通市值{row['cap_yi']:.2f}亿元，样本中位数{median:.2f}亿元；未覆盖未涨停成员"], theme["theme"])
-        groups["exchange"]["notice"] = "仅识别来源明确记录的换手板/T字板；换手率不代表承接质量，一字板或板型缺失不推断为换手龙。"
-        groups["capacity"]["notice"] = "比较范围仅限当日同题材涨停子样本，未取得完整题材成分，不能确认全题材中军。"
+        groups["exchange"]["notice"] = "仅识别来源明确记录的换手板/T字板；优先展示 5%–30% 健康换手区间（<5% 偏缩量，>30% 过热高换），一字板或板型缺失不推断为换手龙。"
+        groups["capacity"]["notice"] = "比较范围仅限当日同题材涨停子样本，未取得完整题材成分，不能确认全题材中军；未涨停大票趋势容量另见下方「趋势大票中军」。"
         if capacity_missing:
             groups["capacity"]["notice"] += "以下题材金额或市值缺失，未作比较：" + "、".join(sorted(capacity_missing)) + "。"
+    _th_rank = {"healthy": 0, "low": 1, "hot": 2, "unknown": 3}
     for key, group in groups.items():
-        group["candidates"].sort(key=lambda row: (-row["current_lbc"], row["code"], row["theme"]))
+        if key == "exchange":
+            group["candidates"].sort(key=lambda row: (-row["current_lbc"], _th_rank.get(row.get("turn_health", "unknown"), 3), -(row.get("amt_yi") or 0.0), row["code"], row["theme"]))
+        else:
+            group["candidates"].sort(key=lambda row: (-row["current_lbc"], row["code"], row["theme"]))
         if key != "cycle" and group["candidates"]:
             group["status"] = "observing"
             if key == "height":
@@ -6378,6 +6634,7 @@ def _build_market_leaders(days, force):
     latest = sessions[0]
     result["trade_date"] = fmt(latest)
     pools, reasons = {}, {}
+    f_sentiment = _IO_POOL.submit(_fetch_sentiment_pools, latest, today_s, force)
     futures = {_IO_POOL.submit(fetch, ds, today_s, force): (target, ds)
                for ds in sessions for fetch, target in ((_fetch_zt_pool_day, pools), (_fetch_leader_themes, reasons))}
     for future in as_completed(futures):
@@ -6388,6 +6645,10 @@ def _build_market_leaders(days, force):
             continue
         if rows is not None:
             target[ds] = rows
+    try:
+        sentiment_counts = f_sentiment.result(timeout=3.5)
+    except Exception:
+        sentiment_counts = {"zb_count": None, "dt_count": None}
     received = set(pools)
     restored = _restore_leader_history(sessions, pools, reasons)
     result["restored_dates"] = [fmt(ds) for ds in restored]
@@ -6537,7 +6798,18 @@ def _build_market_leaders(days, force):
             _leader_evidence_quote(snap, code, evidence_now.date().isoformat(), evidence_now)["quote_status"] == "auction"
             for code, snap in snaps.items()):
         result["workflow"]["evidence_date"] = evidence_now.date().isoformat()
-    return _attach_leader_roles(result)
+    _attach_leader_roles(result)
+    _compute_sentiment_and_ladder(result, pools, sessions, active, sentiment_counts)
+    result["trend_midcaps"] = (
+        _fetch_trend_midcaps(
+            fmt(latest),
+            {it["code"] for it in active},
+            [s["sector"] for s in sectors if s.get("is_mainline")],
+            [t["theme"] for t in result.get("themes", []) if t.get("is_mainline")],
+        )
+        if result["complete"] else []
+    )
+    return result
 
 
 def fetch_market_leaders(force=False, days=5):

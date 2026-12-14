@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=168" />
+  <link rel="stylesheet" href="/static/app.css?v=169" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=162" />
   <link rel="stylesheet" href="/static/board-desk.css?v=162" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=172" defer></script>
+  <script src="/static/app.js?v=173" defer></script>
   <script src="/static/board-desk.js?v=135" defer></script>
   <script src="/static/review-toolbox.js?v=155" defer></script>
 </head>
@@ -617,7 +617,10 @@
       <p class="page-sub" id="leadersNotice" role="status">正在核验样本完整性…</p>
       <section id="leadersOverview">
         <div class="kpi-strip hidden" id="leadersKpi"></div>
+        <div class="leaders-sentiment-bar hidden" id="leadersSentiment" aria-label="市场短线情绪周期与连板晋级率"></div>
         <div class="leaders-grid hidden" id="leadersSpotlight" aria-label="空间龙、换手龙、中军龙与周期总龙观察"></div>
+        <section class="leaders-trend-midcaps hidden" id="leadersTrendMidcaps" aria-label="未涨停趋势大票中军观察"></section>
+        <section class="leaders-ladder hidden" id="leadersLadder" aria-label="当日连板天梯"></section>
         <p class="page-sub leader-fallback">暂无可展示的龙头候选，请核对样本日期与筛选条件。</p>
       </section>
       <section id="leadersThemes" class="hidden" aria-label="题材领涨与带动观察"></section>

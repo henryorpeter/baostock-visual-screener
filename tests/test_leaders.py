@@ -38,6 +38,9 @@ def isolated_leaders(monkeypatch):
     monkeypatch.setattr(sync, "_ZT_QDATE_CACHE", {})
     monkeypatch.setattr(sync, "_LEADER_SESSION_CACHE", None)
     monkeypatch.setattr(sync, "_LEADER_THEME_CACHE", {})
+    monkeypatch.setattr(sync, "_SENTIMENT_POOL_CACHE", {})
+    monkeypatch.setattr(sync, "_fetch_sentiment_pools", lambda *a, **kw: {"zb_count": None, "dt_count": None})
+    monkeypatch.setattr(sync, "_fetch_trend_midcaps", lambda *a, **kw: [])
     monkeypatch.setattr(sync, "fetch_hot_ranks", lambda **kw: {"dual": [], "ths": [], "em": []})
 
 
@@ -562,3 +565,43 @@ def test_isolated_untagged_intraday_stock_does_not_suspend_verified_themes(monke
     paused = sync.fetch_market_leaders(force=True, days=1)
     assert paused["theme_complete"] is False and "无题材原因" in paused["theme_notice"]
     assert not paused["theme_leaders"]
+
+
+def test_sentiment_cycle_board_ladder_and_turnover_health(monkeypatch):
+    prev = [pool_row("000721", lbc=2), pool_row("000888", lbc=1), pool_row("000999", lbc=1)]
+    today = [
+        pool_row("000721", lbc=3, hs=12.5, amount=15e8, fbt=93200),
+        pool_row("000888", lbc=2, hs=38.0, amount=12e8, fbt=94500),
+        pool_row("000666", lbc=2, hs=18.0, amount=10e8, fbt=93600),
+        pool_row("000555", lbc=1, hs=6.0, amount=5e8, fbt=101000),
+    ]
+    market(monkeypatch, {"20261211": today, "20261210": prev},
+           {"sz." + r["c"]: quote(r["c"]) for r in today + prev})
+    monkeypatch.setattr(sync, "_fetch_sentiment_pools", lambda *a, **kw: {"zb_count": 4, "dt_count": 1})
+    reasons = {
+        "20261211": {
+            "sz.000721": {"reason": "机器人", "themes": ["机器人"], "board_type": "换手板", "source_date": "20261211", "price": 11.},
+            "sz.000888": {"reason": "AI", "themes": ["AI"], "board_type": "换手板", "source_date": "20261211", "price": 11.},
+            "sz.000666": {"reason": "AI", "themes": ["AI"], "board_type": "换手板", "source_date": "20261211", "price": 11.},
+            "sz.000555": {"reason": "AI", "themes": ["AI"], "board_type": "换手板", "source_date": "20261211", "price": 11.},
+        },
+        "20261210": {
+            "sz." + r["c"]: {"reason": "AI", "themes": ["AI"], "board_type": "换手板", "source_date": "20261210", "price": 11.}
+            for r in prev
+        },
+    }
+    monkeypatch.setattr(sync, "_fetch_leader_themes", lambda ds, *a: reasons.get(ds))
+    result = sync._build_market_leaders(2, True)
+    sent = result["sentiment"]
+    assert sent["zt_count"] == 4 and sent["zb_count"] == 4 and sent["zb_rate"] == 50.0 and sent["dt_count"] == 1
+    assert sent["phase"] == "分歧加剧"
+    assert sent["promo_overall"] == {"from": 3, "to": 2, "rate": 66.7}
+    assert sent["promo_1to2"] == {"from": 2, "to": 1, "rate": 50.0}
+    assert sent["promo_2to3"] == {"from": 1, "to": 1, "rate": 100.0}
+    ladder = result["board_ladder"]
+    assert [r["boards"] for r in ladder["rungs"]] == [3, 2]
+    assert ladder["first_board_count"] == 1
+    ex_group = next(g for g in result["role_groups"] if g["key"] == "exchange")
+    # At 2 boards in AI, healthy 18% turnover (000666) must rank ahead of overheated 38% (000888).
+    assert [c["code"] for c in ex_group["candidates"]] == ["sz.000666", "sz.000888"]
+    assert [c["turn_health_label"] for c in ex_group["candidates"]] == ["健康换手", "过热高换"]

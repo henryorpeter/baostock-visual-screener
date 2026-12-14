@@ -6838,6 +6838,41 @@
       kpi.classList.add("hidden");
     }
 
+    const sentWrap = $("leadersSentiment");
+    const sent = data.sentiment;
+    if (sentWrap && sent && typeof sent === "object") {
+      sentWrap.classList.remove("hidden");
+      const fmtTier = (label, t) => t
+        ? `<span class="sent-metric"><em>${label}</em><b>${fmtNum(t.rate, 1)}%</b><small>${t.to}/${t.from}</small></span>`
+        : "";
+      const zbTxt = sent.zb_count !== null && sent.zb_count !== undefined
+        ? `<span class="sent-metric"><em>炸板</em><b class="${sent.zb_rate >= 40 ? "warn" : ""}">${sent.zb_count}只</b><small>${fmtNum(sent.zb_rate, 1)}%</small></span>`
+        : `<span class="sent-metric"><em>炸板</em><b>--</b></span>`;
+      const dtTxt = sent.dt_count !== null && sent.dt_count !== undefined
+        ? `<span class="sent-metric"><em>跌停</em><b class="${sent.dt_count >= 12 ? "down" : ""}">${sent.dt_count}只</b></span>`
+        : `<span class="sent-metric"><em>跌停</em><b>--</b></span>`;
+      sentWrap.innerHTML = `
+        <div class="sent-phase is-${escHtml(sent.phase_tone || "flat")}">
+          <span class="sent-phase-dot"></span>
+          <strong>${escHtml(sent.phase || "结构修复")}</strong>
+          <small>情绪温度</small>
+        </div>
+        <div class="sent-metrics">
+          <span class="sent-metric"><em>涨停</em><b class="up">${sent.zt_count ?? 0}只</b></span>
+          ${zbTxt}
+          ${dtTxt}
+          ${fmtTier("总晋级", sent.promo_overall)}
+          ${fmtTier("1→2板", sent.promo_1to2)}
+          ${fmtTier("2→3板", sent.promo_2to3)}
+          ${fmtTier("3板+", sent.promo_high)}
+        </div>
+        <span class="sent-note" title="${escHtml(sent.notice || "")}">数值观察</span>
+      `;
+    } else if (sentWrap) {
+      sentWrap.classList.add("hidden");
+      sentWrap.innerHTML = "";
+    }
+
     if (secWrap) {
       secWrap.classList.toggle("hidden", !secs.length);
       const options = `<option value="">全部行业 · 展示 ${itemsAll.length} / ${data.total_zt ?? itemsAll.length}只</option>` +
@@ -6873,9 +6908,12 @@
             const metricsHtml = group.key === "capacity"
               ? `<div class="leader-cand-metrics"><span>成交 ${fmtNum(r.amt_yi, 2)}亿</span><span>流通市值 ${fmtNum(r.cap_yi, 2)}亿</span></div>`
               : `<div class="leader-cand-metrics"><span>换手 ${fmtNum(r.turn, 2)}%</span><span>成交 ${fmtNum(r.amt_yi, 2)}亿</span></div>`;
+            const thPill = group.key === "exchange" && r.turn_health_label
+              ? `<span class="leader-turn-pill is-${escHtml(r.turn_health || "unknown")}">${escHtml(r.turn_health_label)}</span>`
+              : "";
             return `<article class="leader-role-candidate">
             <button class="leader-stock-open" type="button" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}" data-leader-focus="${escHtml(`role:${group.key}:${r.theme || ""}:${r.code}`)}"><span class="leader-cand-title"><strong>${escHtml(r.name)}</strong><code class="leader-cand-code">${escHtml(shortCode(r.code))}</code></span><span class="leader-lbc-pill${lbcCls}">${fmtNum(r.current_lbc, 0)}板</span></button>
-            <div class="leader-card-meta"><span>${escHtml(group.key === "cycle" ? "区间核心观察" : r.role || `${group.title}候选`)}</span><span class="leader-theme-tag">${escHtml(r.theme || r.sector || "归因未核验")}</span></div>
+            <div class="leader-card-meta"><span class="leader-meta-left">${escHtml(group.key === "cycle" ? "区间核心观察" : r.role || `${group.title}候选`)}${thPill}</span><span class="leader-theme-tag">${escHtml(r.theme || r.sector || "归因未核验")}</span></div>
             ${metricsHtml}
             <details class="leader-evidence-details" data-leader-key="${escHtml(`evidence:${group.key}:${r.theme || ""}:${r.code}`)}"><summary data-leader-focus="${escHtml(`evidence:${group.key}:${r.theme || ""}:${r.code}`)}">候选依据</summary><ul class="leader-evidence-list">${(r.evidence || []).map(item => `<li>${escHtml(item)}</li>`).join("")}</ul><div class="hot-stock-sub">核验报价 ${escHtml(r.quote_asof || "时间未确认")}</div></details>
           </article>`;
@@ -6927,6 +6965,89 @@
       spot.classList.add("hidden");
       spot.innerHTML = "";
       spot.onclick = null;
+    }
+
+    const trendWrap = $("leadersTrendMidcaps");
+    const trendList = rolesVerified && Array.isArray(data.trend_midcaps) ? data.trend_midcaps : [];
+    if (trendWrap && trendList.length) {
+      trendWrap.classList.remove("hidden");
+      trendWrap.innerHTML = `
+        <div class="leaders-panel-head">
+          <div class="leaders-panel-title">
+            <h3>趋势大票中军</h3>
+            <span class="leader-role-status is-observing">未涨停容量核心 · ${trendList.length}只</span>
+          </div>
+          <span class="leaders-panel-sub">流通市值 ≥ 100亿 · 成交 ≥ 20亿 · 涨幅 ≥ 3% 且站稳 MA5（未封板大票压舱石）</span>
+        </div>
+        <div class="trend-midcap-grid">
+          ${trendList.map(m => `
+            <button type="button" class="trend-midcap-card" data-code="${escHtml(m.code)}" data-name="${escHtml(m.name)}">
+              <div class="trend-midcap-top">
+                <span class="leader-cand-title"><strong>${escHtml(m.name)}</strong><code class="leader-cand-code">${escHtml(shortCode(m.code))}</code></span>
+                <span class="trend-midcap-pct up mono">+${fmtNum(m.pctChg, 2)}%</span>
+              </div>
+              <div class="trend-midcap-meta">
+                <span>成交 <b>${fmtNum(m.amt_yi, 1)}亿</b></span>
+                <span>市值 <b>${fmtNum(m.cap_yi, 0)}亿</b></span>
+                <span>换手 ${fmtNum(m.turn, 1)}%</span>
+              </div>
+              <div class="trend-midcap-foot">
+                ${m.mainline_match ? `<span class="trend-mainline-pill">主线 · ${escHtml(m.mainline_match)}</span>` : m.sector ? `<span class="leader-theme-tag">${escHtml(m.sector)}</span>` : `<span class="leader-theme-tag">全市场容量</span>`}
+                <span class="mono">现价 ${fmtNum(m.price, 2)}</span>
+              </div>
+            </button>
+          `).join("")}
+        </div>
+      `;
+      trendWrap.onclick = e => {
+        const card = e.target.closest(".trend-midcap-card");
+        if (card) openLeaderStock(card.dataset.code, card.dataset.name);
+      };
+    } else if (trendWrap) {
+      trendWrap.classList.add("hidden");
+      trendWrap.innerHTML = "";
+      trendWrap.onclick = null;
+    }
+
+    const ladderWrap = $("leadersLadder");
+    const ladder = data.board_ladder;
+    const ladderRungs = rolesVerified && ladder && Array.isArray(ladder.rungs) ? ladder.rungs : [];
+    if (ladderWrap && ladderRungs.length) {
+      ladderWrap.classList.remove("hidden");
+      ladderWrap.innerHTML = `
+        <div class="leaders-panel-head">
+          <div class="leaders-panel-title">
+            <h3>连板天梯</h3>
+            <span class="leader-role-status is-observing">连板 ${ladder.multi_board_total ?? 0}只 · 首板 ${ladder.first_board_count ?? 0}只</span>
+          </div>
+          <span class="leaders-panel-sub">按当前封板高度从高到低排列，点击任意标的直达 K 线</span>
+        </div>
+        <div class="ladder-rows">
+          ${ladderRungs.map(rung => {
+            const bCls = rung.boards >= 4 ? "lbc-high" : rung.boards >= 2 ? "lbc-mid" : "";
+            return `<div class="ladder-row">
+              <div class="ladder-rung-badge"><span class="leader-lbc-pill ${bCls}">${rung.boards}板</span><small>${rung.count}只</small></div>
+              <div class="ladder-rung-stocks">
+                ${rung.stocks.map(st => `
+                  <button type="button" class="ladder-stock-chip" data-code="${escHtml(st.code)}" data-name="${escHtml(st.name)}">
+                    <strong>${escHtml(st.name)}</strong>
+                    ${st.theme ? `<span class="ladder-chip-theme">${escHtml(st.theme)}</span>` : ""}
+                    <span class="ladder-chip-meta mono">${st.board_type ? `${escHtml(st.board_type)} · ` : ""}${st.turn !== null && st.turn !== undefined ? `换${fmtNum(st.turn, 1)}% · ` : ""}${fmtNum(st.amt_yi, 1)}亿</span>
+                  </button>
+                `).join("")}
+              </div>
+            </div>`;
+          }).join("")}
+        </div>
+      `;
+      ladderWrap.onclick = e => {
+        const chip = e.target.closest(".ladder-stock-chip");
+        if (chip) openLeaderStock(chip.dataset.code, chip.dataset.name);
+      };
+    } else if (ladderWrap) {
+      ladderWrap.classList.add("hidden");
+      ladderWrap.innerHTML = "";
+      ladderWrap.onclick = null;
     }
 
     if (thead) {
