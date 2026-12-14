@@ -72,6 +72,13 @@
       $("reviewDialog").showModal();
       loadTab();
     });
+    const navBtn = $("navReviewBtn");
+    if (navBtn) {
+      navBtn.addEventListener("click", () => {
+        $("reviewDialog").showModal();
+        loadTab();
+      });
+    }
     button.addEventListener("keydown", e => {
       if (!e.altKey || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
       e.preventDefault(); e.stopPropagation();

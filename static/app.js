@@ -618,6 +618,10 @@
       state.leadersEvidenceViewToken = (state.leadersEvidenceViewToken || 0) + 1;
       stopLeadersPolling();
     }
+    if (state.view === "terminal" && view !== "terminal") {
+      stopIntradayPolling();
+      stopTermFlowPolling();
+    }
     if (state.view === "paper" && view !== "paper") stopPaperPolling();
     state.view = view;
     if (changed && !restoreHistory) {
@@ -662,11 +666,12 @@
     if (view === "paper") {
       loadPaperState(true);
     }
-    window.BoardDesk?.onView(view);
     if (view === "terminal" && state.dockTab === "radar" && state.radar.enabled) {
       renderRadarPanel();
     }
     if (view === "terminal") {
+      if (state.interval === "分时" && state.currentCode && state.intradayData?.is_live) startIntradayPolling();
+      if (state.tfOpen && state.currentCode) startTermFlowPolling();
       requestAnimationFrame(() => {
         if (state.chart) {
           if (state.interval === "分时" && state.intradayCtx) {
@@ -725,6 +730,13 @@
 
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) refreshShIndex();
+      if (document.hidden) {
+        stopIntradayPolling();
+        stopTermFlowPolling();
+      } else if (state.view === "terminal") {
+        if (state.interval === "分时" && state.currentCode && state.intradayData?.is_live) startIntradayPolling();
+        if (state.tfOpen && state.currentCode) startTermFlowPolling();
+      }
       if (document.hidden) stopPaperPolling();
       else if (state.view === "paper") loadPaperState(true);
       if (document.hidden) stopLeadersPolling();
@@ -2091,8 +2103,8 @@
       </ol>`;
     };
     const smallDown = bins[3] + bins[4], smallUp = bins[6] + bins[7];
-    date.textContent = `${snapshot.trade_date} · 日线 ${total.toLocaleString()} 只`;
-    host.title = "按本地收盘日线统计，排除停牌和缺失报价。区间边界计入远离零的一档。";
+    date.textContent = `${snapshot.trade_date} · 沪深A股 ${total.toLocaleString()} 只（不含北交所）`;
+    host.title = "按本地沪深 A 股收盘日线统计（不含北交所、停牌和缺失报价）；与同花顺全市场相比差额主要为北交所标的。区间边界计入远离零的一档。";
     host.innerHTML = `<div class="home-ratio">
         <span>上涨占比</span><strong>${(up * 100 / total).toFixed(2)}<small>%</small></strong>
         <dl>${[["上涨", up, "up"], ["平盘", flat, ""], ["下跌", down, "down"]].map(([name, n, tone]) =>
@@ -7296,6 +7308,23 @@
     return state.tfData.period === "intraday" ? (state.tfData.points || []) : [];
   }
 
+  function stopTermFlowPolling() {
+    if (state.tfTimer) {
+      clearInterval(state.tfTimer);
+      state.tfTimer = null;
+    }
+  }
+
+  function startTermFlowPolling() {
+    stopTermFlowPolling();
+    if (!state.tfOpen || state.view !== "terminal" || document.hidden || !state.currentCode) return;
+    state.tfTimer = setInterval(() => {
+      if (state.tfOpen && state.view === "terminal" && !document.hidden && state.currentCode) {
+        loadTermFlow(state.currentCode, false, true);
+      }
+    }, 12000);
+  }
+
   function toggleTermFlow(forceState = null, scrollIntoView = false) {
     const drawer = $("termFlowDrawer");
     const btn = $("btnToggleTermFlow");
@@ -7304,17 +7333,10 @@
     state.tfOpen = next;
     drawer.classList.toggle("hidden", !next);
     btn?.classList.toggle("active", next);
-    if (state.tfTimer) {
-      clearInterval(state.tfTimer);
-      state.tfTimer = null;
-    }
+    stopTermFlowPolling();
     if (next) {
       if (state.currentCode) loadTermFlow(state.currentCode, false);
-      state.tfTimer = setInterval(() => {
-        if (state.tfOpen && state.view === "terminal" && !document.hidden && state.currentCode) {
-          loadTermFlow(state.currentCode, false, true);
-        }
-      }, 12000);
+      startTermFlowPolling();
     }
     requestAnimationFrame(() => {
       if (next && state.tfData) {
@@ -9469,11 +9491,15 @@
       if (q && q.active) {
         const pendingFree = q.ord_count > q.ord_slots_max || (q.reserve_cash_pct > 0 && q.locked_tail_cash + 1 < q.locked_tail_cash_target);
         quotaEl.textContent = pendingFree
-          ? `普通可用 ${fmtYuan(q.ord_cash)} · 爱坤目标预留 ${fmtYuan(q.locked_tail_cash_target)}（待普通持仓腾出）`
-          : `普通可用 ${fmtYuan(q.ord_cash)} · 爱坤预留 ${fmtYuan(q.tail_cash)}`;
+          ? `普可用 ${fmtYuan(q.ord_cash)} · 坤预留 ${fmtYuan(q.locked_tail_cash_target)}（待腾出）`
+          : `普可用 ${fmtYuan(q.ord_cash)} · 坤预留 ${fmtYuan(q.tail_cash)}`;
+        quotaEl.title = pendingFree
+          ? `普通策略可用现金 ${fmtYuan(q.ord_cash)}；爱坤战法目标预留 ${fmtYuan(q.locked_tail_cash_target)}（${q.reserve_cash_pct}%），待存量普通持仓卖出腾出后自动锁定`
+          : `普通策略可用现金 ${fmtYuan(q.ord_cash)}；爱坤战法专属预留现金 ${fmtYuan(q.tail_cash)}（${q.reserve_cash_pct}%）`;
         quotaEl.classList.remove("hidden");
       } else {
         quotaEl.textContent = "";
+        quotaEl.title = "";
         quotaEl.classList.add("hidden");
       }
     }
@@ -9490,9 +9516,17 @@
     }
 
     const maxPos = cfg?.max_positions ?? 5;
-    $("ptKpiHold").textContent = q && q.active
-      ? `${fmtNum(metrics.positions_count, 0)}/${maxPos}只 (普${q.ord_count}/${q.ord_slots_max}·坤${q.tail_count}/${q.tail_slots_max})`
-      : `${fmtNum(metrics.positions_count, 0)} / ${maxPos} 只`;
+    $("ptKpiHold").textContent = `${fmtNum(metrics.positions_count, 0)} / ${maxPos} 只`;
+    const holdQuotaEl = $("ptKpiHoldQuota");
+    if (holdQuotaEl) {
+      if (q && q.active) {
+        holdQuotaEl.textContent = `普通 ${q.ord_count}/${q.ord_slots_max} · 爱坤 ${q.tail_count}/${q.tail_slots_max}`;
+        holdQuotaEl.classList.remove("hidden");
+      } else {
+        holdQuotaEl.textContent = "";
+        holdQuotaEl.classList.add("hidden");
+      }
+    }
     const uPnl = finiteNumber(metrics.unrealized_pnl);
     const uEl = $("ptKpiUnreal");
     uEl.textContent = `浮盈 ${fmtYuan(uPnl, true)}`;

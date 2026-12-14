@@ -543,3 +543,19 @@ def test_tail_quota_validation_and_max_positions_clamp(tail_env, bad):
     # Lowering max_positions without touching tail_reserve_slots safely clamps instead of deadlocking.
     updated = pt.save_config({"max_positions": 1})
     assert updated["max_positions"] == 1 and updated["tail_reserve_slots"] == 1
+
+
+def test_ordinary_zero_fill_scan_does_not_lock_last_buy_day(tail_env, monkeypatch):
+    pt.save_config({"initial_cash": 30000., "max_positions": 3, "max_pos_pct": 45.,
+                    "tail_reserve_slots": 0, "tail_reserve_cash_pct": 0.})
+    db.paper_account_reset(100.)  # Too little cash to buy even 100 shares at 10.00.
+    tail_env.now = _time("2026-12-11 09:40:00")
+    tail_env.manager.run_cycle(mode="ordinary")
+    assert not db.paper_positions_load()
+    assert tail_env.manager._last_buy_day == ""
+    # Once cash becomes available later in the morning, ordinary mode can buy and then marks today.
+    db.paper_account_reset(30000.)
+    tail_env.now = _time("2026-12-11 10:15:00")
+    tail_env.manager.run_cycle(mode="ordinary")
+    assert len(db.paper_positions_load()) == 1
+    assert tail_env.manager._last_buy_day == "2026-12-11"

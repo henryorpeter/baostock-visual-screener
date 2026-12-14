@@ -553,6 +553,7 @@ def get_config():
     try:
         return _normalize_config(json.loads(raw))
     except Exception:
+        logging.warning("paper_config 解析失败，已回退默认配置", exc_info=True)
         return dict(DEFAULT_CONFIG)
 
 
@@ -2144,7 +2145,6 @@ class PaperTradingManager:
                 else:
                     self._last_picks = picks_res
                     self._picks_key = None
-                    self._last_buy_day = today_s
                 items = sorted(picks_res.get("items") or [], key=_pick_sort_key)
                 buy_quotes = self._latest_prices_for(list(held_codes) + [item["code"] for item in items], live=True)
                 valuation_quotes = buy_quotes
@@ -2233,6 +2233,8 @@ class PaperTradingManager:
                         "score": item["score"], "reason": item["draw_note"] or item["reason"],
                         "exit_plan": pos["exit_plan"],
                     })
+                if bought_events and not tail:
+                    self._last_buy_day = today_s
 
             # 3. Only persist today's fresh valuation; stale fallbacks must never overwrite past equity.
             valuation_now = _now_cn()

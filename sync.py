@@ -5791,9 +5791,19 @@ def _fetch_sentiment_pools(day_s, today_s, force=False):
         except (OSError, ValueError, TypeError, requests.RequestException):
             return None
 
-    f_zb = _IO_POOL.submit(_count, _ZB_POOL_URL, "fbt:asc")
-    f_dt = _IO_POOL.submit(_count, _DT_POOL_URL, "fund:asc")
-    out = {"zb_count": f_zb.result(), "dt_count": f_dt.result()}
+    # Dedicated 2-worker pool avoids nested submission into _IO_POOL (which can starve/deadlock when 10-day leaders runs).
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_zb = pool.submit(_count, _ZB_POOL_URL, "fbt:asc")
+        f_dt = pool.submit(_count, _DT_POOL_URL, "fund:asc")
+        try:
+            zb_cnt = f_zb.result(timeout=3.2)
+        except Exception:
+            zb_cnt = None
+        try:
+            dt_cnt = f_dt.result(timeout=3.2)
+        except Exception:
+            dt_cnt = None
+    out = {"zb_count": zb_cnt, "dt_count": dt_cnt}
     if out["zb_count"] is not None or out["dt_count"] is not None:
         with _LEADERS_LOCK:
             _SENTIMENT_POOL_CACHE[day_s] = (time.monotonic(), dict(out))
@@ -5932,24 +5942,33 @@ def _fetch_trend_midcaps(day_iso, active_codes, mainline_sectors, mainline_theme
                     return []
                 top_codes = [
                     r[0] for r in conn.execute(
-                        "SELECT code FROM daily WHERE date = ? AND amount >= 8e8 ORDER BY amount DESC LIMIT 280",
+                        "SELECT code FROM daily WHERE date = ? AND amount >= 5e8 ORDER BY amount DESC LIMIT 400",
                         (last_day,),
                     ).fetchall()
                 ]
                 if not top_codes:
                     return []
-                days5 = [
-                    r[0] for r in conn.execute(
-                        "SELECT DISTINCT date FROM daily WHERE date <= ? ORDER BY date DESC LIMIT 5",
-                        (last_day,),
-                    ).fetchall()
-                ]
-                ph_d = ",".join("?" * len(days5))
+                days_gap = 0
+                try:
+                    days_gap = (datetime.strptime(day_iso, "%Y-%m-%d").date()
+                                - datetime.strptime(last_day, "%Y-%m-%d").date()).days
+                except ValueError:
+                    days_gap = 0
                 ph_c = ",".join("?" * len(top_codes))
-                ma5_map = dict(conn.execute(
-                    f"SELECT code, AVG(close) FROM daily WHERE date IN ({ph_d}) AND code IN ({ph_c}) GROUP BY code",
-                    days5 + top_codes,
-                ).fetchall())
+                if days_gap > 7:
+                    ma5_map = {}
+                else:
+                    days5 = [
+                        r[0] for r in conn.execute(
+                            "SELECT DISTINCT date FROM daily WHERE date <= ? ORDER BY date DESC LIMIT 5",
+                            (last_day,),
+                        ).fetchall()
+                    ]
+                    ph_d = ",".join("?" * len(days5))
+                    ma5_map = dict(conn.execute(
+                        f"SELECT code, AVG(close) FROM daily WHERE date IN ({ph_d}) AND code IN ({ph_c}) GROUP BY code",
+                        days5 + top_codes,
+                    ).fetchall())
                 prof_map = {}
                 for code, ind_j, con_j in conn.execute(
                     f"SELECT code, industries_json, concepts_json FROM stock_profile WHERE code IN ({ph_c})",

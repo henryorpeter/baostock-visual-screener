@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=176" />
-  <link rel="stylesheet" href="/static/review-toolbox.css?v=162" />
+  <link rel="stylesheet" href="/static/app.css?v=177" />
+  <link rel="stylesheet" href="/static/review-toolbox.css?v=163" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=175" defer></script>
-  <script src="/static/review-toolbox.js?v=155" defer></script>
+  <script src="/static/app.js?v=176" defer></script>
+  <script src="/static/review-toolbox.js?v=156" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -61,6 +61,11 @@
 
       <button class="status-readout" id="navStatusBtn" type="button" title="查看本地行情缓存">
         <span id="navStatusText">加载缓存中...</span>
+      </button>
+
+      <button class="btn-ghost btn-review-nav" id="navReviewBtn" type="button" title="打开复盘工具箱（题材库 / 异动计算器 / 大盘直播 / 龙虎榜）" aria-haspopup="dialog" aria-controls="reviewDialog">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" aria-hidden="true"><path d="M5 4v16m7-18v18m7-14v16" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><rect x="2.5" y="8" width="5" height="7" rx="1" fill="currentColor"/><rect x="9.5" y="5" width="5" height="9" rx="1" fill="currentColor"/><rect x="16.5" y="11" width="5" height="6" rx="1" fill="currentColor"/></svg>
+        <span>复盘</span>
       </button>
 
       <button class="btn-ghost btn-sync" id="navSyncBtn" type="button" title="增量同步最新日线行情">
@@ -969,6 +974,7 @@
             <span class="pt-stat-k">持仓 / 浮盈</span>
             <div class="pt-stat-v mono" id="ptKpiHold">--</div>
             <div class="pt-stat-sub mono" id="ptKpiUnreal">浮盈 --</div>
+            <div class="pt-stat-sub pt-quota-sub mono hidden" id="ptKpiHoldQuota"></div>
           </div>
           <div class="pt-stat-cell">
             <span class="pt-stat-k">最大回撤 / 费用</span>

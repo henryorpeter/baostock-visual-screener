@@ -51,7 +51,7 @@ const context = vm.createContext({
   localStorage: { getItem() { return null; } },
   setTimeout() {}, clearTimeout() {}, requestAnimationFrame(fn) { fn(); },
 });
-for (const name of ["refreshSyncStatus", "stopMarketFlowPolling", "loadMarketFlow", "startMarketFlowPolling", "renderHotTable", "loadHotRanks", "loadLeaders", "renderLeaders", "loadCallAuction", "loadPaperState", "runScreen", "toggleCurrentWatchlist", "triggerSync", "saveSyncConfig", "stopIntradayPolling", "syncDiagSummaryBadges", "renderProfileStrip", "syncToolbarModeUI", "updateWatchlistStarUI", "loadStockProfile", "loadDiagnosis"]) context[name] = () => {};
+for (const name of ["refreshSyncStatus", "stopMarketFlowPolling", "loadMarketFlow", "startMarketFlowPolling", "renderHotTable", "loadHotRanks", "loadLeaders", "renderLeaders", "loadCallAuction", "loadPaperState", "runScreen", "toggleCurrentWatchlist", "triggerSync", "saveSyncConfig", "stopIntradayPolling", "startIntradayPolling", "stopTermFlowPolling", "startTermFlowPolling", "syncDiagSummaryBadges", "renderProfileStrip", "syncToolbarModeUI", "updateWatchlistStarUI", "loadStockProfile", "loadDiagnosis"]) context[name] = () => {};
 context.loadKline = async () => {};
 context.loadIntraday = async () => {};
 context.savePrefs = () => {};
