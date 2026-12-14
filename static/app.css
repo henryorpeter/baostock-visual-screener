@@ -8919,6 +8919,7 @@ textarea:focus-visible {
 }
 
 /* 交易总览：账户、独立战法与持仓共用列边距，反馈始终可以换行。 */
+.pt-overview { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 #ptOverview { --pt-inset: clamp(12px, 1.25vw, 18px); gap: 10px; }
 .pt-cmd-hero, .pt-cmd-stats { padding: 12px var(--pt-inset); }
 .pt-cmd-hero, .pt-stat-cell { gap: 4px; }

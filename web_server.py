@@ -32,7 +32,6 @@ from starlette.staticfiles import StaticFiles
 import uvicorn
 
 import charts
-import board_desk
 import db
 import engine
 import paper_trader
@@ -245,8 +244,7 @@ async def api_capabilities(_request):
                          "paper_algorithm": False, "paper_account_lock": False,
                          "paper_market_filter": False, "paper_fundamental_filter": False,
                          "paper_near_limit_filter": False,
-                         "live_analysis": engine.LIVE_ANALYSIS_VERSION,
-                         "board_desk": board_desk.VERSION})
+                         "live_analysis": engine.LIVE_ANALYSIS_VERSION})
 
 
 def _closed_pct_distribution():
@@ -1549,61 +1547,6 @@ async def api_paper_state(request):
     return JSONResponse(data)
 
 
-async def api_board_state(_request):
-    return JSONResponse(await asyncio.to_thread(board_desk.get_desk().state))
-
-
-async def api_board_scan(request):
-    body, err = await _read_json_dict(request, max_bytes=1024)
-    if err:
-        return JSONResponse({"error": err[0]}, status_code=err[1])
-    if body:
-        return JSONResponse({"error": "扫描不接受客户端行情或参数"}, status_code=400)
-    try:
-        result = await asyncio.to_thread(board_desk.get_desk().scan)
-        return JSONResponse(result)
-    except RuntimeError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=429)
-    except ValueError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
-
-
-async def api_board_watch(request):
-    body, err = await _read_json_dict(request, max_bytes=2048)
-    if err:
-        return JSONResponse({"error": err[0]}, status_code=err[1])
-    if set(body) - {"code", "remove"} or not isinstance(body.get("remove", False), bool):
-        return JSONResponse({"error": "关注参数无效"}, status_code=400)
-    try:
-        result = await asyncio.to_thread(board_desk.get_desk().watch, body.get("code"), body.get("remove", False))
-        return JSONResponse(result)
-    except ValueError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
-
-
-async def api_board_request(request):
-    body, err = await _read_json_dict(request, max_bytes=2048)
-    if err:
-        return JSONResponse({"error": err[0]}, status_code=err[1])
-    if (set(body) != {"code", "mode", "request_id"}
-            or not all(isinstance(body[k], str) for k in body)):
-        return JSONResponse({"error": "只接受代码、模式和申请编号；行情、风控及成交由服务端核验"}, status_code=400)
-    try:
-        result = await asyncio.to_thread(board_desk.get_desk().request, body["code"], body["mode"], body["request_id"])
-        return JSONResponse({"ok": False, "request": result}, status_code=409)
-    except ValueError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
-
-
-async def api_board_replay(request):
-    try:
-        result = await asyncio.to_thread(board_desk.get_desk().replay, request.query_params.get("code"), request.query_params.get("day"))
-        headers = {"Content-Disposition": 'attachment; filename="board-observation.json"'} if request.query_params.get("download") == "1" else {}
-        return JSONResponse(result, headers=headers)
-    except ValueError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
-
-
 async def api_paper_config(request):
     body, err = await _read_json_dict(request, max_bytes=32_768)
     if err:
@@ -1786,11 +1729,6 @@ routes = [
     Route("/api/radar/config", api_radar_config, methods=["POST"]),
     Route("/api/radar/clear", api_radar_clear, methods=["POST"]),
     Route("/api/paper/state", api_paper_state, methods=["GET"]),
-    Route("/api/paper/board/state", api_board_state, methods=["GET"]),
-    Route("/api/paper/board/scan", api_board_scan, methods=["POST"]),
-    Route("/api/paper/board/watch", api_board_watch, methods=["POST"]),
-    Route("/api/paper/board/request", api_board_request, methods=["POST"]),
-    Route("/api/paper/board/replay", api_board_replay, methods=["GET"]),
     Route("/api/paper/config", api_paper_config, methods=["POST"]),
     Route("/api/paper/picks", api_paper_picks, methods=["POST"]),
     Route("/api/paper/run", api_paper_run, methods=["POST"]),
