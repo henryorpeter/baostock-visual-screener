@@ -537,3 +537,28 @@ def test_preopen_cache_cannot_hide_the_first_open_session(monkeypatch):
     monkeypatch.setattr(sync, "_probe_snapshot_date", lambda: "2026-12-11")
     assert sync._leader_sessions(1, before) == ["20261210"]
     assert sync._leader_sessions(1, after) == ["20261211"]
+
+
+def test_isolated_untagged_intraday_stock_does_not_suspend_verified_themes(monkeypatch):
+    symbols = ["000721", "000888", "000999", "002992"]
+    rows = [pool_row(c, lbc=4 if i == 0 else (2 if i == 1 else 1), amount=25e8, ltsz=120e8)
+            for i, c in enumerate(symbols)]
+    market(monkeypatch, {"20261211": rows}, {"sz." + c: quote(c) for c in symbols})
+    reasons = {
+        "sz." + c: ({"reason": "", "themes": [], "board_type": "换手板", "source_date": "20261211", "price": 11.}
+                    if c == "002992" else
+                    {"reason": "机器人", "themes": ["机器人"], "board_type": "换手板", "source_date": "20261211", "price": 11.})
+        for c in symbols
+    }
+    monkeypatch.setattr(sync, "_fetch_leader_themes", lambda *a: reasons)
+    result = sync.fetch_market_leaders(force=True, days=1)
+    assert result["theme_complete"] is True
+    assert "暂未公布涨停原因" in result["theme_notice"]
+    assert {r["code"] for r in result["theme_leaders"]} == {"sz.000721"}
+    assert "sz.002992" not in result["themes"][0]["member_codes"]
+    # Bulk untagged (>2 and >5%) must still pause theme recognition.
+    bulk = {code: {**val, "reason": "", "themes": []} for code, val in reasons.items()}
+    monkeypatch.setattr(sync, "_fetch_leader_themes", lambda *a: bulk)
+    paused = sync.fetch_market_leaders(force=True, days=1)
+    assert paused["theme_complete"] is False and "无题材原因" in paused["theme_notice"]
+    assert not paused["theme_leaders"]

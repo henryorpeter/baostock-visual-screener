@@ -6049,7 +6049,7 @@ def _attach_leader_themes(result, pools, sessions, reasons):
         _attach_leader_workflow(result, pools, sessions, {})
         return
     rows = {row["code"]: row for row in result["items"]}
-    grouped, mismatches = {}, 0
+    grouped, mismatches, untagged, total_matched = {}, 0, 0, 0
     for ds, records in reasons.items():
         prices = {it["code"]: it["price"] for raw in pools[ds] if (it := _parse_zt_row(raw, set(), {}))}
         mismatches += len(prices.keys() ^ records.keys())
@@ -6058,8 +6058,9 @@ def _attach_leader_themes(result, pools, sessions, reasons):
             if info.get("price") is not None and info["price"] != prices[code]:
                 mismatches += 1
                 continue
+            total_matched += 1
             if not info["themes"]:
-                result["theme_complete"] = False
+                untagged += 1
             if ds == latest and code in rows:
                 rows[code]["theme_reason"] = info["reason"]
                 rows[code]["theme_tags"] = info["themes"]
@@ -6067,7 +6068,9 @@ def _attach_leader_themes(result, pools, sessions, reasons):
                 rows[code]["theme_source_date"] = f"{ds[:4]}-{ds[4:6]}-{ds[6:8]}"
             for theme in info["themes"]:
                 grouped.setdefault(theme, {}).setdefault(ds, set()).add(code)
-    if mismatches:
+    # 盘中新封板个股偶发尚未发布涨停原因（≤2条且≤5%），如实披露且不归入任何题材，不因孤立1只而全盘熔断主线认定。
+    bulk_untagged = untagged > 0 and (total_matched == 0 or untagged > max(2, int(total_matched * 0.05)))
+    if mismatches or bulk_untagged:
         result["theme_complete"] = False
     themes, leaders = [], []
     for name, history in grouped.items():
@@ -6108,7 +6111,13 @@ def _attach_leader_themes(result, pools, sessions, reasons):
     leaders.sort(key=lambda x: (-x["same_theme_sealed"], -x["active_days"], -x["current_lbc"], x["code"], x["theme"]))
     result["themes"], result["theme_leaders"] = themes, leaders
     if not result["theme_complete"]:
-        result["theme_notice"] = (f"题材样本未完全核验（{len(reasons)}/{len(sessions)}日，{mismatches}处成分或价格差异），暂停题材龙头认定。")
+        extra = f"，{untagged}条无题材原因" if untagged else ""
+        result["theme_notice"] = (f"题材样本未完全核验（{len(reasons)}/{len(sessions)}日，{mismatches}处成分或价格差异{extra}），暂停题材龙头认定。")
+    elif untagged:
+        result["theme_notice"] = (
+            f"样本内另有 {untagged} 条涨停记录暂未公布涨停原因，未参与题材归因。"
+            + (" 目前没有同时满足共同题材、活跃持续性和当前连板身位的题材领涨候选。" if not leaders else "")
+        )
     elif not leaders:
         result["theme_notice"] = "目前没有同时满足共同题材、活跃持续性和当前连板身位的题材领涨候选。"
     _attach_leader_workflow(result, pools, sessions, grouped)
