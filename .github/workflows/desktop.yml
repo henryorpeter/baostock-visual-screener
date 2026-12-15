@@ -51,10 +51,10 @@ jobs:
           tag = os.environ['RELEASE_TAG']
           assert tag == 'v' + VERSION, 'Release tag must match the packaged version'
           release = json.loads(subprocess.check_output([
-              'gh', 'api', 'repos/' + os.environ['GITHUB_REPOSITORY'] + '/releases/tags/' + tag
+              'gh', 'release', 'view', tag, '--json', 'isDraft,targetCommitish'
           ], text=True, encoding='utf-8'))
-          assert release['draft'] is True, 'Only draft Releases may receive replacement assets'
-          assert release['target_commitish'] == os.environ['GITHUB_SHA'], 'Release must target this exact build commit'
+          assert release['isDraft'] is True, 'Only draft Releases may receive replacement assets'
+          assert release['targetCommitish'] == os.environ['GITHUB_SHA'], 'Release must target this exact build commit'
           archive = Path('dist/KLineRadar-Windows-x64.zip')
           with archive.open('rb') as content:
               digest = hashlib.file_digest(content, 'sha256').hexdigest()
