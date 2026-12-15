@@ -3079,6 +3079,8 @@
       rememberNavigation(true);
     }
     stopIntradayPolling();
+    try { state.stockAbortCtrl?.abort(); } catch (_) {}
+    state.stockAbortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     state.bookReqSeq++;
     state.bookInFlight = false;
     state.currentCode = code;
@@ -3341,7 +3343,7 @@
       const qs = new URLSearchParams({ interval });
       if (endDate) qs.set("end", endDate);
       if (force) qs.set("force", "1");
-      const diag = await apiJson(`/api/diagnosis/${encodeURIComponent(code)}?${qs.toString()}`);
+      const diag = await apiJson(`/api/diagnosis/${encodeURIComponent(code)}?${qs.toString()}`, { signal: state.stockAbortCtrl?.signal }, 15000);
       if (seq !== state.diagReqSeq || code !== state.currentCode) return;
       state.diagData = diag;
       state.diagEnd = endDate;
@@ -3432,7 +3434,7 @@
     state.profileData = null;
     renderProfileStrip(null);
     try {
-      const data = await apiJson(`/api/profile/${encodeURIComponent(code)}`);
+      const data = await apiJson(`/api/profile/${encodeURIComponent(code)}`, { signal: state.stockAbortCtrl?.signal }, 10000);
       if (seq !== state.profileReqSeq || state.currentCode !== code) return;
       if (data && data.available) {
         if (state.profileCache.size > 200) state.profileCache.clear();
@@ -3493,12 +3495,14 @@
     state.intradayInFlight = true;
     if (!silent) {
       clearPriceChart("正在加载分时行情…");
+      const infoEl = $("intradayInfoText");
+      if (infoEl) infoEl.textContent = "正在加载分时行情…";
       renderTickerStrip({ code, name, ticker: {} });
       setChartLoading(true);
     }
 
     try {
-      const data = await apiJson(`/api/intraday/${encodeURIComponent(code)}`);
+      const data = await apiJson(`/api/intraday/${encodeURIComponent(code)}`, { signal: state.stockAbortCtrl?.signal }, 12000);
       if (seq !== state.klineReqSeq || state.interval !== "分时" || code !== state.currentCode) return;
       if (data.code !== code || !Array.isArray(data.points)) throw new Error("分时行情返回数据无效");
       state.intradayData = data;
@@ -3538,6 +3542,13 @@
       if (seq === state.klineReqSeq && state.interval === "分时" && code === state.currentCode) {
         if (!silent) clearPriceChart(`分时行情暂不可用，正在重试：${err.message}`);
         if (!state.intradayTimer) startIntradayPolling();
+        if (!silent && typeof setTimeout === "function") {
+          setTimeout(() => {
+            if (seq === state.klineReqSeq && state.interval === "分时" && code === state.currentCode && !state.intradayInFlight) {
+              loadIntraday(code, name, true);
+            }
+          }, 1500);
+        }
       }
     } finally {
       if (intraSeq === state.intradayReqSeq) state.intradayInFlight = false;
@@ -4488,7 +4499,7 @@
     const qs = new URLSearchParams({ interval: state.interval, start, end });
 
     try {
-      const data = await apiJson(`/api/kline/${encodeURIComponent(code)}?${qs.toString()}`);
+      const data = await apiJson(`/api/kline/${encodeURIComponent(code)}?${qs.toString()}`, { signal: state.stockAbortCtrl?.signal }, 15000);
       if (seq !== state.klineReqSeq || interval !== state.interval || code !== state.currentCode) return;
       if (data.code !== code || !Array.isArray(data.bars)) throw new Error("K 线行情返回数据无效");
       state.klineData = data;
@@ -5312,7 +5323,7 @@
       if (!document.hidden && state.radar.enabled) {
         refreshRadarStatus(false);
       }
-    }, 500);
+    }, 1500);
   }
 
   async function refreshRadarStatus(silent = false) {

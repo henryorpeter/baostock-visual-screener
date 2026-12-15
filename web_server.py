@@ -885,9 +885,10 @@ async def api_kline(request):
 
     data_warnings = []
 
-    async def _optional_source(fn, *args, default=None):
+    async def _optional_source(fn, *args, default=None, timeout=None):
         try:
-            result = await asyncio.wait_for(asyncio.to_thread(fn, *args), _KLINE_SOURCE_TIMEOUT)
+            limit = _KLINE_SOURCE_TIMEOUT if timeout is None else timeout
+            result = await asyncio.wait_for(asyncio.to_thread(fn, *args), limit)
             if result is None or isinstance(result, pd.DataFrame) and result.empty:
                 data_warnings.append(f"{fn.__name__} 数据缺失，使用已取得的数据")
             return result
@@ -1047,7 +1048,7 @@ async def api_kline(request):
     elif volumes[ticker_date] and (ticker_date not in local_turns or _clean_num(latest_amt) is None):
         turn_days.add(ticker_date)
     stats_task = (
-        _optional_source(sync.fetch_kline_daily_stats, code, turn_days, volumes, default={})
+        _optional_source(sync.fetch_kline_daily_stats, code, turn_days, volumes, default={}, timeout=1.2)
         if turn_days else asyncio.sleep(0, result={})
     )
     (bars, analysis), wl_rows, daily_stats = await asyncio.gather(
@@ -1205,8 +1206,10 @@ async def api_intraday(request):
     if live is None:
         return JSONResponse({"error": f"暂无法获取 {code} 的有效分时行情，请稍后重试"}, status_code=503)
 
-    name_map = dict(await asyncio.to_thread(_get_universe_cached))
-    name = live.get("name") or name_map.get(code, code)
+    name = live.get("name")
+    if not name:
+        name_map = dict(await asyncio.to_thread(_get_universe_cached))
+        name = name_map.get(code, code)
     q = live["quote"]
     wl_codes = {r[0] for r in wl_rows}
     return JSONResponse({

@@ -497,12 +497,22 @@ _IFZQ_MIRRORS = (
 )
 
 
+_IFZQ_PREFERRED_IDX = 0
+
+
 def _ifzq_json(path, params, timeout=6, retries=1):
-    """分时与多周期 K 线三节点容灾拉取：任一节点返回 501/超时时自动切换备用节点。"""
+    """分时与多周期 K 线三节点容灾拉取：任一节点返回 501/超时时自动切换并优先复用可用节点。"""
+    global _IFZQ_PREFERRED_IDX
     last_err = None
-    for base in _IFZQ_MIRRORS:
+    n = len(_IFZQ_MIRRORS)
+    start = _IFZQ_PREFERRED_IDX % n
+    for offset in range(n):
+        idx = (start + offset) % n
+        base = _IFZQ_MIRRORS[idx]
         try:
-            return _https_json(f"{base}{path}", params, "https://gu.qq.com/", timeout=timeout, retries=retries)
+            res = _https_json(f"{base}{path}", params, "https://gu.qq.com/", timeout=timeout, retries=retries)
+            _IFZQ_PREFERRED_IDX = idx
+            return res
         except Exception as exc:
             last_err = exc
     raise last_err or RuntimeError("行情接口所有节点均不可达")
@@ -787,6 +797,8 @@ _OB_LOCK = threading.Lock()
 _OB_CACHE = OrderedDict()  # code -> (mono, payload)
 _OB_TTL = 0.6
 _LIVE_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="live-io")
+# Dedicated fast pool so interactive intraday/orderbook requests never queue behind slow market-flow/radar/turnover jobs.
+_QUOTE_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="quote-io")
 
 
 def fetch_intraday_ticks(code, limit=18):
@@ -943,13 +955,13 @@ def fetch_live_orderbook(code):
         m = re.search(rf'v_{sym}="([^"]*)"', raw)
         return m.group(1).split("~") if m else []
 
-    f_tk = _LIVE_POOL.submit(fetch_intraday_ticks, code, 18)
+    f_tk = _QUOTE_POOL.submit(fetch_intraday_ticks, code, 18)
     try:
         qt = _get_qt()
     except Exception:
         qt = []
     try:
-        ticks = f_tk.result(timeout=2.5) or []
+        ticks = f_tk.result(timeout=0.8) or []
     except Exception:
         ticks = []
 
@@ -1085,17 +1097,17 @@ def fetch_intraday_minute(code, include_auction=True):
         if now < _INTRADAY_OFFLINE_UNTIL:
             return None
 
-    # 复用共享线程池并发拉取腾讯分时、东财 09:15~09:25 竞价曲线与最新逐笔明细（零额外串行等待）
+    # 复用独立极速线程池并发拉取腾讯分时、东财 09:15~09:25 竞价曲线与最新逐笔明细（不被大盘/热榜/雷达排队阻塞）
     need_extra = bool(include_auction and code != "sh.000001")
     guess_day = datetime.now(_CHINA_TZ).date().strftime("%Y-%m-%d")
-    ticks_future = _LIVE_POOL.submit(fetch_intraday_ticks, code, 18) if need_extra else None
-    auc_future = _LIVE_POOL.submit(fetch_intraday_auction_curve, code, guess_day) if need_extra else None
+    ticks_future = _QUOTE_POOL.submit(fetch_intraday_ticks, code, 18) if need_extra else None
+    auc_future = _QUOTE_POOL.submit(fetch_intraday_auction_curve, code, guess_day) if need_extra else None
 
     try:
         payload = _ifzq_json(
             "/appstock/app/minute/query",
             {"code": sym},
-            timeout=4,
+            timeout=2.5,
             retries=1,
         )
     except Exception:
@@ -1245,7 +1257,7 @@ def fetch_intraday_minute(code, include_auction=True):
     if include_auction:
         if auc_future is not None and trade_date == guess_day:
             try:
-                auc_pts = auc_future.result(timeout=4.5) or []
+                auc_pts = auc_future.result(timeout=1.2) or []
             except Exception:
                 auc_pts = []
         else:
@@ -1256,7 +1268,7 @@ def fetch_intraday_minute(code, include_auction=True):
     ticks = []
     if ticks_future is not None:
         try:
-            ticks = ticks_future.result(timeout=2.5) or []
+            ticks = ticks_future.result(timeout=0.8) or []
         except Exception:
             ticks = []
 
