@@ -525,21 +525,39 @@ def _detect_triangle_wedge_flag(high, low, close, atr_arr, atr_now, offset, inte
             if apex_x <= pat_e or apex_x > pat_e + max(40, span * 1.5):
                 continue
 
-            # 收敛区间内部防刺穿校验
+            # 收敛区间内部防刺穿校验（严禁 K 线大幅穿透上下沿）
+            def _distinct_touches(mask, min_gap=3):
+                cnt = 0
+                last_t = -min_gap - 1
+                for idx_t in np.flatnonzero(mask):
+                    it = int(idx_t)
+                    if it - last_t >= min_gap:
+                        cnt += 1
+                        last_t = it
+                return cnt
+
             xs = np.arange(pat_s, pat_e + 1, dtype=np.float64)
             hi_ys = hp1 + kh * (xs - hi1)
             lo_ys = lp1 + kl * (xs - li1)
             atrs = atr_arr[pat_s : pat_e + 1]
             c_seg = close[pat_s : pat_e + 1]
-            viol_up = int(np.sum(c_seg > hi_ys + 0.5 * atrs))
-            viol_dn = int(np.sum(c_seg < lo_ys - 0.5 * atrs))
-            max_v = max(1, int(0.04 * (span + 1)))
-            if viol_up > max_v or viol_dn > max_v:
+            h_seg = high[pat_s : pat_e + 1]
+            l_seg = low[pat_s : pat_e + 1]
+            viol_up = int(np.sum(c_seg > hi_ys + 0.35 * atrs))
+            viol_dn = int(np.sum(c_seg < lo_ys - 0.35 * atrs))
+            deep_breach = bool(np.any(
+                (c_seg > hi_ys + 0.75 * atrs)
+                | (c_seg < lo_ys - 0.75 * atrs)
+                | (h_seg > hi_ys + 1.25 * atrs)
+                | (l_seg < lo_ys - 1.25 * atrs)
+            ))
+            max_v = max(1, int(0.03 * (span + 1)))
+            if deep_breach or viol_up > max_v or viol_dn > max_v:
                 continue
 
-            t_up = int(np.sum(np.abs(high[pat_s : pat_e + 1] - hi_ys) <= 0.65 * atrs))
-            t_dn = int(np.sum(np.abs(low[pat_s : pat_e + 1] - lo_ys) <= 0.65 * atrs))
-            if t_up < 2 or t_dn < 2 or (t_up + t_dn) < 5:
+            t_up = _distinct_touches(np.abs(h_seg - hi_ys) <= 0.55 * atrs)
+            t_dn = _distinct_touches(np.abs(l_seg - lo_ys) <= 0.55 * atrs)
+            if t_up < 2 or t_dn < 2 or (t_up + t_dn) < 4:
                 continue
 
             # 精确分类：归一化斜率 (总斜移 / 开口高度)
@@ -551,9 +569,9 @@ def _detect_triangle_wedge_flag(high, low, close, atr_arr, atr_now, offset, inte
                 kind, name, bias = "desc_triangle", "下降三角形", "down"
             elif nk_h < -0.22 and nk_l > 0.22:
                 kind, name, bias = "sym_triangle", "对称三角形", "neutral"
-            elif nk_h > 0.22 and nk_l > 0.22 and (nk_l - nk_h) >= 0.32 and w_end / w_start <= 0.56 and span >= 18:
+            elif nk_h > 0.22 and nk_l > 0.22 and (nk_l - nk_h) >= 0.32 and w_end / w_start <= 0.56 and span >= 18 and (t_up + t_dn) >= 5:
                 kind, name, bias = "rising_wedge", "上升楔形", "down"
-            elif nk_h < -0.22 and nk_l < -0.22 and (nk_l - nk_h) >= 0.32 and w_end / w_start <= 0.56 and span >= 18:
+            elif nk_h < -0.22 and nk_l < -0.22 and (nk_l - nk_h) >= 0.32 and w_end / w_start <= 0.56 and span >= 18 and (t_up + t_dn) >= 5:
                 kind, name, bias = "falling_wedge", "下降楔形", "up"
             else:
                 continue
@@ -568,18 +586,49 @@ def _detect_triangle_wedge_flag(high, low, close, atr_arr, atr_now, offset, inte
                 eval_e = pat_e
                 hi_now, lo_now = hi_e, lo_e
 
-            # 校验 pat_e 之后至 n-1 的突破/失效
+            # 校验 pat_e 之后至 eval_e 的延续区间，防止后段 K 线刺穿上下沿却仍被判为有效收敛
             if last_c > hi_now + 0.25 * atr_now:
                 # 突破后若又大幅砸回下沿下方则视为失效
-                if eval_e < n - 1 and float(np.min(close[pat_e:])) < lo_e - 0.6 * atr_now:
-                    continue
+                if pat_e < n - 1:
+                    post_xs = np.arange(pat_e, n, dtype=np.float64)
+                    post_lo = lp1 + kl * (post_xs - li1)
+                    if bool(np.any(close[pat_e:] < post_lo - 0.6 * atr_arr[pat_e:])):
+                        continue
+                # 将收敛实体终点精确对齐到首个突破确认 K 线，避免把突破后十几根行情误包进三角实体
+                brk_xs = np.arange(pat_e, eval_e + 1, dtype=np.float64)
+                brk_hi = hp1 + kh * (brk_xs - hi1)
+                brk_hits = np.flatnonzero(close[pat_e : eval_e + 1] > brk_hi + 0.25 * atr_arr[pat_e : eval_e + 1])
+                if brk_hits.size:
+                    eval_e = int(pat_e + int(brk_hits[0]))
+                    hi_now = hp1 + kh * (eval_e - hi1)
+                    lo_now = lp1 + kl * (eval_e - li1)
+                if eval_e - 1 > pat_e:
+                    pre_xs = np.arange(pat_e + 1, eval_e, dtype=np.float64)
+                    pre_lo = lp1 + kl * (pre_xs - li1)
+                    if bool(np.any(close[pat_e + 1 : eval_e] < pre_lo - 0.75 * atr_arr[pat_e + 1 : eval_e])):
+                        continue
                 direction = "up"
                 target = round(hi_now + w_start, 2)
                 reached = last_c >= target
                 status = "突破达标" if reached else "向上突破"
             elif last_c < lo_now - 0.25 * atr_now:
-                if eval_e < n - 1 and float(np.max(close[pat_e:])) > hi_e + 0.6 * atr_now:
-                    continue
+                if pat_e < n - 1:
+                    post_xs = np.arange(pat_e, n, dtype=np.float64)
+                    post_hi = hp1 + kh * (post_xs - hi1)
+                    if bool(np.any(close[pat_e:] > post_hi + 0.6 * atr_arr[pat_e:])):
+                        continue
+                brk_xs = np.arange(pat_e, eval_e + 1, dtype=np.float64)
+                brk_lo = lp1 + kl * (brk_xs - li1)
+                brk_hits = np.flatnonzero(close[pat_e : eval_e + 1] < brk_lo - 0.25 * atr_arr[pat_e : eval_e + 1])
+                if brk_hits.size:
+                    eval_e = int(pat_e + int(brk_hits[0]))
+                    hi_now = hp1 + kh * (eval_e - hi1)
+                    lo_now = lp1 + kl * (eval_e - li1)
+                if eval_e - 1 > pat_e:
+                    pre_xs = np.arange(pat_e + 1, eval_e, dtype=np.float64)
+                    pre_hi = hp1 + kh * (pre_xs - hi1)
+                    if bool(np.any(close[pat_e + 1 : eval_e] > pre_hi + 0.75 * atr_arr[pat_e + 1 : eval_e])):
+                        continue
                 direction = "down"
                 target = round(max(0.01, lo_now - w_start), 2)
                 reached = last_c <= target
@@ -592,13 +641,35 @@ def _detect_triangle_wedge_flag(high, low, close, atr_arr, atr_now, offset, inte
                 eval_e = min(n - 1, int(math.floor(apex_x)) - 1) if apex_x > n - 1 else pat_e
                 hi_now = hp1 + kh * (eval_e - hi1)
                 lo_now = lp1 + kl * (eval_e - li1)
+                if eval_e > pat_e:
+                    ext_xs = np.arange(pat_e + 1, eval_e + 1, dtype=np.float64)
+                    ext_hi = hp1 + kh * (ext_xs - hi1)
+                    ext_lo = lp1 + kl * (ext_xs - li1)
+                    ext_atr = atr_arr[pat_e + 1 : eval_e + 1]
+                    ext_c = close[pat_e + 1 : eval_e + 1]
+                    ext_h = high[pat_e + 1 : eval_e + 1]
+                    ext_l = low[pat_e + 1 : eval_e + 1]
+                    ext_viol_up = int(np.sum(ext_c > ext_hi + 0.35 * ext_atr))
+                    ext_viol_dn = int(np.sum(ext_c < ext_lo - 0.35 * ext_atr))
+                    ext_deep = bool(np.any(
+                        (ext_c > ext_hi + 0.75 * ext_atr)
+                        | (ext_c < ext_lo - 0.75 * ext_atr)
+                        | (ext_h > ext_hi + 1.25 * ext_atr)
+                        | (ext_l < ext_lo - 1.25 * ext_atr)
+                    ))
+                    full_max_v = max(1, int(0.03 * (eval_e - pat_s + 1)))
+                    if ext_deep or (viol_up + ext_viol_up) > full_max_v or (viol_dn + ext_viol_dn) > full_max_v:
+                        continue
+                    viol_up += ext_viol_up
+                    viol_dn += ext_viol_dn
 
             conv_score = (1.0 - w_end / w_start) * 4.0
             recency = (pat_e / max(1, n - 1)) * 4.0
             score = (t_up + t_dn) * 1.5 + conv_score + recency - (viol_up + viol_dn) * 2.0 + (1.5 if status in ("收敛整理", "向上突破", "向下破位") else 0.0)
             if best_tri is None or score > best_tri["_score"]:
                 apex_clamped = min(float(n - 1 + proj_ext), apex_x)
-                apex_px = hp1 + kh * (apex_clamped - hi1)
+                apex_hi_px = max(0.01, hp1 + kh * (apex_clamped - hi1))
+                apex_lo_px = apex_hi_px if apex_clamped >= apex_x - 1e-6 else max(0.01, lp1 + kl * (apex_clamped - li1))
                 best_tri = {
                     "_score": score,
                     "kind": kind,
@@ -613,7 +684,9 @@ def _detect_triangle_wedge_flag(high, low, close, atr_arr, atr_now, offset, inte
                     "hi_end": round(hi_now, 2),
                     "lo_end": round(lo_now, 2),
                     "apex_idx": round(float(apex_clamped + offset), 1),
-                    "apex_px": round(max(0.01, apex_px), 2),
+                    "apex_px": round(apex_hi_px, 2),
+                    "apex_hi_px": round(apex_hi_px, 2),
+                    "apex_lo_px": round(apex_lo_px, 2),
                     "target": target,
                     "proj_idx": int(n - 1 + proj_ext + offset),
                 }

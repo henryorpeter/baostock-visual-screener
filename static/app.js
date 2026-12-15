@@ -2208,8 +2208,10 @@
       return a.fib?.levels?.length ? { has: true, text: `${a.fib.levels.length}档` } : { has: false, text: "当前无" };
     }
     if (key === "triangle") {
-      if (a.flag) return { has: true, text: a.flag.name };
-      if (a.triangle) return { has: true, text: a.triangle.name };
+      const fl = a.flag, tr = a.triangle;
+      if (tr && (!fl || tr.end_idx > fl.end_idx)) return { has: true, text: tr.name };
+      if (fl) return { has: true, text: fl.name };
+      if (tr) return { has: true, text: tr.name };
       return { has: false, text: "当前无" };
     }
     if (key === "pattern") {
@@ -2585,14 +2587,18 @@
 
           // 4b. 收敛三角形 / 楔形 & 牛熊旗形 (triangle)
           if (state.draws.has("triangle")) {
-            const fl = analysis.flag;
+            const flRaw = analysis.flag;
             const trRaw = analysis.triangle;
-            const trOverlapsFlag = fl && trRaw && Math.min(fl.end_idx, trRaw.end_idx) > Math.max(fl.start_idx, trRaw.start_idx);
-            const tr = trOverlapsFlag ? null : trRaw;
+            const overlap = flRaw && trRaw && Math.min(flRaw.end_idx, trRaw.end_idx) > Math.max(flRaw.start_idx, trRaw.start_idx);
+            const preferTri = overlap && trRaw.end_idx > flRaw.end_idx;
+            const tr = overlap && !preferTri ? null : trRaw;
+            const fl = overlap && preferTri ? null : flRaw;
             if (tr) {
               const x1 = xOf(tr.start_idx), x2 = xOf(tr.end_idx), xa = xOf(tr.apex_idx);
               const yh1 = yOf(tr.hi_start), yl1 = yOf(tr.lo_start);
-              const yh2 = yOf(tr.hi_end), yl2 = yOf(tr.lo_end), ya = yOf(tr.apex_px);
+              const yh2 = yOf(tr.hi_end), yl2 = yOf(tr.lo_end);
+              const yha = yOf(tr.apex_hi_px ?? tr.apex_px);
+              const yla = yOf(tr.apex_lo_px ?? tr.apex_px);
               const col = tr.direction === "up" ? cUp : tr.direction === "down" ? cDn : cGold;
               if (x1 !== null && x2 !== null && yh1 !== null && yl1 !== null && yh2 !== null && yl2 !== null) {
                 g.save();
@@ -2611,9 +2617,9 @@
                 g.restore();
                 drawLineSeg(g, x1, yh1, x2, yh2, col, 1.5);
                 drawLineSeg(g, x1, yl1, x2, yl2, col, 1.5);
-                if (xa !== null && ya !== null && xa > x2) {
-                  drawLineSeg(g, x2, yh2, xa, ya, col, 1.0, [3, 3]);
-                  drawLineSeg(g, x2, yl2, xa, ya, col, 1.0, [3, 3]);
+                if (xa !== null && yha !== null && yla !== null && xa > x2) {
+                  drawLineSeg(g, x2, yh2, xa, yha, col, 1.0, [3, 3]);
+                  drawLineSeg(g, x2, yl2, xa, yla, col, 1.0, [3, 3]);
                 }
                 const tx = Math.min(W - 110, Math.max(6, x1 + 4));
                 const ty = Math.max(12, Math.min(yh1, yh2) - 10);

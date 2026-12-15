@@ -2086,6 +2086,12 @@ def test_patterns_triangle_flag_gap_triple_and_cup_accuracy():
     assert res_tri["triangle"]["kind"] == "asc_triangle"
     assert res_tri["triangle"]["status"] == "向上突破"
     assert 17.4 <= res_tri["triangle"]["target"] <= 18.8
+    assert res_tri["triangle"]["apex_hi_px"] >= res_tri["triangle"]["apex_lo_px"]
+
+    # 1b. 延伸段大幅跌穿下沿后弹回的伪收敛不得再标为收敛整理，且未交汇的右侧延伸线保持各自真实斜率
+    broken_c = _interp([(0, 10.2), (6, 10.6), (12, 8.4), (18, 9.8), (24, 8.1), (30, 9.1), (36, 6.2), (41, 7.6)])
+    res_broken = patterns.analyze_kline(_make_series_df(broken_c, [x + 0.1 for x in broken_c], [x - 0.1 for x in broken_c]), "日线")
+    assert res_broken["triangle"] is None or res_broken["triangle"]["status"] != "收敛整理"
 
     # 2. 牛旗整理：急涨旗杆 10.0 -> 14.0（+40%），随后 12 根温和向下平行回撤至 13.0，末尾向上突破
     fl_c = _interp([(0, 10.0), (3, 10.1), (11, 14.0), (14, 13.4), (16, 13.8), (19, 13.1), (21, 13.5), (23, 12.9), (24, 13.9)])
