@@ -3033,7 +3033,13 @@
           if (res.price > curCtx.yMax) { curCtx.yMax = res.price * 1.003; yExpanded = true; }
           if (res.price < curCtx.yMin) { curCtx.yMin = res.price * 0.997; yExpanded = true; }
           if (yExpanded && curCtx.hasAuc) drawAuctionCanvas(curCtx);
-          curCtx.priceSeries.update({ time: targetTs, value: res.price });
+          const flatCol = state.theme !== "light" ? "#94a3b8" : "#111827";
+          const isFlatTick = curCtx.prevClose > 0 && Math.abs(res.price - curCtx.prevClose) < 1e-6;
+          curCtx.priceSeries.update(
+            isFlatTick
+              ? { time: targetTs, value: res.price, topLineColor: flatCol, bottomLineColor: flatCol }
+              : { time: targetTs, value: res.price }
+          );
           curCtx.lastSeriesTs = targetTs;
           const existing = curCtx.ptByTs.get(targetTs) || { avg: null, vol: null };
           const updatedPt = {
@@ -3645,19 +3651,33 @@
     const avgData = [];
     const volData = [];
     const anchorData = [];
+    const darkTheme = state.theme !== "light";
+    const flatLineCol = darkTheme ? "#94a3b8" : "#111827";
+    const flatVolCol = darkTheme ? "rgba(148, 163, 184, 0.45)" : "rgba(17, 24, 39, 0.42)";
     for (const { ts, hhmm } of INTRADAY_SLOTS.list) {
       anchorData.push({ time: ts, value: prevClose });
       const pt = ptByTs.get(ts);
       if (pt) {
-        priceData.push({ time: ts, value: pt.price });
+        const isFlatBase = prevClose > 0 && Math.abs(pt.price - prevClose) < 1e-6;
+        priceData.push(
+          isFlatBase
+            ? { time: ts, value: pt.price, topLineColor: flatLineCol, bottomLineColor: flatLineCol }
+            : { time: ts, value: pt.price }
+        );
         const avg = finiteNumber(pt.avg);
         avgData.push(avg === null ? { time: ts } : { time: ts, value: avg });
         // Preserve the provider's first-minute volume; it can include continuous trades after 09:25.
         const barVol = finiteNumber(pt.vol);
+        const barColor =
+          pt.price > pt.prevPrice
+            ? palette.upAlpha
+            : pt.price < pt.prevPrice
+              ? palette.downAlpha
+              : flatVolCol;
         volData.push(barVol === null ? { time: ts } : {
           time: ts,
           value: barVol,
-          color: pt.price >= pt.prevPrice ? palette.upAlpha : palette.downAlpha,
+          color: barColor,
         });
       }
     }
@@ -3674,8 +3694,12 @@
         pct: quote.pctChg ?? existing.pct, isAuction: false };
       ptByTs.set(liveTs, latestPt);
       const last = priceData[priceData.length - 1];
-      if (last?.time === liveTs) last.value = quote.price;
-      else priceData.push({ time: liveTs, value: quote.price });
+      const isFlatLive = prevClose > 0 && Math.abs(quote.price - prevClose) < 1e-6;
+      const livePtObj = isFlatLive
+        ? { time: liveTs, value: quote.price, topLineColor: flatLineCol, bottomLineColor: flatLineCol }
+        : { time: liveTs, value: quote.price };
+      if (last?.time === liveTs) priceData[priceData.length - 1] = livePtObj;
+      else priceData.push(livePtObj);
       yMin = Math.min(yMin, quote.price * .997);
       yMax = Math.max(yMax, quote.price * 1.003);
     }
@@ -3687,6 +3711,13 @@
     return {
       ...chartPalette(),
       ink: dark ? "#ffffff" : "#111827",
+      flatLine: dark ? "#94a3b8" : "#111827",
+      upLine: dark ? "#f0566a" : "#d9304f",
+      dnLine: dark ? "#22c58b" : "#159967",
+      upFill1: dark ? "rgba(240, 86, 106, 0.24)" : "rgba(217, 48, 79, 0.16)",
+      upFill2: "rgba(240, 86, 106, 0.01)",
+      dnFill1: "rgba(34, 197, 139, 0.01)",
+      dnFill2: dark ? "rgba(34, 197, 139, 0.24)" : "rgba(21, 153, 103, 0.16)",
       wash: dark ? "rgba(226,237,255,.09)" : "rgba(36,56,82,.07)",
     };
   }
@@ -3694,7 +3725,7 @@
   function renderIntradayLegendBar(ctx, pt) {
     if (!pt || !ctx) return;
     const p = chartPalette();
-    const cls = pt.price >= ctx.prevClose ? "up" : "down";
+    const cls = pt.price > ctx.prevClose ? "up" : pt.price < ctx.prevClose ? "down" : "flat";
     const limTag =
       ctx.limitUp && pt.price >= ctx.limitUp - 0.001
         ? ` <span class="limit-pill limit-up">涨停</span>`
@@ -4321,16 +4352,16 @@
       LightweightCharts.BaselineSeries,
       {
         baseValue: { type: "price", price: basePrice },
-        topLineColor: p.ink,
-        bottomLineColor: p.ink,
-        topFillColor1: p.wash,
-        topFillColor2: "transparent",
-        bottomFillColor1: "transparent",
-        bottomFillColor2: p.wash,
-        lineWidth: 1,
+        topLineColor: p.upLine,
+        bottomLineColor: p.dnLine,
+        topFillColor1: p.upFill1,
+        topFillColor2: p.upFill2,
+        bottomFillColor1: p.dnFill1,
+        bottomFillColor2: p.dnFill2,
+        lineWidth: 1.5,
         crosshairMarkerRadius: 3,
         crosshairMarkerBorderColor: p.bg,
-        crosshairMarkerBackgroundColor: p.ink,
+        crosshairMarkerBackgroundColor: p.flatLine,
         priceLineVisible: false,
         lastValueVisible: false,
         lastPriceAnimation: liveAnim,
@@ -10298,13 +10329,36 @@
 
     $("btnPtSaveCfg")?.addEventListener("click", async () => {
       if (state.paperActionBusy) return;
-      for (const id of ["ptInitialCash", "ptMaxPos", "ptMaxPosPct", "ptStopLoss", "ptTrailAct", "ptTrailDrop", "ptMaxHold", "ptMinAmt"]) {
+      const numIds = [
+        "ptInitialCash", "ptMaxPos", "ptMaxPosPct", "ptStopLoss", "ptTrailAct", "ptTrailDrop", "ptMaxHold", "ptMinAmt",
+        "ptMarketMinUp", "ptMarketMaxDrop", "ptMaxChase", "ptMax5dGain", "ptMaxPullback", "ptMaxPerInd",
+        "ptHotSectorN", "ptConfirmRounds", "ptMinVolRatio", "ptAtrMult", "ptRiskPerTrade",
+        "ptPartialPct", "ptPartialRatio", "ptLossStreak", "ptWeekDd", "ptCooldownDays",
+      ];
+      for (const id of numIds) {
         const input = $(id);
-        if (!input || finiteNumber(input.value) === null || !input.reportValidity()) {
-          input?.focus();
+        if (!input) continue;
+        if (finiteNumber(input.value) === null || !input.reportValidity()) {
+          const det = $("ptAdvGuardDetails");
+          if (det && det.contains(input)) det.open = true;
+          input.focus();
           showToast("请填写有效的交易参数，数值需符合输入框范围", true);
           return;
         }
+      }
+      let buyStartTime = ($("ptBuyStartTime")?.value || "").trim();
+      if (buyStartTime) {
+        const tm = buyStartTime.match(/^(\d{1,2}):(\d{2})$/);
+        const norm = tm ? `${tm[1].padStart(2, "0")}:${tm[2]}` : "";
+        if (!norm || norm < "09:30" || norm > "14:50" || Number(tm[2]) > 59) {
+          const det = $("ptAdvGuardDetails");
+          if (det) det.open = true;
+          $("ptBuyStartTime")?.focus();
+          showToast("最早建仓时段格式无效，请填写 09:30 至 14:50（如 09:45）或留空", true);
+          return;
+        }
+        buyStartTime = norm;
+        if ($("ptBuyStartTime")) $("ptBuyStartTime").value = norm;
       }
       const payload = {
         initial_cash: Number($("ptInitialCash").value),
@@ -10321,7 +10375,7 @@
         market_guard_enabled: Boolean($("ptMarketGuard")?.checked),
         market_min_up_ratio: Number($("ptMarketMinUp")?.value ?? 30),
         market_max_idx_drop: Number($("ptMarketMaxDrop")?.value ?? 1.2),
-        buy_start_time: ($("ptBuyStartTime")?.value || "").trim(),
+        buy_start_time: buyStartTime,
         max_chase_pct: Number($("ptMaxChase")?.value ?? 0),
         max_5d_gain_pct: Number($("ptMax5dGain")?.value ?? 0),
         vwap_guard_enabled: Boolean($("ptVwapGuard")?.checked),

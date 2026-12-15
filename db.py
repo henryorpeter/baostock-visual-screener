@@ -420,11 +420,30 @@ _RADAR_LOG_UPDATABLE = (*_RADAR_LOG_FIELDS, "hit_limit")
 _RADAR_TAG_ORDER = ("冲板扫货", "急速拉升", "放量点火", "蓄势吸筹")
 
 
+_LAST_RADAR_PRUNE_DAY = ""
+
+
+def radar_log_prune(keep_days=180):
+    """清理超过 keep_days 天的旧盘中异动日志，防止 radar_log 无限膨胀。"""
+    _init_cache()
+    cutoff = (datetime.now(_CHINA_TZ).date() - timedelta(days=max(30, int(keep_days)))).isoformat()
+    with connect(timeout=30) as conn:
+        cur = conn.execute("DELETE FROM radar_log WHERE day < ?", (cutoff,))
+        return cur.rowcount
+
+
 def radar_log_insert(day, alerts):
     """写入盘中异动复盘表（触发时价格、量价特征与冲板指数），uid 主键保证重复写入幂等。"""
+    global _LAST_RADAR_PRUNE_DAY
     if not alerts:
         return
     _init_cache()
+    if day and _LAST_RADAR_PRUNE_DAY != day:
+        _LAST_RADAR_PRUNE_DAY = day
+        try:
+            radar_log_prune(180)
+        except Exception:
+            pass
     rows = [
         (
             a["uid"], day, a.get("time"), a["code"], a.get("name"), a["tag"],
@@ -998,8 +1017,8 @@ def paper_execute_partial_sell(code, remain_shares, remain_buy_fee, new_stop_los
         )
 
 
-def paper_adjust_position(code, new_cost_price, new_shares, new_stop_loss, new_take_profit, new_cash, note=""):
-    """单事务校准持仓实盘成交价/股数，同步更新可用现金与止盈止损位。"""
+def paper_adjust_position(code, new_cost_price, new_shares, new_stop_loss, new_take_profit, new_cash, note="", expected_cash=None):
+    """单事务校准持仓实盘成交价/股数，同步更新可用现金（带并发乐观锁）与止盈止损位。"""
     _init_cache()
     now_s = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
     cost_f, cash_f = float(new_cost_price), float(new_cash)
@@ -1011,11 +1030,19 @@ def paper_adjust_position(code, new_cost_price, new_shares, new_stop_loss, new_t
         row = conn.execute("SELECT buy_reason, high_water FROM paper_positions WHERE code=?", (code,)).fetchone()
         if not row:
             raise ValueError("未找到该持仓，无法校准实盘成本")
+        if expected_cash is not None:
+            updated = conn.execute(
+                "UPDATE paper_account SET cash=?, updated_at=? WHERE id=1 AND ABS(cash-?) < 0.005",
+                (cash_f, now_s, float(expected_cash)),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("账户资金已改变，请刷新后重试")
+        else:
+            conn.execute("UPDATE paper_account SET cash=?, updated_at=? WHERE id=1", (cash_f, now_s))
         reason = row[0] or ""
         if note:
             reason = f"{reason} · {note}" if reason else note
         hw = max(float(row[1] or cost_f), cost_f)
-        conn.execute("UPDATE paper_account SET cash=?, updated_at=? WHERE id=1", (cash_f, now_s))
         conn.execute(
             "UPDATE paper_positions SET cost_price=?, shares=?, stop_loss=?, take_profit=?, high_water=?, buy_reason=? WHERE code=?",
             (

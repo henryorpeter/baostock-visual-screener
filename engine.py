@@ -618,7 +618,8 @@ def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None
                 and c[-1] > np.nanmax(h[-21:-1])
             )
         elif name == "高旗形整理策略":
-            if v[-21:-1].size > 0 and v[-1] < np.nanmean(v[-21:-1]) * 0.6:
+            v20 = v[-21:-1]
+            if v20.size > 0 and np.any(np.isfinite(v20)) and v[-1] < np.nanmean(v20) * 0.6:
                 min_l10 = np.nanmin(l[-10:]) if l[-10:].size > 0 else np.nan
                 if min_l10 > 0 and np.nanmax(h[-10:]) / min_l10 < 1.15:
                     min_l40 = np.nanmin(l[-40:]) if l[-40:].size > 0 else np.nan

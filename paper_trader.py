@@ -542,6 +542,35 @@ def _tail_exit_signal(pos, quote, now):
     return json.dumps(plan, ensure_ascii=False, sort_keys=True), reason
 
 
+def _parse_buy_start_time(raw_val):
+    """校验并规范化最早建仓时段（支持 9:45 自动补零为 09:45，空串表示不限）。"""
+    s = str(raw_val if raw_val is not None else "").strip()
+    if s == "":
+        return "", ""
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", s)
+    if not m:
+        return "", "最早建仓时段格式无效，请填写 09:30 至 14:50（如 09:45）或留空"
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return "", "最早建仓时段格式无效，请填写 09:30 至 14:50（如 09:45）或留空"
+    hhmm = f"{hh:02d}:{mm:02d}"
+    if not ("09:30" <= hhmm <= "14:50"):
+        return "", "最早建仓时段需在 09:30 至 14:50 之间（或留空不限）"
+    return hhmm, ""
+
+
+def _intraday_elapsed_minutes(now_dt):
+    """返回当日连续竞价已开盘分钟数（5..240），用于盘中量比按时段折算，避免上午拿半天量除以全天均量。"""
+    mins = now_dt.hour * 60 + now_dt.minute
+    if 9 * 60 + 30 <= mins <= 11 * 60 + 30:
+        return max(5, mins - (9 * 60 + 30))
+    if 11 * 60 + 30 < mins < 13 * 60:
+        return 120
+    if 13 * 60 <= mins < 15 * 60:
+        return min(240, 120 + (mins - 13 * 60))
+    return 240
+
+
 def _normalize_config(raw):
     cfg = dict(DEFAULT_CONFIG)
     if not isinstance(raw, dict):
@@ -571,8 +600,8 @@ def _normalize_config(raw):
             cfg[bkey] = raw[bkey]
     cfg["market_min_up_ratio"] = _clamp_float(raw.get("market_min_up_ratio"), cfg["market_min_up_ratio"], 0.0, 90.0)
     cfg["market_max_idx_drop"] = _clamp_float(raw.get("market_max_idx_drop"), cfg["market_max_idx_drop"], 0.0, 10.0)
-    raw_bst = str(raw.get("buy_start_time") if "buy_start_time" in raw else cfg["buy_start_time"]).strip()
-    cfg["buy_start_time"] = raw_bst if (raw_bst == "" or (re.fullmatch(r"\d{2}:\d{2}", raw_bst) and "09:30" <= raw_bst <= "14:50")) else ""
+    bst_norm, _ = _parse_buy_start_time(raw.get("buy_start_time") if "buy_start_time" in raw else cfg["buy_start_time"])
+    cfg["buy_start_time"] = bst_norm
     cfg["max_chase_pct"] = _clamp_float(raw.get("max_chase_pct"), cfg["max_chase_pct"], 0.0, 20.0)
     cfg["max_per_industry"] = _clamp_int(raw.get("max_per_industry"), cfg["max_per_industry"], 0, 10)
     cfg["loss_streak_limit"] = _clamp_int(raw.get("loss_streak_limit"), cfg["loss_streak_limit"], 0, 10)
@@ -630,6 +659,10 @@ def save_config(patch):
             norm_max = _clamp_int(merged.get("max_positions"), cur["max_positions"], 1, 20)
             if merged["tail_reserve_slots"] > norm_max:
                 merged["tail_reserve_slots"] = norm_max
+        if "buy_start_time" in patch:
+            _, bst_err = _parse_buy_start_time(patch.get("buy_start_time"))
+            if bst_err:
+                raise ValueError(bst_err)
         error = _tail_config_error(merged)
         if error:
             raise ValueError(error)
@@ -1453,6 +1486,29 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
     max_5d_gain = float(c.get("max_5d_gain_pct", 0.0))
     min_vol_ratio = float(c.get("min_vol_ratio", 0.0))
     hot_sector_only = bool(c.get("hot_sector_only", False))
+    need_ind_prefetch = live and (hot_sector_only or int(c.get("max_per_industry", 0)) > 0)
+    if need_ind_prefetch and shortlist:
+        miss_ind_codes = []
+        for ent_p in shortlist:
+            try:
+                p_c = db.stock_profile_get(ent_p["code"], max_age_days=30) or {}
+            except Exception:
+                p_c = {}
+            if not (p_c.get("industries") or []):
+                miss_ind_codes.append(ent_p["code"])
+        if miss_ind_codes:
+            pfuts = [_PICK_IO_POOL.submit(sync.fetch_stock_profile, mc) for mc in miss_ind_codes[:28]]
+            p_dead = time.monotonic() + 2.0
+            for pf in pfuts:
+                try:
+                    pf.result(timeout=max(0.05, p_dead - time.monotonic()))
+                except Exception:
+                    pass
+
+    now_sel = _now_cn()
+    sel_today = now_sel.date().isoformat()
+    sel_hm = now_sel.strftime("%H:%M")
+    intraday_vol_scale = (_intraday_elapsed_minutes(now_sel) / 240.0) if (live and "09:30" <= sel_hm < "15:00") else 1.0
 
     for ent in shortlist:
         code = ent["code"]
@@ -1469,15 +1525,18 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
             price = float(snap["close"])
             pct = float(snap["pctChg"])
 
-        # 当日追高上限 / 高位连涨 / 放量量比 / 强势板块硬过滤
+        # 当日追高上限 / 高位连涨 / 盘中时段折算量比 / 强势板块硬过滤
         dates_f, op_f, hi_f, lo_f, cl_f, vol_f, *_ = frames[code]
         atr14 = _calc_atr14(hi_f, lo_f, cl_f)
         vol_ratio = None
         if len(vol_f) >= 6:
-            ma5_v = float(np.nanmean(vol_f[-6:-1]))
+            v5_win = vol_f[-6:-1]
+            ma5_v = float(np.nanmean(v5_win)) if np.any(np.isfinite(v5_win)) else float("nan")
             cur_v = float(vol_f[-1])
-            if _finite(ma5_v) and ma5_v > 0 and _finite(cur_v) and cur_v > 0:
-                vol_ratio = round(cur_v / ma5_v, 2)
+            scale_v = intraday_vol_scale if signal_date == sel_today else 1.0
+            expected_v = ma5_v * scale_v
+            if _finite(expected_v) and expected_v > 0 and _finite(cur_v) and cur_v > 0:
+                vol_ratio = round(cur_v / expected_v, 2)
         if max_chase_pct > 0 and _finite(pct) and pct > max_chase_pct:
             rejected.append({"code": code, "name": ent["name"], "reason": f"当日涨幅 {pct:.2f}% 超过追高上限 {max_chase_pct:g}%"})
             continue
@@ -1497,8 +1556,9 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
             except Exception:
                 prof_chk = {}
             inds_chk = [str(x).strip() for x in (prof_chk.get("industries") or []) if str(x).strip()]
-            if inds_chk and not any(ind in hot_sector_set for ind in inds_chk):
-                rejected.append({"code": code, "name": ent["name"], "reason": f"所属板块（{inds_chk[0]}）未进入强势前{c.get('hot_sector_top_n', 15)}"})
+            if not inds_chk or not any(ind in hot_sector_set for ind in inds_chk):
+                sec_lbl = inds_chk[0] if inds_chk else "未知板块"
+                rejected.append({"code": code, "name": ent["name"], "reason": f"所属板块（{sec_lbl}）未进入强势前{c.get('hot_sector_top_n', 15)}"})
                 continue
 
         components = list(ent["score_components"])
@@ -1792,6 +1852,10 @@ class PaperTradingManager:
                 norm_max = _clamp_int(merged.get("max_positions"), previous["max_positions"], 1, 20)
                 if merged["tail_reserve_slots"] > norm_max:
                     merged["tail_reserve_slots"] = norm_max
+            if isinstance(patch, dict) and "buy_start_time" in patch:
+                _, bst_err = _parse_buy_start_time(patch.get("buy_start_time"))
+                if bst_err:
+                    raise ValueError(bst_err)
             error = _tail_config_error(merged) if isinstance(patch, dict) else ""
             if error:
                 raise ValueError(error)
@@ -1984,12 +2048,21 @@ class PaperTradingManager:
         reason = _notify_text(item["reason"], cfg)
         pnl = f'{item["pnl"]:+,.2f} 元（{item["pnl_pct"]:+.2f}%）'
         strategy = _notify_text(item.get("strategy", ""), cfg)
+        qty_txt = ""
+        if item.get("shares"):
+            if item.get("remain_shares"):
+                sl_part = f'，新保本止损 {float(item["new_stop_loss"]):.2f} 元' if item.get("new_stop_loss") else ""
+                qty_txt = f'{item["shares"]} 股（分批减仓，余 {item["remain_shares"]} 股{sl_part}）'
+            else:
+                qty_txt = f'{item["shares"]} 股（全仓清仓）'
         if _notify_html(cfg):
-            extra = f'<p>佣金印花税：{item["fee"]:.2f} 元</p>' if "fee" in item else ""
+            extra = f'<p>卖出数量：<strong>{qty_txt}</strong></p>' if qty_txt else ""
+            extra += f'<p>佣金印花税：{item["fee"]:.2f} 元</p>' if "fee" in item else ""
             extra += f'<p>原策略：{strategy}</p>' if strategy else ""
             return _notify_wrap(f'{stock}{price}<p>成本：<strong>{item["cost"]:.2f}</strong> 元</p>'
                                 f'<p>净盈亏：<strong>{pnl}</strong></p>{extra}<p>卖出原因：{reason}</p>')
-        extra = f'\n- 佣金印花税：{item["fee"]:.2f} 元' if "fee" in item else ""
+        extra = f'\n- 卖出数量：**{qty_txt}**' if qty_txt else ""
+        extra += f'\n- 佣金印花税：{item["fee"]:.2f} 元' if "fee" in item else ""
         extra += f'\n- 原策略：{strategy}' if strategy else ""
         return (f'{stock}\n\n{price}\n\n- 成本：`{item["cost"]:.2f}` 元\n'
                 f'- 净盈亏：**{pnl}**{extra}\n- 卖出原因：{reason}')
@@ -2273,9 +2346,18 @@ class PaperTradingManager:
                 new_tp = pos.get("take_profit")
             note = f"实盘校准 {old_cost:.2f}→{rp:.2f}" + (f" ({old_shares}→{new_shares}股)" if new_shares != old_shares else "")
             try:
-                db.paper_adjust_position(code, rp, new_shares, new_sl, new_tp, new_cash, note=note)
+                db.paper_adjust_position(code, rp, new_shares, new_sl, new_tp, new_cash, note=note, expected_cash=float(acct["cash"]))
             except ValueError as exc:
                 return False, str(exc)
+            self._valuation_cache = ((), 0.0, {})
+            try:
+                updated_pos = db.paper_positions_load()
+                if updated_pos:
+                    q_map = self._latest_prices_for([p["code"] for p in updated_pos], live=True)
+                    pairs = [(p, (q_map.get(p["code"]) or {}).get("price") or p["cost_price"]) for p in updated_pos]
+                    self._record_equity_snapshot(new_cash, pairs, acct["initial_cash"], _now_cn().date().isoformat(), q_map)
+            except Exception:
+                pass
             return True, f"已校准 {pos['name']} 实盘成本为 {rp:.2f}（{new_shares}股），止损 {new_sl:.2f}"
 
     def run_cycle(self, manual=False, allow_buy=True, *, mode="ordinary"):
@@ -2420,7 +2502,8 @@ class PaperTradingManager:
                         actions.append(f"分批止盈 {p['name']} {sell_sh}股 @ {exec_px:.2f}，余 {rem_sh}股保本损 {new_sl:.2f}")
                         sold_events.append({
                             "code": p["code"], "name": p["name"], "price": exec_px,
-                            "cost": p["cost_price"], "pnl": pnl, "pnl_pct": pnl_pct, "reason": sell_reason,
+                            "cost": p["cost_price"], "shares": sell_sh, "remain_shares": rem_sh,
+                            "new_stop_loss": new_sl, "fee": fee, "pnl": pnl, "pnl_pct": pnl_pct, "reason": sell_reason,
                         })
                         continue
                     amt = round(p["shares"] * exec_px, 2)
@@ -2445,7 +2528,8 @@ class PaperTradingManager:
                     actions.append(f"卖出 {p['name']} @ {exec_px:.2f}（{sell_reason}）")
                     sold_events.append({
                         "code": p["code"], "name": p["name"], "price": exec_px,
-                        "cost": p["cost_price"], "pnl": pnl, "pnl_pct": pnl_pct, "reason": sell_reason,
+                        "cost": p["cost_price"], "shares": p["shares"], "fee": fee,
+                        "pnl": pnl, "pnl_pct": pnl_pct, "reason": sell_reason,
                     })
                 else:
                     remaining.append((p, cur_px))
@@ -2511,12 +2595,24 @@ class PaperTradingManager:
                 else:
                     remaining = [(p, buy_quotes[p["code"]]["price"]) for p, _ in remaining]
 
-                # 同行业持仓计数 & 突破多轮确认计数
+                # 同行业持仓计数 & 突破多轮确认计数（缺失行业档案时按需补齐）
                 max_per_ind = int(cfg.get("max_per_industry", 0)) if not tail else 0
                 ind_counts = Counter()
+                def _resolve_ind(code_k, cached_inds=None):
+                    if cached_inds:
+                        return cached_inds[0]
+                    ind_v = _primary_industry(code_k)
+                    if not ind_v:
+                        try:
+                            pr = sync.fetch_stock_profile(code_k) or {}
+                            inds_p = [str(x).strip() for x in (pr.get("industries") or []) if str(x).strip()]
+                            ind_v = inds_p[0] if inds_p else ""
+                        except Exception:
+                            ind_v = ""
+                    return ind_v
                 if max_per_ind > 0:
                     for p, _ in remaining:
-                        ind_p = _primary_industry(p["code"])
+                        ind_p = _resolve_ind(p["code"])
                         if ind_p:
                             ind_counts[ind_p] += 1
                 confirm_need = int(cfg.get("confirm_rounds", 1)) if (not tail and not manual) else 1
@@ -2534,7 +2630,7 @@ class PaperTradingManager:
                     if item["score"] < float(cfg["min_score"]):
                         continue
                     if max_per_ind > 0:
-                        cand_ind = (item.get("industries") or [""])[0] or _primary_industry(item["code"])
+                        cand_ind = _resolve_ind(item["code"], item.get("industries"))
                         if cand_ind and ind_counts[cand_ind] >= max_per_ind:
                             actions.append(f"跳过{item['name']}：同行业「{cand_ind}」已持仓 {ind_counts[cand_ind]} 只")
                             continue

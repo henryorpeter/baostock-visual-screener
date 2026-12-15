@@ -99,23 +99,32 @@ def _market_phase(now):
     return now.date(), sum(hm >= edge for edge in ("09:15", "09:25", "09:30", "11:31", "13:00", "15:00"))
 
 
+_REAL_DATETIME = datetime
+_CLOCK_SKEW_LOCK = threading.Lock()
 _CLOCK_SKEW_SEC = 0.0
+_CLOCK_SKEW_READY = False
 
 
-def _update_clock_skew(date_header):
-    """Calibrate sub-15s PC-vs-exchange clock drift from Tencent HTTP Date so valid live ticks aren't misread as future."""
-    global _CLOCK_SKEW_SEC
-    if not date_header:
+def _update_clock_skew(date_header, elapsed=0.0):
+    """Calibrate sub-15s PC-vs-exchange clock drift from fast Tencent HTTP Date responses with EMA smoothing."""
+    global _CLOCK_SKEW_SEC, _CLOCK_SKEW_READY
+    if not date_header or elapsed > 1.0:
         return
     try:
         srv_dt = email.utils.parsedate_to_datetime(date_header).astimezone(_CHINA_TZ)
         diff = (srv_dt - datetime.now(_CHINA_TZ)).total_seconds()
         if diff > 0:
-            _CLOCK_SKEW_SEC = min(15.0, diff + 0.5)
+            target = min(15.0, diff + 0.5)
         elif diff < -1.5:
-            _CLOCK_SKEW_SEC = max(-15.0, diff + 0.5)
+            target = max(-15.0, diff + 0.5)
         else:
-            _CLOCK_SKEW_SEC = 0.0
+            target = 0.0
+        with _CLOCK_SKEW_LOCK:
+            if not _CLOCK_SKEW_READY:
+                _CLOCK_SKEW_SEC = target
+                _CLOCK_SKEW_READY = True
+            else:
+                _CLOCK_SKEW_SEC = round(0.7 * _CLOCK_SKEW_SEC + 0.3 * target, 3)
     except Exception:
         pass
 
@@ -129,7 +138,8 @@ def _quote_stamp(raw, now=None):
                          int(raw[8:10]), int(raw[10:12]), int(raw[12:]), tzinfo=_CHINA_TZ)
     except ValueError:
         return None
-    current = now if now is not None else (datetime.now(_CHINA_TZ) + timedelta(seconds=_CLOCK_SKEW_SEC))
+    skew = _CLOCK_SKEW_SEC if datetime is _REAL_DATETIME else 0.0
+    current = now if now is not None else (datetime.now(_CHINA_TZ) + timedelta(seconds=skew))
     current = current.replace(tzinfo=_CHINA_TZ) if current.tzinfo is None else current.astimezone(_CHINA_TZ)
     return stamp if stamp <= current else None
 
@@ -311,10 +321,11 @@ def _https_json(url, params, referer, timeout=12, retries=3):
             headers = {"Referer": referer}
             if attempt > 0:
                 headers["Connection"] = "close"
+            t_req = time.monotonic()
             response = session.get(req_url, headers=headers, timeout=timeout)
             response.raise_for_status()
             if "gtimg.cn" in url or "qq.com" in url:
-                _update_clock_skew((getattr(response, "headers", None) or {}).get("Date"))
+                _update_clock_skew((getattr(response, "headers", None) or {}).get("Date"), time.monotonic() - t_req)
             return response.json()
         except (requests.RequestException, ValueError) as exc:
             error = exc
@@ -969,9 +980,10 @@ def fetch_live_orderbook(code):
     def _get_qt():
         url = f"https://qt.gtimg.cn/q={sym}"
         try:
+            t_req = time.monotonic()
             r = _http_session().get(url, timeout=2.0)
             r.raise_for_status()
-            _update_clock_skew((getattr(r, "headers", None) or {}).get("Date"))
+            _update_clock_skew((getattr(r, "headers", None) or {}).get("Date"), time.monotonic() - t_req)
             raw = r.content.decode("gbk", errors="ignore")
         except Exception:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -1922,9 +1934,10 @@ def _fetch_tencent_snapshots(codes, progress=None, progress_range=(0.05, 0.55), 
         resp = None
         for attempt in range(attempts):
             try:
+                t_req = time.monotonic()
                 resp = _http_session().get(url, timeout=timeout)
                 resp.raise_for_status()
-                _update_clock_skew((getattr(resp, "headers", None) or {}).get("Date"))
+                _update_clock_skew((getattr(resp, "headers", None) or {}).get("Date"), time.monotonic() - t_req)
                 break
             except Exception:
                 if attempt == attempts - 1:

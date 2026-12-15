@@ -1442,3 +1442,67 @@ def test_advanced_guards_atr_sizing_partial_tp_calibration_and_regimes(paper_db,
     assert saved["buy_start_time"] == "09:45" and reloaded["buy_start_time"] == "09:45"
     assert reloaded["market_guard_enabled"] is True and reloaded["vwap_guard_enabled"] is True
     assert reloaded["max_per_industry"] == 1 and reloaded["partial_tp_enabled"] is True
+
+    # 8. 单数字小时自动补零 & 非法时段明确报错
+    assert pt.save_config({"buy_start_time": "9:45"})["buy_start_time"] == "09:45"
+    with pytest.raises(ValueError, match="最早建仓时段"):
+        pt.save_config({"buy_start_time": "15:30"})
+
+    # 9. 盘中已开盘分钟数折算（上午不再拿半天量除以全天均量）
+    assert pt._intraday_elapsed_minutes(datetime(2026, 12, 15, 9, 50, tzinfo=pt._CHINA_TZ)) == 20
+    assert pt._intraday_elapsed_minutes(datetime(2026, 12, 15, 12, 0, tzinfo=pt._CHINA_TZ)) == 120
+    assert pt._intraday_elapsed_minutes(datetime(2026, 12, 15, 14, 0, tzinfo=pt._CHINA_TZ)) == 180
+    assert pt._intraday_elapsed_minutes(datetime(2026, 12, 15, 15, 10, tzinfo=pt._CHINA_TZ)) == 240
+
+    # 10. 成本校准并发乐观锁校验
+    with pytest.raises(ValueError, match="账户资金已改变"):
+        db.paper_adjust_position("sh.600001", 10.25, 500, 10.23, 11.5, 10000.0, expected_cash=1.0)
+
+    # 11. 端到端 run_cycle 分批止盈 + 微信通知含股数与保本损
+    db.paper_account_reset(50000.0)
+    pt.save_config({
+        "enabled": True, "partial_tp_enabled": True, "partial_tp_pct": 6.0, "partial_tp_ratio": 50.0,
+        "trailing_activate_pct": 15.0, "notify_enabled": True, "notify_token": "tok_test",
+        "market_guard_enabled": False, "loss_streak_limit": 0, "week_drawdown_limit": 0.0,
+        "buy_start_time": "", "confirm_rounds": 1, "slippage_bps": 0.0,
+    })
+    pos2 = {
+        "code": "sh.600002", "name": "分批测试股", "shares": 1000, "cost_price": 10.0, "buy_fee": 5.0,
+        "buy_date": "2026-12-10", "buy_strategy": "多方炮策略", "buy_reason": "测试",
+        "stop_loss": 9.5, "take_profit": 12.0, "high_water": 10.0, "score": 80.0, "draw_note": "",
+    }
+    buy2 = {"trade_date": "2026-12-10", "trade_time": "10:00:00", "code": "sh.600002", "name": "分批测试股",
+            "price": 10.0, "shares": 1000, "amount": 10000.0, "fee": 5.0, "strategy": "多方炮策略", "reason": "测试"}
+    db.paper_execute_buy(pos2, buy2, 39995.0)
+    notices = []
+    mgr2 = pt.PaperTradingManager()
+    monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 11, 10, 30, 0, tzinfo=pt._CHINA_TZ))
+    monkeypatch.setattr(mgr2, "_latest_prices_for", lambda codes, live=True: {
+        "sh.600002": {
+            "price": 10.70, "pctChg": 7.0, "date": "2026-12-11", "limit_up": 11.0, "limit_down": 9.0,
+            "source": "腾讯行情", "quote_ts": "20261211103000", "tradable": True,
+        }
+    })
+    monkeypatch.setattr(pt.sync, "fetch_index_quote", lambda *a, **k: {})
+    monkeypatch.setattr(mgr2, "_dispatch_notify_async", lambda title, content, cfg: notices.append((title, content)))
+    res_cyc = mgr2.run_cycle(manual=True, allow_buy=False)
+    assert any("分批止盈" in a for a in res_cyc["actions"])
+    rem2 = db.paper_positions_load()[0]
+    assert rem2["shares"] == 500 and rem2["partial_sold"] is True and rem2["stop_loss"] == 10.03
+    assert notices and "500 股" in notices[0][1] and "余 500 股" in notices[0][1] and "10.03" in notices[0][1]
+
+    # 12. radar_log 旧数据自动清理（保留近 180 天）
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO radar_log (uid, day, time, code, name, tag) VALUES (?,?,?,?,?,?)",
+            ("old-1", "2025-01-01", "10:00:00", "sh.600001", "旧票", "点火"),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO radar_log (uid, day, time, code, name, tag) VALUES (?,?,?,?,?,?)",
+            ("new-1", "2026-12-15", "10:00:00", "sh.600001", "新票", "点火"),
+        )
+    deleted = db.radar_log_prune(180)
+    assert deleted >= 1
+    with db.connect() as conn:
+        uids = {r[0] for r in conn.execute("SELECT uid FROM radar_log").fetchall()}
+    assert "old-1" not in uids and "new-1" in uids
