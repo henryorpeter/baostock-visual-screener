@@ -104,7 +104,7 @@ _VALID_CHANNELS = {"pushplus", "serverchan", "wecom"}
 
 
 def _now_cn():
-    return datetime.now(_CHINA_TZ)
+    return datetime.now(_CHINA_TZ) + timedelta(seconds=getattr(sync, "_CLOCK_SKEW_SEC", 0.0))
 
 
 def _pick_sort_key(item):

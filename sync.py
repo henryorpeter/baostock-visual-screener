@@ -2,6 +2,7 @@
 from collections import OrderedDict, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from datetime import date, datetime, timedelta, timezone
+import email.utils
 from decimal import Decimal, ROUND_HALF_UP
 from functools import lru_cache
 import json
@@ -98,6 +99,27 @@ def _market_phase(now):
     return now.date(), sum(hm >= edge for edge in ("09:15", "09:25", "09:30", "11:31", "13:00", "15:00"))
 
 
+_CLOCK_SKEW_SEC = 0.0
+
+
+def _update_clock_skew(date_header):
+    """Calibrate sub-15s PC-vs-exchange clock drift from Tencent HTTP Date so valid live ticks aren't misread as future."""
+    global _CLOCK_SKEW_SEC
+    if not date_header:
+        return
+    try:
+        srv_dt = email.utils.parsedate_to_datetime(date_header).astimezone(_CHINA_TZ)
+        diff = (srv_dt - datetime.now(_CHINA_TZ)).total_seconds()
+        if diff > 0:
+            _CLOCK_SKEW_SEC = min(15.0, diff + 0.5)
+        elif diff < -1.5:
+            _CLOCK_SKEW_SEC = max(-15.0, diff + 0.5)
+        else:
+            _CLOCK_SKEW_SEC = 0.0
+    except Exception:
+        pass
+
+
 def _quote_stamp(raw, now=None):
     """Parse the provider timestamp without inventing a date or accepting future data."""
     if not isinstance(raw, str) or len(raw) != 14 or not raw.isascii() or not raw.isdigit():
@@ -107,7 +129,7 @@ def _quote_stamp(raw, now=None):
                          int(raw[8:10]), int(raw[10:12]), int(raw[12:]), tzinfo=_CHINA_TZ)
     except ValueError:
         return None
-    current = now or datetime.now(_CHINA_TZ)
+    current = now if now is not None else (datetime.now(_CHINA_TZ) + timedelta(seconds=_CLOCK_SKEW_SEC))
     current = current.replace(tzinfo=_CHINA_TZ) if current.tzinfo is None else current.astimezone(_CHINA_TZ)
     return stamp if stamp <= current else None
 
@@ -291,6 +313,8 @@ def _https_json(url, params, referer, timeout=12, retries=3):
                 headers["Connection"] = "close"
             response = session.get(req_url, headers=headers, timeout=timeout)
             response.raise_for_status()
+            if "gtimg.cn" in url or "qq.com" in url:
+                _update_clock_skew((getattr(response, "headers", None) or {}).get("Date"))
             return response.json()
         except (requests.RequestException, ValueError) as exc:
             error = exc
@@ -947,6 +971,7 @@ def fetch_live_orderbook(code):
         try:
             r = _http_session().get(url, timeout=2.0)
             r.raise_for_status()
+            _update_clock_skew((getattr(r, "headers", None) or {}).get("Date"))
             raw = r.content.decode("gbk", errors="ignore")
         except Exception:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -1899,6 +1924,7 @@ def _fetch_tencent_snapshots(codes, progress=None, progress_range=(0.05, 0.55), 
             try:
                 resp = _http_session().get(url, timeout=timeout)
                 resp.raise_for_status()
+                _update_clock_skew((getattr(resp, "headers", None) or {}).get("Date"))
                 break
             except Exception:
                 if attempt == attempts - 1:
