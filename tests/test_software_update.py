@@ -2,6 +2,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -16,7 +17,9 @@ import web_server as web
 def isolated_update_state(monkeypatch, tmp_path):
     monkeypatch.setattr(db, "CACHE_DB", tmp_path / "settings.sqlite3")
     monkeypatch.setattr(updates, "_result", {})
-    monkeypatch.setattr(updates, "_last_check", 0.)
+    # A runner may have less than 60 seconds of uptime; zero is not an expired cache.
+    monkeypatch.setattr(updates, "time", SimpleNamespace(monotonic=lambda: 10.))
+    monkeypatch.setattr(updates, "_last_check", float("-inf"))
 
 
 def release(tag="v2.2.0", **changes):
@@ -93,7 +96,7 @@ def test_timeout_and_oversized_response_do_not_leave_stale_download(monkeypatch)
     monkeypatch.setattr(updates.requests, "get", timeout)
     result = updates.check()
     assert result["status"] == "error" and not result.get("download_url")
-    monkeypatch.setattr(updates, "_last_check", 0.)
+    monkeypatch.setattr(updates, "_last_check", float("-inf"))
     monkeypatch.setattr(updates.requests, "get", lambda *a, **kw: response(200, "x" * 270000))
     assert updates.check()["status"] == "error"
 
