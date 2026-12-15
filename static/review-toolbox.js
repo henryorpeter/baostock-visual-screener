@@ -106,14 +106,16 @@
 
   function close() { $("reviewDialog").close(); }
   function empty(message, error = false) { return `<div class="review-empty${error ? " review-error" : ""}">${esc(message)}</div>`; }
-  function setSource(result) {
+  function setSource(result, fallbackNotice = "") {
     const d = result.data;
     if (d.engine === "local") {
       $("reviewSourceStatus").textContent = d.code ? `本地异动计算 · 收盘交易日 ${d.trade_date} · 计算 ${clock(result.fetched_at)} · 行情核验信息见下方说明` : `本地异动计算 · 规则版本 ${d.rule_version} · 选择股票后开始核验行情`;
       return;
     }
     const snapshot = d.source_synced_at || (d.intraday_points?.length ? `${d.trade_date} ${d.intraday_points.at(-1).minute_time}` : d.updatedAt);
-    $("reviewSourceStatus").textContent = [state.tab === "abnormal" ? "本地异动计算" : "复盘数据", d.trade_date ? `数据日 ${d.trade_date}` : "", snapshot ? `源快照 ${clock(snapshot)}` : "源快照时间未提供", `获取 ${clock(result.fetched_at)}`, result.cached ? "短缓存" : state.tab === "abnormal" ? "收盘行情交叉核验" : "已更新"].filter(Boolean).join(" · ");
+    const dragonNote = fallbackNotice || (state.tab === "dragon" && d.trade_date && d.trade_date < today() && !state.date
+      ? `今日龙虎榜尚未公布，已自动展示上一交易日 ${d.trade_date}` : "");
+    $("reviewSourceStatus").textContent = [dragonNote || (state.tab === "abnormal" ? "本地异动计算" : "复盘数据"), !dragonNote && d.trade_date ? `数据日 ${d.trade_date}` : "", snapshot ? `源快照 ${clock(snapshot)}` : "", `获取 ${clock(result.fetched_at)}`, result.cached ? "短缓存" : state.tab === "abnormal" ? "收盘行情交叉核验" : "已更新"].filter(Boolean).join(" · ");
   }
   async function loadTab() {
     window.history.replaceState({ ...window.history.state, krReview: {
@@ -135,11 +137,26 @@
     $("reviewContent").setAttribute("aria-busy", "true");
     $("reviewContent").innerHTML = empty("正在加载，请稍候…");
     try {
-      const result = await getData(state.tab, historical && state.date ? { date: state.date } : {}, controller.signal);
+      let result;
+      let fallbackNotice = "";
+      try {
+        result = await getData(state.tab, historical && state.date ? { date: state.date } : {}, controller.signal);
+      } catch (err) {
+        if (err.name !== "AbortError" && state.tab === "dragon" && state.date === today()) {
+          // 今日盘中龙虎榜尚未公布时，自动回退展示上一交易日，待收盘公布后再显示今日。
+          result = await getData("dragon", {}, controller.signal);
+          state.date = "";
+          if (result?.data?.trade_date && result.data.trade_date < today()) {
+            fallbackNotice = `今日（${today()}）龙虎榜尚未公布，已自动展示上一交易日 ${result.data.trade_date}`;
+          }
+        } else {
+          throw err;
+        }
+      }
       if (request !== state.request || !$("reviewDialog").open) return;
       state.data = result.data;
       if (historical) $("reviewDate").value = result.data.trade_date || "";
-      setSource(result);
+      setSource(result, fallbackNotice);
       if (state.tab === "themes") renderThemes();
       if (state.tab === "abnormal") renderAbnormal();
       if (state.tab === "live") renderLive();
