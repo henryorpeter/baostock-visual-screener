@@ -9605,14 +9605,29 @@
           it.take_profit ? `目标阻 ${fmtNum(it.take_profit, 2)}` : "",
           it.suggest_shares >= 100 ? `建议 ${it.suggest_shares}股` : "",
         ].filter(Boolean).join(" · ");
+        const industries = Array.isArray(it.industries) ? it.industries.filter(Boolean) : [];
+        const concepts = Array.isArray(it.concepts) ? it.concepts.filter(Boolean) : [];
+        const sectorBadge = industries.length
+          ? `<span class="pt-pick-sector" title="所属板块：${escHtml(industries.join(" / "))}">${escHtml(industries[0])}</span>`
+          : "";
+        const conceptText = concepts.slice(0, 3).join(" · ");
+        const conceptHtml = conceptText
+          ? `<span class="pt-pick-concepts" title="核心概念：${escHtml(concepts.join(" · "))}">${escHtml(conceptText)}</span>`
+          : "";
         return `
           <div class="pt-pick-card" data-pick-idx="${origIdx}">
             <div class="pt-pick-head">
               <div class="pt-pick-left">
                 <div class="pt-score-badge mono ${scCls}">${fmtNum(sc, 0)}<small>${picks.score_version === "paper-rules-v2" ? "积分" : "旧分"}</small></div>
-                <div>
-                  <div class="pt-pick-name">${escHtml(it.name)}</div>
-                  <div class="pt-stock-code mono">${escHtml(shortCode(it.code))}</div>
+                <div class="pt-pick-id">
+                  <div class="pt-pick-title-row">
+                    <span class="pt-pick-name">${escHtml(it.name)}</span>
+                    ${sectorBadge}
+                  </div>
+                  <div class="pt-pick-sub-row">
+                    <span class="pt-stock-code mono">${escHtml(shortCode(it.code))}</span>
+                    ${conceptHtml}
+                  </div>
                 </div>
               </div>
               <div class="pt-pick-px mono ${pctClass(it.pctChg)}">

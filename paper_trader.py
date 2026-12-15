@@ -1410,8 +1410,30 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
 
     picked.sort(key=_pick_sort_key)
     picked = picked[:top_n]
+    missing_prof = []
     for rank, item in enumerate(picked, 1):
         item["rank"] = rank
+        prof = None
+        try:
+            prof = db.stock_profile_get(item["code"], max_age_days=30)
+        except Exception:
+            prof = None
+        inds = [str(x).strip() for x in (prof or {}).get("industries") or [] if str(x).strip()]
+        cons = [str(x).strip() for x in (prof or {}).get("concepts") or [] if str(x).strip()]
+        item["industries"] = inds[:2]
+        item["concepts"] = cons[:4]
+        if live and not inds and not cons:
+            missing_prof.append(item)
+    if missing_prof:
+        futs = {_PICK_IO_POOL.submit(sync.fetch_stock_profile, it["code"]): it for it in missing_prof}
+        deadline = time.monotonic() + 2.0
+        for fut, it in futs.items():
+            try:
+                prof = fut.result(timeout=max(0.05, deadline - time.monotonic())) or {}
+                it["industries"] = [str(x).strip() for x in prof.get("industries") or [] if str(x).strip()][:2]
+                it["concepts"] = [str(x).strip() for x in prof.get("concepts") or [] if str(x).strip()][:4]
+            except Exception:
+                pass
     analysis["generated_at"] = _now_cn().strftime("%Y-%m-%d %H:%M:%S")
     return {
         "date": newest,
