@@ -1,13 +1,21 @@
 name: Desktop packages
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional draft Release tag for uploading the Windows package'
+        required: false
+        type: string
 permissions:
   contents: read
 jobs:
   desktop:
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-22.04]
+        os: ${{ fromJSON(inputs.release_tag != '' && '["windows-latest"]' || '["windows-latest", "macos-latest", "ubuntu-22.04"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -29,3 +37,27 @@ jobs:
         with:
           name: KLineRadar-${{ runner.os }}-${{ runner.arch }}
           path: dist/
+      - name: Upload verified Windows package to draft Release
+        if: runner.os == 'Windows' && inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: python
+        run: |
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          from software_update import VERSION
+          tag = os.environ['RELEASE_TAG']
+          assert tag == 'v' + VERSION, 'Release tag must match the packaged version'
+          release = json.loads(subprocess.check_output([
+              'gh', 'api', 'repos/' + os.environ['GITHUB_REPOSITORY'] + '/releases/tags/' + tag
+          ], text=True, encoding='utf-8'))
+          assert release['draft'] is True, 'Only draft Releases may receive replacement assets'
+          assert release['target_commitish'] == os.environ['GITHUB_SHA'], 'Release must target this exact build commit'
+          archive = Path('dist/KLineRadar-Windows-x64.zip')
+          with archive.open('rb') as content:
+              digest = hashlib.file_digest(content, 'sha256').hexdigest()
+          checksums = Path('dist/SHA256SUMS.txt')
+          checksums.write_text(digest + '  ' + archive.name + '\n', encoding='utf-8')
+          subprocess.run(['gh', 'release', 'upload', tag, str(archive), str(checksums), '--clobber'], check=True)
+          print('Uploaded Windows package SHA-256:', digest)

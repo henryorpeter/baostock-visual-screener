@@ -27,6 +27,8 @@ Windows 10/11 使用 Microsoft Edge WebView2 Runtime；macOS 使用系统 WKWebV
 
 发布新版时更新 `software_update.py` 中 VERSION，按系统分别构建，将生成的 `dist/KLineRadar-Windows-x64.zip` 等附件上传到对应 `v主.次.补丁` 正式 Release，并附上 `SHA256SUMS.txt` 校验文件；仅 push 源码不会发布桌面更新。桌面下载入口始终指向最新正式 Release 的匹配附件。
 
+也可先创建指向当前完整提交哈希的草稿 Release，再手动运行 Desktop packages 工作流并填写同版本 `release_tag`；工作流只构建 Windows 包，验证启动和资源一致性后上传 ZIP 与校验文件。它只更新版本及提交完全匹配的草稿附件，正式发布仍需在检查完成后进行。不填 `release_tag` 时继续构建各系统产物，不上传 Release。
+
 ## 数据与后台
 
 默认端口仍为 8506，已有 KLineRadar 服务时复用，不会重启、强停或重复启动交易引擎。复用时显示运行中服务的版本；替换程序文件不会自动更新旧服务。
