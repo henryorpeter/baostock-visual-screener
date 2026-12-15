@@ -197,7 +197,7 @@ def _detect_trend_and_channel(high, low, close, atr_arr, atr_now, offset, interv
     dn_line = _best_line(sh, False)
     raw_lines = [x for x in (up_line, dn_line) if x is not None]
 
-    # 为评分最高且未破位的主导趋势线构造平行通道
+    # 为评分最高且未破位的主导趋势线构造平行通道（要求对侧轨道至少 2 次独立触碰，避免无依据硬画平行轨）
     channel = None
     active_lines = [x for x in raw_lines if not x["broken"]]
     dom = max(active_lines, key=lambda x: x["_score"]) if active_lines else None
@@ -207,10 +207,21 @@ def _detect_trend_and_channel(high, low, close, atr_arr, atr_now, offset, interv
         p1 = dom["p1"]
         xs = np.arange(i1, n, dtype=np.float64)
         base_ys = p1 + slope * (xs - i1)
+        ch_atrs = atr_arr[i1:n]
+
+        def _opp_distinct_touches(vals, rail_ys):
+            cnt, last_t = 0, -5
+            for idx_t in np.flatnonzero(np.abs(vals - rail_ys) <= 0.85 * ch_atrs):
+                it = int(idx_t)
+                if it - last_t >= 4:
+                    cnt += 1
+                    last_t = it
+            return cnt
+
         if dom["kind"] == "up":
             diffs = high[i1:n] - base_ys
             ch_w = float(np.percentile(diffs, 95))
-            if 2.2 * atr_now <= ch_w <= 0.55 * last_close:
+            if 2.2 * atr_now <= ch_w <= 0.55 * last_close and _opp_distinct_touches(high[i1:n], base_ys + ch_w) >= 2:
                 low_p1, low_end, low_proj = p1, dom["end_px"], dom["proj_px"]
                 high_p1 = p1 + ch_w
                 high_end = low_end + ch_w
@@ -231,7 +242,7 @@ def _detect_trend_and_channel(high, low, close, atr_arr, atr_now, offset, interv
         else:
             diffs = base_ys - low[i1:n]
             ch_w = float(np.percentile(diffs, 95))
-            if 2.2 * atr_now <= ch_w <= 0.55 * last_close:
+            if 2.2 * atr_now <= ch_w <= 0.55 * last_close and _opp_distinct_touches(low[i1:n], base_ys - ch_w) >= 2:
                 high_p1, high_end, high_proj = p1, dom["end_px"], dom["proj_px"]
                 low_p1 = p1 - ch_w
                 low_end = high_end - ch_w
@@ -607,6 +618,9 @@ def _detect_triangle_wedge_flag(high, low, close, atr_arr, atr_now, offset, inte
                     pre_lo = lp1 + kl * (pre_xs - li1)
                     if bool(np.any(close[pat_e + 1 : eval_e] < pre_lo - 0.75 * atr_arr[pat_e + 1 : eval_e])):
                         continue
+                # 突破后现价必须仍站稳在突破位上方且距今不超过 15 根，过滤已跌回内部的假突破
+                if hi_now <= lo_now or last_c < hi_now or (n - 1 - eval_e) > 15:
+                    continue
                 direction = "up"
                 target = round(hi_now + w_start, 2)
                 reached = last_c >= target
@@ -629,18 +643,26 @@ def _detect_triangle_wedge_flag(high, low, close, atr_arr, atr_now, offset, inte
                     pre_hi = hp1 + kh * (pre_xs - hi1)
                     if bool(np.any(close[pat_e + 1 : eval_e] > pre_hi + 0.75 * atr_arr[pat_e + 1 : eval_e])):
                         continue
+                # 破位后现价必须仍在破位点下方且距今不超过 15 根，过滤已拉回内部的假破位
+                if hi_now <= lo_now or last_c > lo_now or (n - 1 - eval_e) > 15:
+                    continue
                 direction = "down"
                 target = round(max(0.01, lo_now - w_start), 2)
                 reached = last_c <= target
                 status = "破位达标" if reached else "向下破位"
             else:
+                # 已超过交点却未突破的过期三角直接放弃，不再伪标为“收敛整理”
+                if apex_x <= n - 1:
+                    continue
                 direction = bias
                 target = None
                 reached = False
                 status = "收敛整理"
-                eval_e = min(n - 1, int(math.floor(apex_x)) - 1) if apex_x > n - 1 else pat_e
+                eval_e = n - 1
                 hi_now = hp1 + kh * (eval_e - hi1)
                 lo_now = lp1 + kl * (eval_e - li1)
+                if hi_now <= lo_now:
+                    continue
                 if eval_e > pat_e:
                     ext_xs = np.arange(pat_e + 1, eval_e + 1, dtype=np.float64)
                     ext_hi = hp1 + kh * (ext_xs - hi1)
