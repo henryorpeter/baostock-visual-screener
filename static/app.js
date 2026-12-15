@@ -4231,7 +4231,7 @@
         textColor: p.text,
         fontSize: 11,
         fontFamily: "'Inter', -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif",
-        attributionLogo: true,
+        attributionLogo: false,
         panes: {
           enableResize: true,
           separatorColor: p.sep,
@@ -4681,7 +4681,7 @@
         textColor: p.text,
         fontSize: 11,
         fontFamily: "'Inter', -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif",
-        attributionLogo: true,
+        attributionLogo: false,
         panes: {
           enableResize: true,
           separatorColor: p.sep,
@@ -7546,7 +7546,7 @@
 
     const cx = W / 2;
     const cy = H / 2;
-    const R = Math.max(28, Math.min(W * 0.25, H * 0.43));
+    const R = Math.max(26, Math.min(W * 0.24, H * 0.34));
     let ang = -Math.PI / 2;
 
     g.font = "10px 'PingFang SC','Microsoft YaHei',sans-serif";
@@ -7565,7 +7565,8 @@
       if (sweep >= 0.16) {
         const cos = Math.cos(mid), sin = Math.sin(mid);
         const x1 = cx + cos * (R + 2), y1 = cy + sin * (R + 2);
-        const x2 = cx + cos * (R + 11), y2 = cy + sin * (R + 11);
+        const x2 = cx + cos * (R + 10);
+        const y2 = Math.max(10, Math.min(H - 10, cy + sin * (R + 10)));
         const right = cos >= 0;
         const x3 = x2 + (right ? 10 : -10);
         g.strokeStyle = sl.c;
