@@ -28,6 +28,7 @@ jobs:
       - run: node tests/test_stock_flow.cjs
       - run: node tests/test_frontend.cjs
       - run: node tests/test_paper_polling.cjs
+      - run: node tests/test_radar_polling.cjs
       - run: node tests/test_navigation.cjs
       - run: node tests/test_review_toolbox.cjs
       - run: node tests/test_intraday_quotes.cjs

@@ -2844,6 +2844,42 @@ textarea:focus-visible {
   }
 }
 
+.chart-zoom-controls {
+  position: absolute;
+  z-index: 6;
+  display: inline-flex;
+  gap: 2px;
+  transform: translateY(-100%);
+}
+
+.chart-zoom-controls button {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: 16px/1 var(--font-mono);
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.chart-zoom-controls button:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.chart-zoom-controls button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+@media (pointer: coarse) {
+  .chart-zoom-controls { gap: 8px; }
+  .chart-zoom-controls button { width: 44px; height: 44px; }
+}
+
 .subpane-legends {
   position: absolute;
   inset: 0;

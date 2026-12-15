@@ -43,6 +43,8 @@ load("  function renderPaperPicks(", "  function renderPaperLedger(");
 load("  function fmtYuan(", "  function renderPaperStrategyChips(");
 load("  function renderPaperKpis(", "  function renderPaperPicks(");
 load("  function renderRadarStats(", "  function groupRadarAlerts(");
+load("  function syncKlineZoomUI(", "  function stopIntradayPolling(");
+load("  function positionSubpaneLegends(", "  // ==================== EXPORT");
 context.shortCode = code => code;
 context.pctClass = () => "";
 context.fmtLocalDate = () => "2026-12-08";
@@ -61,6 +63,77 @@ context.loadDiagnosis = () => {};
   context.setPtLoading(false);
   context.state.paperState = {};
   const html = fs.readFileSync(path.join(__dirname, "../static/index.html"), "utf8");
+  assert.match(html, /id="chartScrollWrap"[\s\S]*?id="chartMount"[\s\S]*?id="klineZoomControls"[\s\S]*?aria-label="缩小K线"[\s\S]*?aria-label="放大K线"/);
+  const zoomClicks = new Map();
+  for (const id of ["btnZoomIn", "btnZoomOut", "btnResetZoom"]) {
+    element(id).addEventListener = (_event, handler) => zoomClicks.set(id, handler);
+  }
+  load('    $("btnZoomIn").addEventListener', '    $("btnToggleSubLayout").addEventListener');
+  context.hasProjectionDraw = () => false;
+  let range = {from:100, to:200}, spacing = 6, paneHeight = 300;
+  const scale = {
+    getVisibleLogicalRange: () => range,
+    setVisibleLogicalRange: next => { range = next; },
+    options: () => ({barSpacing:spacing, minBarSpacing:0.5}),
+    fitContent: () => { range = {from:0, to:304}; },
+  };
+  let margins = {top:0.09, bottom:0.11};
+  const priceScale = {width:() => 64, options:() => ({scaleMargins:margins}), applyOptions:options => { margins = options.scaleMargins; }};
+  context.state.chart = {timeScale:() => scale, panes:() => [{getHeight:() => paneHeight}], priceScale:() => priceScale};
+  element("klineZoomControls").offsetHeight = 22;
+  context.state.klineData = {bars:Array.from({length:300}, (_, i) => ({close:i + 1, volume:i * 100}))};
+  const originalBars = JSON.stringify(context.state.klineData.bars);
+  for (const interval of ["日线", "周线", "月线"]) {
+    context.state.interval = interval;
+    range = {from:100, to:200};
+    zoomClicks.get("btnZoomIn")();
+    assert.equal(range.to - range.from, 75, `${interval}放大应减少可见根数`);
+    assert.equal(range.to, 200, "放大必须固定右端日期，不能把最新K线挤出视图");
+    zoomClicks.get("btnZoomOut")();
+    assert.equal(range.to - range.from, 100);
+    assert.equal(range.to, 200, "缩小也应固定右端日期");
+    for (let i = 0; i < 30; i++) zoomClicks.get("btnZoomIn")();
+    assert.equal(range.to - range.from, 10, "连续放大应有下限");
+    assert.equal(element("btnZoomIn").disabled, true);
+    for (let i = 0; i < 30; i++) zoomClicks.get("btnZoomOut")();
+    assert.equal(range.to - range.from, 304, "连续缩小不能超出历史范围");
+    assert.equal(element("btnZoomOut").disabled, true);
+    assert.equal(range.from, 0);
+    zoomClicks.get("btnResetZoom")();
+    assert.equal(element("btnResetZoom").textContent, "近景");
+    assert.match(element("btnResetZoom").title, new RegExp(interval === "月线" ? "140" : "110"));
+    zoomClicks.get("btnZoomIn")();
+    assert.equal(element("btnResetZoom").textContent, "全景");
+    context.positionSubpaneLegends([]);
+    assert.equal(element("klineZoomControls").style.top, `${paneHeight - 4}px`, "无副图时按钮仍应位于主K线底部");
+    assert.equal(element("klineZoomControls").style.right, "76px", "按钮应避开右侧价格轴");
+    assert.ok(margins.bottom * paneHeight >= 30, "按钮必须位于预留空白中，不能覆盖K线");
+    paneHeight += 50;
+  }
+  assert.equal(JSON.stringify(context.state.klineData.bars), originalBars, "缩放不能修改行情及成交量");
+  spacing = 0.5;
+  context.syncKlineZoomUI();
+  assert.equal(element("btnZoomOut").disabled, true, "原生最小间距也应停止缩小");
+  spacing = 6;
+  range = {from:0, to:299};
+  context.syncKlineZoomUI();
+  assert.equal(element("btnZoomOut").disabled, true, "原生边界已显示全部历史时，应停止缩小");
+  context.state.interval = "分时";
+  const beforeIntradayZoom = range;
+  zoomClicks.get("btnZoomIn")();
+  zoomClicks.get("btnResetZoom")();
+  assert.equal(range, beforeIntradayZoom, "K线缩放不能影响分时图");
+  context.syncKlineZoomUI();
+  assert.equal(element("btnZoomIn").disabled, true);
+  context.state.interval = "日线";
+  range = null;
+  context.syncKlineZoomUI();
+  zoomClicks.get("btnZoomIn")();
+  context.state.chart = null;
+  context.syncKlineZoomUI();
+  zoomClicks.get("btnZoomOut")();
+  assert.equal(element("btnZoomOut").disabled, true, "无行情或加载中禁止缩放");
+  context.state.klineData = null;
   assert.doesNotMatch(html, /btnPtRiskLock|紧急锁定开仓|日亏损锁|回撤锁/);
   assert.doesNotMatch(html, /ptUseFund|财报排雷（开仓必检）/);
   assert.doesNotMatch(html, /ptRiskTitle|pt-risk-guard|ptRiskValidation|单笔计划风险|历史回放参考|临板2%以内仅观察/);

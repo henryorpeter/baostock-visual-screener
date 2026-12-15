@@ -191,6 +191,8 @@ def fetch(kind, **params):
             query["trade_date"] = params["date"]
     elif kind == "theme":
         path, ttl = "/public/theme-library/" + params["id"], 300
+    elif kind in ("dragon-seat", "dragon-seat-stock"):
+        path, ttl = None, 300
     elif kind == "dragon-detail":
         path, ttl = "/public/map/dragon-tiger/review/detail", 300
         query = {"stockCode": params["code"], "tradeDate": params["date"]}
@@ -203,14 +205,19 @@ def fetch(kind, **params):
         if slot["data"] is not None and time.monotonic() - slot["ts"] < ttl:
             return {**slot["data"], "cached": True}
         try:
-            response = sync._http_session().get(
-                BASE_URL + path, params=query,
-                headers={"Referer": SOURCE_URL}, timeout=(3, 8),
-            )
-            if response.status_code in (401, 403):
-                raise SourceError("数据暂时无法获取：接口访问受限")
-            response.raise_for_status()
-            data = _validate(kind, response.json(), params)
+            if kind == "dragon-seat":
+                data = _seat_history(**params)
+            elif kind == "dragon-seat-stock":
+                data = _seat_stock(**params)
+            else:
+                response = sync._http_session().get(
+                    BASE_URL + path, params=query,
+                    headers={"Referer": SOURCE_URL}, timeout=(3, 8),
+                )
+                if response.status_code in (401, 403):
+                    raise SourceError("数据暂时无法获取：接口访问受限")
+                response.raise_for_status()
+                data = _validate(kind, response.json(), params)
         except SourceError:
             raise
         except Exception as exc:
@@ -224,3 +231,164 @@ def fetch(kind, **params):
         return result
     finally:
         slot["lock"].release()
+
+
+def _department_name(name):
+    return re.sub(r"股份有限公司|有限责任公司|有限公司|证券营业部|营业部|\s+", "", name)
+
+
+def _department_records(query, page=1, size=20):
+    response = sync._http_session().get(
+        "https://datacenter-web.eastmoney.com/api/data/v1/get",
+        params={"reportName": "RPT_OPERATEDEPT_TRADE_DETAILS", "columns": "ALL",
+                "filter": query, "pageNumber": page, "pageSize": size,
+                "sortColumns": "TRADE_DATE,SECURITY_CODE,EXPLANATION", "sortTypes": "-1,1,1",
+                "source": "WEB", "client": "WEB"},
+        headers={"Referer": "https://data.eastmoney.com/"}, timeout=(3, 8),
+    )
+    response.raise_for_status()
+    payload = response.json()
+    result = payload.get("result") if isinstance(payload, dict) and payload.get("success") is True else None
+    if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+        raise SourceError("席位历史数据暂不可用，未展示其他席位记录")
+    _finite_json(result)
+    count, pages = result.get("count"), result.get("pages")
+    if type(count) is not int or type(pages) is not int or count < 0 or pages < 0 or len(result["data"]) > size:
+        raise SourceError("席位历史分页数据异常")
+    if (pages != math.ceil(count / size) or (pages and page > pages)
+            or len(result["data"]) != max(0, min(size, count - (page - 1) * size))):
+        raise SourceError("席位历史分页不完整，请重新加载")
+    return result
+
+
+def _seat_identity(code, date, id):
+    detail = fetch("dragon-detail", code=code, date=date)["data"]
+    seats = [seat for group in detail["reason_groups"] for seat in group["seats"] if seat.get("seat_id") == id]
+    names = {seat.get("seat_name") for seat in seats}
+    if len(names) != 1 or not isinstance(next(iter(names)), str) or not next(iter(names)).strip():
+        raise SourceError("所选席位不在当前榜单中，请刷新后重试")
+    name = next(iter(names))
+    if any(word in name for word in ("机构专用", "交易单元", "股通专用")):
+        raise SourceError("该条为机构或交易通道汇总，不能认定为同一营业部的历史记录")
+    # Resolve the exact department using the clicked disclosure, never a fuzzy name search.
+    anchor = _department_records(f'(SECURITY_CODE="{code}")(TRADE_DATE=\'{date}\')', size=100)
+    if anchor["pages"] > 1:
+        raise SourceError("当前榜单席位核验不完整，请稍后重试")
+    candidates = {}
+    for row in anchor["data"]:
+        if not isinstance(row, dict) or not isinstance(row.get("OPERATEDEPT_NAME"), str):
+            raise SourceError("席位身份数据异常")
+        if row.get("SECURITY_CODE") != code or row.get("TRADE_DATE") != date + " 00:00:00":
+            raise SourceError("席位核验数据日期或股票不匹配")
+        if _department_name(row["OPERATEDEPT_NAME"]) != _department_name(name):
+            continue
+        reported = [(a, b) for a, b in (("buy_amount", "ACT_BUY"), ("sell_amount", "ACT_SELL"), ("net_buy_amount", "NET_AMT")) if row.get(b) is not None]
+        if len(reported) >= 2 and any(all(type(seat.get(a)) in (int, float) and type(row[b]) in (int, float)
+                                        and abs(seat[a] - row[b]) <= 0.51 for a, b in reported) for seat in seats):
+            department = row.get("OPERATEDEPT_CODE")
+            if not isinstance(department, str) or not re.fullmatch(r"[0-9]{1,16}", department):
+                raise SourceError("营业部编号格式异常")
+            candidates[department] = row["OPERATEDEPT_NAME"]
+    if len(candidates) != 1:
+        raise SourceError("未能唯一核对该营业部的身份与披露金额，暂不展示历史记录")
+    department, full_name = next(iter(candidates.items()))
+    return dict(seat_id=id, seat_name=name, department_code=department, department_name=full_name, as_of=date)
+
+
+def _seat_records(rows, department, date, *, buying_only=False, stock=None):
+    items = []
+    previous_day = date
+    for row in rows:
+        if not isinstance(row, dict) or row.get("OPERATEDEPT_CODE") != department:
+            raise SourceError("历史记录营业部身份不匹配")
+        raw_day = row.get("TRADE_DATE", "")
+        try:
+            day = datetime.strptime(raw_day, "%Y-%m-%d %H:%M:%S").date()
+            if raw_day != day.isoformat() + " 00:00:00" or day.weekday() > 4 or day.isoformat() > previous_day:
+                raise ValueError()
+        except (TypeError, ValueError):
+            raise SourceError("席位历史日期无效、乱序或晚于所选榜单日") from None
+        previous_day = day.isoformat()
+        if not isinstance(row.get("SECURITY_CODE"), str) or not re.fullmatch(r"[0-9]{6}", row["SECURITY_CODE"]) or not isinstance(row.get("SECURITY_NAME_ABBR"), str):
+            raise SourceError("席位历史股票身份无效")
+        if stock is not None and row["SECURITY_CODE"] != stock:
+            raise SourceError("席位历史包含其他股票，已拒绝展示")
+        buy, sell, net = (row.get(key) for key in ("ACT_BUY", "ACT_SELL", "NET_AMT"))
+        if (any(value is not None and (type(value) not in (int, float) or not math.isfinite(value)) for value in (buy, sell, net))
+                or any(value is not None and value < 0 for value in (buy, sell)) or (buy is None and sell is None)
+                or (buying_only and (buy is None or buy <= 0))):
+            raise SourceError("席位历史买卖金额未通过核验")
+        if all(value is not None for value in (buy, sell, net)) and not math.isclose(buy - sell, net, abs_tol=.02, rel_tol=0):
+            raise SourceError("席位历史买卖金额未通过核验")
+        reason = row.get("EXPLANATION")
+        if not isinstance(reason, str) or not reason.strip():
+            raise SourceError("席位历史缺少统计区间说明")
+        items.append(dict(trade_date=day.isoformat(), stock_code=row["SECURITY_CODE"], stock_name=row["SECURITY_NAME_ABBR"],
+                          buy_amount=buy, sell_amount=sell, net_buy_amount=net, reason=reason))
+    return items
+
+
+def _seat_history(code, date, id, page=1):
+    identity = _seat_identity(code, date, id)
+    department = identity["department_code"]
+    result = _department_records(f'(OPERATEDEPT_CODE="{department}")(TRADE_DATE<=\'{date}\')(ACT_BUY>0)', page)
+    items = _seat_records(result["data"], department, date, buying_only=True)
+    return dict(**identity, page=page, pages=result["pages"], total=result["count"], items=items,
+                source_name="东方财富龙虎榜披露", notice="仅含公开龙虎榜中买入额大于零的记录，不代表全部交易或当前持仓；未披露金额显示为 --，不补零。同日不同上榜原因及统计区间分别列示，金额不累加。")
+
+
+def _seat_stock(code, date, id, stock):
+    identity = _seat_identity(code, date, id)
+    department = identity["department_code"]
+    query = f'(OPERATEDEPT_CODE="{department}")(SECURITY_CODE="{stock}")(TRADE_DATE<=\'{date}\')'
+    first = _department_records(query, size=500)
+    total, pages = first["count"], first["pages"]
+    if pages != math.ceil(total / 500):
+        raise SourceError("席位披露分页不完整，请稍后重试")
+    rows = list(first["data"])
+    for page in range(2, pages + 1):
+        part = _department_records(query, page=page, size=500)
+        if part["count"] != total or part["pages"] != pages:
+            raise SourceError("席位披露分页在读取时发生变化，请重新加载")
+        rows.extend(part["data"])
+    if len(rows) != total:
+        raise SourceError("席位披露记录未全部取齐，请重新加载")
+    items = _seat_records(rows, department, date, stock=stock)
+    seen = set()
+    for item in items:
+        key = (item["trade_date"], item["reason"])
+        if key in seen:
+            raise SourceError("席位披露包含重复统计记录，请重新加载")
+        seen.add(key)
+        reason = item["reason"]
+        item["period_label"] = ("3日累计" if re.search(r"(?:三|3)个?交易日|三日|3日", reason)
+                                else "区间累计" if re.search(r"连续|累计|多日", reason) else "当日披露")
+    if not items:
+        raise SourceError("截至所选榜单日未取得该席位在该股票的公开披露")
+    market = "sh" if stock.startswith(("5", "6", "9")) and not stock.startswith("92") else "bj" if stock.startswith(("4", "8", "92")) else "sz"
+    full_code = market + "." + stock
+    # Reuse the segmented history loader: the usual chart loader only returns 800 bars.
+    # Unadjusted daily prices preserve early bars whose forward-adjusted prices can be negative.
+    frame = sync._history_http(full_code, "1990-01-01", date, name=items[0]["stock_name"], adjustment="")
+    if frame is None or frame.empty or not {"date", "code", "open", "high", "low", "close", "volume"}.issubset(frame.columns):
+        raise SourceError("未取得有效的全历史日线，请重新加载")
+    bars, previous_day = [], ""
+    for row in frame.to_dict("records"):
+        day = row["date"].date().isoformat()
+        prices = [row[key] for key in ("open", "high", "low", "close")]
+        volume = row["volume"]
+        if (row["code"] != full_code or not sync._valid_market_date(day, date) or day <= previous_day
+                or any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0 for value in prices)
+                or row["high"] < max(prices) or row["low"] > min(prices)
+                or (volume is not None and (type(volume) not in (int, float) or not math.isfinite(volume) or volume < 0))):
+            raise SourceError("日线身份、日期或价量未通过核验，已停止展示")
+        previous_day = day
+        bars.append(dict(trade_date=day, open_price=row["open"], high_price=row["high"],
+                         low_price=row["low"], close_price=row["close"], volume=volume))
+    available = {bar["trade_date"] for bar in bars}
+    return dict(**identity, stock_code=stock, stock_name=items[0]["stock_name"], items=items, total=total,
+                daily_k_lines=bars, price_source="腾讯日线", adjustment="不复权", volume_unit="股",
+                first_date=bars[0]["trade_date"], last_date=bars[-1]["trade_date"],
+                missing_bar_dates=sorted({item["trade_date"] for item in items} - available),
+                source_name="东方财富龙虎榜披露",
+                notice="展示截至所选榜单日全部可获取的日线及该席位公开买卖披露，不代表完整成交或持仓。标记位于披露日，不是实际成交价；多日榜为截至该日的区间累计，不拆分到每天。同日不同原因分别列示、金额不累加；未披露显示 --。")

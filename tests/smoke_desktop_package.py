@@ -11,6 +11,10 @@ import tempfile
 import time
 from urllib.request import ProxyHandler, build_opener
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from launcher import ROOT, source_revision
+from software_update import VERSION
+
 
 def main():
     executable = Path(sys.argv[1]).resolve(strict=True)
@@ -41,12 +45,20 @@ def main():
                     if process.poll() is not None or time.monotonic() > deadline:
                         raise RuntimeError((profile / "process.log").read_text(errors="replace"))
                     time.sleep(.2)
-            for path in ("/?desktop=1", "/static/desktop.js", "/static/desktop.css", "/api/capabilities", "/api/update/status"):
+            for path in ("/?desktop=1", "/api/capabilities", "/api/update/status"):
                 with opener.open(f"http://127.0.0.1:{port}{path}", timeout=5) as response:
                     assert response.status == 200, path
-                    assert response.read(), path
+                    content = response.read()
+                    assert content, path
+                    if path == "/api/capabilities":
+                        assert json.loads(content)["build_revision"] == source_revision(), "package sources differ"
+                    elif path == "/api/update/status":
+                        assert json.loads(content)["current_version"] == VERSION, "package version differs"
+            for name in ("desktop.js", "desktop.css", "app.js", "app.css", "review-toolbox.js", "review-toolbox.css"):
+                with opener.open(f"http://127.0.0.1:{port}/static/{name}", timeout=5) as response:
+                    assert response.read() == (ROOT / "static" / name).read_bytes(), name
             assert (data / ".runtime/resident.log").exists()
-            print("Packaged backend: fresh profile, health, UI assets and capabilities passed")
+            print("Packaged backend: fresh profile, health, exact UI assets, version and source revision passed")
         finally:
             process.terminate()
             process.wait(timeout=15)

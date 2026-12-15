@@ -25,7 +25,7 @@ Windows 10/11 使用 Microsoft Edge WebView2 Runtime；macOS 使用系统 WKWebV
 
 有更新且提供匹配系统和架构的桌面 ZIP 时，显示“下载新版本”；只有源码或没有匹配附件时，仅显示发布页。此功能检查和下载，不会自动停止后台交易或覆盖正在运行的程序。关闭自动检查仍可手动检查。
 
-发布新版时更新 `software_update.py` 中 VERSION，按系统分别构建，将生成的 `dist/KLineRadar-Windows-x64.zip` 等附件上传到对应 `v主.次.补丁` 正式 Release；仅 push 源码不会发布桌面更新。当前未执行上传发布。
+发布新版时更新 `software_update.py` 中 VERSION，按系统分别构建，将生成的 `dist/KLineRadar-Windows-x64.zip` 等附件上传到对应 `v主.次.补丁` 正式 Release，并附上 `SHA256SUMS.txt` 校验文件；仅 push 源码不会发布桌面更新。桌面下载入口始终指向最新正式 Release 的匹配附件。
 
 ## 数据与后台
 

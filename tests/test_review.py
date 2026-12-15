@@ -4,6 +4,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta
 import json
 
+import pandas as pd
 import pytest
 from starlette.requests import Request
 
@@ -157,3 +158,197 @@ def test_local_calculation_no_remote_membership_endpoint(monkeypatch):
                        "query_string": b"code=000555&index_change=NaN", "headers": []})
     response = asyncio.run(web.api_review(request))
     assert response.status_code == 400 and "指数假设" in json.loads(response.body)["error"]
+
+
+@pytest.fixture
+def seat_history_source(monkeypatch):
+    seat = dict(seat_id="42", seat_name="国泰海通证券上海分公司", buy_amount=10000., sell_amount=3000., net_buy_amount=7000.)
+    detail = dict(stock_code="002031", trade_date="2026-12-09", reason_groups=[{"seats": [seat]}], daily_k_lines=[])
+    anchor = dict(OPERATEDEPT_CODE="10042", OPERATEDEPT_NAME="国泰海通证券股份有限公司上海分公司",
+                  SECURITY_CODE="002031", TRADE_DATE="2026-12-09 00:00:00", ACT_BUY=10000.2, ACT_SELL=3000.2, NET_AMT=7000.)
+    history = dict(anchor, SECURITY_CODE="600000", SECURITY_NAME_ABBR="浦发银行", TRADE_DATE="2026-12-08 00:00:00",
+                   ACT_BUY=2000.25, ACT_SELL=3000.5, NET_AMT=-1000.25, EXPLANATION="连续三个交易日内涨幅偏离值达到20%")
+    data = {"detail": detail, "anchor": [anchor], "history": [history], "calls": []}
+    class Response:
+        status_code = 200
+        def __init__(self, value): self.value = value
+        def raise_for_status(self): pass
+        def json(self): return deepcopy(self.value)
+    class Session:
+        def get(self, url, **kwargs):
+            data["calls"].append((url, kwargs))
+            if url.startswith(review.BASE_URL): return Response(data["detail"])
+            query = kwargs["params"]
+            assert query["reportName"] == "RPT_OPERATEDEPT_TRADE_DETAILS"
+            if query["pageSize"] == 100:
+                assert query["filter"] == '(SECURITY_CODE="002031")(TRADE_DATE=\'2026-12-09\')'
+                rows = data["anchor"]
+            else:
+                assert query["filter"] == '(OPERATEDEPT_CODE="10042")(TRADE_DATE<=\'2026-12-09\')(ACT_BUY>0)'
+                rows = data["history"]
+            return Response({"success": True, "result": {"count": len(rows), "pages": 1, "data": rows, **data.get("pagination", {})}})
+    monkeypatch.setattr(review.sync, "_http_session", Session)
+    return data
+
+
+@pytest.mark.parametrize("pagination", [{"count": 2}, {"pages": 0}, {"count": True},
+    {"count": 101, "pages": 2}, {"data": []}])
+def test_seat_history_rejects_incomplete_pages(seat_history_source, pagination):
+    seat_history_source["pagination"] = pagination
+    with pytest.raises(review.SourceError, match="分页"):
+        review.fetch("dragon-seat", code="002031", date="2026-12-09", id="42", page=1)
+    assert len(seat_history_source["calls"]) == 2, "incomplete identity data must not request history"
+
+
+def test_seat_history_matches_exact_disclosure_keeps_precision_and_caches(seat_history_source):
+    first = review.fetch("dragon-seat", code="002031", date="2026-12-09", id="42", page=1)
+    cached = review.fetch("dragon-seat", code="002031", date="2026-12-09", id="42", page=1)
+    assert len(seat_history_source["calls"]) == 3 and cached["cached"] is True
+    data = first["data"]
+    assert data["department_code"] == "10042" and data["as_of"] == "2026-12-09"
+    assert data["items"][0]["buy_amount"] == 2000.25
+    assert data["items"][0]["net_buy_amount"] == -1000.25, "positive buying is retained even when net selling"
+    assert "三个交易日" in data["items"][0]["reason"]
+    assert "金额不累加" in data["notice"]
+
+
+def test_seat_history_preserves_undisclosed_amounts_without_filling_zero(seat_history_source):
+    seat_history_source["anchor"][0]["ACT_SELL"] = None
+    seat_history_source["history"][0].update(ACT_SELL=None, NET_AMT=None)
+    data = review.fetch("dragon-seat", code="002031", date="2026-12-09", id="42", page=1)["data"]
+    assert data["items"][0]["buy_amount"] == 2000.25
+    assert data["items"][0]["sell_amount"] is None and data["items"][0]["net_buy_amount"] is None
+    assert "不补零" in data["notice"]
+
+
+@pytest.mark.parametrize("change", [
+    {"OPERATEDEPT_NAME": "国泰海通证券上海其他分公司"}, {"ACT_BUY": 10002},
+    {"SECURITY_CODE": "600000"}, {"TRADE_DATE": "2026-12-08 00:00:00"},
+    {"ACT_SELL": None, "NET_AMT": None},
+])
+def test_seat_history_never_guesses_identity(seat_history_source, change):
+    seat_history_source["anchor"][0].update(change)
+    with pytest.raises(review.SourceError):
+        review.fetch("dragon-seat", code="002031", date="2026-12-09", id="42", page=1)
+    assert len(seat_history_source["calls"]) == 2, "unverified identity must not request a department history"
+
+
+def test_seat_history_rejects_ambiguous_identity_and_aggregate_channel(seat_history_source):
+    seat_history_source["anchor"].append(dict(seat_history_source["anchor"][0], OPERATEDEPT_CODE="99999"))
+    with pytest.raises(review.SourceError, match="唯一"):
+        review.fetch("dragon-seat", code="002031", date="2026-12-09", id="42", page=1)
+    review._slot.cache_clear()
+    seat_history_source["detail"]["reason_groups"][0]["seats"][0]["seat_name"] = "机构专用"
+    with pytest.raises(review.SourceError, match="汇总"):
+        review.fetch("dragon-seat", code="002031", date="2026-12-09", id="42", page=1)
+
+
+@pytest.mark.parametrize("change", [
+    {"OPERATEDEPT_CODE": "99999"}, {"TRADE_DATE": "2026-12-10 00:00:00"},
+    {"TRADE_DATE": "2026-12-06 00:00:00"}, {"SECURITY_CODE": "bad"},
+    {"ACT_BUY": 0}, {"ACT_BUY": True}, {"ACT_SELL": -1}, {"ACT_BUY": None},
+    {"NET_AMT": 1}, {"ACT_BUY": float("nan")}, {"EXPLANATION": ""},
+])
+def test_seat_history_rejects_mixed_seats_dates_and_invalid_amounts(seat_history_source, change):
+    seat_history_source["history"][0].update(change)
+    with pytest.raises(review.SourceError):
+        review.fetch("dragon-seat", code="002031", date="2026-12-09", id="42", page=1)
+
+
+def test_seat_history_endpoint_validates_identity_date_and_pagination(monkeypatch):
+    calls = []
+    monkeypatch.setattr(review, "fetch", lambda kind, **params: calls.append(params) or {"data": {}})
+    def call(query):
+        return asyncio.run(web.api_review(Request({"type": "http", "method": "GET", "path_params": {"kind": "dragon-seat"},
+                                                   "query_string": query.encode(), "headers": []})))
+    base = "code=002031&date=2026-12-09&id=42"
+    for query in (base.replace("42", "x"), base.replace("002031", "bad"), base.replace("2026-12-09", "2099-12-09"),
+                  base + "&page=0", base + "&page=10001", base + "&page=1.2"):
+        assert call(query).status_code == 400
+    assert calls == []
+    assert call(base + "&page=2").status_code == 200
+    assert calls == [{"code": "002031", "date": "2026-12-09", "id": "42", "page": 2}]
+
+
+@pytest.fixture
+def seat_stock_source(monkeypatch):
+    identity = dict(seat_id="42", seat_name="测试营业部", department_code="10042", department_name="测试营业部", as_of="2026-12-09")
+    monkeypatch.setattr(review, "_seat_identity", lambda code, date, id: identity)
+    days = pd.bdate_range(end="2026-12-09", periods=1500)
+    frame = pd.DataFrame(dict(date=days, code="sz.002031", open=10., high=12., low=9., close=11., volume=1000.))
+    rows = [dict(OPERATEDEPT_CODE="10042", SECURITY_CODE="002031", SECURITY_NAME_ABBR="巨轮智能",
+                 TRADE_DATE=day.strftime("%Y-%m-%d 00:00:00"), ACT_BUY=100., ACT_SELL=20., NET_AMT=80.,
+                 EXPLANATION="日涨幅偏离值达到7%") for day in reversed(days[-501:])]
+    rows[0].update(ACT_BUY=None, ACT_SELL=200.25, NET_AMT=None)
+    rows[1].update(TRADE_DATE=rows[0]["TRADE_DATE"], EXPLANATION="连续三个交易日内涨幅偏离值达到20%")
+    data = dict(rows=rows, frame=frame, queries=[], history_calls=[])
+    def records(query, page=1, size=20):
+        data["queries"].append((query, page, size))
+        return dict(count=len(data["rows"]), pages=2, data=deepcopy(data["rows"][(page-1)*size:page*size]))
+    def history(code, start, end, name="", *, adjustment="qfq"):
+        data["history_calls"].append((code, start, end, name, adjustment))
+        return data["frame"]
+    monkeypatch.setattr(review, "_department_records", records)
+    monkeypatch.setattr(review.sync, "_history_http", history)
+    return data
+
+
+def test_seat_stock_loads_all_pages_and_full_daily_history_including_sell_only(seat_stock_source):
+    source = seat_stock_source
+    first_day = source["frame"].iloc[0].date.strftime("%Y-%m-%d")
+    missing_day = source["rows"][0]["TRADE_DATE"][:10]
+    source["frame"] = source["frame"].iloc[:-1]
+    result = review.fetch("dragon-seat-stock", code="002031", date="2026-12-09", id="42", stock="002031")
+    d = result["data"]
+    assert len(d["items"]) == 501 and len(d["daily_k_lines"]) == 1499
+    assert d["first_date"] == first_day and d["missing_bar_dates"] == [missing_day]
+    assert d["items"][0]["buy_amount"] is None and d["items"][0]["sell_amount"] == 200.25
+    assert d["items"][0]["net_buy_amount"] is None
+    assert d["items"][1]["period_label"] == "3日累计"
+    assert len(source["queries"]) == 2 and [q[1] for q in source["queries"]] == [1, 2]
+    assert all(q[0] == '(OPERATEDEPT_CODE="10042")(SECURITY_CODE="002031")(TRADE_DATE<=\'2026-12-09\')' for q in source["queries"])
+    assert source["history_calls"] == [("sz.002031", "1990-01-01", "2026-12-09", "巨轮智能", "")]
+    assert d["adjustment"] == "不复权"
+    assert review.fetch("dragon-seat-stock", code="002031", date="2026-12-09", id="42", stock="002031")["cached"] is True
+    assert "不是实际成交价" in d["notice"]
+
+
+@pytest.mark.parametrize("change", [
+    {"SECURITY_CODE": "600000"}, {"OPERATEDEPT_CODE": "99999"}, {"ACT_SELL": -1}, {"ACT_BUY": float("inf")},
+    {"TRADE_DATE": "2026-12-10 00:00:00"}, {"ACT_BUY": 1, "ACT_SELL": 2, "NET_AMT": 10},
+])
+def test_seat_stock_rejects_unmatched_or_invalid_disclosures(seat_stock_source, change):
+    seat_stock_source["rows"][0].update(change)
+    with pytest.raises(review.SourceError):
+        review._seat_stock("002031", "2026-12-09", "42", "002031")
+    assert not seat_stock_source["history_calls"]
+
+
+def test_seat_stock_rejects_partial_pagination_and_duplicate_records(seat_stock_source):
+    seat_stock_source["rows"][2] = dict(seat_stock_source["rows"][0])
+    with pytest.raises(review.SourceError, match="重复"):
+        review._seat_stock("002031", "2026-12-09", "42", "002031")
+    seat_stock_source["rows"].pop()
+    with pytest.raises(review.SourceError, match="分页不完整"):
+        review._seat_stock("002031", "2026-12-09", "42", "002031")
+
+
+@pytest.mark.parametrize("column,value", [("code", "sh.600000"), ("high", 8), ("volume", float("nan")), ("date", pd.Timestamp("2026-12-10"))])
+def test_seat_stock_rejects_invalid_daily_prices_or_dates(seat_stock_source, column, value):
+    seat_stock_source["frame"].loc[0, column] = value
+    with pytest.raises(review.SourceError, match="日线"):
+        review._seat_stock("002031", "2026-12-09", "42", "002031")
+
+
+def test_seat_stock_endpoint_validates_target_and_keeps_anchor_identity(monkeypatch):
+    calls = []
+    monkeypatch.setattr(review, "fetch", lambda kind, **params: calls.append((kind, params)) or {"data": {}})
+    def call(query):
+        return asyncio.run(web.api_review(Request({"type": "http", "method": "GET", "path_params": {"kind": "dragon-seat-stock"},
+                                                   "query_string": query.encode(), "headers": []})))
+    base = "code=002031&date=2026-12-09&id=42"
+    for query in (base, base + "&stock=bad", base.replace("id=42", "id=x") + "&stock=600000"):
+        assert call(query).status_code == 400
+    assert calls == []
+    assert call(base + "&stock=600000").status_code == 200
+    assert calls == [("dragon-seat-stock", dict(code="002031", date="2026-12-09", id="42", stock="600000"))]

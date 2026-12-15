@@ -560,7 +560,9 @@ def _ifzq_json(path, params, timeout=6, retries=1):
     raise last_err or RuntimeError("行情接口所有节点均不可达")
 
 
-def _history_http(code, start, end, name=""):
+def _history_http(code, start, end, name="", *, adjustment="qfq"):
+    if adjustment not in ("qfq", ""):
+        raise ValueError("不支持的日线复权方式")
     market, symbol = code.split(".")
     cursor = pd.Timestamp(start) - pd.Timedelta(days=14)
     finish = pd.Timestamp(min(end, datetime.now(_CHINA_TZ).date().isoformat()))
@@ -570,13 +572,18 @@ def _history_http(code, start, end, name=""):
         chunk_end = min(finish, cursor + pd.DateOffset(years=2) - pd.Timedelta(days=1))
         payload = _ifzq_json(
             "/appstock/app/fqkline/get",
-            {"param": f"{market}{symbol},day,{cursor:%Y-%m-%d},{chunk_end:%Y-%m-%d},800,qfq"},
+            {"param": f"{market}{symbol},day,{cursor:%Y-%m-%d},{chunk_end:%Y-%m-%d},800,{adjustment}"},
             timeout=10, retries=1,
         )
         d_root = payload.get("data") if isinstance(payload, dict) else None
         node = d_root.get(f"{market}{symbol}") if isinstance(d_root, dict) else None
-        node = node if isinstance(node, dict) else {}
-        raw_rows = node.get("qfqday") or node.get("day") or []
+        if not isinstance(node, dict) or payload.get("code", 0) != 0:
+            raise RuntimeError(f"腾讯日线 {code} 的分段响应无效，未返回不完整历史")
+        raw_rows = node.get("qfqday") if adjustment else None
+        if raw_rows is None:
+            raw_rows = node.get("day")
+        if not isinstance(raw_rows, list):
+            raise RuntimeError(f"腾讯日线 {code} 的分段数据无效，未返回不完整历史")
         since, through = cursor.date().isoformat(), chunk_end.date().isoformat()
         rows.extend(row[:6] for row in raw_rows if isinstance(row, (list, tuple)) and len(row) >= 6
                     and _valid_market_date(row[0], through, since))

@@ -27,7 +27,7 @@ def release(tag="v2.2.0", **changes):
                 draft=False, prerelease=False, assets=[], body="Release notes", **changes)
 
 
-@pytest.mark.parametrize("tag,status", [("v2.2.0", "available"), ("v2.1.0", "current"), ("v2.0.2", "ahead")])
+@pytest.mark.parametrize("tag,status", [("v2.2.0", "available"), ("v" + updates.VERSION, "current"), ("v2.1.0", "ahead")])
 def test_version_comparison_is_numeric_and_does_not_offer_downgrades(tag, status):
     result = updates.parse_release(release(tag))
     assert result["status"] == status

@@ -177,6 +177,40 @@ def test_historical_request_paginates_requested_dates(monkeypatch):
     assert frame.amount.isna().all() and frame.turn.isna().all()
 
 
+@pytest.mark.parametrize("broken", [None, {}, {"data": {"sz002361": {}}},
+    {"data": {"sh002361": {"day": []}}}, {"data": {"sz002361": {"day": {}}}},
+    {"code": 1, "data": {"sz002361": {"day": []}}}])
+def test_historical_request_never_returns_partial_history_after_a_broken_segment(monkeypatch, broken):
+    calls = []
+    def source(path, params, **kwargs):
+        calls.append(params["param"])
+        return {"data": {"sz002361": {"day": [["2020-01-02", "10", "10", "11", "9", "100"]]}}} if len(calls) == 1 else broken
+    monkeypatch.setattr(sync, "_ifzq_json", source)
+    with pytest.raises(RuntimeError, match="分段"):
+        sync._history_http("sz.002361", "2020-01-01", "2023-12-31")
+    assert len(calls) == 2
+
+
+def test_unadjusted_seat_chart_preserves_early_bars_without_changing_sync_default(monkeypatch):
+    calls = []
+    def source(path, params, **kwargs):
+        calls.append(params["param"])
+        return {"data": {"sz000559": {
+            "day": [["1994-01-10", "8.4", "8.75", "9.35", "8.1", "53334"],
+                    ["1994-01-11", "8.7", "8.8", "9", "8.5", "100"]],
+            "qfqday": [["1994-01-10", "-2.521", "-2.508", "-2.485", "-2.532", "53334"],
+                       ["1994-01-11", "10", "10.5", "11", "9", "100"]]}}}
+    monkeypatch.setattr(sync, "_ifzq_json", source)
+    unadjusted = sync._history_http("sz.000559", "1994-01-10", "1994-01-11", adjustment="")
+    default = sync._history_http("sz.000559", "1994-01-10", "1994-01-11")
+    assert len(unadjusted) == 2 and unadjusted.iloc[0].open == 8.4
+    assert unadjusted.iloc[0].volume == 5333400
+    assert len(default) == 1 and default.iloc[0].close == 10.5
+    assert calls[0].endswith(",800,") and calls[1].endswith(",800,qfq")
+    with pytest.raises(ValueError):
+        sync._history_http("sz.000559", "1994-01-10", "1994-01-11", adjustment="bad")
+
+
 def test_kline_history_cache_respects_historical_cutoff(monkeypatch):
     calls = []
     def fake_json(path, params, **kwargs):

@@ -1326,7 +1326,7 @@ async def api_stock_flow(request):
 
 async def api_review(request):
     kind = request.path_params["kind"]
-    if kind not in (*review._LISTS, "theme", "dragon-detail", "abnormal", "abnormal-detail"):
+    if kind not in (*review._LISTS, "theme", "dragon-detail", "dragon-seat", "dragon-seat-stock", "abnormal", "abnormal-detail"):
         return JSONResponse({"error": "未找到复盘功能"}, status_code=404)
     params = {}
     if kind == "theme":
@@ -1341,17 +1341,32 @@ async def api_review(request):
         params = {key: request.query_params[key] for key in ("code", "date", "normal_reset", "severe_reset", "index_change", "events") if key in request.query_params}
         if len(params.get("events", "")) > 1024:
             return JSONResponse({"error": "公告事件过长"}, status_code=400)
-    if kind in ("live", "dragon", "dragon-detail"):
+    if kind in ("live", "dragon", "dragon-detail", "dragon-seat", "dragon-seat-stock"):
         day = request.query_params.get("date", "")
-        if (kind == "dragon-detail" or day) and (not _valid_date_str(day) or day > _today().isoformat()):
+        if (kind in ("dragon-detail", "dragon-seat", "dragon-seat-stock") or day) and (not _valid_date_str(day) or day > _today().isoformat()):
             return JSONResponse({"error": "请选择有效的历史或当日日期"}, status_code=400)
         if day:
             params["date"] = day
-    if kind == "dragon-detail":
+    if kind in ("dragon-detail", "dragon-seat", "dragon-seat-stock"):
         code = request.query_params.get("code", "")
         if not re.fullmatch(r"[0-9]{6}", code):
             return JSONResponse({"error": "无效的股票代码"}, status_code=400)
         params["code"] = code
+    if kind in ("dragon-seat", "dragon-seat-stock"):
+        seat_id = request.query_params.get("id", "")
+        if not re.fullmatch(r"[0-9]{1,16}", seat_id):
+            return JSONResponse({"error": "无效的席位编号"}, status_code=400)
+        params["id"] = seat_id
+        if kind == "dragon-seat-stock":
+            stock = request.query_params.get("stock", "")
+            if not re.fullmatch(r"[0-9]{6}", stock):
+                return JSONResponse({"error": "无效的目标股票代码"}, status_code=400)
+            params["stock"] = stock
+        else:
+            page, error = _parse_bounded_int(request.query_params.get("page"), 1, 1, 10000, "page", clamp=False)
+            if error:
+                return JSONResponse({"error": error}, status_code=400)
+            params["page"] = page
     try:
         result = await asyncio.to_thread(review.fetch, kind, **params)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})

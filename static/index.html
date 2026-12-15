@@ -5,14 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
   <script src="/static/desktop.js?v=1"></script>
-  <link rel="stylesheet" href="/static/app.css?v=182" />
-  <link rel="stylesheet" href="/static/review-toolbox.css?v=164" />
+  <link rel="stylesheet" href="/static/app.css?v=184" />
+  <link rel="stylesheet" href="/static/review-toolbox.css?v=166" />
   <link rel="stylesheet" href="/static/desktop.css?v=1" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=190" defer></script>
-  <script src="/static/review-toolbox.js?v=157" defer></script>
+  <script src="/static/app.js?v=192" defer></script>
+  <script src="/static/review-toolbox.js?v=163" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -365,6 +365,10 @@
           <div class="chart-scroll-wrap" id="chartScrollWrap">
             <div class="chart-canvas-host" id="chartMount"></div>
             <div class="subpane-legends" id="subpaneLegends"></div>
+            <div class="chart-zoom-controls hidden" id="klineZoomControls" role="group" aria-label="K线缩放">
+              <button id="btnZoomOut" type="button" title="缩小K线，查看更多历史" aria-label="缩小K线" disabled>−</button>
+              <button id="btnZoomIn" type="button" title="放大K线，查看细节" aria-label="放大K线" disabled>+</button>
+            </div>
             <div class="chart-loading hidden" id="chartLoading">加载行情中...</div>
 
             <!-- Scrollable Bottom EastMoney Stock Capital Flow Panel (works seamlessly below 分时/日/周/月) -->

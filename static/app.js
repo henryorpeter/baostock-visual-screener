@@ -999,18 +999,16 @@
       }
     });
 
+    $("btnZoomIn").addEventListener("click", () => zoomKline(0.75));
+    $("btnZoomOut").addEventListener("click", () => zoomKline(1 / 0.75));
     $("btnResetZoom").addEventListener("click", () => {
-      if (!state.chart) return;
+      if (!state.chart || state.interval === "分时" || !state.klineData?.bars?.length) return;
       const bars = state.klineData?.bars || [];
       const defaultSpan = state.interval === "月线" ? 140 : 110;
-      const btn = $("btnResetZoom");
       if (!state.isFullZoom) {
         state.chart.timeScale().fitContent();
         if (hasProjectionDraw()) state.chart.timeScale().scrollToPosition(14, false);
         state.isFullZoom = true;
-        btn.textContent = "近景";
-        btn.classList.add("active");
-        btn.title = "切回近 110 根默认视图";
       } else {
         const rightPad = hasProjectionDraw() ? 14 : 4;
         if (bars.length > defaultSpan + 5) {
@@ -1020,10 +1018,8 @@
           if (hasProjectionDraw()) state.chart.timeScale().scrollToPosition(14, false);
         }
         state.isFullZoom = false;
-        btn.textContent = "全景";
-        btn.classList.remove("active");
-        btn.title = "自适应查看全部历史 K 线";
       }
+      syncKlineZoomUI();
     });
 
     $("btnToggleSubLayout").addEventListener("click", () => {
@@ -2925,6 +2921,37 @@
     $("drawPickerWrap").classList.toggle("hidden", isMin);
     $("klineEndWrap").classList.toggle("hidden", isMin);
     $("intradayToolbarMeta").classList.toggle("hidden", !isMin);
+    $("klineZoomControls").classList.toggle("hidden", isMin || !state.chart);
+  }
+
+  function syncKlineZoomUI() {
+    const scale = state.interval === "分时" ? null : state.chart?.timeScale();
+    const range = scale?.getVisibleLogicalRange();
+    const count = state.klineData?.bars?.length || 0;
+    const maxSpan = count + (hasProjectionDraw() ? 14 : 4);
+    const span = range ? range.to - range.from : 0;
+    $("btnZoomIn").disabled = !range || !count || span <= Math.min(10, maxSpan) + 0.01;
+    $("btnZoomOut").disabled = !range || !count || (range.from <= 0.01 && range.to >= count - 1) || span >= maxSpan - 0.01 ||
+      scale.options().barSpacing <= scale.options().minBarSpacing + 0.001;
+    const btn = $("btnResetZoom");
+    btn.disabled = !range || !count;
+    btn.textContent = state.isFullZoom ? "近景" : "全景";
+    btn.classList.toggle("active", state.isFullZoom);
+    btn.title = state.isFullZoom ? `切回近 ${state.interval === "月线" ? 140 : 110} 根默认视图` : "自适应查看全部历史 K 线";
+  }
+
+  function zoomKline(factor) {
+    if (!state.chart || state.interval === "分时" || !state.klineData?.bars?.length) return;
+    const scale = state.chart.timeScale();
+    const range = scale.getVisibleLogicalRange();
+    if (!range) return;
+    const maxSpan = state.klineData.bars.length + (hasProjectionDraw() ? 14 : 4);
+    const span = Math.min(maxSpan, Math.max(Math.min(10, maxSpan), (range.to - range.from) * factor));
+    // 固定右端日期，避免放大时把最新K线推出视图。
+    const to = Math.min(maxSpan, Math.max(span, range.to));
+    scale.setVisibleLogicalRange({ from: to - span, to });
+    state.isFullZoom = false;
+    syncKlineZoomUI();
   }
 
   function stopIntradayPolling() {
@@ -3482,6 +3509,9 @@
     state.chartResizeObs = null;
     state.chart?.remove();
     state.chart = null;
+    state.isFullZoom = false;
+    $("klineZoomControls").classList.add("hidden");
+    syncKlineZoomUI();
     const mount = $("chartMount");
     mount.onpointerup = null;
     mount.replaceChildren();
@@ -4915,24 +4945,15 @@
     // Default visible window: 日线/周线默认展示近 110 根（左拖或滚轮可看全部多年历史），月线直接展示近 140 月/全景
     const defaultSpan = state.interval === "月线" ? 140 : 110;
     const rightPad = hasProjectionDraw() ? 14 : 4;
-    const zoomBtn = $("btnResetZoom");
+    state.isFullZoom = false;
     if (bars.length > defaultSpan + 5) {
       chart.timeScale().setVisibleLogicalRange({ from: bars.length - defaultSpan, to: bars.length + rightPad });
-      state.isFullZoom = false;
-      if (zoomBtn) {
-        zoomBtn.textContent = "全景";
-        zoomBtn.classList.remove("active");
-        zoomBtn.title = "自适应查看全部历史 K 线";
-      }
     } else {
       chart.timeScale().fitContent();
       if (hasProjectionDraw()) chart.timeScale().scrollToPosition(14, false);
-      state.isFullZoom = false;
-      if (zoomBtn) {
-        zoomBtn.textContent = "全景";
-        zoomBtn.classList.remove("active");
-      }
     }
+    chart.timeScale().subscribeVisibleLogicalRangeChange(syncKlineZoomUI);
+    syncKlineZoomUI();
 
     // Create subpane floating legends & update for latest bar
     const latestBar = bars[bars.length - 1];
@@ -5119,6 +5140,18 @@
   }
 
   function positionSubpaneLegends(paneSubMap) {
+    const controls = $("klineZoomControls");
+    const mainPane = state.interval === "分时" ? null : state.chart?.panes()[0];
+    controls.classList.toggle("hidden", !mainPane);
+    if (mainPane) {
+      controls.style.top = Math.max(0, mainPane.getHeight() - 4) + "px";
+      controls.style.right = state.chart.priceScale("right").width() + 12 + "px";
+      const scale = state.chart.priceScale("right");
+      const bottom = Math.max(0.11, (controls.offsetHeight + 8) / Math.max(100, mainPane.getHeight()));
+      if (Math.abs(scale.options().scaleMargins.bottom - bottom) > 0.001) {
+        scale.applyOptions({ scaleMargins: { top: 0.09, bottom } });
+      }
+    }
     if (!state.chart || !paneSubMap?.length) return;
     const mount = $("chartMount");
     const mountRect = mount.getBoundingClientRect();
