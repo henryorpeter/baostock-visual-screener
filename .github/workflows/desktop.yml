@@ -44,8 +44,9 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
         shell: python
         run: |
-          import hashlib, json, os, subprocess
+          import hashlib, json, os, subprocess, sys
           from pathlib import Path
+          sys.path.insert(0, os.environ['GITHUB_WORKSPACE'])
           from software_update import VERSION
           tag = os.environ['RELEASE_TAG']
           assert tag == 'v' + VERSION, 'Release tag must match the packaged version'
