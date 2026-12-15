@@ -10265,16 +10265,6 @@
       if (det) det.open = true;
       const setV = (id, v) => { const el = $(id); if (el) el.value = String(v); };
       const setC = (id, v) => { const el = $(id); if (el) el.checked = Boolean(v); };
-      // 同步将上方核心参数调至均衡稳健档位（保留用户初始资金与持仓只数）
-      setV("ptMaxPosPct", 35);
-      setV("ptStopLoss", 5);
-      setV("ptTrailAct", 8);
-      setV("ptTrailDrop", 2.5);
-      setV("ptMaxHold", 7);
-      setV("ptMinAmt", 3);
-      setC("ptUseDrawing", true);
-      setC("ptExcludeSt", true);
-      // 进阶风控推荐档位
       setC("ptMarketGuard", true);
       setV("ptMarketMinUp", 30);
       setV("ptMarketMaxDrop", 1.2);
@@ -10297,7 +10287,7 @@
       setV("ptLossStreak", 3);
       setV("ptWeekDd", 5);
       setV("ptCooldownDays", 1);
-      showToast("已填入推荐风控参数，请点击右侧「保存配置」生效");
+      showToast("已填入进阶实战风控推荐参数，请点击右侧「保存配置」生效");
     });
 
     $("btnPtSaveCfgAdv")?.addEventListener("click", (e) => {
