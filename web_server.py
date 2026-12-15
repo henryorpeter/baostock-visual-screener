@@ -1714,6 +1714,22 @@ async def api_paper_sell(request):
     return JSONResponse({"ok": True, "message": msg, "state": state})
 
 
+async def api_paper_adjust_position(request):
+    body, err = await _read_json_dict(request, max_bytes=8_192)
+    if err:
+        return JSONResponse({"error": err[0]}, status_code=err[1])
+    code = str(body.get("code") or "").strip()
+    if not _valid_code(code):
+        return JSONResponse({"error": "股票代码无效"}, status_code=400)
+    real_price = body.get("price")
+    real_shares = body.get("shares")
+    ok, msg = await asyncio.to_thread(paper_trader.get_manager().adjust_position_price, code, real_price, real_shares)
+    if not ok:
+        return JSONResponse({"error": msg}, status_code=400)
+    state = await asyncio.to_thread(paper_trader.get_manager().get_state, True)
+    return JSONResponse({"ok": True, "message": msg, "state": state})
+
+
 async def api_paper_reset(request):
     body, err = await _read_json_dict(request, max_bytes=8_192)
     if err:
@@ -1821,6 +1837,7 @@ routes = [
     Route("/api/paper/run", api_paper_run, methods=["POST"]),
     Route("/api/paper/buy", api_paper_buy, methods=["POST"]),
     Route("/api/paper/sell", api_paper_sell, methods=["POST"]),
+    Route("/api/paper/position/adjust", api_paper_adjust_position, methods=["POST"]),
     Route("/api/paper/reset", api_paper_reset, methods=["POST"]),
     Route("/api/paper/backtest", api_paper_backtest, methods=["POST"]),
     Route("/api/paper/notify/test", api_paper_notify_test, methods=["POST"]),

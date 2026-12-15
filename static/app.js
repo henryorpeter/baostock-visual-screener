@@ -9311,6 +9311,28 @@
     setChk("ptUseDrawing", cfg.use_drawing_filter);
     setChk("ptExcludeSt", cfg.exclude_st);
     setChk("ptExcludeGem", cfg.exclude_gem_star);
+    setChk("ptMarketGuard", cfg.market_guard_enabled);
+    setVal("ptMarketMinUp", cfg.market_min_up_ratio ?? 30);
+    setVal("ptMarketMaxDrop", cfg.market_max_idx_drop ?? 1.2);
+    setVal("ptBuyStartTime", cfg.buy_start_time ?? "");
+    setVal("ptMaxChase", cfg.max_chase_pct ?? 0);
+    setVal("ptMax5dGain", cfg.max_5d_gain_pct ?? 0);
+    setChk("ptVwapGuard", cfg.vwap_guard_enabled);
+    setVal("ptMaxPullback", cfg.max_intraday_pullback_pct ?? 0);
+    setVal("ptMaxPerInd", cfg.max_per_industry ?? 0);
+    setChk("ptHotSectorOnly", cfg.hot_sector_only);
+    setVal("ptHotSectorN", cfg.hot_sector_top_n ?? 15);
+    setVal("ptConfirmRounds", cfg.confirm_rounds ?? 1);
+    setVal("ptMinVolRatio", cfg.min_vol_ratio ?? 0);
+    setChk("ptAtrSizing", cfg.atr_sizing_enabled);
+    setVal("ptAtrMult", cfg.atr_stop_mult ?? 1.8);
+    setVal("ptRiskPerTrade", cfg.risk_per_trade_pct ?? 1.5);
+    setChk("ptPartialTp", cfg.partial_tp_enabled);
+    setVal("ptPartialPct", cfg.partial_tp_pct ?? 6);
+    setVal("ptPartialRatio", cfg.partial_tp_ratio ?? 50);
+    setVal("ptLossStreak", cfg.loss_streak_limit ?? 0);
+    setVal("ptWeekDd", cfg.week_drawdown_limit ?? 0);
+    setVal("ptCooldownDays", cfg.cooldown_days ?? 1);
     setChk("ptNotifyEnabled", cfg.notify_enabled);
     setVal("ptNotifyChannel", cfg.notify_channel || "pushplus");
     const tokEl = $("ptNotifyToken");
@@ -9757,11 +9779,12 @@
                 </div>
               </td>
               <td>
-                <div>${t1Badge}</div>
+                <div>${t1Badge}${p.partial_sold ? `<span class="pt-partial-badge">已分批保本</span>` : ""}</div>
                 <div class="pt-draw-line">${escHtml(p.draw_note || p.buy_reason || "")}</div>
               </td>
               <td class="num" style="white-space:nowrap">
                 <button class="mf-row-kline" data-pt-kcode="${escHtml(p.code)}" data-pt-kname="${escHtml(p.name)}" type="button">K线</button>
+                <button class="pt-btn-adj" data-pt-adj-code="${escHtml(p.code)}" data-pt-adj-name="${escHtml(p.name)}" data-pt-adj-cost="${p.cost_price}" data-pt-adj-shares="${p.shares}" type="button" title="按券商实盘真实成交价/股数校准成本与止盈止损线">校准</button>
                 <button class="pt-btn-sell" data-pt-sell-code="${escHtml(p.code)}" type="button" ${p.sellable ? "" : "disabled"} title="${p.sellable ? "申请模拟卖出，成交前核验时段和报价" : "A股 T+1 限制：次一交易日可卖"}">卖出</button>
               </td>
             </tr>`;
@@ -9841,15 +9864,19 @@
     if (!host) return;
     const rows = metrics?.by_strategy || [];
     if (!rows.length) {
-      host.innerHTML = `<span class="muted" style="font-size:11px">平仓后将在此按策略拆解胜率与贡献盈亏，帮助淘汰低效策略</span>`;
+      host.innerHTML = `<span class="muted" style="font-size:11px">平仓后将在此按策略拆解胜率、盈亏比与贡献盈亏，帮助淘汰低效策略</span>`;
       return;
     }
-    host.innerHTML = rows.map((r) => `
-      <span class="pt-strat-pill mono">
+    host.innerHTML = rows.map((r) => {
+      const pfTxt = r.profit_factor != null ? ` · 盈亏比${fmtNum(r.profit_factor, 2)}` : "";
+      const avgPct = r.avg_pnl_pct != null ? ` · 均${fmtPct(r.avg_pnl_pct)}` : "";
+      return `
+      <span class="pt-strat-pill mono" title="平仓 ${r.trades} 笔，胜率 ${fmtNum(r.win_rate, 1)}%${r.avg_win ? `，均盈 ¥${fmtNum(r.avg_win, 0)}` : ""}${r.avg_loss ? `，均亏 ¥${fmtNum(r.avg_loss, 0)}` : ""}">
         <strong>${escHtml(r.strategy)}</strong>
-        <span>${r.trades}笔 · 胜${fmtNum(r.win_rate, 0)}%</span>
+        <span>${r.trades}笔 · 胜${fmtNum(r.win_rate, 0)}%${pfTxt}${avgPct}</span>
         <strong class="${pctClass(r.pnl)}">${fmtYuan(r.pnl, true)}</strong>
-      </span>`).join("");
+      </span>`;
+    }).join("");
   }
 
   function drawPaperEquityChart() {
@@ -9876,16 +9903,31 @@
         const coverage = state.paperBtData.valuation_summary;
         const turnover = state.paperBtData.turnover_coverage;
         banner.classList.remove("hidden");
+        const benchHtml = metrics.benchmark_return_pct != null
+          ? `<span class="mono">上证基准 <strong class="${pctClass(metrics.benchmark_return_pct)}">${fmtPct(metrics.benchmark_return_pct)}</strong></span>
+             <span class="mono">超额 <strong class="${pctClass(metrics.excess_return_pct)}">${fmtPct(metrics.excess_return_pct)}</strong></span>`
+          : "";
+        const regHtml = (metrics.regimes || []).length
+          ? `<div class="pt-bt-regimes">${metrics.regimes.map((rg) => `
+              <span class="pt-regime-chip mono">
+                <strong>${escHtml(rg.regime)}</strong>(${rg.days}日)
+                策略 <b class="${pctClass(rg.strategy_pct)}">${fmtPct(rg.strategy_pct)}</b>
+                / 基准 ${fmtPct(rg.bench_pct)}
+                ${rg.trades ? `· ${rg.trades}笔 胜${fmtNum(rg.win_rate, 0)}%` : ""}
+              </span>`).join("")}</div>`
+          : "";
         banner.innerHTML = `
           <span><strong>普通策略回测</strong>（${escHtml(metrics.start_date || "")} ~ ${escHtml(metrics.end_date || "")} · ${metrics.days || 0} 交易日）</span>
           <span class="mono">总收益 <strong class="${pctClass(metrics.total_return_pct)}">${fmtPct(metrics.total_return_pct)}</strong></span>
+          ${benchHtml}
           <span class="mono">最大回撤 <strong>-${fmtNum(metrics.max_drawdown_pct, 2)}%</strong></span>
           <span class="mono">胜率 <strong>${metrics.win_rate !== null ? fmtNum(metrics.win_rate, 1) + "%" : "--"}</strong></span>
           <span class="mono">盈亏比 <strong>${metrics.profit_factor !== null ? fmtNum(metrics.profit_factor, 2) : "--"}</strong></span>
           <span class="mono">平仓 ${metrics.closed_trades || 0} 笔</span>
           <span class="mono">含滑点成本 ${fmtYuan(metrics.total_slippage_cost)} 元</span>
           ${turnover?.traded_rows ? `<span class="${turnover.low_days ? "pt-bt-coverage" : "mono"}" title="有成交量的日线中，换手率有可核验来源的记录：${fmtNum(turnover.verified_rows, 0)} / ${fmtNum(turnover.traded_rows, 0)}">换手率覆盖 ${fmtNum(turnover.percent, 2)}%${turnover.low_days ? ` · ${turnover.low_days} 天覆盖不足一半，仅按有来源的样本选股` : ""}</span>` : ""}
-          ${coverage?.affected_days ? `<span class="pt-bt-coverage">${coverage.affected_days} 个交易日有持仓缺报，涉及 ${coverage.affected_codes} 只股票。沿用最近可用价格估值，移到曲线查看明细。</span>` : ""}`;
+          ${coverage?.affected_days ? `<span class="pt-bt-coverage">${coverage.affected_days} 个交易日有持仓缺报，涉及 ${coverage.affected_codes} 只股票。沿用最近可用价格估值，移到曲线查看明细。</span>` : ""}
+          ${regHtml}`;
       } else {
         banner.classList.add("hidden");
       }
@@ -9924,8 +9966,10 @@
     const cw = W - padL - padR;
     const ch = H - padT - padB;
     const rets = rows.map((r) => finiteNumber(r.return_pct) ?? 0);
-    let minV = Math.min(0, ...rets);
-    let maxV = Math.max(0, ...rets);
+    const benchRets = rows.map((r) => finiteNumber(r.bench_pct));
+    const validBench = benchRets.filter((v) => v !== null);
+    let minV = Math.min(0, ...rets, ...validBench);
+    let maxV = Math.max(0, ...rets, ...validBench);
     const span = Math.max(2.0, maxV - minV);
     minV -= span * 0.12;
     maxV += span * 0.12;
@@ -9979,6 +10023,25 @@
       g.fill();
     }
 
+    // 上证基准对比虚线（回测模式或存在基准数据时绘制）
+    if (validBench.length >= 2) {
+      g.save();
+      g.strokeStyle = dark ? "rgba(148,163,184,0.72)" : "rgba(100,116,139,0.72)";
+      g.lineWidth = 1.4;
+      g.setLineDash([4, 3]);
+      g.beginPath();
+      let started = false;
+      rows.forEach((r, i) => {
+        const bv = benchRets[i];
+        if (bv === null) return;
+        const x = xOf(i), y = yOf(bv);
+        if (!started) { g.moveTo(x, y); started = true; }
+        else g.lineTo(x, y);
+      });
+      g.stroke();
+      g.restore();
+    }
+
     g.strokeStyle = lineCol;
     g.lineWidth = 2;
     g.lineJoin = "round";
@@ -10023,7 +10086,8 @@
     if (hr && $("ptCurveReadout")) {
       const carried = (hr.carried_positions || []).map(p =>
         `${p.name || p.code} ${p.shares}股 · 沿用 ${p.price_date} ${p.source === "simulated_entry" ? "买入价" : "收盘价"} ${fmtTradePrice(p.price)}`);
-      $("ptCurveReadout").textContent = `${hr.day} · ${isBt ? "回测估值" : hi === rows.length - 1 ? "当前估值" : "巡检快照"} ${fmtYuan(hr.total_equity)} · 收益 ${fmtPct(hr.return_pct)} · 持仓 ${hr.positions_cnt}只` + (carried.length ? " · " + carried.join("；") : "");
+      const benchPart = benchRets[hi] !== null ? ` · 上证 ${fmtPct(benchRets[hi])}` : "";
+      $("ptCurveReadout").textContent = `${hr.day} · ${isBt ? "回测估值" : hi === rows.length - 1 ? "当前估值" : "巡检快照"} ${fmtYuan(hr.total_equity)} · 收益 ${fmtPct(hr.return_pct)}${benchPart} · 持仓 ${hr.positions_cnt}只` + (carried.length ? " · " + carried.join("；") : "");
     }
   }
 
@@ -10194,6 +10258,38 @@
       btn.setAttribute("aria-pressed", String(state[key].has(s)));
     });
 
+    $("btnPtPresetGuards")?.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const det = $("ptAdvGuardDetails");
+      if (det) det.open = true;
+      const setV = (id, v) => { const el = $(id); if (el) el.value = String(v); };
+      const setC = (id, v) => { const el = $(id); if (el) el.checked = Boolean(v); };
+      setC("ptMarketGuard", true);
+      setV("ptMarketMinUp", 30);
+      setV("ptMarketMaxDrop", 1.2);
+      setV("ptBuyStartTime", "09:45");
+      setV("ptMaxChase", 7);
+      setV("ptMax5dGain", 20);
+      setC("ptVwapGuard", true);
+      setV("ptMaxPullback", 2);
+      setV("ptMaxPerInd", 1);
+      setC("ptHotSectorOnly", false);
+      setV("ptHotSectorN", 15);
+      setV("ptConfirmRounds", 1);
+      setV("ptMinVolRatio", 1.2);
+      setC("ptAtrSizing", false);
+      setV("ptAtrMult", 1.8);
+      setV("ptRiskPerTrade", 1.5);
+      setC("ptPartialTp", true);
+      setV("ptPartialPct", 6);
+      setV("ptPartialRatio", 50);
+      setV("ptLossStreak", 3);
+      setV("ptWeekDd", 5);
+      setV("ptCooldownDays", 1);
+      showToast("已填入推荐个人短线风控参数，请点击「保存配置」生效");
+    });
+
     $("btnPtSaveCfg")?.addEventListener("click", async () => {
       if (state.paperActionBusy) return;
       for (const id of ["ptInitialCash", "ptMaxPos", "ptMaxPosPct", "ptStopLoss", "ptTrailAct", "ptTrailDrop", "ptMaxHold", "ptMinAmt"]) {
@@ -10216,6 +10312,28 @@
         use_drawing_filter: Boolean($("ptUseDrawing")?.checked),
         exclude_st: Boolean($("ptExcludeSt")?.checked),
         exclude_gem_star: Boolean($("ptExcludeGem")?.checked),
+        market_guard_enabled: Boolean($("ptMarketGuard")?.checked),
+        market_min_up_ratio: Number($("ptMarketMinUp")?.value ?? 30),
+        market_max_idx_drop: Number($("ptMarketMaxDrop")?.value ?? 1.2),
+        buy_start_time: ($("ptBuyStartTime")?.value || "").trim(),
+        max_chase_pct: Number($("ptMaxChase")?.value ?? 0),
+        max_5d_gain_pct: Number($("ptMax5dGain")?.value ?? 0),
+        vwap_guard_enabled: Boolean($("ptVwapGuard")?.checked),
+        max_intraday_pullback_pct: Number($("ptMaxPullback")?.value ?? 0),
+        max_per_industry: Number($("ptMaxPerInd")?.value ?? 0),
+        hot_sector_only: Boolean($("ptHotSectorOnly")?.checked),
+        hot_sector_top_n: Number($("ptHotSectorN")?.value ?? 15),
+        confirm_rounds: Number($("ptConfirmRounds")?.value ?? 1),
+        min_vol_ratio: Number($("ptMinVolRatio")?.value ?? 0),
+        atr_sizing_enabled: Boolean($("ptAtrSizing")?.checked),
+        atr_stop_mult: Number($("ptAtrMult")?.value ?? 1.8),
+        risk_per_trade_pct: Number($("ptRiskPerTrade")?.value ?? 1.5),
+        partial_tp_enabled: Boolean($("ptPartialTp")?.checked),
+        partial_tp_pct: Number($("ptPartialPct")?.value ?? 6),
+        partial_tp_ratio: Number($("ptPartialRatio")?.value ?? 50),
+        loss_streak_limit: Number($("ptLossStreak")?.value ?? 0),
+        week_drawdown_limit: Number($("ptWeekDd")?.value ?? 0),
+        cooldown_days: Number($("ptCooldownDays")?.value ?? 1),
         strategies: Array.from(state.paperSelectedStrats),
         notify_enabled: Boolean($("ptNotifyEnabled")?.checked),
         notify_channel: $("ptNotifyChannel")?.value || "pushplus",
@@ -10476,6 +10594,43 @@
     });
 
     const onLedgerClick = async (e) => {
+      const adjBtn = e.target.closest("[data-pt-adj-code]");
+      if (adjBtn) {
+        if (state.paperActionBusy) return;
+        e.stopPropagation();
+        const code = adjBtn.dataset.ptAdjCode;
+        const name = adjBtn.dataset.ptAdjName || code;
+        const curCost = adjBtn.dataset.ptAdjCost || "";
+        const curShares = adjBtn.dataset.ptAdjShares || "";
+        const raw = window.prompt(
+          `校准「${name}」券商实盘成本：\n输入真实成交价（如需同时修正股数，用逗号分隔，如 ${curCost},${curShares}）`,
+          curCost
+        );
+        if (raw === null) return;
+        const parts = raw.trim().split(/[,，\s]+/).filter(Boolean);
+        const price = Number(parts[0]);
+        const shares = parts.length > 1 ? Number(parts[1]) : undefined;
+        if (!Number.isFinite(price) || price <= 0) {
+          showToast("请输入大于 0 的实盘成交价", true);
+          return;
+        }
+        setPtLoading(true, "正在校准实盘成本…", "正在同步更新持仓成本、可用现金与止盈止损位");
+        try {
+          const body = shares !== undefined ? { code, price, shares } : { code, price };
+          const res = await apiJson("/api/paper/position/adjust", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          if (res.state) { state.paperState = res.state; renderPaperAll(); }
+          showToast(res.message || "实盘成本已校准");
+        } catch (err) {
+          showToast("校准失败：" + err.message, true);
+        } finally {
+          setPtLoading(false);
+        }
+        return;
+      }
       const sBtn = e.target.closest("[data-pt-sell-code]");
       if (sBtn && !sBtn.disabled) {
         if (state.paperActionBusy) return;

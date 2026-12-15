@@ -1361,3 +1361,71 @@ def test_drawing_arrays_fast_path_matches_dataframe_path():
     fast = pt._evaluate_drawing_arrays(open_, high, low, close, vol, float(close[-1]), 5.0)
     slow = pt._evaluate_drawing_context(df, float(close[-1]), 5.0)
     assert fast == slow
+
+
+def test_advanced_guards_atr_sizing_partial_tp_calibration_and_regimes(paper_db, monkeypatch):
+    # 1. 大盘弱势择时熔断
+    cfg_mg = {**pt.DEFAULT_CONFIG, "market_guard_enabled": True, "market_min_up_ratio": 30.0, "market_max_idx_drop": 1.2}
+    assert "上涨占比" in pt._check_market_guard(cfg_mg, {"up_cnt": 1000, "down_cnt": 4000})
+    assert "上证跌幅" in pt._check_market_guard(cfg_mg, {"up_cnt": 3000, "down_cnt": 2000}, idx_pct=-1.5)
+    assert pt._check_market_guard(cfg_mg, {"up_cnt": 3000, "down_cnt": 2000}, idx_pct=-0.3) == ""
+
+    # 2. 账户连亏与5日回撤冷静期
+    cfg_cd = {**pt.DEFAULT_CONFIG, "loss_streak_limit": 3, "week_drawdown_limit": 5.0, "cooldown_days": 2}
+    trades_loss = [
+        {"id": 1, "action": "SELL", "trade_date": "2026-12-08", "trade_time": "10:00:00", "pnl": -100.0},
+        {"id": 2, "action": "SELL", "trade_date": "2026-12-09", "trade_time": "10:00:00", "pnl": -80.0},
+        {"id": 3, "action": "SELL", "trade_date": "2026-12-10", "trade_time": "10:00:00", "pnl": -50.0},
+    ]
+    assert "连续 3 笔亏损" in pt._check_account_cooldown(cfg_cd, trades_loss, [], "2026-12-11", known_days=["2026-12-10", "2026-12-11"])
+    assert pt._check_account_cooldown(cfg_cd, trades_loss, [], "2026-12-14", known_days=["2026-12-10", "2026-12-11", "2026-12-14"]) == ""
+    eq_dd = [{"total_equity": 100000.0}, {"total_equity": 94000.0}]
+    assert "近5日回撤" in pt._check_account_cooldown(cfg_cd, [], eq_dd, "2026-12-14")
+
+    # 3. 分时均价(VWAP) + 防冲高回落
+    monkeypatch.setattr(pt.sync, "fetch_intraday_minute", lambda *a, **k: {
+        "quote": {"high": 10.60}, "points": [{"price": 10.20, "avg": 10.35}],
+    })
+    assert "低于分时均价" in pt._check_vwap_pullback("sh.600001", 10.20, {**pt.DEFAULT_CONFIG, "vwap_guard_enabled": True})
+    assert "冲高回落" in pt._check_vwap_pullback("sh.600001", 10.20, {**pt.DEFAULT_CONFIG, "max_intraday_pullback_pct": 2.0})
+    assert pt._check_vwap_pullback("sh.600001", 10.50, {**pt.DEFAULT_CONFIG, "vwap_guard_enabled": True, "max_intraday_pullback_pct": 2.0}) == ""
+
+    # 4. ATR 动态止损 & 以损定仓（高波动自动降仓位）
+    cfg_atr = {**pt.DEFAULT_CONFIG, "max_pos_pct": 50.0, "atr_sizing_enabled": True, "atr_stop_mult": 2.0, "risk_per_trade_pct": 1.0, "slippage_bps": 0.0}
+    hi_vol = pt._size_buy(10.0, cfg_atr, 100000.0, [], limit_up=11.0, limit_down=9.0, code="sh.600001", atr14=0.5)
+    lo_vol = pt._size_buy(10.0, cfg_atr, 100000.0, [], limit_up=11.0, limit_down=9.0, code="sh.600001", atr14=0.15)
+    assert hi_vol["allowed"] and lo_vol["allowed"] and hi_vol["shares"] < lo_vol["shares"]
+
+    # 5. 分策略盈亏比统计
+    m = pt._trade_metrics([
+        {"action": "SELL", "strategy": "策略A", "pnl": 400.0, "pnl_pct": 4.0, "fee": 5.0},
+        {"action": "SELL", "strategy": "策略A", "pnl": -200.0, "pnl_pct": -2.0, "fee": 5.0},
+    ])
+    assert m["by_strategy"][0]["profit_factor"] == 2.0 and m["by_strategy"][0]["avg_pnl_pct"] == 1.0
+
+    # 6. 分批止盈原子事务 + 实盘成本校准
+    db.paper_account_reset(50000.0)
+    pos = {
+        "code": "sh.600001", "name": "测试股", "shares": 1000, "cost_price": 10.0, "buy_fee": 5.0,
+        "buy_date": "2026-12-10", "buy_strategy": "趋势拐点", "buy_reason": "测试",
+        "stop_loss": 9.5, "take_profit": 11.5, "high_water": 10.0, "score": 80.0, "draw_note": "",
+    }
+    buy_tr = {"trade_date": "2026-12-10", "trade_time": "10:00:00", "code": "sh.600001", "name": "测试股",
+              "price": 10.0, "shares": 1000, "amount": 10000.0, "fee": 5.0, "strategy": "趋势拐点", "reason": "测试"}
+    db.paper_execute_buy(pos, buy_tr, 39995.0)
+
+    # 实盘校准成本 10.0 -> 10.20（差额 200 元从现金扣除，止损同步按比例调整）
+    mgr = pt.PaperTradingManager()
+    ok, msg = mgr.adjust_position_price("sh.600001", 10.20, 1000)
+    assert ok and "10.20" in msg
+    assert db.paper_account_get()["cash"] == 39795.0
+    adj_p = db.paper_positions_load()[0]
+    assert adj_p["cost_price"] == 10.20 and adj_p["stop_loss"] == 9.69
+
+    # 分批卖出 500 股并上移保本止损
+    sell_tr = {"trade_date": "2026-12-11", "trade_time": "10:30:00", "code": "sh.600001", "name": "测试股",
+               "price": 11.0, "shares": 500, "amount": 5500.0, "fee": 7.75, "pnl": 389.75, "pnl_pct": 7.64,
+               "strategy": "趋势拐点", "reason": "分批止盈"}
+    db.paper_execute_partial_sell("sh.600001", 500, 2.5, 10.23, sell_tr, round(39795.0 + 5500.0 - 7.75, 2))
+    rem_p = db.paper_positions_load()[0]
+    assert rem_p["shares"] == 500 and rem_p["partial_sold"] is True and rem_p["stop_loss"] == 10.23

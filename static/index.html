@@ -4,12 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=180" />
+  <link rel="stylesheet" href="/static/app.css?v=181" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=164" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=181" defer></script>
+  <script src="/static/app.js?v=182" defer></script>
   <script src="/static/review-toolbox.js?v=157" defer></script>
 </head>
 <body>
@@ -1075,6 +1075,65 @@
             </div>
           </div>
         </div>
+
+        <details class="pt-adv-card" id="ptAdvGuardDetails">
+          <summary class="pt-adv-head">
+            <span class="pt-set-title" style="margin:0">进阶实战风控 · 择时 / 分时 / 板块 / ATR定仓 / 分批止盈 / 冷静期</span>
+            <span class="pt-adv-head-right">
+              <button class="btn-mini" id="btnPtPresetGuards" type="button" title="一键填入适合个人短线的推荐风控参数，点右侧「保存配置」生效">一键套用推荐风控</button>
+              <span class="pt-adv-caret">展开/收起</span>
+            </span>
+          </summary>
+          <div class="pt-adv-grid">
+            <div class="pt-adv-group">
+              <div class="pt-adv-group-title">择时与防追高</div>
+              <label class="switch-row"><input type="checkbox" id="ptMarketGuard" /><span>大盘弱势停买<i class="pt-help pt-help-l" tabindex="0" data-tip="市场普跌冰点时只执行止盈止损、暂停普通策略开新仓，避开大盘系统性吃面。">?</i></span></label>
+              <div class="pt-adv-row2">
+                <label class="pt-field"><span class="pt-field-lbl">上涨占比下限(%)<i class="pt-help" tabindex="0" data-tip="两市上涨家数占比低于该值暂停开新仓，建议 30%。">?</i></span><input type="number" id="ptMarketMinUp" min="0" max="90" step="5" value="30" /></label>
+                <label class="pt-field"><span class="pt-field-lbl">上证跌幅熔断(%)<i class="pt-help pt-help-r" tabindex="0" data-tip="上证指数当日跌幅超过该值暂停开新仓，建议 1.2%。">?</i></span><input type="number" id="ptMarketMaxDrop" min="0" max="10" step="0.2" value="1.2" /></label>
+              </div>
+              <div class="pt-adv-row2">
+                <label class="pt-field"><span class="pt-field-lbl">最早建仓时段<i class="pt-help pt-help-l" tabindex="0" data-tip="普通策略自动建仓起始时间（如 09:45 避开早盘前15分钟假拉升），留空不限。">?</i></span><input type="text" id="ptBuyStartTime" placeholder="如 09:45，空=不限" maxlength="5" /></label>
+                <label class="pt-field"><span class="pt-field-lbl">当日追高上限(%)<i class="pt-help pt-help-r" tabindex="0" data-tip="当日涨幅已超过此值不再追高买入，填 0 不限，短线建议 7%。">?</i></span><input type="number" id="ptMaxChase" min="0" max="20" step="0.5" value="0" /></label>
+              </div>
+              <label class="pt-field"><span class="pt-field-lbl">近5日累涨上限(%)<i class="pt-help pt-help-l" tabindex="0" data-tip="过滤近5个交易日已累计大涨的透支高位股，填 0 不限，建议 20%。">?</i></span><input type="number" id="ptMax5dGain" min="0" max="80" step="5" value="0" /></label>
+            </div>
+
+            <div class="pt-adv-group">
+              <div class="pt-adv-group-title">分时、板块与确认</div>
+              <label class="switch-row"><input type="checkbox" id="ptVwapGuard" /><span>分时均价(VWAP)上方买入<i class="pt-help pt-help-l" tabindex="0" data-tip="买入瞬间要求现价站稳当日分时均价线上方，避免买在弱势水下震荡。">?</i></span></label>
+              <div class="pt-adv-row2">
+                <label class="pt-field"><span class="pt-field-lbl">日内回落上限(%)<i class="pt-help" tabindex="0" data-tip="现价距当日最高点已回落超该比例则放弃买入（防长上影钓鱼线），填 0 不限，建议 2%。">?</i></span><input type="number" id="ptMaxPullback" min="0" max="15" step="0.5" value="0" /></label>
+                <label class="pt-field"><span class="pt-field-lbl">同行业最多持仓<i class="pt-help pt-help-r" tabindex="0" data-tip="同一行业板块最多同时持有几只股票（防集中踩雷），填 0 不限，小账户建议 1。">?</i></span><input type="number" id="ptMaxPerInd" min="0" max="10" step="1" value="0" /></label>
+              </div>
+              <label class="switch-row"><input type="checkbox" id="ptHotSectorOnly" /><span>仅买强势板块共振<i class="pt-help pt-help-l" tabindex="0" data-tip="硬过滤非主线杂毛股：仅保留当日涨幅或主力净流入前 N 板块内的个股。">?</i></span></label>
+              <div class="pt-adv-row3">
+                <label class="pt-field"><span class="pt-field-lbl">强势前N板块</span><input type="number" id="ptHotSectorN" min="5" max="30" step="1" value="15" /></label>
+                <label class="pt-field"><span class="pt-field-lbl">突破确认轮<i class="pt-help" tabindex="0" data-tip="连续几轮巡检均入选才自动买入（1=单轮直买，2=二次确认防瞬时假突破）。">?</i></span><input type="number" id="ptConfirmRounds" min="1" max="3" step="1" value="1" /></label>
+                <label class="pt-field"><span class="pt-field-lbl">最低量比<i class="pt-help pt-help-r" tabindex="0" data-tip="当日成交量/5日均量最低门槛，填 0 不限，放量突破建议 1.2。">?</i></span><input type="number" id="ptMinVolRatio" min="0" max="5" step="0.1" value="0" /></label>
+              </div>
+            </div>
+
+            <div class="pt-adv-group">
+              <div class="pt-adv-group-title">ATR定仓、分批止盈与冷静期</div>
+              <label class="switch-row"><input type="checkbox" id="ptAtrSizing" /><span>ATR 动态止损 + 以损定仓<i class="pt-help pt-help-l" tabindex="0" data-tip="按近14日真实波幅 ATR 设动态止损，并按单笔最大亏损占总资金比例自动反推买入股数（波动大自动轻仓）。">?</i></span></label>
+              <div class="pt-adv-row2">
+                <label class="pt-field"><span class="pt-field-lbl">ATR 止损倍数</span><input type="number" id="ptAtrMult" min="0.5" max="4" step="0.1" value="1.8" /></label>
+                <label class="pt-field"><span class="pt-field-lbl">单笔最大风险(%)</span><input type="number" id="ptRiskPerTrade" min="0.3" max="5" step="0.1" value="1.5" /></label>
+              </div>
+              <label class="switch-row"><input type="checkbox" id="ptPartialTp" /><span>分批止盈 + 剩余保本损<i class="pt-help pt-help-l" tabindex="0" data-tip="持仓≥200股且浮盈达首档止盈位时，先卖出指定比例落袋，同时将剩余仓位止损上移至成本保本位。">?</i></span></label>
+              <div class="pt-adv-row2">
+                <label class="pt-field"><span class="pt-field-lbl">首档止盈(%)</span><input type="number" id="ptPartialPct" min="1" max="30" step="0.5" value="6" /></label>
+                <label class="pt-field"><span class="pt-field-lbl">首次减仓(%)</span><input type="number" id="ptPartialRatio" min="20" max="80" step="10" value="50" /></label>
+              </div>
+              <div class="pt-adv-row3">
+                <label class="pt-field"><span class="pt-field-lbl">连亏停买(笔)<i class="pt-help pt-help-l" tabindex="0" data-tip="连续亏损达到该笔数触发冷静期，填 0 关闭，建议 3 笔。">?</i></span><input type="number" id="ptLossStreak" min="0" max="10" step="1" value="0" /></label>
+                <label class="pt-field"><span class="pt-field-lbl">5日回撤停买(%)<i class="pt-help" tabindex="0" data-tip="近5日账户净值回撤超此比例触发冷静期，填 0 关闭，建议 5%。">?</i></span><input type="number" id="ptWeekDd" min="0" max="30" step="0.5" value="0" /></label>
+                <label class="pt-field"><span class="pt-field-lbl">冷静期(日)</span><input type="number" id="ptCooldownDays" min="1" max="5" step="1" value="1" /></label>
+              </div>
+            </div>
+          </div>
+        </details>
       </section>
 
       <!-- Primary Stage: Full-Visibility Positions/Trades Desk (Left) + Equity Curve (Right) -->

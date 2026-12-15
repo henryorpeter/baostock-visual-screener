@@ -130,8 +130,11 @@ def _init_cache():
                 high_water REAL NOT NULL,
                 score REAL,
                 draw_note TEXT)""")
-            if "exit_plan" not in {row[1] for row in conn.execute("PRAGMA table_info(paper_positions)")}:
+            pos_cols = {row[1] for row in conn.execute("PRAGMA table_info(paper_positions)")}
+            if "exit_plan" not in pos_cols:
                 conn.execute("ALTER TABLE paper_positions ADD COLUMN exit_plan TEXT NOT NULL DEFAULT ''")
+            if "partial_sold" not in pos_cols:
+                conn.execute("ALTER TABLE paper_positions ADD COLUMN partial_sold INTEGER NOT NULL DEFAULT 0")
             conn.execute("""CREATE TABLE IF NOT EXISTS paper_trades (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 trade_date TEXT NOT NULL,
@@ -864,7 +867,7 @@ def paper_positions_load(*, connection=None):
     with nullcontext(connection) if connection is not None else connect(timeout=30) as conn:
         rows = conn.execute(
             "SELECT code, name, shares, cost_price, buy_fee, buy_date, buy_strategy, buy_reason, "
-            "stop_loss, take_profit, high_water, score, draw_note, exit_plan "
+            "stop_loss, take_profit, high_water, score, draw_note, exit_plan, partial_sold "
             "FROM paper_positions ORDER BY buy_date DESC, code"
         ).fetchall()
     return [
@@ -876,6 +879,7 @@ def paper_positions_load(*, connection=None):
             "high_water": float(r[10]), "score": float(r[11]) if r[11] is not None else None,
             "draw_note": r[12] or "",
             "exit_plan": r[13] or "",
+            "partial_sold": bool(r[14]),
         }
         for r in rows
     ]
@@ -958,6 +962,67 @@ def paper_execute_sell(code, trade, new_cash):
                 float(trade["price"]), int(trade["shares"]), float(trade["amount"]),
                 float(trade["fee"]), float(trade["pnl"]), float(trade["pnl_pct"]),
                 trade.get("strategy", ""), trade.get("reason", ""),
+            ),
+        )
+
+
+def paper_execute_partial_sell(code, remain_shares, remain_buy_fee, new_stop_loss, trade, new_cash):
+    """单事务原子分批止盈：返还现金 + 扣减持仓股数并上移保本止损 + 记录交割单。"""
+    _init_cache()
+    now_s = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    with connect(timeout=30) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        position = conn.execute(
+            "SELECT shares, buy_date, partial_sold FROM paper_positions WHERE code=?", (code,)
+        ).fetchone()
+        if (not position or trade["code"] != code or remain_shares <= 0
+                or position[0] != remain_shares + trade["shares"] or position[2]):
+            raise ValueError("持仓已改变或已完成分批止盈，取消重复卖出")
+        if position[1] >= trade["trade_date"]:
+            raise ValueError("A股T+1限制，当日买入不可卖出")
+        _paper_cash_update(conn, trade, new_cash, now_s, buy=False)
+        conn.execute(
+            "UPDATE paper_positions SET shares=?, buy_fee=?, stop_loss=?, partial_sold=1 WHERE code=?",
+            (int(remain_shares), float(remain_buy_fee), float(new_stop_loss) if new_stop_loss is not None else None, code),
+        )
+        conn.execute(
+            "INSERT INTO paper_trades "
+            "(trade_date, trade_time, action, code, name, price, shares, amount, fee, pnl, pnl_pct, strategy, reason) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                trade["trade_date"], trade["trade_time"], "SELL", trade["code"], trade["name"],
+                float(trade["price"]), int(trade["shares"]), float(trade["amount"]),
+                float(trade["fee"]), float(trade["pnl"]), float(trade["pnl_pct"]),
+                trade.get("strategy", ""), trade.get("reason", ""),
+            ),
+        )
+
+
+def paper_adjust_position(code, new_cost_price, new_shares, new_stop_loss, new_take_profit, new_cash, note=""):
+    """单事务校准持仓实盘成交价/股数，同步更新可用现金与止盈止损位。"""
+    _init_cache()
+    now_s = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    cost_f, cash_f = float(new_cost_price), float(new_cash)
+    if (not math.isfinite(cost_f) or cost_f <= 0 or not math.isfinite(cash_f) or cash_f < 0
+            or isinstance(new_shares, bool) or not isinstance(new_shares, int) or new_shares < 100 or new_shares % 100 != 0):
+        raise ValueError("实盘校准的成交价、股数或现金无效")
+    with connect(timeout=30) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT buy_reason, high_water FROM paper_positions WHERE code=?", (code,)).fetchone()
+        if not row:
+            raise ValueError("未找到该持仓，无法校准实盘成本")
+        reason = row[0] or ""
+        if note:
+            reason = f"{reason} · {note}" if reason else note
+        hw = max(float(row[1] or cost_f), cost_f)
+        conn.execute("UPDATE paper_account SET cash=?, updated_at=? WHERE id=1", (cash_f, now_s))
+        conn.execute(
+            "UPDATE paper_positions SET cost_price=?, shares=?, stop_loss=?, take_profit=?, high_water=?, buy_reason=? WHERE code=?",
+            (
+                round(cost_f, 3), int(new_shares),
+                round(float(new_stop_loss), 2) if new_stop_loss is not None else None,
+                round(float(new_take_profit), 2) if new_take_profit is not None else None,
+                round(hw, 3), reason[:1200], code,
             ),
         )
 
