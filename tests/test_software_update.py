@@ -1,0 +1,110 @@
+"""Release validation and settings without contacting GitHub or touching trading data."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import json
+
+import pytest
+import requests
+from starlette.requests import Request
+
+import db
+import software_update as updates
+import web_server as web
+
+
+@pytest.fixture(autouse=True)
+def isolated_update_state(monkeypatch, tmp_path):
+    monkeypatch.setattr(db, "CACHE_DB", tmp_path / "settings.sqlite3")
+    monkeypatch.setattr(updates, "_result", {})
+    monkeypatch.setattr(updates, "_last_check", 0.)
+
+
+def release(tag="v2.2.0", **changes):
+    return dict(tag_name=tag, html_url=updates.RELEASES_URL + "/tag/" + tag,
+                draft=False, prerelease=False, assets=[], body="Release notes", **changes)
+
+
+@pytest.mark.parametrize("tag,status", [("v2.2.0", "available"), ("v2.1.0", "current"), ("v2.0.2", "ahead")])
+def test_version_comparison_is_numeric_and_does_not_offer_downgrades(tag, status):
+    result = updates.parse_release(release(tag))
+    assert result["status"] == status
+    assert result["download_url"] == ""
+    assert updates._version("v2.10.0") > updates._version("v2.9.9")
+
+
+@pytest.mark.parametrize("change", [
+    {"tag_name": "latest"}, {"draft": True}, {"prerelease": True},
+    {"html_url": "https://evil.example/release"}, {"assets": None}, {"body": {}},
+])
+def test_untrusted_or_malformed_release_is_rejected(change):
+    value = release()
+    value.update(change)
+    with pytest.raises(ValueError):
+        updates.parse_release(value)
+
+
+def test_only_matching_official_platform_package_is_downloadable(monkeypatch):
+    monkeypatch.setattr(updates, "_package_name", lambda: "KLineRadar-Windows-x64.zip")
+    value = release()
+    asset = dict(name=updates._package_name(), state="uploaded", size=100,
+        browser_download_url=f"https://github.com/{updates.REPOSITORY}/releases/download/v2.2.0/{updates._package_name()}")
+    value["assets"] = [asset]
+    assert updates.parse_release(value)["download_url"] == asset["browser_download_url"]
+    asset["browser_download_url"] = "https://evil.example/installer.zip"
+    assert updates.parse_release(value)["download_url"] == ""
+    asset["size"] = True
+    assert updates.parse_release(value)["download_url"] == ""
+
+
+def response(code, value):
+    class Response:
+        status_code = code
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def raise_for_status(self):
+            if code >= 400: raise requests.HTTPError("upstream error")
+        def iter_content(self, size): yield json.dumps(value).encode()
+    return Response()
+
+
+def test_parallel_checks_are_cached_and_saved_switch_is_respected(monkeypatch):
+    calls = []
+    def get(url, **kwargs):
+        calls.append(url)
+        assert kwargs["timeout"] == (3, 8)
+        return response(200, release())
+    monkeypatch.setattr(updates.requests, "get", get)
+    assert updates.save_config(False)["auto_check"] is False
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: updates.check(), range(4)))
+    assert len(calls) == 1
+    assert all(r["status"] == "available" and r["auto_check"] is False for r in results)
+
+
+@pytest.mark.parametrize("code,status", [(404, "unpublished"), (403, "error"), (429, "error"), (500, "error")])
+def test_network_failures_never_claim_up_to_date(monkeypatch, code, status):
+    monkeypatch.setattr(updates.requests, "get", lambda *a, **kw: response(code, {}))
+    assert updates.check()["status"] == status
+
+
+def test_timeout_and_oversized_response_do_not_leave_stale_download(monkeypatch):
+    monkeypatch.setattr(updates, "_result", {"status": "available", "download_url": "old"})
+    def timeout(*a, **k): raise requests.Timeout()
+    monkeypatch.setattr(updates.requests, "get", timeout)
+    result = updates.check()
+    assert result["status"] == "error" and not result.get("download_url")
+    monkeypatch.setattr(updates, "_last_check", 0.)
+    monkeypatch.setattr(updates.requests, "get", lambda *a, **kw: response(200, "x" * 270000))
+    assert updates.check()["status"] == "error"
+
+
+@pytest.mark.parametrize("enabled,expected", [(True, 200), (False, 200), (1, 400), ("true", 400), (None, 400)])
+def test_config_endpoint_rejects_non_boolean_values(enabled, expected):
+    async def run():
+        async def receive():
+            return {"type": "http.request", "body": json.dumps({"auto_check": enabled}).encode(), "more_body": False}
+        request = Request({"type": "http", "headers": [(b"content-type", b"application/json")]}, receive)
+        result = await web.api_update_config(request)
+        assert result.status_code == expected
+        if expected == 200: assert json.loads(result.body)["auto_check"] is enabled
+    asyncio.run(run())

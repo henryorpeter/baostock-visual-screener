@@ -10,6 +10,7 @@ import threading
 import time
 
 import pandas as pd
+from app_paths import DATA_DIR
 
 
 DAILY_FIELDS = "date,code,open,high,low,close,volume,amount,turn,pctChg,isST"
@@ -19,7 +20,7 @@ DAILY_AMOUNT_SQL = """CASE WHEN turn_source IS NULL AND (
     ABS(amount - close * volume) < 0.005 OR
     (turn IS NOT NULL AND volume > 0 AND ABS(amount - ROUND(amount / volume, 2) * volume) < 0.005)
     ) THEN NULL ELSE amount END"""
-CACHE_DB = Path(__file__).with_name("stock_cache.sqlite3")
+CACHE_DB = DATA_DIR / "stock_cache.sqlite3"
 _CHINA_TZ = timezone(timedelta(hours=8))
 AUTO_SYNC_TIMES = ["15:15", "15:30", "15:35", "16:00", "17:00", "18:00", "20:00"]
 

@@ -1,5 +1,9 @@
 # KLineRadar · A股技术形态选股与看盘终端
 
+桌面版：Windows 源码环境双击 `start-desktop.bat`，直接打开独立交易窗口。可打包为无需安装 Python 的桌面程序，详见 [桌面启动与各系统打包说明](docs/desktop.md)。
+
+[下载 Windows x64 桌面版](https://github.com/henryorpeter/baostock-visual-screener/releases/latest/download/KLineRadar-Windows-x64.zip)：解压完整文件夹后运行 `KLineRadar.exe`，无需安装 Python。适用于 Windows 10/11，需有 Microsoft Edge WebView2 Runtime；其他系统的构建方法见桌面说明。
+
 <p align="center">
   <a href="https://github.com/henryorpeter/baostock-visual-screener/stargazers">
     <img src="https://img.shields.io/github/stars/henryorpeter/baostock-visual-screener?style=for-the-badge&logo=star&logoColor=white&color=ffb703" alt="GitHub stars" />

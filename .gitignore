@@ -8,3 +8,5 @@ stock_cache.sqlite3-*
 .pytest_cache/
 .pytest_tmp/
 .runtime/
+build/
+dist/

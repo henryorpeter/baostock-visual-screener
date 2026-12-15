@@ -14,8 +14,9 @@ import subprocess
 import sys
 import threading
 import time
+from app_paths import DATA_DIR
 
-ROOT = Path(__file__).resolve().parent
+ROOT = DATA_DIR
 PORT = 8506
 TASK_NAME = "KLineRadar-8506-" + hashlib.sha256(os.path.normcase(str(ROOT)).encode()).hexdigest()[:10]
 RUNTIME = ROOT / ".runtime"
@@ -81,12 +82,13 @@ if ($c.operation -eq 'enable') {
 
 
 def _task(operation):
-    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    frozen = getattr(sys, "frozen", False)
+    pythonw = Path(sys.executable) if frozen else Path(sys.executable).with_name("pythonw.exe")
     if not pythonw.is_file():
         raise RuntimeError("未找到当前环境的 pythonw.exe，请修复 Python 虚拟环境后重试")
     command = base64.b64encode(_TASK_SCRIPT.encode("utf-16-le")).decode("ascii")
     payload = {"operation": operation, "name": TASK_NAME, "root": str(ROOT), "python": str(pythonw),
-               "arguments": subprocess.list2cmdline(["-X", "utf8", "-B", str(ROOT / "resident.py")])}
+               "arguments": subprocess.list2cmdline(["--resident"] if frozen else ["-X", "utf8", "-B", str(ROOT / "resident.py")])}
     try:
         result = subprocess.run(
             [str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
@@ -121,6 +123,12 @@ def _write(path, data):
     temporary.replace(path)
 
 
+def _resident_command():
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--resident"]
+    return [sys.executable, "-X", "utf8", "-B", str(ROOT / "resident.py")]
+
+
 def _launchagent(operation):
     command = shutil.which("launchctl")
     if not command:
@@ -129,7 +137,7 @@ def _launchagent(operation):
     domain = f"gui/{os.getuid()}"
     target = domain + "/" + label
     path = Path.home() / "Library/LaunchAgents" / (label + ".plist")
-    args = [sys.executable, "-X", "utf8", "-B", str(ROOT / "resident.py")]
+    args = _resident_command()
     if path.exists():
         saved = plistlib.loads(path.read_bytes())
         if saved.get("Label") != label or saved.get("ProgramArguments") != args or saved.get("WorkingDirectory") != str(ROOT):
@@ -168,7 +176,7 @@ def _systemd(operation):
     config = os.environ.get("XDG_CONFIG_HOME", "")
     directory = (Path(config) if config and Path(config).is_absolute() else Path.home() / ".config") / "systemd/user"
     name = TASK_NAME.lower()
-    args = [sys.executable, "-X", "utf8", "-B", str(ROOT / "resident.py")]
+    args = _resident_command()
     files = {
         directory / (name + ".service"): (
             "[Unit]\nDescription=KLineRadar background trading\n[Service]\nType=simple\n"
@@ -253,7 +261,7 @@ def _auto_enabled():
 
 
 def _logging_config():
-    RUNTIME.mkdir(exist_ok=True)
+    RUNTIME.mkdir(parents=True, exist_ok=True)
     return {
         "version": 1, "disable_existing_loggers": False,
         "formatters": {"service": {"format": "%(asctime)s %(levelname)s %(name)s: %(message)s"}},

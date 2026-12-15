@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parent
 
 def source_revision():
     """Fingerprint runnable sources so a live process cannot masquerade as newly edited code."""
+    if getattr(sys, "frozen", False):
+        return (ROOT / "build-revision.txt").read_text(encoding="utf-8").strip()
     paths = list(ROOT.glob("*.py")) + list((ROOT / "static").rglob("*")) + [ROOT / "requirements.txt"]
     digest = hashlib.sha256()
     for path in sorted(p for p in paths if p.is_file()):

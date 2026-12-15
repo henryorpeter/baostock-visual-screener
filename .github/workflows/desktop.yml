@@ -1,0 +1,31 @@
+name: Desktop packages
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libopengl0
+      - run: python -m pip install -r requirements-desktop.txt -r requirements-dev.txt
+      - if: runner.os == 'Linux'
+        run: python -m pip install 'pywebview[qt]==6.2.1'
+      - run: python -m pytest -q tests/test_desktop.py tests/test_launcher.py tests/test_resident.py
+      - run: python build_desktop.py
+      - if: runner.os == 'Windows'
+        run: python tests/smoke_desktop_package.py dist/desktop/KLineRadar/KLineRadar.exe
+      - if: runner.os != 'Windows'
+        run: python tests/smoke_desktop_package.py dist/desktop/KLineRadar/KLineRadar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KLineRadar-${{ runner.os }}-${{ runner.arch }}
+          path: dist/

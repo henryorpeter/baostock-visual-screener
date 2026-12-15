@@ -440,6 +440,7 @@
     const navigation = window.history.state?.krNavigation;
     applyTheme(state.theme);
     bindStaticEvents();
+    initSoftwareUpdates();
 
     try {
       const data = await apiJson("/api/bootstrap");
@@ -6329,6 +6330,101 @@
   }
 
   // ==================== SYNC & CACHE VIEW ====================
+  let softwareUpdateBusy = false;
+  let softwareAutoSaving = false;
+  let softwareUpdateData = null;
+
+  function officialUpdateUrl(value, download = false) {
+    try {
+      const url = new URL(value);
+      const prefix = "/henryorpeter/baostock-visual-screener/releases";
+      return url.protocol === "https:" && url.hostname === "github.com" && !url.port && !url.username && !url.password
+        && !url.search && !url.hash && (download ? url.pathname.startsWith(prefix + "/download/")
+          : url.pathname === prefix || url.pathname.startsWith(prefix + "/tag/")) ? url.href : "";
+    } catch (_) { return ""; }
+  }
+
+  function renderSoftwareUpdate(data) {
+    softwareUpdateData = data;
+    $("softwareCurrentVersion").textContent = data.current_version ? `v${data.current_version}` : "--";
+    $("softwareLatestVersion").textContent = data.latest_version ? `公开版本 v${data.latest_version}` : "";
+    if (!softwareAutoSaving) $("softwareAutoCheck").checked = Boolean(data.auto_check);
+    $("softwareAutoCheck").disabled = softwareAutoSaving;
+    const messages = {
+      unchecked: "尚未检查更新", current: "当前已是最新正式版本", ahead: "当前使用的版本高于公开发行版",
+      unpublished: "暂未发布正式版本", available: `发现新版本 v${data.latest_version || ""}`,
+      error: data.error || "检查失败，请稍后重试",
+    };
+    $("softwareUpdateStatus").textContent = (messages[data.status] || "版本状态暂不可用")
+      + (data.status === "available" && !data.download_url ? "；此版本尚未提供适配本机的桌面包" : "");
+    $("softwareUpdateStatus").dataset.status = data.status || "unchecked";
+    const release = officialUpdateUrl(data.release_url || data.releases_url);
+    const download = data.status === "available" ? officialUpdateUrl(data.download_url, true) : "";
+    for (const [id, url] of [["softwareRelease", release], ["softwareDownload", download]]) {
+      $(id).classList.toggle("hidden", !url);
+      if (url) $(id).href = url; else $(id).removeAttribute("href");
+    }
+    $("softwareNotes").textContent = data.notes || "";
+    $("softwareNotesWrap").classList.toggle("hidden", !data.notes);
+    const stamp = data.checked_at ? new Date(data.checked_at) : null;
+    $("softwareCheckedAt").textContent = stamp && Number.isFinite(stamp.getTime())
+      ? `上次检查 ${stamp.toLocaleString("zh-CN", { hour12: false })}` : "";
+  }
+
+  async function checkSoftwareUpdate() {
+    if (softwareUpdateBusy) return;
+    softwareUpdateBusy = true;
+    $("btnCheckUpdate").disabled = true;
+    $("btnCheckUpdate").textContent = "正在检查…";
+    $("softwareUpdateStatus").textContent = "正在连接更新服务器…";
+    try {
+      renderSoftwareUpdate(await apiJson("/api/update/check", { method: "POST" }, 20000));
+    } catch (error) {
+      renderSoftwareUpdate({ ...softwareUpdateData, status: "error", download_url: "", error: /404/.test(error.message)
+        ? "当前后台尚未加载更新功能，请重启后台服务后重试" : error.message });
+    } finally {
+      softwareUpdateBusy = false;
+      $("btnCheckUpdate").disabled = false;
+      $("btnCheckUpdate").textContent = "检查更新";
+    }
+  }
+
+  async function initSoftwareUpdates() {
+    if (!$("btnCheckUpdate")) return;
+    $("btnCheckUpdate").disabled = true;
+    $("softwareAutoCheck").disabled = true;
+    $("btnCheckUpdate").addEventListener("click", checkSoftwareUpdate);
+    $("softwareAutoCheck").addEventListener("change", async () => {
+      if (softwareAutoSaving || $("softwareAutoCheck").disabled) return;
+      const previous = Boolean(softwareUpdateData?.auto_check);
+      const enabled = $("softwareAutoCheck").checked;
+      softwareAutoSaving = true;
+      $("softwareAutoCheck").disabled = true;
+      try {
+        const data = await apiJson("/api/update/config", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ auto_check: enabled }) }, 10000);
+        softwareUpdateData = data;
+        $("softwareAutoCheck").checked = Boolean(data.auto_check);
+        if (enabled) await checkSoftwareUpdate();
+      } catch (error) {
+        $("softwareAutoCheck").checked = previous;
+        showToast(`更新设置保存失败：${error.message}`, true);
+      } finally {
+        softwareAutoSaving = false;
+        $("softwareAutoCheck").disabled = false;
+      }
+    });
+    try {
+      const data = await apiJson("/api/update/status", {}, 10000);
+      renderSoftwareUpdate(data);
+      $("btnCheckUpdate").disabled = false;
+      if (data.auto_check && !document.hidden) await checkSoftwareUpdate();
+    } catch (error) {
+      $("softwareUpdateStatus").textContent = /404/.test(error.message)
+        ? "当前后台尚未加载更新功能，请重启后台服务后重试" : `版本信息读取失败：${error.message}`;
+    }
+  }
+
   function formatLastSyncSummary(autoSync) {
     if (autoSync.error) return `上次同步异常：${autoSync.error}`;
     const info = autoSync.last_info;

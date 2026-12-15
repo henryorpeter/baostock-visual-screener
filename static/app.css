@@ -3840,6 +3840,26 @@ textarea:focus-visible {
   color: var(--text-muted);
 }
 
+.software-update { margin-top: 18px; padding: 20px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 5px; }
+.software-update-head, .software-update-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+.software-update-head h3 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
+.software-update-head p { margin: 0; color: var(--text-muted); font-size: 12px; }
+.software-update-row { margin-top: 22px; padding-bottom: 16px; border-bottom: 1px solid var(--border); }
+.software-version { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; color: var(--text-secondary); }
+.software-version strong { font-size: 20px; font-weight: 600; color: var(--text-primary); }
+#softwareLatestVersion { font-size: 12px; color: var(--text-muted); }
+.software-update-status { margin: 16px 0 12px; color: var(--text-secondary); }
+.software-update-status[data-status="available"] { color: var(--up); }
+.software-update-links { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; min-height: 28px; font-size: 12px; }
+.software-update-links a { text-decoration: none; }
+.software-release-link { color: var(--text-secondary); }
+.software-release-link:hover { color: var(--text-primary); text-decoration: underline; }
+.software-release-notes { margin-top: 16px; color: var(--text-secondary); }
+.software-release-notes summary { cursor: pointer; padding-block: 6px; }
+.software-release-notes pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.8; max-height: 280px; overflow-y: auto; }
+.software-update > .sync-note { margin: 16px 0 0; }
+@media (max-width: 600px) { .software-update { padding: 16px; } .software-update-row { align-items: flex-start; flex-direction: column; gap: 16px; } }
+
 /* ==================== SECONDARY PAGES (MATRIX & CACHE) ==================== */
 .page-wrap {
   flex: 1;
