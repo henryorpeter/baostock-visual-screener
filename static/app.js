@@ -3714,10 +3714,10 @@
       flatLine: dark ? "#94a3b8" : "#111827",
       upLine: dark ? "#f0566a" : "#d9304f",
       dnLine: dark ? "#22c58b" : "#159967",
-      upFill1: dark ? "rgba(240, 86, 106, 0.24)" : "rgba(217, 48, 79, 0.16)",
-      upFill2: "rgba(240, 86, 106, 0.01)",
-      dnFill1: "rgba(34, 197, 139, 0.01)",
-      dnFill2: dark ? "rgba(34, 197, 139, 0.24)" : "rgba(21, 153, 103, 0.16)",
+      upFill1: dark ? "rgba(240, 86, 106, 0.11)" : "rgba(217, 48, 79, 0.08)",
+      upFill2: "rgba(240, 86, 106, 0.0)",
+      dnFill1: "rgba(34, 197, 139, 0.0)",
+      dnFill2: dark ? "rgba(34, 197, 139, 0.11)" : "rgba(21, 153, 103, 0.08)",
       wash: dark ? "rgba(226,237,255,.09)" : "rgba(36,56,82,.07)",
     };
   }
@@ -4358,7 +4358,7 @@
         topFillColor2: p.upFill2,
         bottomFillColor1: p.dnFill1,
         bottomFillColor2: p.dnFill2,
-        lineWidth: 1.5,
+        lineWidth: 1,
         crosshairMarkerRadius: 3,
         crosshairMarkerBorderColor: p.bg,
         crosshairMarkerBackgroundColor: p.flatLine,
