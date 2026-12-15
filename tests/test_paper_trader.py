@@ -1429,3 +1429,16 @@ def test_advanced_guards_atr_sizing_partial_tp_calibration_and_regimes(paper_db,
     db.paper_execute_partial_sell("sh.600001", 500, 2.5, 10.23, sell_tr, round(39795.0 + 5500.0 - 7.75, 2))
     rem_p = db.paper_positions_load()[0]
     assert rem_p["shares"] == 500 and rem_p["partial_sold"] is True and rem_p["stop_loss"] == 10.23
+
+    # 7. 进阶风控参数持久化（含非空 buy_start_time="09:45" 校验与重新读取）
+    saved = pt.save_config({
+        "market_guard_enabled": True, "market_min_up_ratio": 30.0, "market_max_idx_drop": 1.2,
+        "buy_start_time": "09:45", "max_chase_pct": 6.0, "max_5d_gain_pct": 18.0,
+        "vwap_guard_enabled": True, "max_intraday_pullback_pct": 2.0,
+        "max_per_industry": 1, "min_vol_ratio": 1.2, "partial_tp_enabled": True,
+        "loss_streak_limit": 3, "week_drawdown_limit": 5.0, "cooldown_days": 1,
+    })
+    reloaded = pt.get_config()
+    assert saved["buy_start_time"] == "09:45" and reloaded["buy_start_time"] == "09:45"
+    assert reloaded["market_guard_enabled"] is True and reloaded["vwap_guard_enabled"] is True
+    assert reloaded["max_per_industry"] == 1 and reloaded["partial_tp_enabled"] is True

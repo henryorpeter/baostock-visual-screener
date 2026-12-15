@@ -572,7 +572,7 @@ def _normalize_config(raw):
     cfg["market_min_up_ratio"] = _clamp_float(raw.get("market_min_up_ratio"), cfg["market_min_up_ratio"], 0.0, 90.0)
     cfg["market_max_idx_drop"] = _clamp_float(raw.get("market_max_idx_drop"), cfg["market_max_idx_drop"], 0.0, 10.0)
     raw_bst = str(raw.get("buy_start_time") if "buy_start_time" in raw else cfg["buy_start_time"]).strip()
-    cfg["buy_start_time"] = raw_bst if (raw_bst == "" or (_HHMM_RE.fullmatch(raw_bst) and "09:30" <= raw_bst <= "14:50")) else ""
+    cfg["buy_start_time"] = raw_bst if (raw_bst == "" or (re.fullmatch(r"\d{2}:\d{2}", raw_bst) and "09:30" <= raw_bst <= "14:50")) else ""
     cfg["max_chase_pct"] = _clamp_float(raw.get("max_chase_pct"), cfg["max_chase_pct"], 0.0, 20.0)
     cfg["max_per_industry"] = _clamp_int(raw.get("max_per_industry"), cfg["max_per_industry"], 0, 10)
     cfg["loss_streak_limit"] = _clamp_int(raw.get("loss_streak_limit"), cfg["loss_streak_limit"], 0, 10)
@@ -2879,6 +2879,25 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
     if not frames:
         raise ValueError("所选回放区间无行情数据")
 
+    # 若本地日线库未缓存上证指数，用全市场等权日均涨跌幅构造本地基准曲线（零外网依赖，支持超额与行情阶段拆解）
+    if not bench_base and frames:
+        day_pcts = {}
+        for item in frames.values():
+            d_arr, _, _, _, _, v_arr, _, _, p_arr = item
+            for d_val, v_val, p_val in zip(d_arr, v_arr, p_arr):
+                ds = d_val if type(d_val) is str else str(d_val)
+                if ds >= sim_start and 0 < v_val < math.inf and _finite(p_val) and -25.0 <= p_val <= 25.0:
+                    day_pcts.setdefault(ds, []).append(float(p_val))
+        nav = 100.0
+        for ds in sim_days:
+            arr_p = day_pcts.get(ds)
+            if arr_p:
+                avg_p = sum(arr_p) / len(arr_p)
+                bench_pct_day[ds] = round(avg_p, 2)
+                nav *= (1.0 + avg_p / 100.0)
+                bench_close[ds] = round(nav, 4)
+        bench_base = next((bench_close[d] for d in sim_days if d in bench_close), None)
+
     # 预计算每只股票的因果指标（所有指标均严格依赖历史，无未来函数）
     stock_data = {}
     day_index_by_code = {}
@@ -3144,7 +3163,8 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
                 if (cl[idx] / cl[idx - 5] - 1.0) * 100.0 > max_5d_gain:
                     continue
             if min_vol_ratio > 0 and idx >= 5:
-                ma5v = float(np.nanmean(v[idx - 5 : idx]))
+                v_win = v[idx - 5 : idx]
+                ma5v = float(np.nanmean(v_win)) if np.any(np.isfinite(v_win)) else float("nan")
                 if _finite(ma5v) and ma5v > 0 and v[idx] / ma5v < min_vol_ratio:
                     continue
             rule_name = "ST" if (code, day_s) in st_days else ""
