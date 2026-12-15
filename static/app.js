@@ -5360,7 +5360,7 @@
       if (!document.hidden && state.radar.enabled) {
         refreshRadarStatus(false);
       }
-    }, 1500);
+    }, 500);
   }
 
   async function refreshRadarStatus(silent = false) {
@@ -5738,21 +5738,23 @@
             const limRate = finiteNumber(r.limit_rate);
             const nVal = finiteNumber(r.n);
             const limHits = finiteNumber(r.limit_hits);
+            const limSamples = finiteNumber(r.limit_samples);
+            const closeSamples = finiteNumber(r.close_samples);
             return `
           <tr>
             <td><strong>${escHtml(r.pattern)}</strong></td>
-            <td class="num mono">${nVal !== null ? fmtNum(nVal, 0) : "--"}</td>
+            <td class="num mono">${fmtNum(closeSamples, 0)} / ${fmtNum(nVal, 0)}</td>
             <td class="num mono ${pctClass(r.open_avg)}">${fmtPct(r.open_avg)}</td>
             <td class="num mono">${openWin !== null ? `${openWin.toFixed(1)}%` : "--"}</td>
             <td class="num mono ${pctClass(r.day_avg)}">${fmtPct(r.day_avg)}</td>
-            <td class="num mono ${limRate !== null && limRate >= 25 ? "up" : ""}">${limRate !== null ? `${limRate.toFixed(1)}% (${limHits !== null ? fmtNum(limHits, 0) : "--"}/${nVal !== null ? fmtNum(nVal, 0) : "--"})` : "--"}</td>
+            <td class="num mono ${limRate !== null && limRate >= 25 ? "up" : ""}">${limRate !== null ? `${limRate.toFixed(1)}% (${limHits !== null ? fmtNum(limHits, 0) : "--"}/${fmtNum(limSamples, 0)})` : "--"}</td>
           </tr>`;
           })
           .join("");
         statsWrap.innerHTML = notice + `
           <table class="hot-table">
             <thead>
-              <tr><th>竞价形态</th><th class="num">样本数</th><th class="num">开盘至收盘均收益</th><th class="num">较开盘胜率</th><th class="num">全日平均涨幅</th><th class="num">当日封板率</th></tr>
+              <tr><th>竞价形态</th><th class="num">已核收盘 / 总数</th><th class="num">开盘至收盘均收益</th><th class="num">较开盘胜率</th><th class="num">全日平均涨幅</th><th class="num">收盘封板率</th></tr>
             </thead>
             <tbody>${body}</tbody>
           </table>`;
@@ -5808,7 +5810,8 @@
       const amounts = items.map(x => finiteNumber(x.auc_amt_wan));
       const totAmtWan = amounts.every(x => x !== null) ? amounts.reduce((s, x) => s + x, 0) : null;
       const totAmtTxt = totAmtWan === null ? "未核验" : totAmtWan >= 10000 ? `${(totAmtWan / 10000).toFixed(2)}亿` : `${Math.round(totAmtWan)}万`;
-      const limCnt = items.filter((x) => x.is_limit_up).length;
+      const limKnown = items.filter((x) => typeof x.is_limit_up === "boolean");
+      const limCnt = limKnown.filter((x) => x.is_limit_up).length;
       const vsList = items.filter((x) => finiteNumber(x.vs_open_pct) !== null);
       const avgVs = vsList.length ? vsList.reduce((s, x) => s + Number(x.vs_open_pct), 0) / vsList.length : null;
       kpiStrip.classList.remove("hidden");
@@ -5816,10 +5819,10 @@
         <div class="kpi-cell"><div class="kpi-label">命中强票</div><div class="kpi-val mono">${items.length} 只</div></div>
         <div class="kpi-cell"><div class="kpi-label">平均高开 (${openValues.length}/${items.length})</div><div class="kpi-val mono ${pctClass(avgOpen)}">${fmtPct(avgOpen)}</div></div>
         <div class="kpi-cell"><div class="kpi-label">合计竞价额</div><div class="kpi-val mono">${totAmtTxt}</div></div>
-        <div class="kpi-cell"><div class="kpi-label">${data.mode === "live_auction" ? "双榜人气共振" : "较开盘均溢价 / 涨停"}</div><div class="kpi-val mono ${avgVs !== null ? pctClass(avgVs) : ""}">${
+        <div class="kpi-cell"><div class="kpi-label">${data.mode === "live_auction" ? "双榜人气共振" : "较开盘均溢价 / 涨停（已核）"}</div><div class="kpi-val mono ${avgVs !== null ? pctClass(avgVs) : ""}">${
           data.mode === "live_auction"
             ? `${items.filter((x) => x.hot_dual).length} 只`
-            : `${avgVs !== null ? fmtPct(avgVs) : "--"} · ${limCnt}板`
+            : `${avgVs !== null ? fmtPct(avgVs) : "--"} · ${limKnown.length ? `${limCnt}/${limKnown.length}` : "--"}`
         }</div></div>
       `;
     }
@@ -9927,6 +9930,7 @@
     g.clearRect(0, 0, W, H);
 
     const { rows, metrics, isBt } = getActivePaperSeries();
+    const benchmarkName = metrics?.benchmark_name || "对比基准";
     renderPaperStratBreakdown(metrics);
     const banner = $("ptBtBanner");
     if (banner) {
@@ -9935,7 +9939,7 @@
         const turnover = state.paperBtData.turnover_coverage;
         banner.classList.remove("hidden");
         const benchHtml = metrics.benchmark_return_pct != null
-          ? `<span class="mono">上证基准 <strong class="${pctClass(metrics.benchmark_return_pct)}">${fmtPct(metrics.benchmark_return_pct)}</strong></span>
+          ? `<span class="mono">${escHtml(benchmarkName)} <strong class="${pctClass(metrics.benchmark_return_pct)}">${fmtPct(metrics.benchmark_return_pct)}</strong></span>
              <span class="mono">超额 <strong class="${pctClass(metrics.excess_return_pct)}">${fmtPct(metrics.excess_return_pct)}</strong></span>`
           : "";
         const regHtml = (metrics.regimes || []).length
@@ -9951,6 +9955,7 @@
           <span><strong>普通策略回测</strong>（${escHtml(metrics.start_date || "")} ~ ${escHtml(metrics.end_date || "")} · ${metrics.days || 0} 交易日）</span>
           <span class="mono">总收益 <strong class="${pctClass(metrics.total_return_pct)}">${fmtPct(metrics.total_return_pct)}</strong></span>
           ${benchHtml}
+          ${metrics.missing_index_days ? `<span class="pt-bt-coverage">${fmtNum(metrics.missing_index_days, 0)} 个信号日无上证数据，未模拟指数熔断</span>` : ""}
           <span class="mono">最大回撤 <strong>-${fmtNum(metrics.max_drawdown_pct, 2)}%</strong></span>
           <span class="mono">胜率 <strong>${metrics.win_rate !== null ? fmtNum(metrics.win_rate, 1) + "%" : "--"}</strong></span>
           <span class="mono">盈亏比 <strong>${metrics.profit_factor !== null ? fmtNum(metrics.profit_factor, 2) : "--"}</strong></span>
@@ -10054,7 +10059,7 @@
       g.fill();
     }
 
-    // 上证基准对比虚线（回测模式或存在基准数据时绘制）
+    // 基准对比虚线（回测模式或存在基准数据时绘制）
     if (validBench.length >= 2) {
       g.save();
       g.strokeStyle = dark ? "rgba(148,163,184,0.72)" : "rgba(100,116,139,0.72)";
@@ -10117,7 +10122,7 @@
     if (hr && $("ptCurveReadout")) {
       const carried = (hr.carried_positions || []).map(p =>
         `${p.name || p.code} ${p.shares}股 · 沿用 ${p.price_date} ${p.source === "simulated_entry" ? "买入价" : "收盘价"} ${fmtTradePrice(p.price)}`);
-      const benchPart = benchRets[hi] !== null ? ` · 上证 ${fmtPct(benchRets[hi])}` : "";
+      const benchPart = benchRets[hi] !== null ? ` · ${benchmarkName} ${fmtPct(benchRets[hi])}` : "";
       $("ptCurveReadout").textContent = `${hr.day} · ${isBt ? "回测估值" : hi === rows.length - 1 ? "当前估值" : "巡检快照"} ${fmtYuan(hr.total_equity)} · 收益 ${fmtPct(hr.return_pct)}${benchPart} · 持仓 ${hr.positions_cnt}只` + (carried.length ? " · " + carried.join("；") : "");
     }
   }

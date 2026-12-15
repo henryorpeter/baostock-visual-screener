@@ -1045,7 +1045,7 @@ def test_intraday_radar_active_flow_limit_filter_dedupe_and_ledger(isolated_db, 
             "date": day, "code": code, "name": name, "close": px, "pctChg": pct,
             "amount": amt_wan * 1e4, "volume": amt_wan * 1e4 / vwap,
             "outer_vol": outer, "inner_vol": inner, "limit_up": limit_up,
-            "quote_ts": (now - timedelta(seconds=10 - int(ts[-1]))).strftime("%Y%m%d%H%M%S"),
+            "quote_ts": (now - timedelta(seconds={1: 85, 2: 65, 3: 35, 4: 15, 5: 0, 7: 0}[int(ts[-1])])).strftime("%Y%m%d%H%M%S"),
             "prev_close": px / (1 + pct / 100), "is_delisted": False,
         }}
 
@@ -1083,6 +1083,7 @@ def test_intraday_radar_active_flow_limit_filter_dedupe_and_ledger(isolated_db, 
     assert radar._process_snapshots(_mk(*C, 8.77, 10.0, 9500, 11_500_000, 10_100_000, "c3"), 150.0, now) == []
 
     # 复盘跟踪：A 的首条信号满 5 分钟后记录价格（此帧已封板，仅回填不再推送）
+    now += timedelta(seconds=275)
     assert radar._process_snapshots(_mk(*A, 8.77, 10.0, 13000, 12_000_000, 10_400_000, "t7"), 460.0, now) == []
     stats = {s["tag"]: s for s in db.radar_log_stats(30)}
     assert stats["急速拉升"]["n"] == 1 and stats["急速拉升"]["p5"]["n"] == 1
@@ -1123,7 +1124,7 @@ def test_intraday_radar_pre_ignition_accumulation_accuracy(isolated_db):
             "date": day, "code": code, "name": name, "close": px, "high": high, "pctChg": pct,
             "amount": amt_wan * 1e4, "volume": amt_wan * 1e4 / 9.95,
             "outer_vol": outer, "inner_vol": inner, "bid_vol": bid, "ask_vol": ask,
-            "limit_up": 11.0, "quote_ts": (now - timedelta(seconds=10 - int(ts[-1]))).strftime("%Y%m%d%H%M%S"),
+            "limit_up": 11.0, "quote_ts": (now - timedelta(seconds=(5 - int(ts[-1])) * 20)).strftime("%Y%m%d%H%M%S"),
             "prev_close": px / (1 + pct / 100), "is_delisted": False,
         }}
 
@@ -1247,7 +1248,7 @@ def test_radar_day_rollover_and_pclose_write_throttle(isolated_db, monkeypatch):
             "date": d_str, "code": "sz.002501", "name": "节流测试", "close": px, "high": px, "pctChg": pct,
             "amount": amt_wan * 1e4, "volume": amt_wan * 1e4 / 9.9,
             "outer_vol": outer, "inner_vol": inner, "limit_up": 11.0,
-            "quote_ts": ((day1 if d_str == "2026-12-01" else day2) - timedelta(seconds=10 - int(ts[-1]))).strftime("%Y%m%d%H%M%S"),
+            "quote_ts": ((day1 if d_str == "2026-12-01" else day2) - timedelta(seconds=(6 - int(ts[-1])) * 10)).strftime("%Y%m%d%H%M%S"),
             "prev_close": px / (1 + pct / 100), "is_delisted": False,
         }}
 
@@ -1371,7 +1372,7 @@ def test_radar_rush_score_accuracy_and_causal_hit_limit(isolated_db):
             "date": day, "code": "sz.002601", "name": "封板测试", "close": px, "high": high, "pctChg": pct,
             "amount": amt_wan * 1e4, "volume": amt_wan * 1e4 / 9.9,
             "outer_vol": outer, "inner_vol": inner, "limit_up": 11.0,
-            "quote_ts": (now - timedelta(seconds=10 - int(ts[-1]))).strftime("%Y%m%d%H%M%S"),
+            "quote_ts": (now - timedelta(seconds=(4 - int(ts[-1])) * 20)).strftime("%Y%m%d%H%M%S"),
             "prev_close": px / (1 + pct / 100), "is_delisted": False,
         }}
 
@@ -1734,7 +1735,7 @@ def test_call_auction_flat_zero_pct_and_post_open_backfill(isolated_db, monkeypa
     # 构造昨日收盘 10.0、成交 2 亿；今日高开 10.40（+4%）竞价抢筹 2000万（10%）
     df_prev = pd.DataFrame([
         {"date": "2026-12-03", "code": "sz.002361", "open": 9.8, "high": 10.1, "low": 9.7, "close": 10.0, "volume": 2e7, "amount": 2.0e8, "turn": 5.0, "pctChg": -1.0, "isST": "0"},
-        {"date": "2026-12-03", "code": "sz.002362", "open": 20.0, "high": 20.5, "low": 19.8, "close": 20.0, "volume": 1e7, "amount": 2.0e8, "turn": 3.0, "pctChg": 0.5, "isST": "0"},
+        {"date": "2026-12-03", "code": "sz.002362", "open": 20.0, "high": 20.5, "low": 19.8, "close": 20.0, "volume": 1e7, "amount": 4.0e7, "turn": 3.0, "pctChg": 0.5, "isST": "0"},
     ])
     db._cache_write(df_prev.assign(turn_source="test"))
     db.cache_universe_save(pd.DataFrame([
@@ -1757,8 +1758,8 @@ def test_call_auction_flat_zero_pct_and_post_open_backfill(isolated_db, monkeypa
     monkeypatch.setattr(sync, "fetch_hot_ranks", lambda force=False: {"dual": [], "ths": [], "em": []})
     monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, progress=None: {
         "sz.002361": {"date": "2026-12-04", "name": "高开平收股", "open": 10.40, "close": 10.00, "prev_close": 10.00, "pctChg": 0.0, "amount": 3.0e8, "limit_up": 11.00, "quote_ts": "20261204150000", "is_delisted": False},
-        # 掉队股在全市场快照里跌到了 -2%，但开盘涨幅不足不会出现在候选 top_items 中
-        "sz.002362": {"date": "2026-12-04", "name": "早盘掉队股", "open": 19.60, "close": 19.60, "prev_close": 20.00, "pctChg": -2.0, "amount": 5.0e7, "limit_up": 22.00, "quote_ts": "20261204150000", "is_delisted": False},
+        # 掉队股在全市场快照里跌到了 -2%，但昨日成交额不足不会出现在候选 top_items 中
+        "sz.002362": {"date": "2026-12-04", "name": "早盘掉队股", "open": 20.80, "close": 19.60, "prev_close": 20.00, "pctChg": -2.0, "amount": 5.0e7, "limit_up": 22.00, "quote_ts": "20261204150000", "is_delisted": False},
     })
     monkeypatch.setattr(sync, "fetch_intraday_minute", lambda *a, **k: pytest.fail("09:30 minute data cannot restore auction amount"))
     res = sync.scan_call_auction(min_amt_wan=1500, min_ratio_pct=5.0, force=True)
@@ -1774,6 +1775,7 @@ def test_update_cache_ex_div_full_range_and_sina_amount(isolated_db, monkeypatch
     df = _make_ohlcv(n=6, start="2026-01-05", code="sh.600111")
     df["date"] = pd.to_datetime(["2026-01-05", "2026-01-06", "2026-01-07", "2026-11-20", "2026-11-23", "2026-11-24"])
     df[["open", "close"]] = 20.0
+    df["pctChg"] = 0.0  # Synthetic flat prices must not retain the random series' returns.
     df["high"], df["low"] = 20.2, 19.8
     db._cache_write(df)
 

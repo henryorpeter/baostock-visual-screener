@@ -329,3 +329,55 @@ def test_calendar_failure_does_not_trust_the_local_last_date(monkeypatch):
     monkeypatch.setattr(sync, "_ifzq_json", lambda *a, **kw: {})
     monkeypatch.setattr(sync, "_probe_snapshot_date", lambda: pytest.fail("No local fallback in strict mode"))
     assert sync._live_history_day({CODE: snapshot()}, NOW) == ""
+
+
+@pytest.mark.parametrize("hour,ts", [(12, "20261211115700"), (13, "20261211125959"), (16, "20261211145959")])
+def test_latest_rejects_midday_ticks_and_unconfirmed_closes(hour, ts):
+    now = NOW.replace(hour=hour, minute=0)
+    q = snapshot(quote_ts=ts)
+    assert engine._snapshot_error(q, now)
+    assert sync._snapshot_quote_metadata(q, q["date"], now)["quote_status"] not in ("live", "snapshot")
+
+
+def test_scoring_requires_auction_basis_and_complete_active_volume(market, monkeypatch):
+    cfg = dict(pt.DEFAULT_CONFIG, strategies=["海龟突破策略"], min_amount_yi=0, use_drawing_filter=False)
+    q = snapshot(outer_vol=100.)
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda *a, **kw: {CODE: q})
+    def scores():
+        item, = pt.select_good_stocks(cfg)["items"]
+        return {p["label"]: p["value"] for p in item["score_components"]}
+    row = dict(code=CODE, open=10., prev_close=10., auc_amt_wan=100., pattern="弱转强")
+    db.auction_log_save(q["date"], [row])
+    parts = scores()
+    assert "竞价共振" not in parts and "快照外盘占比≥58%" not in parts
+    db.auction_log_save(q["date"], [row], source="snapshot_0925")
+    q["inner_vol"] = 50.
+    parts = scores()
+    assert parts["竞价共振"] == 8 and parts["快照外盘占比≥58%"] == 5
+    q["open"] = 10.01
+    assert "竞价共振" not in scores()
+
+
+def test_hot_sector_only_needs_verified_data_and_uses_pct_chg(market, monkeypatch):
+    cfg = dict(pt.DEFAULT_CONFIG, strategies=["海龟突破策略"], min_amount_yi=0, use_drawing_filter=False,
+               hot_sector_only=True, hot_sector_top_n=1)
+    monkeypatch.setattr(db, "stock_profile_get", lambda *a, **kw: {"industries": ["测试行业"]})
+    assert not pt.select_good_stocks(cfg)["items"]
+    flow = dict(available=True, trade_date="2026-12-11", stale=False,
+                inflow=[{"name": "其他", "pct_chg": 1., "net_yi": 4.}],
+                outflow=[{"name": "测试行业", "pct_chg": 3., "net_yi": -1.}])
+    monkeypatch.setattr(sync, "fetch_market_flow", lambda *a, **kw: flow)
+    assert pt.select_good_stocks(cfg)["items"][0]["code"] == CODE
+
+
+def test_live_market_guard_checks_enabled_inputs_only(market, monkeypatch):
+    cfg = dict(pt.DEFAULT_CONFIG, market_guard_enabled=True)
+    iq = dict(code="sh.000001", date="2026-12-11", is_live=True, quote_ts="20261211100030", pctChg=-.1)
+    monkeypatch.setattr(sync, "fetch_index_quote", lambda *a: iq)
+    counts = dict(up_cnt=1000, down_cnt=500)
+    assert not pt._live_market_guard(cfg, counts)
+    assert "涨跌家数" in pt._live_market_guard(cfg, None)
+    iq["quote_ts"] = "20261211095500"
+    assert "上证指数" in pt._live_market_guard(cfg, counts)
+    assert not pt._live_market_guard(dict(cfg, market_max_idx_drop=0.), counts)
+    assert not pt._live_market_guard(dict(cfg, market_guard_enabled=False), None)

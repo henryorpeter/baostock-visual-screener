@@ -104,7 +104,12 @@ def _init_cache():
                 pattern TEXT, sector TEXT, auc_score REAL,
                 close_px REAL, day_pct REAL, hit_limit INTEGER DEFAULT 0,
                 PRIMARY KEY (day, code))""")
-            if "source" not in {row[1] for row in conn.execute("PRAGMA table_info(auction_log)")}:
+            auction_cols = {row[1] for row in conn.execute("PRAGMA table_info(auction_log)")}
+            if "close_ts" not in auction_cols:
+                conn.execute("ALTER TABLE auction_log ADD COLUMN close_ts TEXT")
+            if "limit_up" not in auction_cols:
+                conn.execute("ALTER TABLE auction_log ADD COLUMN limit_up REAL")
+            if "source" not in auction_cols:
                 conn.execute("ALTER TABLE auction_log ADD COLUMN source TEXT NOT NULL DEFAULT ''")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_auction_day ON auction_log(day)")
             conn.execute("""CREATE TABLE IF NOT EXISTS auction_observations (
@@ -240,8 +245,8 @@ def _cache_read(code, start, end):
     with connect(timeout=30) as conn:
         frame = pd.read_sql_query(
             f"SELECT date,code,open,high,low,close,volume,{DAILY_AMOUNT_SQL} AS amount,"
-            "CASE WHEN turn_source IS NOT NULL THEN turn END AS turn,pctChg,isST,turn_source FROM daily "
-            "WHERE code=? AND date BETWEEN ? AND ? ORDER BY date", conn,
+            "CASE WHEN TRIM(turn_source)<>'' THEN turn END AS turn,pctChg,isST,turn_source FROM daily "
+            "WHERE code=? AND date BETWEEN ? AND ? AND volume>0 ORDER BY date", conn,
             params=(code, start, end),
         )
     if not frame.empty:
@@ -640,7 +645,7 @@ def prev_day_summary(before_date):
         prev5_date = dates[5] if len(dates) == 6 else None
         rows = conn.execute(
             f"SELECT code, open, high, low, close, volume, {DAILY_AMOUNT_SQL}, "
-            "CASE WHEN turn_source IS NOT NULL THEN turn END, pctChg FROM daily WHERE date = ?",
+            "CASE WHEN TRIM(turn_source)<>'' THEN turn END, pctChg FROM daily WHERE date = ? AND volume>0",
             (prev_date,),
         ).fetchall()
         prev5_map = {}
@@ -648,7 +653,7 @@ def prev_day_summary(before_date):
             prev5_map = {
                 r[0]: float(r[1])
                 for r in conn.execute(
-                    "SELECT code, close FROM daily WHERE date = ? AND close > 0",
+                    "SELECT code, close FROM daily WHERE date = ? AND close > 0 AND volume>0",
                     (prev5_date,),
                 ).fetchall()
                 if r[1] is not None
@@ -728,7 +733,8 @@ def auction_log_save(day, items, *, source=""):
             day, r["code"], r.get("name"), r.get("open"), r.get("prev_close"), r.get("open_pct"),
             r.get("auc_amt_wan"), r.get("prev_amt_yi"), r.get("auc_ratio"),
             r.get("pattern"), r.get("sector"), r.get("auc_score"),
-            r.get("close"), r.get("pctChg"), 1 if r.get("is_limit_up") else 0, source,
+            # Intraday quotes are not closing evidence, even on a post-open scan.
+            None, None, None, source, r.get("limit_up"),
         )
         for r in items
     ]
@@ -736,13 +742,13 @@ def auction_log_save(day, items, *, source=""):
         conn.executemany(
             "INSERT INTO auction_log "
             "(day,code,name,open_px,prev_close,open_pct,auc_amt_wan,prev_amt_yi,auc_ratio,"
-            "pattern,sector,auc_score,close_px,day_pct,hit_limit,source) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "pattern,sector,auc_score,close_px,day_pct,hit_limit,source,limit_up) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(day,code) DO UPDATE SET "
             "name=excluded.name,open_px=excluded.open_px,prev_close=excluded.prev_close,open_pct=excluded.open_pct,"
             "auc_amt_wan=excluded.auc_amt_wan,prev_amt_yi=excluded.prev_amt_yi,auc_ratio=excluded.auc_ratio,"
             "pattern=excluded.pattern,sector=excluded.sector,auc_score=excluded.auc_score,"
-            "close_px=excluded.close_px,day_pct=excluded.day_pct,hit_limit=excluded.hit_limit,source=excluded.source "
+            "close_px=NULL,day_pct=NULL,hit_limit=NULL,close_ts=NULL,source=excluded.source,limit_up=excluded.limit_up "
             "WHERE auction_log.source NOT IN ('snapshot_0925','trends_0925','trades_0925') "
             "AND excluded.source IN ('snapshot_0925','trends_0925','trades_0925')",
             rows,
@@ -755,14 +761,22 @@ def auction_log_day_codes(day):
         return [r[0] for r in conn.execute("SELECT code FROM auction_log WHERE day=?", (day,)).fetchall()]
 
 
+def auction_verified_patterns(day, snapshots):
+    """Score only frozen candidates matching the current verified price basis."""
+    return {code: pattern or "竞价强票" for code, _, pattern in _verified_auction_rows(day, snapshots)}
+
+
 def auction_log_verified_amounts(day, *, snapshots=None):
+    return {code: amount for code, amount, _ in _verified_auction_rows(day, snapshots)}
+
+
+def _verified_auction_rows(day, snapshots):
     """Reuse dated pre-open observations; legacy provenance is unknown."""
     _init_cache()
     with connect() as conn:
-        rows = conn.execute("SELECT code,auc_amt_wan,open_px,prev_close FROM auction_log WHERE day=? "
+        rows = conn.execute("SELECT code,auc_amt_wan,open_px,prev_close,pattern FROM auction_log WHERE day=? "
                             "AND source IN ('snapshot_0925','trends_0925','trades_0925')", (day,)).fetchall()
-    result = {}
-    for code, amount, opening, previous in rows:
+    for code, amount, opening, previous, pattern in rows:
         if not (isinstance(amount, (int, float)) and math.isfinite(amount) and amount > 0 and math.isfinite(amount * 10000)):
             continue
         if snapshots is not None:
@@ -782,10 +796,9 @@ def auction_log_verified_amounts(day, *, snapshots=None):
                 Decimal("0.01"), rounding=ROUND_HALF_UP)
             if amount_yuan <= 0:
                 continue
-            result[code] = float(amount_yuan)
+            yield code, float(amount_yuan), pattern
         except (InvalidOperation, ValueError, OverflowError):
             continue
-    return result
 
 
 def auction_log_unverified_count(days=30):
@@ -796,39 +809,77 @@ def auction_log_unverified_count(days=30):
                             "AND source NOT IN ('snapshot_0925','trends_0925','trades_0925')", (cutoff,)).fetchone()[0]
 
 
+def _auction_close_time(day, stamp, now):
+    if not isinstance(stamp, str) or len(stamp) != 14 or not stamp.isascii() or not stamp.isdigit():
+        return False
+    try:
+        observed = datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=_CHINA_TZ)
+    except ValueError:
+        return False
+    return observed.date().isoformat() == day and observed.hour >= 15 and observed <= now
+
+
 def auction_log_update_close(day, updates):
-    """回填当日竞价选股的收盘价、全日涨幅与真实封板状态，updates=[(close_px, day_pct, hit_limit, day, code)]。"""
+    """Only attach dated close quotes on the same opening and previous-close basis."""
     if not updates:
         return
+    now = datetime.now(_CHINA_TZ)
+    rows = []
+    for cl, pct, stamp, upper, code, op, prev in updates:
+        if (not _auction_close_time(day, stamp, now)
+                or not all(type(v) in (float, int) and math.isfinite(v) for v in (cl, pct, op, prev))
+                or min(cl, op, prev) <= 0 or abs((cl / prev - 1) * 100 - pct) > .06):
+            continue
+        if not (type(upper) in (float, int) and math.isfinite(upper) and upper > prev and cl <= upper + .001):
+            upper = None
+        hit = int(abs(cl - upper) <= .001) if upper else None
+        rows.append((cl, pct, stamp, hit, upper, code, op, prev, day, stamp))
     _init_cache()
     with connect(timeout=30) as conn:
         conn.executemany(
-            "UPDATE auction_log SET close_px=?, day_pct=?, hit_limit=? WHERE day=? AND code=?",
-            updates,
+            "UPDATE auction_log SET close_px=?, day_pct=?, close_ts=?, hit_limit=?, limit_up=COALESCE(?,limit_up) "
+            "WHERE code=? AND ABS(open_px-?)<0.005 AND ABS(prev_close-?)<0.005 AND day=? "
+            "AND (close_ts IS NULL OR close_ts<=?)",
+            rows,
         )
 
 
 def auction_log_stats(days=30):
-    """按竞价形态统计近 N 日实盘复盘：样本数、开盘买入至收盘胜率/均收益、当日封板率。"""
+    """Use a dated close or a matching completed daily bar, never an unmarked legacy price."""
     _init_cache()
-    cutoff = (datetime.now(_CHINA_TZ).date() - timedelta(days=int(days))).strftime("%Y-%m-%d")
+    now = datetime.now(_CHINA_TZ)
+    cutoff = (now.date() - timedelta(days=int(days))).isoformat()
+    today = now.date().isoformat()
     with connect(timeout=30) as conn:
         rows = conn.execute(
-            "SELECT pattern, open_px, close_px, day_pct, hit_limit FROM auction_log "
-            "WHERE day >= ? AND open_px > 0 AND source IN ('snapshot_0925','trends_0925','trades_0925')",
-            (cutoff,),
+            "SELECT a.pattern,a.day,a.open_px,a.prev_close,a.close_px,a.day_pct,a.close_ts,a.limit_up,"
+            "d.open,d.close,d.pctChg FROM auction_log a LEFT JOIN daily d "
+            "ON d.code=a.code AND d.date=a.day AND d.volume>0 "
+            "WHERE a.day BETWEEN ? AND ? AND a.open_px>0 AND a.prev_close>0 AND a.auc_amt_wan>0 "
+            "AND a.source IN ('snapshot_0925','trends_0925','trades_0925')",
+            (cutoff, today),
         ).fetchall()
     agg = {}
-    for pat, op, cl, day_pct, hit_lim in rows:
+    for pat, day, op, prev, cl, pct, stamp, upper, daily_open, daily_close, daily_pct in rows:
         key = pat or "高开强攻"
-        ent = agg.setdefault(key, {"n": 0, "lim": 0, "vs_open": [], "day_pcts": []})
+        ent = agg.setdefault(key, {"n": 0, "lim": 0, "lim_n": 0, "vs_open": [], "day_pcts": []})
         ent["n"] += 1
-        if hit_lim:
-            ent["lim"] += 1
-        if cl and float(cl) > 0:
-            ent["vs_open"].append((float(cl) / float(op) - 1.0) * 100.0)
-        if day_pct is not None:
-            ent["day_pcts"].append(float(day_pct))
+        if day == today and now.hour < 15:
+            continue
+        if not stamp:
+            if daily_open is None or abs(daily_open - op) >= .005:
+                continue  # A later adjustment can change the daily price basis.
+            cl, pct = daily_close, daily_pct
+        elif not _auction_close_time(day, stamp, now):
+            continue
+        if not (cl and cl > 0 and pct is not None and math.isfinite(pct)
+                and abs((cl / prev - 1) * 100 - pct) <= .06):
+            continue
+        ent["vs_open"].append((cl / op - 1.0) * 100.0)
+        ent["day_pcts"].append(pct)
+        if upper and math.isfinite(upper) and upper > prev and cl <= upper + .001:
+            ent["lim_n"] += 1
+            ent["lim"] += int(abs(cl - upper) <= .001)
     order = ("弱转强", "爆量抢筹", "高开强攻")
     out = []
     for pat in sorted(agg, key=lambda k: order.index(k) if k in order else 99):
@@ -839,7 +890,9 @@ def auction_log_stats(days=30):
             "pattern": pat,
             "n": e["n"],
             "limit_hits": e["lim"],
-            "limit_rate": round(100.0 * e["lim"] / e["n"], 1) if e["n"] else None,
+            "close_samples": len(vo),
+            "limit_samples": e["lim_n"],
+            "limit_rate": round(100.0 * e["lim"] / e["lim_n"], 1) if e["lim_n"] else None,
             "open_win": round(100.0 * sum(1 for x in vo if x > 0) / len(vo), 1) if vo else None,
             "open_avg": round(sum(vo) / len(vo), 2) if vo else None,
             "day_avg": round(sum(dp) / len(dp), 2) if dp else None,

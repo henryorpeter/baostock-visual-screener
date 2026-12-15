@@ -200,3 +200,35 @@ def test_batch_results_are_processed_early_with_bounded_pending_requests(monkeyp
     assert max(sizes) == 2 and len(completed) == 3
     assert processed[0][0] < 3, "completed batches must not wait for the slowest batch"
     assert len(result) == len(processed) == (2 if failed_batch else 3)
+
+
+def test_radar_tracks_exchange_minutes_and_ignores_receipt_jitter(monkeypatch):
+    saved = []
+    monkeypatch.setattr(db, "radar_log_update", saved.extend)
+    monkeypatch.setattr(db, "radar_log_insert", lambda *a: None)
+    radar = sync.IntradayRadar()
+    morning = START.replace(hour=11, minute=28)
+    for i, pct in enumerate((0., 1., 3.)):
+        stamp = morning + timedelta(seconds=i * 20)
+        snap = dict(quote(stamp), close=10. + pct / 10, pctChg=pct, amount=1e7 * (1 + i),
+                    outer_vol=600000 + 1000000 * i, volume=1e6 * (1 + i), limit_up=11.)
+        alerts = radar._process_snapshots({CODE: snap}, 100. + i, morning + timedelta(seconds=50))
+    alert, = alerts
+    assert alert["time"] == "11:28:40"
+    afternoon = morning.replace(hour=13, minute=3, second=40)
+    radar._process_snapshots({CODE: quote(afternoon - timedelta(seconds=1))}, 5800., afternoon)
+    assert not saved
+    radar._process_snapshots({CODE: quote(afternoon)}, 5801., afternoon)
+    assert saved == [(alert["uid"], "p5", 10.)]
+
+
+def test_cached_http_date_cannot_move_clock_and_calibration_expires(monkeypatch):
+    monkeypatch.setattr(sync, "_CLOCK_SKEW_SEC", 0.)
+    monkeypatch.setattr(sync, "_CLOCK_SKEW_UNTIL", 0.)
+    now = datetime.now(sync._CHINA_TZ)
+    sync._update_clock_skew(sync.email.utils.format_datetime(now - timedelta(days=1)))
+    assert sync._CLOCK_SKEW_SEC == 0.
+    sync._update_clock_skew(sync.email.utils.format_datetime(now + timedelta(seconds=5)))
+    assert sync._quote_now() > now + timedelta(seconds=3)
+    monkeypatch.setattr(sync, "_CLOCK_SKEW_UNTIL", 0.)
+    assert sync._quote_now() < now + timedelta(seconds=2)

@@ -67,5 +67,13 @@ const stale=()=>{
   assert.match(get('aucSummaryStrip').innerHTML,/平均高开 \(1\/2\).*\+2\.00%/s,'missing open returns must not dilute the average with zero');
   assert.match(get('aucSummaryStrip').innerHTML,/合计竞价额.*未核验/s,'an incomplete amount sum must not be presented as a complete total');
   assert.match(get('aucTableBody').innerHTML,/未核验/,'a missing auction amount must not show0万');
+  assert.doesNotMatch(get('aucSummaryStrip').innerHTML,/0板/,'unknown limits cannot be counted as failures');
+  context.state.aucShowStats=true;
+  context.state.aucStats=[{pattern:'弱转强',n:6,close_samples:4,limit_samples:2,limit_hits:1,limit_rate:50},
+    {pattern:'高开强攻',n:3,close_samples:0,limit_samples:0,limit_hits:0,limit_rate:null,open_win:null}];
+  context.renderCallAuction();
+  const ledger=get('aucStatsWrap').innerHTML;
+  assert.match(ledger,/4 \/ 6.*50\.0% \(1\/2\)/s);
+  assert.match(ledger,/0 \/ 3.*>--<\/td>\s*<\/tr>/s);
   console.log('Auction pending deduplication, request races, coverage, missing-source fallback and stale-state checks passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

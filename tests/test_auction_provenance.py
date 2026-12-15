@@ -42,7 +42,7 @@ def test_legacy_auction_schema_migrates_without_promoting_unknown_amounts(auctio
 
 @pytest.mark.parametrize("source", ["snapshot_0925", "trends_0925", "trades_0925"])
 def test_frozen_auction_evidence_replaces_legacy_and_remains_immutable(auction_db, source):
-    day = datetime.now(db._CHINA_TZ).date().isoformat()
+    day = (datetime.now(db._CHINA_TZ).date() - timedelta(days=1)).isoformat()
     row = dict(code="sh.600001", name="fixture", open=10., close=11., prev_close=10.,
                auc_amt_wan=1.234567, pattern="弱转强", pctChg=10., is_limit_up=True)
     db.auction_log_save(day, [dict(row, auc_amt_wan=99.)])
@@ -59,6 +59,15 @@ def test_frozen_auction_evidence_replaces_legacy_and_remains_immutable(auction_d
     snapshots[row["code"]]["open"] = 10.01
     assert db.auction_log_verified_amounts(day, snapshots=snapshots) == {}
     assert db.auction_log_unverified_count() == 1
+    stats, = db.auction_log_stats()
+    assert stats["close_samples"] == 0 and stats["open_win"] is stats["limit_rate"] is None
+    stamp = day.replace("-", "") + "150002"
+    updates = [(11., 10., stamp, 11., row["code"], 10., 10.)]
+    for bad in ("145959", "156100", "1600xx"):
+        db.auction_log_update_close(day, [(10., 0., stamp[:8] + bad, 11., row["code"], 10., 10.)])
+    assert db.auction_log_stats()[0]["close_samples"] == 0
+    db.auction_log_update_close(day, updates)
+    db.auction_log_update_close(day, [(10., 0., stamp[:8] + "150001", 11., row["code"], 10., 10.)])
     stats, = db.auction_log_stats()
     assert stats["n"] == stats["limit_hits"] == 1 and stats["open_avg"] == 10.
     assert stats["limit_rate"] == stats["open_win"] == 100.
@@ -105,3 +114,19 @@ def test_raw_auction_invalid_batch_cannot_partially_write(auction_db, change):
     with pytest.raises(ValueError):
         db.auction_observations_save("2000-01-01", [row, dict(row, **change)])
     assert db.auction_observations_load("2000-01-01") == {}
+
+
+def test_auction_stats_use_matching_daily_bars_not_intraday_legacy_marks(auction_db):
+    day = (datetime.now(db._CHINA_TZ).date() - timedelta(days=1)).isoformat()
+    rows = [dict(code=f"sh.60000{i}", open=10., prev_close=10., pattern="弱转强", auc_amt_wan=123.) for i in range(4)]
+    db.auction_log_save(day, rows, source="snapshot_0925")
+    with db.connect() as conn:
+        conn.execute("UPDATE auction_log SET close_px=11,day_pct=10,hit_limit=1")
+        conn.executemany("INSERT INTO daily(code,date,open,close,pctChg,volume) VALUES(?,?,?,?,?,10000)", [
+            ("sh.600000", day, 10., 9., -10.), ("sh.600001", day, 9.8, 9., -10.),
+            ("sh.600002", day, 10., 9., 5.),
+        ])
+    stats, = db.auction_log_stats()
+    assert stats["n"] == 4 and stats["close_samples"] == 1
+    assert stats["limit_samples"] == 0 and stats["limit_rate"] is None
+    assert stats["open_win"] == 0 and stats["open_avg"] == stats["day_avg"] == -10

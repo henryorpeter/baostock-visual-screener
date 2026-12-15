@@ -677,3 +677,25 @@ def test_radar_never_scores_expired_intraday_rank_cache(clock, monkeypatch):
     assert sync._cached_hot_code_sets() == ({CODE}, set())
     cache["ts"] -= sync._HOT_TTL + 1
     assert sync._cached_hot_code_sets() == (set(), set())
+
+
+@pytest.mark.parametrize("conflict", [None, "volume", "basis"])
+def test_resumption_rechecks_full_adjustment_without_requiring_halt_placeholders(cache_db, monkeypatch, conflict):
+    first, last, halt, end = "2026-12-01", "2026-12-09", "2026-12-10", "2026-12-11"
+    db._cache_write(pd.concat([bars([first, last], 3.58), bars([end], 3.53).assign(pctChg=3.52, isST="1")]))
+    with db.connect() as conn:
+        conn.execute("INSERT INTO daily(code,date,open,high,low,close) VALUES(?,?,3.58,3.58,3.58,3.58)", (CODE, halt))
+    monkeypatch.setattr(sync, "_recent_trade_days", lambda *a: (end, halt))
+    def history(code, start, through, **kwargs):
+        assert start == first
+        before = bars([first, last], 3.58 if conflict == "basis" else 3.41)
+        if conflict == "volume":
+            before.loc[0, "volume"] = 20000
+        return pd.concat([before, bars([end], 3.53).assign(pctChg=3.52)]).assign(isST="1")
+    for key in ("_history_eastmoney", "_history_http", "_history_sina"):
+        monkeypatch.setattr(sync, key, history)
+    result = sync.update_cache([(CODE, "ST测试")], last, end, None)
+    assert result["updated"] == int(not conflict) and result["failed"] == int(bool(conflict))
+    data = db._cache_read(CODE, first, end)
+    assert data.close.tolist() == [3.58 if conflict else 3.41] * 2 + [3.53]
+    assert data.isST.tolist() == ["0", "0", "1"]

@@ -169,7 +169,8 @@ def test_scan_recovers_only_prefiltered_candidates_and_records_provenance(auctio
         assert result["auction_source"] == expected_source
         assert result["items"][0]["auc_amt_wan"] * 10000 == AMOUNT
         with db.connect() as conn:
-            assert conn.execute("SELECT source FROM auction_log WHERE code=?", (CODE,)).fetchone()[0] == expected_source
+            saved = conn.execute("SELECT source,close_px,close_ts FROM auction_log WHERE code=?", (CODE,)).fetchone()
+            assert saved == (expected_source, None if live else 10.5, None if live else snap["quote_ts"])
     finally:
         db._invalidate_status_cache()
         shutil.rmtree(folder, ignore_errors=True)

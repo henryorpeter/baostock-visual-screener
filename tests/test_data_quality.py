@@ -73,11 +73,12 @@ def test_forward_returns_use_exact_market_sessions_and_valid_prices(data_db):
     days = pd.bdate_range('2026-01-05', periods=13).strftime('%Y-%m-%d').tolist()
     first, second, stale = 'sh.600001', 'sh.600002', 'sh.600003'
     with db.connect() as conn:
-        conn.executemany('INSERT INTO daily (code,date,close) VALUES (?,?,?)', [
+        conn.executemany('INSERT INTO daily (code,date,close,volume) VALUES (?,?,?,10000)', [
             (code, day, 10. + i if code == first else 10. - i / 10.)
             for code in (first, second, stale) for i, day in enumerate(days)
             if not (code == first and i == 5 or code == stale and i == 0)
         ])
+        conn.execute('INSERT INTO daily(code,date,close,volume) VALUES(?,?,?,0)', (first, days[5], 12.))
         conn.execute('UPDATE daily SET close=0 WHERE code=? AND date=?', (second, days[10]))
     hits = pd.DataFrame([{'代码': code, '策略': '测试', '收盘': 10.} for code in (first, second, stale)])
     result = engine.compute_forward_returns(hits, days[0]).iloc[0]
@@ -107,7 +108,7 @@ def test_legacy_estimates_are_not_traded_or_promoted_on_turnover_patch(data_db):
 def test_previous_five_day_gain_requires_six_closes(data_db):
     days = pd.bdate_range('2026-01-05', periods=7).strftime('%Y-%m-%d').tolist()
     with db.connect() as conn:
-        conn.executemany('INSERT INTO daily (code,date,close) VALUES (?,?,?)',
+        conn.executemany('INSERT INTO daily (code,date,close,volume) VALUES (?,?,?,10000)',
                          [('sh.600001', day, 10. + i) for i, day in enumerate(days)])
     assert db.prev_day_summary(days[5])[1]['sh.600001']['gain_5d'] is None
     assert db.prev_day_summary(days[6])[1]['sh.600001']['gain_5d'] == 50.

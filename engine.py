@@ -19,6 +19,7 @@ _ARRAY_CACHE_LOCK = threading.Lock()
 _ARRAY_LOAD_LOCK = threading.Lock()
 _ARRAY_CACHE = OrderedDict()
 _FEAT_CACHE = OrderedDict()
+MIN_SCREEN_BARS = 70
 _PULLBACK_STRATEGIES = frozenset(("上升趋势跌停反包", "涨停洗盘策略"))
 
 
@@ -56,7 +57,7 @@ def _snapshot_error(q, now, *, _ctx=None):
         return "快照时间无效"
     raw_hm = raw[8:10] + ":" + raw[10:12]
     raw_date = f"{raw[0:4]}-{raw[4:6]}-{raw[6:8]}"
-    if stamp > now or q.get("date") != raw_date or raw_hm < "09:30":
+    if stamp > now or q.get("date") != raw_date or raw_hm < "09:30" or "11:30" < raw_hm < "13:00":
         return "快照日期或时间不匹配"
     if _ctx is not None:
         now_date, now_weekday, now_hm, cutoff_min = _ctx
@@ -74,7 +75,7 @@ def _snapshot_error(q, now, *, _ctx=None):
         if (now_weekday < 5 and now_hm >= "09:30"
                 or not 0 <= (now_date - stamp.date()).days <= 7 or raw_hm < "15:00"):
             return "未取得当日行情"
-    elif stamp < cutoff_min:
+    elif stamp < cutoff_min or (now_hm >= "15:00" and raw_hm < "15:00"):
         return "快照过期"
     return ""
 
@@ -357,8 +358,8 @@ def _load_market_arrays_raw(start, end):
         # +date 抑制 idx_daily_date，直接按主键 (code, date) 顺序扫描：零临时盘排序，速度快 3 倍且规避 Windows %TEMP% 报错
         rows = conn.execute(
             f"SELECT code,date,open,high,low,close,volume,{db.DAILY_AMOUNT_SQL},"
-            "CASE WHEN turn_source IS NOT NULL THEN turn END,pctChg "
-            "FROM daily WHERE +date BETWEEN ? AND ? AND close IS NOT NULL ORDER BY code,date",
+            "CASE WHEN TRIM(turn_source)<>'' THEN turn END,pctChg "
+            "FROM daily WHERE +date BETWEEN ? AND ? AND close IS NOT NULL AND volume>0 ORDER BY code,date",
             (start, end),
         )
         market = {}
@@ -716,7 +717,7 @@ def screen(
                 last_turn = float(t[-1]) if len(t) else math.nan
             if not len(c) or (window_start_str is not None and str(dates[-1])[:10] < window_start_str):
                 stats["missing"] += 1
-            elif len(c) < 70:
+            elif len(c) < MIN_SCREEN_BARS:
                 stats["short"] += 1
             elif not (0 < v[-1] < math.inf and 0 < l[-1] <= c[-1] <= h[-1] < math.inf
                       and l[-1] <= o[-1] <= h[-1]):
@@ -808,7 +809,7 @@ def compute_forward_returns(result_df, signal_end_str):
             return pd.DataFrame()
         for code, initial, day, close in conn.execute(
             "SELECT d.code, b.close, d.date, d.close FROM daily d "
-            "JOIN daily b ON b.code=d.code AND b.date=? WHERE d.date IN (?,?)",
+            "JOIN daily b ON b.code=d.code AND b.date=? WHERE d.date IN (?,?) AND b.volume>0 AND d.volume>0",
             (cutoff, dates[4], dates[9] if len(dates) >= 10 else None),
         ):
             if (not isinstance(initial, (int, float)) or not math.isfinite(initial) or initial <= 0

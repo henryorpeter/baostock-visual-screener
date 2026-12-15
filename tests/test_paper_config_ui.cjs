@@ -5,8 +5,10 @@ const path = require('node:path');
 const vm = require('node:vm');
 const source=fs.readFileSync(path.join(__dirname,'../static/app.js'),'utf8');
 const elements=new Map(),payloads=[],toasts=[];
+const html=fs.readFileSync(path.join(__dirname,'../static/index.html'),'utf8');
+const advanced=html.slice(html.indexOf('id="ptAdvGuardDetails"'),html.indexOf('</details>',html.indexOf('id="ptAdvGuardDetails"')));
 const element=id=>{
- if(!elements.has(id))elements.set(id,{value:'',valid:true,reportValidity(){return this.valid;},focus(){},addEventListener(_,fn){this.click=fn;}});
+ if(!elements.has(id))elements.set(id,{id,value:'',valid:true,contains(input){return advanced.includes('id="'+input.id+'"');},reportValidity(){return this.valid;},focus(){},addEventListener(_,fn){this.click=fn;}});
  return elements.get(id);
 };
 const state={paperSelectedStrats:new Set(['趋势策略']),paperActionBusy:false};
@@ -17,11 +19,16 @@ const context=vm.createContext({state,$:element,finiteNumber:v=>v==null||String(
 const start=source.indexOf('    $("btnPtSaveCfg")?.addEventListener(');
 vm.runInContext(source.slice(start,source.indexOf('    $("btnPtTestNotify")?.addEventListener(',start)),context);
 for(const [id,value] of Object.entries({ptInitialCash:100000,ptMaxPos:5,ptMaxPosPct:20,ptStopLoss:5,ptTrailAct:8,ptTrailDrop:2.5,ptMaxHold:0,ptMinAmt:0}))element(id).value=String(value);
+for(const [,id,value] of advanced.matchAll(/<input type="number" id="(pt\w+)"[^>]*value="([^"]+)"/g))element(id).value=value;
 (async()=>{
  await element('btnPtSaveCfg').click();
  assert.equal(payloads[0].max_hold_days,0,'0 means no holding-day limit and must not become15');
  assert.equal(payloads[0].min_amount_yi,0,'valid zero liquidity threshold must not become1');
  assert.equal(state.paperActionBusy,false);
+ assert.equal(payloads[0].confirm_rounds,1);
+ element('ptConfirmRounds').valid=false;await element('btnPtSaveCfg').click();
+ assert.equal(element('ptAdvGuardDetails').open,true);assert.equal(payloads.length,1);
+ element('ptConfirmRounds').valid=true;
  element('ptStopLoss').valid=false;await element('btnPtSaveCfg').click();assert.equal(payloads.length,1,'native range/step failures must block save');
  element('ptStopLoss').valid=true;
  for(const value of ['', 'NaN','Infinity']){element('ptMaxHold').value=value;await element('btnPtSaveCfg').click();assert.equal(payloads.length,1,'blank and nonfinite numbers must not silently become defaults');}

@@ -208,11 +208,11 @@ def _watchlist_with_quotes():
                 f"""
                 WITH mx AS (
                     SELECT w.code, MAX(d.date) AS last_d
-                    FROM wl_q w LEFT JOIN daily d ON d.code = w.code
+                    FROM wl_q w LEFT JOIN daily d ON d.code = w.code AND d.volume>0
                     GROUP BY w.code
                 )
                 SELECT m.code, d.date, d.close, d.pctChg,
-                    CASE WHEN d.turn_source IS NOT NULL THEN d.turn END, {db.DAILY_AMOUNT_SQL}
+                    CASE WHEN TRIM(d.turn_source)<>'' THEN d.turn END, {db.DAILY_AMOUNT_SQL}
                 FROM mx m LEFT JOIN daily d ON d.code = m.code AND d.date = m.last_d
                 """
             )
@@ -488,7 +488,11 @@ def _run_screen_core(body, emit=None):
     lookback_start = min(start_dt, end_dt - timedelta(days=210))
     db_rows, db_newest, db_rev = version
     need_live_snaps = live and end_str >= today_dt.isoformat()
-    f_snaps = paper_trader._PICK_IO_POOL.submit(sync._fetch_tencent_snapshots, selected) if need_live_snaps else None
+    if need_live_snaps:
+        snapshot_deadline = time.monotonic() + 8.
+        f_snaps = paper_trader._PICK_IO_POOL.submit(sync._fetch_tencent_snapshots, selected, timeout=3, attempts=1)
+    else:
+        f_snaps = None
     frames = engine.load_market_arrays(
         lookback_start.strftime("%Y-%m-%d"), end_str, db_rows, db_newest, db_rev
     )
@@ -505,8 +509,9 @@ def _run_screen_core(body, emit=None):
     if need_live_snaps:
         _report(18, f"正在获取 {len(selected):,} 只股票的最新快照并核验时间、量额和复权口径…", 0, len(selected), 0)
         try:
-            raw_snapshots = f_snaps.result() if f_snaps is not None else sync._fetch_tencent_snapshots(selected)
+            raw_snapshots = f_snaps.result(timeout=max(0., snapshot_deadline - time.monotonic()))
         except Exception:
+            f_snaps.cancel()
             raw_snapshots = {}
         history_day = sync._live_history_day(raw_snapshots, paper_trader._now_cn())
         frames, snapshots, analysis = engine.merge_live_market(
@@ -1394,7 +1399,7 @@ async def api_auction_stats(request):
     unverified = await asyncio.to_thread(db.auction_log_unverified_count, days)
     notice = (f"{unverified} 条旧记录的竞价来源未核验，已保留但不计入统计。" if unverified else "")
     return JSONResponse({"days": days, "stats": stats, "unverified_count": unverified,
-                         "notice": notice + "仅统计已核验日期与来源的真实竞价记录；盘后扫描的评分使用扫描时人气，不代表09:25当时评分。"})
+                         "notice": notice + "仅统计来源已核验的竞价记录。收益仅用已核验收盘价，封板率另需明确涨停价。盘后评分不代表09:25当时评分。"})
 
 
 async def api_leaders(request):

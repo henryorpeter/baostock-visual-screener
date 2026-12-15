@@ -1293,6 +1293,8 @@ def test_live_position_refresh_revalues_one_snapshot_without_writing(paper_db, m
     ("10:00", "20261210150000", "delayed"),
     ("12:00", "20261211113000", "paused"),
     ("12:00", "20261211093000", "delayed"),
+    ("12:00", "20261211115500", "delayed"),
+    ("15:00", "20261211145959", "delayed"),
     ("15:01", "20261211150000", "closed"),
     ("15:01", "20261211100000", "delayed"),
     ("10:00", "20261211100100", "invalid"),
@@ -1383,12 +1385,13 @@ def test_advanced_guards_atr_sizing_partial_tp_calibration_and_regimes(paper_db,
     assert "近5日回撤" in pt._check_account_cooldown(cfg_cd, [], eq_dd, "2026-12-14")
 
     # 3. 分时均价(VWAP) + 防冲高回落
-    monkeypatch.setattr(pt.sync, "fetch_intraday_minute", lambda *a, **k: {
-        "quote": {"high": 10.60}, "points": [{"price": 10.20, "avg": 10.35}],
-    })
-    assert "低于分时均价" in pt._check_vwap_pullback("sh.600001", 10.20, {**pt.DEFAULT_CONFIG, "vwap_guard_enabled": True})
-    assert "冲高回落" in pt._check_vwap_pullback("sh.600001", 10.20, {**pt.DEFAULT_CONFIG, "max_intraday_pullback_pct": 2.0})
-    assert pt._check_vwap_pullback("sh.600001", 10.50, {**pt.DEFAULT_CONFIG, "vwap_guard_enabled": True, "max_intraday_pullback_pct": 2.0}) == ""
+    q = dict(price=10.20, high=10.60, low=10., amount=10350000, volume=1000000)
+    guard = dict(vwap_guard_enabled=True, max_intraday_pullback_pct=2.)
+    assert "低于分时均价" in pt._check_vwap_pullback(q, guard)
+    assert "冲高回落" in pt._check_vwap_pullback(q, {"max_intraday_pullback_pct": 2.})
+    assert pt._check_vwap_pullback(dict(q, price=10.50), guard) == ""
+    for change in (dict(amount=None), dict(volume=0), dict(amount=1035), dict(high=None)):
+        assert pt._check_vwap_pullback(dict(q, **change), guard)
 
     # 4. ATR 动态止损 & 以损定仓（高波动自动降仓位）
     cfg_atr = {**pt.DEFAULT_CONFIG, "max_pos_pct": 50.0, "atr_sizing_enabled": True, "atr_stop_mult": 2.0, "risk_per_trade_pct": 1.0, "slippage_bps": 0.0}
@@ -1506,3 +1509,68 @@ def test_advanced_guards_atr_sizing_partial_tp_calibration_and_regimes(paper_db,
     with db.connect() as conn:
         uids = {r[0] for r in conn.execute("SELECT uid FROM radar_log").fetchall()}
     assert "old-1" not in uids and "new-1" in uids
+
+
+@pytest.mark.parametrize("coverage", [0, 5, 10])
+def test_replay_index_coverage_and_benchmark_identity(replay_market, coverage):
+    dates, cfg = replay_market
+    cfg.update(market_guard_enabled=True, market_min_up_ratio=0., market_max_idx_drop=1.)
+    with db.connect() as conn:
+        conn.execute("UPDATE daily SET pctChg=-5,low=9.5,close=9.5 WHERE code='sh.600002' AND date=?", (dates[0],))
+        conn.executemany("INSERT INTO daily(code,date,open,high,low,close,pctChg,volume,turn,turn_source) "
+                         "VALUES('sh.000001',?,3000,3100,2990,?,?,10000,5,'test')",
+                         [(d, 3000 + i * 10, 0. if i == 0 else 1000 / (2990 + i * 10))
+                          for i, d in enumerate(dates[:coverage])])
+    result = pt.run_backtest(10, cfg)
+    metrics = result["metrics"]
+    assert metrics["benchmark_name"] == ("上证指数" if coverage == 10 else "本地股票等权")
+    assert metrics["missing_index_days"] == max(0, 9 - coverage)
+    assert metrics["benchmark_return_pct"] == (3. if coverage == 10 else 2.5)
+    assert result["turnover_coverage"]["traded_rows"] == 20
+    assert any(t["trade_date"] == dates[1] and t["action"] == "BUY" for t in result["trades"])
+    assert all(t["code"] != "sh.000001" for t in result["trades"])
+
+
+def test_replay_negative_day_evaluates_only_pullback_strategies(replay_market, monkeypatch):
+    dates, cfg = replay_market
+    cfg["strategies"] = ["2560战法", "上升趋势跌停反包", "RPS强势突破"]
+    with db.connect() as conn:
+        conn.execute("UPDATE daily SET close=9.8, low=9.8, pctChg=-2 WHERE date=?", (dates[0],))
+    seen = []
+    def record(feat, strategies, **kw):
+        if feat[3][-1] == 9.8:
+            seen.extend(strategies)
+        return []
+    monkeypatch.setattr(pt.engine, "_eval_strategies_np", record)
+    pt.run_backtest(10, cfg)
+    assert seen == ["上升趋势跌停反包"]
+
+
+def test_confirm_rounds_require_new_valid_signals_and_reset_on_rejection(paper_db, monkeypatch):
+    dates = _seed_policy_market(80, count=1)
+    now = (pd.Timestamp(dates[-1]) + pd.offsets.BDay()).to_pydatetime().replace(hour=10, tzinfo=pt._CHINA_TZ)
+    monkeypatch.setattr(pt, "_now_cn", lambda: now)
+    pt.save_config({"enabled": True, "confirm_rounds": 2, "min_score": 50., "max_positions": 1})
+    manager = pt.get_manager()
+    price = db._cache_read("sh.600001", dates[-1], dates[-1]).close.iloc[0]
+    item = dict(code="sh.600001", name="确认测试", price=price, signal_date=now.date().isoformat(),
+                signal_ts=now.strftime("%Y%m%d%H%M%S"), analysis_mode="intraday", history_date=dates[-1],
+                strategy_main="2560战法", strategies=["2560战法"], reason="信号", score=60., amount_yi=3., draw_note="")
+    monkeypatch.setattr(pt, "select_good_stocks", lambda **kw: {"items": [item]})
+    monkeypatch.setattr(manager, "_dispatch_notify_async", lambda *a, **k: None)
+    def prices(codes, **kw):
+        return {code: dict(price=float(price), prev_close=price, pctChg=0., date=now.date().isoformat(),
+                           quote_ts=now.strftime("%Y%m%d%H%M%S"), source="腾讯行情", is_st=False, tradable=True,
+                           limit_up=round(price*1.1, 2), limit_down=round(price*.9, 2)) for code in codes}
+    monkeypatch.setattr(manager, "_latest_prices_for", prices)
+    for score, fresh in [(60, True), (60, False), (10, True), (60, True)]:
+        now += pt.timedelta(seconds=1)
+        if fresh:
+            item["signal_ts"] = now.strftime("%Y%m%d%H%M%S")
+        item["score"] = score
+        manager.run_cycle()
+        assert not db.paper_trades_load()
+    now += pt.timedelta(seconds=1)
+    item["signal_ts"] = now.strftime("%Y%m%d%H%M%S")
+    manager.run_cycle()
+    assert len(db.paper_trades_load()) == 1
