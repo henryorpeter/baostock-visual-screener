@@ -44,21 +44,39 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
         shell: python
         run: |
-          import hashlib, json, os, subprocess, sys
+          import hashlib, os, sys
           from pathlib import Path
+          import requests
           sys.path.insert(0, os.environ['GITHUB_WORKSPACE'])
           from software_update import VERSION
           tag = os.environ['RELEASE_TAG']
           assert tag == 'v' + VERSION, 'Release tag must match the packaged version'
-          release = json.loads(subprocess.check_output([
-              'gh', 'release', 'view', tag, '--json', 'isDraft,targetCommitish'
-          ], text=True, encoding='utf-8'))
-          assert release['isDraft'] is True, 'Only draft Releases may receive replacement assets'
-          assert release['targetCommitish'] == os.environ['GITHUB_SHA'], 'Release must target this exact build commit'
+          api = 'https://api.github.com/repos/' + os.environ['GITHUB_REPOSITORY']
+          session = requests.Session()
+          session.headers.update({'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json'})
+          response = session.get(api + '/releases', params={'per_page': 100}, timeout=30)
+          response.raise_for_status()
+          matches = [release for release in response.json() if release['tag_name'] == tag]
+          assert len(matches) == 1, 'Matching draft Release was not found in recent releases'
+          release = matches[0]
+          assert release['draft'] is True, 'Only draft Releases may receive replacement assets'
+          assert release['target_commitish'] == os.environ['GITHUB_SHA'], 'Release must target this exact build commit'
           archive = Path('dist/KLineRadar-Windows-x64.zip')
           with archive.open('rb') as content:
               digest = hashlib.file_digest(content, 'sha256').hexdigest()
           checksums = Path('dist/SHA256SUMS.txt')
           checksums.write_text(digest + '  ' + archive.name + '\n', encoding='utf-8')
-          subprocess.run(['gh', 'release', 'upload', tag, str(archive), str(checksums), '--clobber'], check=True)
+          for path, content_type in ((archive, 'application/zip'), (checksums, 'text/plain')):
+              for asset in release['assets']:
+                  if asset['name'] == path.name:
+                      response = session.delete(api + '/releases/assets/' + str(asset['id']), timeout=30)
+                      response.raise_for_status()
+              with path.open('rb') as content:
+                  response = session.post('https://uploads.github.com/repos/' + os.environ['GITHUB_REPOSITORY'] + '/releases/' + str(release['id']) + '/assets',
+                      params={'name': path.name}, headers={'Content-Type': content_type}, data=content, timeout=(10, 180))
+              response.raise_for_status()
+              asset = response.json()
+              assert asset['state'] == 'uploaded' and asset['size'] == path.stat().st_size
+              with path.open('rb') as content:
+                  assert asset['digest'] == 'sha256:' + hashlib.file_digest(content, 'sha256').hexdigest()
           print('Uploaded Windows package SHA-256:', digest)
