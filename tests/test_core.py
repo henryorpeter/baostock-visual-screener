@@ -1303,7 +1303,7 @@ def test_hot_ranks_dual_merge_and_api(isolated_db, monkeypatch):
         {"rank": 2, "code": "sz.002261", "name": "sz.002261", "pctChg": None, "rank_chg": 3,
          "hot_val": "", "concepts": [], "pop_tag": "", "reason": ""},
     ])
-    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, progress=None: {
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, progress=None, **kwargs: {
         "sz.000158": {"name": "常山北明", "date": "2026-12-11", "quote_ts": "20261211150000", "close": 22.00, "prev_close": 20.00, "pctChg": 10.0, "turn": 15.2, "amount": 3.5e9, "limit_up": 22.00},
         "sh.600410": {"name": "华胜天成", "date": "2026-12-11", "quote_ts": "20261211150000", "close": 11.20, "prev_close": 10.46, "pctChg": 7.07, "turn": 12.1, "amount": 1.8e9, "limit_up": 11.51},
         "sz.002261": {"name": "拓维信息", "date": "2026-12-11", "quote_ts": "20261211150000", "close": 30.80, "prev_close": 28.00, "pctChg": 10.0, "turn": 18.0, "amount": 4.2e9, "limit_up": 30.80},

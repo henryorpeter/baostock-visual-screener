@@ -25,6 +25,7 @@ def sandbox_cache(tmp_path_factory):
 @pytest.fixture(autouse=True)
 def no_background_schedulers(monkeypatch):
     monkeypatch.setattr(sync, "_fetch_leader_themes", lambda *a, **kw: None)
+    monkeypatch.setattr(sync, "_hot_stock_profiles", lambda codes: {})
     monkeypatch.setattr(sync.AutoSyncManager, "start", lambda self: None)
     monkeypatch.setattr(sync.IntradayRadar, "_ensure_thread", lambda self: None)
     monkeypatch.setattr(paper_trader.PaperTradingManager, "ensure_background", lambda self: None)

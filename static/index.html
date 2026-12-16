@@ -4,12 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=185" />
+  <link rel="stylesheet" href="/static/app.css?v=187" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=166" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=193" defer></script>
+  <script src="/static/app.js?v=196" defer></script>
   <script src="/static/review-toolbox.js?v=163" defer></script>
 </head>
 <body>
@@ -735,7 +735,7 @@
             <button class="seg-btn" data-board="ths" type="button">同花顺热榜 <span class="mono" id="hotCntThs">0</span></button>
             <button class="seg-btn" data-board="em" type="button">东财人气榜 <span class="mono" id="hotCntEm">0</span></button>
           </div>
-          <input class="dock-search hot-search" id="hotSearchInput" type="text" placeholder="过滤代码 / 名称 / 概念" aria-label="过滤人气热榜" />
+          <input class="dock-search hot-search" id="hotSearchInput" type="text" placeholder="过滤代码 / 名称 / 行业" aria-label="过滤人气热榜" />
           <button class="btn-secondary" id="btnHotRefresh" type="button">刷新</button>
         </div>
       </div>
@@ -750,7 +750,7 @@
               <th class="num">现价</th>
               <th class="num">涨跌幅</th>
               <th class="num">换手 / 额</th>
-              <th>概念与上榜亮点</th>
+              <th>上榜亮点</th>
               <th class="col-act">自选</th>
             </tr>
           </thead>
@@ -1214,7 +1214,7 @@
         <div class="pt-panel-head">
           <div class="pt-panel-title-group">
             <span class="pt-panel-title">策略候选</span>
-            <div class="pt-picks-meta mono" id="ptPicksMeta" role="status" aria-atomic="true">点击「按最新行情精选」生成</div>
+            <div class="pt-picks-meta mono" id="ptPicksMeta" role="status" aria-atomic="true">进入页面后自动筛选 · 每分钟更新</div>
           </div>
           <div class="pt-picks-tools">
             <div class="seg-group" id="ptPicksFilterSeg">
@@ -1228,7 +1228,7 @@
         <div class="pt-context-strip hidden" id="ptContextStrip"></div>
         <div class="pt-rejected-bar hidden" id="ptRejectedBar"></div>
         <div class="pt-picks-grid" id="ptPicksList">
-          <div class="pt-empty">点击上方「按最新行情精选」，使用最新有效快照重算策略与画线结构；盘中信号未收盘</div>
+          <div class="pt-empty">正在加载策略候选，已保存的结果会持续显示</div>
         </div>
       </section>
       </div>

@@ -158,15 +158,16 @@ def _quote_time_status(stamp, expected_date=None, now=None):
     day, hm = stamp.date().isoformat(), stamp.strftime("%H:%M")
     if expected_date and day != expected_date:
         return "date_mismatch"
-    if stamp > now or "11:30" < hm < "13:00":
-        return "invalid"
     today, now_hm = now.date().isoformat(), now.strftime("%H:%M")
+    in_lunch = (day == today and "11:30" < now_hm < "13:00")
+    if stamp > now or ("11:30" < hm < "13:00" and not in_lunch):
+        return "invalid"
     if day == today and ("09:30" <= now_hm <= "11:30" or "13:00" <= now_hm < "15:00"):
         return "live" if hm >= "09:30" and 0 <= (now - stamp).total_seconds() <= 90 else "stale"
     if day < today or now_hm >= "15:00":
         return "snapshot" if hm >= "15:00" else "stale"
-    if "11:30" < now_hm < "13:00":
-        return "snapshot" if "11:29" <= hm <= "11:30" else "stale"
+    if in_lunch:
+        return "snapshot" if "11:29" <= hm < "13:00" else "stale"
     return "stale"
 
 
@@ -5028,6 +5029,7 @@ def fetch_market_hotmap(force=False):
 # ==================== 全市场人气热榜（同花顺 + 东方财富双榜聚合 · 30秒缓存） ====================
 
 _HOT_LOCK = threading.Lock()
+_HOT_FETCH_LOCK = threading.Lock()
 _HOT_CACHE = {"ts": 0.0, "day": "", "data": None}
 _HOT_TTL = 30.0
 
@@ -5055,6 +5057,8 @@ def _fmt_hot_heat(val):
         v = float(val)
     except (TypeError, ValueError):
         return ""
+    if not math.isfinite(v) or v <= 0:
+        return ""
     if v >= 1e8:
         return f"{v / 1e8:.2f}亿"
     if v >= 1e4:
@@ -5072,15 +5076,20 @@ def _fetch_ths_hot(limit=100):
         retries=2,
     )
     items = ((payload or {}).get("data") or {}).get("stock_list") or []
+    if (payload or {}).get("status_code", 0) != 0 or not isinstance(items, list):
+        raise RuntimeError("同花顺榜单响应异常")
     out = []
     seen = set()
     for idx, row in enumerate(items, 1):
+        if not isinstance(row, dict):
+            continue
         code = _norm_ashare_code(row.get("code"))
         if not code or code in seen:
             continue
         seen.add(code)
-        tag_obj = row.get("tag") or {}
-        concepts = [str(c).strip() for c in (tag_obj.get("concept_tag") or []) if str(c).strip()][:4]
+        tag_obj = row.get("tag") if isinstance(row.get("tag"), dict) else {}
+        raw_concepts = tag_obj.get("concept_tag") or []
+        concepts = list(dict.fromkeys(c.strip() for c in raw_concepts if isinstance(c, str) and c.strip()))[:4] if isinstance(raw_concepts, list) else []
         pop_tag = str(tag_obj.get("popularity_tag") or "").strip()
         raw_reason = str(row.get("analyse_title") or row.get("analyse") or "").strip()
         reason = re.sub(r"\s+", " ", raw_reason)
@@ -5129,9 +5138,13 @@ def _fetch_em_hot(limit=100):
     resp.raise_for_status()
     payload = resp.json()
     items = (payload or {}).get("data") or []
+    if not isinstance(items, list):
+        raise RuntimeError("东方财富榜单响应异常")
     out = []
     seen = set()
     for idx, row in enumerate(items, 1):
+        if not isinstance(row, dict):
+            continue
         code = _norm_ashare_code(row.get("sc"))
         if not code or code in seen:
             continue
@@ -5160,39 +5173,104 @@ def _fetch_em_hot(limit=100):
     return out
 
 
+def _hot_stock_profiles(codes):
+    """Reuse seven-day company profiles; bound cold metadata work so ranks stay responsive."""
+    profiles = {code: db.stock_profile_get(code) for code in codes}
+    pending = {_IO_POOL.submit(fetch_stock_profile, code): code for code, value in profiles.items() if not value}
+    try:
+        for future in as_completed(pending, timeout=3):
+            try:
+                profiles[pending[future]] = future.result()
+            except Exception:
+                pass
+    except TimeoutError:
+        pass
+    finally:
+        for future in pending:
+            future.cancel()
+    return {code: value for code, value in profiles.items() if value and value.get("available")}
+
+
 def fetch_hot_ranks(force=False):
-    """并发拉取同花顺 + 东方财富人气热榜，并批量补齐实时行情、换手/成交额与双榜共振标记。"""
-    now = time.monotonic()
-    today = datetime.now(_CHINA_TZ).date().isoformat()
-    if not force:
+    """Coalesce viewers and preserve explicitly stale ranks when both providers fail."""
+    requested_at = time.monotonic()
+    with _HOT_FETCH_LOCK:
+        today = datetime.now(_CHINA_TZ).date().isoformat()
         with _HOT_LOCK:
-            if (_HOT_CACHE["data"] is not None and _HOT_CACHE.get("day") == today
-                    and (now - _HOT_CACHE["ts"]) < _HOT_TTL):
-                return _HOT_CACHE["data"]
+            cached = _HOT_CACHE["data"]
+            ttl = 5 if cached and cached.get("stale") else _HOT_TTL
+            if (cached is not None and _HOT_CACHE.get("day") == today
+                    and (_HOT_CACHE["ts"] >= requested_at or (not force and requested_at - _HOT_CACHE["ts"] < ttl))):
+                return cached
+        result = _refresh_hot_ranks()
+        if not any(result["sources"].values()):
+            if not cached:
+                try:
+                    cached = json.loads(db._setting_get("hot_ranks_display", "") or "null")
+                except (ValueError, TypeError, sqlite3.Error):
+                    cached = None
+            if isinstance(cached, dict) and any(cached.get(key) for key in ("ths", "em")):
+                failed = result
+                result = dict(cached, available=False, stale=True, sources=failed["sources"],
+                              source_errors=failed["source_errors"], quote_count=0,
+                              notice="上游榜单暂未返回，保留上次排名；旧报价不参与交易评分")
+                for key in ("ths", "em", "dual"):
+                    result[key] = [dict(row, price=None, pctChg=None, turn=None, amount_yi=None,
+                                        quote_status="stale", is_limit_up=False, is_limit_down=False)
+                                   for row in cached.get(key, [])]
+                result["quote_missing"] = len(result["ths"]) + len(result["em"])
+        else:
+            try:
+                db._setting_set("hot_ranks_display", json.dumps(result, ensure_ascii=False, allow_nan=False))
+            except (ValueError, sqlite3.Error):
+                pass
+        with _HOT_LOCK:
+            _HOT_CACHE.update(ts=time.monotonic(), day=today, data=result)
+        return result
+
+
+def _refresh_hot_ranks():
+    """并发拉取双榜，逐只核对行情，再补齐行业和概念资料。"""
 
     ths_list, em_list = [], []
     ths_ok = em_ok = False
     f_ths = _LIVE_POOL.submit(_fetch_ths_hot, 100)
     f_em = _LIVE_POOL.submit(_fetch_em_hot, 100)
+    deadline = time.monotonic() + 8
+    source_errors = {}
     try:
-        ths_list = f_ths.result(timeout=8.0)
+        ths_list = f_ths.result(timeout=max(0., deadline - time.monotonic()))
         ths_ok = bool(ths_list)
-    except Exception:
+        if not ths_ok:
+            source_errors["ths"] = "同花顺未返回榜单"
+    except Exception as exc:
+        f_ths.cancel()
+        source_errors["ths"] = f"同花顺请求未成功（{type(exc).__name__}）"
         ths_list = []
     try:
-        em_list = f_em.result(timeout=8.0)
+        em_list = f_em.result(timeout=max(0., deadline - time.monotonic()))
         em_ok = bool(em_list)
-    except Exception:
+        if not em_ok:
+            source_errors["em"] = "东方财富未返回榜单"
+    except Exception as exc:
+        f_em.cancel()
+        source_errors["em"] = f"东方财富请求未成功（{type(exc).__name__}）"
         em_list = []
 
     all_codes = list(dict.fromkeys([x["code"] for x in ths_list] + [x["code"] for x in em_list]))
+    profile_future = _LIVE_POOL.submit(_hot_stock_profiles, all_codes)
     trade_date = _probe_snapshot_date() if all_codes else ""
     snaps = {}
     if all_codes:
         try:
-            snaps = _fetch_tencent_snapshots(all_codes, progress=None)
+            snaps = _fetch_tencent_snapshots(all_codes, progress=None, timeout=3, attempts=1)
         except Exception:
             snaps = {}
+    try:
+        profiles = profile_future.result(timeout=3.5)
+    except Exception:
+        profile_future.cancel()
+        profiles = {}
 
     ths_by_code = {x["code"]: x for x in ths_list}
     em_by_code = {x["code"]: x for x in em_list}
@@ -5216,7 +5294,9 @@ def fetch_hot_ranks(force=False):
                 prev_c = float(snap.get("prev_close") or 0.0)
                 ratio = _board_limit_ratio(code, name, snap.get("date"))
                 lim_dn = _price_limit(prev_c, -ratio) if prev_c > 0 else 0.0
-        concepts = item.get("concepts") or (peer.get("concepts") if peer else []) or []
+        profile = profiles.get(code) or {}
+        industries = profile.get("industries") or []
+        concepts = list(dict.fromkeys((item.get("concepts") or []) + ((peer or {}).get("concepts") or []) + (profile.get("concepts") or [])))
         pop_tag = item.get("pop_tag") or (peer.get("pop_tag") if peer else "") or ""
         reason = item.get("reason") or (peer.get("reason") if peer else "") or ""
         return {
@@ -5230,6 +5310,7 @@ def fetch_hot_ranks(force=False):
             "rank_chg": int(item.get("rank_chg") or 0),
             "hot_val": item.get("hot_val") or (peer.get("hot_val") if peer else "") or "",
             "concepts": concepts,
+            "industries": industries,
             "pop_tag": pop_tag,
             "reason": reason,
             "no_price_limit": bool(valid and snap.get("no_price_limit")),
@@ -5243,7 +5324,7 @@ def fetch_hot_ranks(force=False):
     ths_out = [_enrich(x, em_by_code, "em_rank") for x in ths_list]
     em_out = [_enrich(x, ths_by_code, "ths_rank") for x in em_list]
 
-    # 双榜共振：同时登上同花顺与东方财富前 50 名的市场核心人气龙头，按两榜平均排名排序
+    # 同时登上已获取的两份榜单，按两榜平均排名排序；共振不代表龙头已确认。
     dual_out = []
     for item in ths_out:
         if item["dual"] and item["em_rank"] is not None:
@@ -5261,6 +5342,7 @@ def fetch_hot_ranks(force=False):
     available = bool((ths_ok or em_ok) and trade_date and quote_count)
     res = {
         "updated_at": datetime.now(_CHINA_TZ).strftime("%H:%M:%S"),
+        "rank_fetched_at": datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S"),
         "trade_date": trade_date,
         "available": available,
         "stale": not available,
@@ -5271,12 +5353,8 @@ def fetch_hot_ranks(force=False):
         "em": em_out,
         "dual": dual_out,
         "sources": {"ths_ok": ths_ok, "em_ok": em_ok},
+        "source_errors": source_errors,
     }
-    if ths_ok or em_ok:
-        with _HOT_LOCK:
-            _HOT_CACHE["ts"] = time.monotonic()
-            _HOT_CACHE["day"] = today
-            _HOT_CACHE["data"] = res
     return res
 
 

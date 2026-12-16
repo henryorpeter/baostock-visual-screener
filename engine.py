@@ -57,8 +57,6 @@ def _snapshot_error(q, now, *, _ctx=None):
         return "快照时间无效"
     raw_hm = raw[8:10] + ":" + raw[10:12]
     raw_date = f"{raw[0:4]}-{raw[4:6]}-{raw[6:8]}"
-    if stamp > now or q.get("date") != raw_date or raw_hm < "09:30" or "11:30" < raw_hm < "13:00":
-        return "快照日期或时间不匹配"
     if _ctx is not None:
         now_date, now_weekday, now_hm, cutoff_min = _ctx
     else:
@@ -71,6 +69,10 @@ def _snapshot_error(q, now, *, _ctx=None):
         elif now_hm >= "15:00":
             cutoff = now.replace(hour=15, minute=0, second=0, microsecond=0)
         cutoff_min = cutoff - timedelta(seconds=120)
+    # 午休期间（11:30~13:00）腾讯快照会继续刷新服务器心跳时间，价格仍为上午收盘快照，不能误判为时间异常。
+    in_lunch_break = (stamp.date() == now_date and "11:30" <= now_hm < "13:00")
+    if stamp > now or q.get("date") != raw_date or raw_hm < "09:30" or ("11:30" < raw_hm < "13:00" and not in_lunch_break):
+        return "快照日期或时间不匹配"
     if stamp.date() != now_date:
         if (now_weekday < 5 and now_hm >= "09:30"
                 or not 0 <= (now_date - stamp.date()).days <= 7 or raw_hm < "15:00"):

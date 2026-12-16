@@ -4234,6 +4234,9 @@ textarea:focus-visible {
   max-width: 440px;
 }
 
+.hot-industry, .hot-dock-classification { color: var(--text-secondary); font-size: 11px; line-height: 1.6; }
+.hot-dock-classification { margin-top: 4px; }
+
 .hot-chips-row {
   display: flex;
   align-items: center;

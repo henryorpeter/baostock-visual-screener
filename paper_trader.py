@@ -1337,6 +1337,7 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
     hot_single_top = set()
     leader_map = {}
     leader_sectors = []
+    leader_hot_sectors = []
     inflow_sectors = []
     hot_sector_set = set()
     outflow_sectors = set()
@@ -1401,24 +1402,30 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
                 for s in (ldr.get("sectors") or [])
                 if current_leaders and s.get("is_mainline") is True and s.get("quote_verified") is True and (s.get("name") or s.get("sector"))
             ][:6]
+            leader_hot_sectors = [
+                str(s.get("name") or s.get("sector") or "").strip()
+                for s in (ldr.get("sectors") or [])
+                if current_leaders and s.get("quote_verified") is True and (s.get("name") or s.get("sector"))
+            ]
         except Exception:
-            pass
+            leader_hot_sectors = []
         try:
             mf_ind = _result(f_mflow_ind, "行业资金", require_current=True)
-            if not mf_ind:
-                raise ValueError("缺少盘面数据，不生成情绪判断")
-            inflow_all = [str(x.get("name") or "").strip() for x in (mf_ind.get("inflow") or []) if x.get("name")]
-            inflow_sectors = inflow_all[:10]
-            hot_sec_top_n = int(c.get("hot_sector_top_n", 15))
-            hot_sector_set = set(inflow_all[:hot_sec_top_n]) | set(
-                str(x.get("name") or "").strip()
-                for x in sorted((mf_ind.get("inflow") or []) + (mf_ind.get("outflow") or []),
-                                key=lambda r: float(r["pct_chg"]) if _finite(r.get("pct_chg")) else -math.inf, reverse=True)[:hot_sec_top_n]
-                if x.get("name") and _finite(x.get("pct_chg"))
-            )
-            outflow_sectors = {str(x.get("name") or "").strip() for x in (mf_ind.get("outflow") or [])[:5] if x.get("name")}
+            if mf_ind:
+                inflow_all = [str(x.get("name") or "").strip() for x in (mf_ind.get("inflow") or []) if x.get("name")]
+                inflow_sectors = inflow_all[:10]
+                hot_sec_top_n = int(c.get("hot_sector_top_n", 15))
+                hot_sector_set = set(inflow_all[:hot_sec_top_n]) | set(
+                    str(x.get("name") or "").strip()
+                    for x in sorted((mf_ind.get("inflow") or []) + (mf_ind.get("outflow") or []),
+                                    key=lambda r: float(r["pct_chg"]) if _finite(r.get("pct_chg")) else -math.inf, reverse=True)[:hot_sec_top_n]
+                    if x.get("name") and _finite(x.get("pct_chg"))
+                )
+                outflow_sectors = {str(x.get("name") or "").strip() for x in (mf_ind.get("outflow") or [])[:5] if x.get("name")}
+            if not hot_sector_set and leader_hot_sectors:
+                hot_sector_set = set(leader_hot_sectors[:int(c.get("hot_sector_top_n", 15))])
             # 板块、涨跌家数、两市资金分别缓存；板块日期不能证明另外两项也有效。
-            br = mf_ind.get("breadth")
+            br = (mf_ind or {}).get("breadth")
             up_cnt = down_cnt = up_ratio = None
             if (isinstance(br, dict) and br.get("trade_date") == newest
                     and br.get("quote_status") in ("live", "snapshot")
@@ -1433,17 +1440,17 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
                 if snap_up + snap_dn > 0:
                     up_cnt, down_cnt = snap_up, snap_dn
                     up_ratio = up_cnt / (up_cnt + down_cnt)
-                else:
+                elif mf_ind:
                     data_warnings.append("两市涨跌家数未通过当日核验，未计入盘面情绪")
-            else:
+            elif mf_ind:
                 data_warnings.append("两市涨跌家数未通过当日核验，未计入盘面情绪")
-            flow = mf_ind.get("market_flow")
+            flow = (mf_ind or {}).get("market_flow")
             latest = flow.get("latest") if isinstance(flow, dict) else None
             main_flow_yi = None
             if (isinstance(latest, dict) and latest.get("date") == newest
                     and flow.get("status") in ("available", "daily") and _finite(latest.get("main"))):
                 main_flow_yi = latest["main"]
-            else:
+            elif mf_ind:
                 data_warnings.append("两市主力资金未通过当日核验，未计入盘面情绪")
             if up_ratio is None and main_flow_yi is None:
                 raise ValueError("缺少盘面数据，不生成情绪判断")
@@ -1888,6 +1895,7 @@ class PaperTradingManager:
                     except RuntimeError:
                         logging.exception("恢复后台常驻设置失败")
                 raise
+            db._setting_set("paper_picks_display", "")
             self._last_picks = self._picks_key = None
             self._last_tail_picks = None
             self._configuration_revision += 1
@@ -1903,6 +1911,7 @@ class PaperTradingManager:
             capital = get_config()["initial_cash"] if initial_cash is None else initial_cash
             save_config({"initial_cash": capital})
             db.paper_account_reset(capital)
+            db._setting_set("paper_picks_display", "")
             self._last_picks = self._picks_key = None
             self._last_tail_picks = None
             self._configuration_revision += 1
@@ -2129,6 +2138,24 @@ class PaperTradingManager:
             parts.append("\n\n".join(lines))
         return "\n\n---\n\n".join(parts)
 
+    def _publish_picks(self, result):
+        self._last_picks = result
+        if not result.get("stale") and (result.get("analysis") or {}).get("available") is True:
+            db._setting_set("paper_picks_display", json.dumps(result, ensure_ascii=False, allow_nan=False))
+
+    def get_display_picks(self):
+        """Saved candidates are for display only; execution still requires refresh_picks."""
+        current = self._last_picks
+        if current and not current.get("stale") and (current.get("analysis") or {}).get("available") is True:
+            return current
+        try:
+            saved = json.loads(db._setting_get("paper_picks_display", "") or "null")
+        except (ValueError, TypeError):
+            saved = None
+        if isinstance(saved, dict) and isinstance(saved.get("items"), list) and (saved.get("analysis") or {}).get("available") is True:
+            return dict(saved, display_only=True, refresh_error=(current or {}).get("summary", ""))
+        return current
+
     def refresh_picks(self, live=True, force=False):
         with self._picks_lock:
             with self._lock:
@@ -2147,7 +2174,7 @@ class PaperTradingManager:
                 if res.get("stale") or key[3] != db._cache_version():
                     self._last_picks = self._picks_key = None
                     return dict(res, items=[], rejected=[], stale=True, summary="精选期间行情或股票池已更新，请重新精选")
-                self._last_picks = res
+                self._publish_picks(res)
                 self._picks_key = key
                 self._picks_at = time.monotonic()
             return res
@@ -2596,7 +2623,7 @@ class PaperTradingManager:
                 elif tail:
                     self._last_tail_picks = picks_res
                 else:
-                    self._last_picks = picks_res
+                    self._publish_picks(picks_res)
                     self._picks_key = None
                 mg_msg = "" if tail else _live_market_guard(cfg, picks_res.get("market_context"))
                 if mg_msg:
@@ -2869,7 +2896,7 @@ class PaperTradingManager:
             "positions": enriched_pos,
             "trades": trades[:200],
             "equity": equity[-365:],
-            "picks": self._last_picks,
+            "picks": self.get_display_picks(),
             "quotes": {"updated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
                        "estimated_count": sum(p["quote_status"] in ("cost", "daily", "invalid") for p in enriched_pos),
                        "delayed_count": sum(p["quote_status"] == "delayed" for p in enriched_pos),

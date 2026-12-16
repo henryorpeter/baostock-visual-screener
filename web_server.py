@@ -1682,11 +1682,14 @@ async def api_paper_picks(request):
     live = body.get("live", True)
     if not isinstance(live, bool):
         return JSONResponse({"error": "live 参数必须为布尔值"}, status_code=400)
+    force = body.get("force", True)
+    if not isinstance(force, bool):
+        return JSONResponse({"error": "force 参数必须为布尔值"}, status_code=400)
     if not _SCREEN_SEM.acquire(blocking=False):
         return JSONResponse({"error": "当前已有扫描或回放任务运行中，请稍候再试"}, status_code=429)
     def _run():
         try:
-            return paper_trader.get_manager().refresh_picks(live, force=True)
+            return paper_trader.get_manager().refresh_picks(live, force=force)
         finally:
             _SCREEN_SEM.release()
     task = asyncio.create_task(asyncio.to_thread(_run))

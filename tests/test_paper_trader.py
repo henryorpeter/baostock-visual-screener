@@ -656,6 +656,45 @@ def test_picks_reuse_only_matching_config_account_and_revision(paper_db, monkeyp
     assert pt._normalize_config({"strategies": [[], {}, "2560战法", "2560战法"], "max_positions": float("inf")})["strategies"] == ["2560战法"]
 
 
+def test_candidates_survive_restart_and_failed_refresh_without_becoming_execution_signals(paper_db, monkeypatch):
+    selected = {"items": [{"code": "sh.600519", "price": 13.25, "signal_ts": "20261216134100"}],
+                "analysis": {"available": True, "generated_at": "2026-12-16 13:41:00"}}
+    monkeypatch.setattr(pt, "select_good_stocks", lambda **kw: selected)
+    mgr = pt.get_manager()
+    assert mgr.refresh_picks() == selected
+    restarted = pt.PaperTradingManager()
+    restored = restarted.get_state(False)["picks"]
+    assert restored["items"] == selected["items"] and restored["analysis"] == selected["analysis"]
+    assert restored["display_only"] and restarted._last_picks is None
+
+    failed = {"items": [], "analysis": {"available": False}, "summary": "行情暂不可用"}
+    monkeypatch.setattr(pt, "select_good_stocks", lambda **kw: failed)
+    assert restarted.refresh_picks(force=True) is failed  # Execution never receives the saved display fallback.
+    retained = restarted.get_display_picks()
+    assert retained["items"] == selected["items"] and retained["display_only"]
+    assert retained["refresh_error"] == "行情暂不可用"
+
+    empty = {"items": [], "analysis": {"available": True}, "summary": "无符合条件的候选"}
+    monkeypatch.setattr(pt, "select_good_stocks", lambda **kw: empty)
+    restarted.refresh_picks(force=True)
+    assert restarted.get_display_picks() is empty
+    assert pt.PaperTradingManager().get_display_picks()["items"] == []
+
+
+@pytest.mark.parametrize("change", ["configure", "reset"])
+def test_saved_candidates_clear_with_selection_config_or_account(paper_db, monkeypatch, change):
+    monkeypatch.setattr(pt, "select_good_stocks", lambda **kw: {"items": [{"code": "sh.600519"}], "analysis": {"available": True}})
+    mgr = pt.get_manager()
+    mgr.refresh_picks()
+    assert pt.PaperTradingManager().get_display_picks()
+    if change == "configure":
+        mgr.configure({"strategies": ["RPS强势突破"]})
+    else:
+        mgr.reset_account(100000.)
+    assert mgr.get_display_picks() is None
+    assert pt.PaperTradingManager().get_display_picks() is None
+
+
 @pytest.mark.parametrize("change", ["strategies", "reset"])
 def test_picks_does_not_publish_old_scan_after_configuration_change(paper_db, monkeypatch, change):
     mgr = pt.get_manager()

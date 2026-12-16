@@ -148,6 +148,7 @@
     hotLoading: false,
     hotReqSeq: 0,
     hotLoadedAt: 0,
+    hotTimer: null,
     hotScrollTop: 0,
     miniIntraCache: new Map(),
     miniIntraObs: null,
@@ -196,6 +197,9 @@
     paperTailError: "",
     paperTailSaving: false,
     paperQuoteError: "",
+    paperPicksLoading: false,
+    paperPicksAt: 0,
+    paperPicksError: "",
     paperSettingsOpen: false,
     paperPicksFilter: "all",
     paperShowRejected: false,
@@ -624,6 +628,7 @@
     }
     if (state.view === "paper" && view !== "paper") stopPaperPolling();
     state.view = view;
+    scheduleHotRefresh();
     if (changed && !restoreHistory) {
       if (view === "terminal") {
         state.openedFromView = null;
@@ -648,7 +653,7 @@
       startMarketFlowPolling();
     }
     if (view === "hot") {
-      if (!state.hotData || (Date.now() - state.hotLoadedAt) > 30000) {
+      if (!state.hotData || state.hotData.stale || (Date.now() - state.hotLoadedAt) > 30000) {
         loadHotRanks(false);
       } else {
         renderHotTable();
@@ -739,6 +744,8 @@
       }
       if (document.hidden) stopPaperPolling();
       else if (state.view === "paper") loadPaperState(true);
+      if (document.hidden) stopHotPolling();
+      else if (hotViewVisible()) loadHotRanks(false);
       if (document.hidden) stopLeadersPolling();
       else if (state.view === "leaders") {
         loadLeaders(false, true);
@@ -1818,6 +1825,7 @@
     } else if (state.hitStrategies.length > 1) {
       $("dockStrategyFilter").classList.remove("hidden");
     }
+    scheduleHotRefresh();
   }
 
   function buildHotLookup() {
@@ -5961,6 +5969,7 @@
   }
 
   function hotQuoteLabel(row) {
+    if (state.hotData?.stale) return `保留数据，报价待更新 · ${row.quote_asof || row.quote_date || "时间未核验"}`;
     const labels = {live: "盘中有效报价", snapshot: "收盘/休市快照", stale: "报价已过期", date_mismatch: "报价日期不符", invalid: "报价无效", unavailable: "报价未核验"};
     return `${labels[row.quote_status] || "报价未核验"} · ${row.quote_asof || row.quote_date || "时间未核验"}`;
   }
@@ -5993,7 +6002,7 @@
       .map((r) => {
         const active = r.code === state.currentCode ? " active" : "";
         const rkCls = r.rank === 1 ? "rk-1" : r.rank === 2 ? "rk-2" : r.rank === 3 ? "rk-3" : "";
-        const quoteVerified = ["live", "snapshot"].includes(r.quote_status);
+        const quoteVerified = !state.hotData.stale && ["live", "snapshot"].includes(r.quote_status);
         const cls = pctClass(quoteVerified ? r.pctChg : null);
         const quoteLabel = hotQuoteLabel(r);
         const limBadge = quoteVerified && r.is_limit_up
@@ -6003,13 +6012,13 @@
             : "";
         const popBadge = r.pop_tag ? `<span class="hot-pop-pill">${escHtml(r.pop_tag)}</span>` : "";
         const dualBadge = !limBadge && !popBadge && r.dual ? `<span class="hot-dual-pill">双榜</span>` : "";
-        const conTxt = (r.concepts || []).slice(0, 2).join(" · ");
+        const industry = (r.industries || []).join(" / ");
         const turnTxt = r.turn !== null && r.turn !== undefined ? `换${fmtNum(r.turn, 1)}%` : "";
         const amtTxt = r.amount_yi !== null && r.amount_yi !== undefined ? `${fmtNum(r.amount_yi, 1)}亿` : "";
-        const meta = [conTxt, turnTxt, amtTxt].filter(Boolean).join(" · ") || shortCode(r.code);
+        const meta = [turnTxt, amtTxt].filter(Boolean).join(" · ") || shortCode(r.code);
         const tip = [
           `#${r.rank} ${r.name} (${shortCode(r.code)})`,
-          r.concepts?.length ? r.concepts.join(" / ") : "",
+          industry,
           r.reason || "",
           quoteLabel,
         ]
@@ -6028,6 +6037,7 @@
                 <span class="${cls}">${fmtPct(quoteVerified ? r.pctChg : null)}</span>
               </span>
             </div>
+            <div class="hot-dock-classification" title="所属行业">${escHtml(industry || "行业资料待补全")}</div>
             <div class="hot-dock-bot">
               <span class="hot-dock-meta" title="${escHtml(meta)}">${escHtml(quoteLabel)}</span>
               <span class="mono">${escHtml(shortCode(r.code))}</span>
@@ -6043,7 +6053,24 @@
     };
   }
 
+  function hotViewVisible() {
+    return state.view === "hot" || (state.view === "terminal" && state.dockTab === "hot");
+  }
+
+  function stopHotPolling() {
+    clearTimeout(state.hotTimer);
+    state.hotTimer = null;
+  }
+
+  function scheduleHotRefresh() {
+    stopHotPolling();
+    if (document.hidden || !hotViewVisible()) return;
+    state.hotTimer = setTimeout(() => loadHotRanks(false), !state.hotData || state.hotData.stale ? 5000 : 30000);
+  }
+
   async function loadHotRanks(force = false) {
+    if (state.hotLoading) return;
+    stopHotPolling();
     const seq = ++state.hotReqSeq;
     state.hotLoading = true;
     const btn = $("btnHotRefresh");
@@ -6056,8 +6083,11 @@
       renderHotDock();
     }
     try {
-      const data = await apiJson(`/api/hot${force ? "?force=1" : ""}`);
+      const data = await apiJson(`/api/hot${force ? "?force=1" : ""}`, {}, 25000);
       if (seq !== state.hotReqSeq) return;
+      if (!(data.ths?.length || data.em?.length) && (state.hotData?.ths?.length || state.hotData?.em?.length)) {
+        throw new Error(data.notice || "上游暂未返回榜单");
+      }
       if (force || state.hotData?.trade_date !== data.trade_date || state.hotData?.updated_at !== data.updated_at) {
         state.miniIntraGen++;
         state.miniIntraCache.clear();
@@ -6071,10 +6101,10 @@
         data.sources?.ths_ok ? "同花顺热榜" : null,
         data.sources?.em_ok ? "东方财富人气榜" : null,
       ].filter(Boolean).join(" + ") || "暂无可用榜单";
-      $("hotMetaSub").textContent = `${srcNote} · 数据日期 ${data.trade_date || "未核验"} · 更新于 ${data.updated_at || "--"}${data.stale ? " · 当前为保留数据，尚未取得新结果" : ""}${data.notice ? ` · ${data.notice}` : ""} · 报价已核验 ${data.quote_count ?? "--"}，未核验 ${data.quote_missing ?? "--"}`;
-      // 若双榜共振为空则自动落到有数据的单榜
-      if (state.hotBoard === "dual" && !(data.dual || []).length) {
-        state.hotBoard = (data.ths || []).length ? "ths" : "em";
+      const errors = Object.values(data.source_errors || {}).join("；");
+      $("hotMetaSub").textContent = `${srcNote} · 行情日期 ${data.trade_date || "未核验"} · 榜单获取 ${data.rank_fetched_at || data.updated_at || "--"}${data.stale ? " · 保留排名，报价待更新 · 5秒后重试" : " · 每30秒更新"}${data.notice ? ` · ${data.notice}` : ""}${errors ? ` · ${errors}` : ""} · 报价已核验 ${data.quote_count ?? "--"}，未核验 ${data.quote_missing ?? "--"}`;
+      if (!(data[state.hotBoard] || []).length) {
+        state.hotBoard = ["dual", "ths", "em"].find(key => data[key]?.length) || state.hotBoard;
       }
       syncHotBoardButtons();
       renderHotTable();
@@ -6084,9 +6114,10 @@
       if (state.hotData) {
         state.hotData.stale = true;
         renderHotTable();
+        renderHotDock();
       }
       showToast("热榜加载失败：" + err.message, true);
-      $("hotMetaSub").textContent = `刷新失败：${err.message}${state.hotData ? ` · 当前结果未更新，保留 ${state.hotData.updated_at || state.hotData.trade_date || "先前"} 数据` : " · 暂无可用数据"}`;
+      $("hotMetaSub").textContent = `刷新失败：${err.message}${state.hotData ? ` · 当前结果未更新，保留 ${state.hotData.updated_at || state.hotData.trade_date || "先前"} 数据` : " · 暂无可用数据"} · 5秒后重试`;
       if (!state.hotData) {
         $("hotTableBody").innerHTML = `<tr><td colspan="8" class="hot-empty">热榜加载失败，请稍后点右上角刷新重试</td></tr>`;
         renderHotDock();
@@ -6099,12 +6130,13 @@
           btn.disabled = false;
           btn.textContent = "刷新";
         }
+        scheduleHotRefresh();
       }
     }
   }
 
   function renderMiniIntradaySvg(item, w = 102, h = 30) {
-    if (!item?.trade_date || item.trade_date !== state.hotData?.trade_date || !(finiteNumber(item.prev_close) > 0) ||
+    if (state.hotData?.stale || !item?.trade_date || item.trade_date !== state.hotData?.trade_date || !(finiteNumber(item.prev_close) > 0) ||
         !Array.isArray(item.prices) || item.prices.length < 2 || item.prices.some(v => !(finiteNumber(v) > 0))) {
       return `<div class="hot-mini-placeholder"></div>`;
     }
@@ -6244,7 +6276,7 @@
         (r) =>
           (r.name || "").toLowerCase().includes(q) ||
           (r.code || "").toLowerCase().includes(q) ||
-          (r.concepts || []).some((c) => c.toLowerCase().includes(q)) ||
+          (r.industries || []).some((c) => c.toLowerCase().includes(q)) ||
           (r.pop_tag || "").toLowerCase().includes(q)
       );
     }
@@ -6265,7 +6297,7 @@
             : r.rank_chg < 0
               ? `<span class="hot-rk-chg mono down" title="排名下降 ${Math.abs(r.rank_chg)} 位">↓${Math.abs(r.rank_chg)}</span>`
               : "";
-        const quoteVerified = ["live", "snapshot"].includes(r.quote_status);
+        const quoteVerified = !state.hotData.stale && ["live", "snapshot"].includes(r.quote_status);
         const cls = pctClass(quoteVerified ? r.pctChg : null);
         const quoteLabel = hotQuoteLabel(r);
         const limBadge = quoteVerified && r.is_limit_up
@@ -6287,7 +6319,7 @@
           ? `<span class="leader-role-pill ${escHtml(ldr.role_cls || "role-sector")}" title="${escHtml(ldr.reason || "")}">${escHtml(ldr.sector)}·${escHtml(ldr.role)}</span>`
           : "";
         const popBadge = r.pop_tag ? `<span class="hot-pop-pill">${escHtml(r.pop_tag)}</span>` : "";
-        const conceptChips = (r.concepts || []).map((c) => `<span class="profile-chip">${escHtml(c)}</span>`).join("");
+        const industry = (r.industries || []).join(" / ");
         const heatTxt = r.hot_val ? `热度 ${r.hot_val}` : "";
         const turnTxt = r.turn !== null && r.turn !== undefined ? `${fmtNum(r.turn, 2)}%` : "--";
         const amtTxt = r.amount_yi !== null && r.amount_yi !== undefined ? `${fmtNum(r.amount_yi, 2)}亿` : "--";
@@ -6302,6 +6334,7 @@
                   <span class="hot-stock-name">${escHtml(r.name)}</span>
                   ${leaderBadge}${limBadge}${dualBadge}
                 </div>
+                <div class="hot-industry" title="所属行业">${escHtml(industry || "行业资料待补全")}</div>
                 <div class="hot-stock-sub mono">
                   <span>${escHtml(shortCode(r.code))}</span>
                   ${heatTxt ? `<span>${escHtml(heatTxt)}</span>` : ""}
@@ -6317,7 +6350,7 @@
             </td>
             <td>
               <div class="hot-tags-cell">
-                <div class="hot-chips-row">${popBadge}${conceptChips || (!reasonHtml ? '<span class="muted">--</span>' : "")}</div>
+                ${popBadge ? `<div class="hot-chips-row">${popBadge}</div>` : ""}
                 ${reasonHtml}
               </div>
             </td>
@@ -9647,8 +9680,8 @@
     const ctxEl = $("ptContextStrip");
     if (!listEl) return;
     if (!picks) {
-      if (metaEl) metaEl.textContent = "点击「按最新行情精选」生成";
-      listEl.innerHTML = `<div class="pt-empty">点击上方「按最新行情精选」，使用最新有效快照重算策略与画线结构；盘中信号未收盘</div>`;
+      if (metaEl) metaEl.textContent = state.paperPicksError || "正在自动筛选策略候选…";
+      listEl.innerHTML = `<div class="pt-empty">${escHtml(state.paperPicksError || "正在获取行情并筛选候选，结果将在这里自动显示")}</div>`;
       ctxEl?.classList.add("hidden");
       rejEl?.classList.add("hidden");
       rejBtn?.classList.add("hidden");
@@ -9673,7 +9706,9 @@
       }
     }
     if (metaEl) {
-      metaEl.textContent = `${analysisStatus(picks.analysis)} · ${picks.summary || ""}`;
+      const status = state.paperPicksLoading ? " · 正在更新，保留当前候选" : " · 每分钟自动更新";
+      const error = state.paperPicksError || picks.refresh_error;
+      metaEl.textContent = `${picks.display_only ? "已保存的上次候选 · " : ""}${analysisStatus(picks.analysis)} · ${picks.summary || ""}${error ? ` · 更新未完成：${error}` : status}`;
       metaEl.title = (picks.data_warnings || []).join("；");
       if (picks.data_warnings?.length) {
         const details = document.createElement("details");
@@ -9696,7 +9731,8 @@
         const sc = finiteNumber(it.score) ?? 0;
         const scCls = sc >= 85 ? "sc-high" : sc >= 65 ? "sc-mid" : "";
         const held = heldSet.has(it.code);
-        const canRequestBuy = paperExecutionReady(state.paperState?.risk);
+        const serviceReady = paperExecutionReady(state.paperState?.risk);
+        const canRequestBuy = serviceReady && !picks.display_only && !state.paperPicksError;
         const stratTags = (it.strategies || []).slice(0, 2).map((s) => `<span class="pt-tag">${escHtml(s)}</span>`).join("");
         const drawTags = (it.tags || []).slice(0, 5).map((t) => `<span class="pt-tag is-draw">${escHtml(t)}</span>`).join("");
         const audit = picks.score_version === "paper-rules-v2" ? `
@@ -9744,13 +9780,13 @@
             </div>
             <div class="pt-pick-tags">${stratTags}${drawTags}</div>
             <div class="pt-pick-source">${it.signal_ts && it.signal_date === it.quote_date ? `行情与信号截至 ${escHtml(fmtQuoteTime(it.signal_ts))} · ${it.analysis_mode === "intraday" ? "盘中未收盘" : "收盘快照"}` : `价格 ${escHtml(it.quote_date || picks.date || "")} · 信号 ${escHtml(it.signal_date || picks.date || "")}`} · ${escHtml(it.quote_source || "来源未标注")}</div>
-            ${canRequestBuy ? "" : '<div class="pt-pick-source" role="status">交易服务待更新，请重新启动本地程序。</div>'}
+            ${serviceReady ? "" : '<div class="pt-pick-source" role="status">交易服务待更新，请重新启动本地程序。</div>'}
             ${audit}
             <div class="pt-pick-foot">
               <div class="pt-pick-levels mono">${escHtml(lvls || it.reason || "")}</div>
               <div class="pt-pick-btns">
                 <button class="mf-row-kline" data-pt-kcode="${escHtml(it.code)}" data-pt-kname="${escHtml(it.name)}" type="button">看K线</button>
-                <button class="pt-btn-buy" data-pt-buy-idx="${origIdx}" type="button" ${held || !canRequestBuy ? "disabled" : ""}>${held ? "已持仓" : !canRequestBuy ? "服务待更新" : "申请模拟买入"}</button>
+                <button class="pt-btn-buy" data-pt-buy-idx="${origIdx}" type="button" ${held || !canRequestBuy ? "disabled" : ""}>${held ? "已持仓" : !serviceReady ? "服务待更新" : !canRequestBuy ? "等待行情更新" : "申请模拟买入"}</button>
               </div>
             </div>
           </div>`;
@@ -10207,6 +10243,38 @@
       && risk.algorithm_enabled === false && risk.analysis_version === "snapshot-analysis-v1");
   }
 
+  async function refreshPaperPicks(force = false) {
+    if (state.view !== "paper" || document.hidden || state.paperActionBusy || state.paperPicksLoading
+      || (!force && Date.now() - state.paperPicksAt < 60000)) return;
+    state.paperPicksLoading = true;
+    state.paperPicksAt = Date.now();
+    const btn = $("btnPtPicks");
+    if (btn) { btn.disabled = true; btn.textContent = "精选中…"; }
+    renderPaperPicks(state.paperState?.picks);
+    try {
+      const res = await apiJson("/api/paper/picks", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ live: true, force }),
+      }, 90000);
+      const failed = res.stale || res.analysis?.available !== true;
+      state.paperPicksError = failed ? (res.summary || "未取得有效行情，稍后自动重试") : "";
+      if (state.paperState) {
+        const previous = state.paperState.picks;
+        state.paperState.picks = failed && previous?.analysis?.available === true
+          ? { ...previous, display_only: true, refresh_error: state.paperPicksError } : res;
+      }
+      if (force) showToast(res.summary || "候选已更新", Boolean(failed));
+    } catch (err) {
+      state.paperPicksError = err.message;
+      if (force) showToast("精选失败：" + err.message, true);
+    } finally {
+      state.paperPicksLoading = false;
+      state.paperPicksAt = Date.now();
+      if (btn) { btn.disabled = false; btn.textContent = "按最新行情精选"; }
+      renderPaperPicks(state.paperState?.picks);
+    }
+  }
+
   async function loadPaperState(live = true) {
     if (state.view !== "paper" || document.hidden || state.paperActionBusy || state.paperQuoteController) return;
     clearTimeout(state.paperPollTimer);
@@ -10214,6 +10282,7 @@
     const controller = new AbortController();
     state.paperQuoteController = controller;
     const seq = ++state.paperReqSeq;
+    const picksAt = state.paperPicksAt;
     const started = Date.now();
     renderPaperQuoteStatus();
     try {
@@ -10221,11 +10290,13 @@
       if (seq !== state.paperReqSeq) return;
       if (!data.quotes || data.positions?.some((p) => !p.quote_status)) throw new Error("行情服务需更新，请重新启动本地程序");
       const previous = state.paperState;
+      if (previous && picksAt !== state.paperPicksAt && JSON.stringify(previous.config) === JSON.stringify(data.config)) data.picks = previous.picks;
       const picksKey = (st) => JSON.stringify([st?.picks, st?.positions?.map((p) => p.code), paperExecutionReady(st?.risk)]);
       state.paperState = data;
       state.paperQuoteError = "";
       renderPaperAll({ syncConfig: !previous, refreshPicks: picksKey(previous) !== picksKey(data),
         redrawCurve: JSON.stringify([previous?.metrics, previous?.equity]) !== JSON.stringify([data.metrics, data.equity]) });
+      void refreshPaperPicks();
     } catch (err) {
       if (seq === state.paperReqSeq) {
         state.paperQuoteError = err.message;
@@ -10523,27 +10594,7 @@
       }
     });
 
-    $("btnPtPicks")?.addEventListener("click", async () => {
-      if (state.paperActionBusy) return;
-      const btn = $("btnPtPicks");
-      if (btn) { btn.disabled = true; btn.textContent = "精选中…"; }
-      setPtLoading(true, "正在按最新行情精选…", "正在获取全市场有效快照，重算当日策略与画线结构…");
-      try {
-        const res = await apiJson("/api/paper/picks", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ live: true }),
-        }, 90000);
-        if (state.paperState) state.paperState.picks = res;
-        renderPaperPicks(res);
-        showToast(res.summary || "已完成今日好票精选");
-      } catch (err) {
-        showToast("精选失败：" + err.message, true);
-      } finally {
-        if (btn) { btn.disabled = false; btn.textContent = "按最新行情精选"; }
-        setPtLoading(false);
-      }
-    });
+    $("btnPtPicks")?.addEventListener("click", () => refreshPaperPicks(true));
 
     $("btnPtRunCycle")?.addEventListener("click", async () => {
       if (state.paperActionBusy) return;

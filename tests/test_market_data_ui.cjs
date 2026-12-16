@@ -110,6 +110,23 @@ for(const id of ['hotDockList','hotTableBody']){
 }
 context.state.hotData.ths[0].quote_status='snapshot';context.renderHotDock();
 assert.match(element('hotDockList').innerHTML,/>99\.00</);
+Object.assign(context.state.hotData.ths[0], {industries:['计算机','IT服务'],concepts:['华为概念','人工智能','信创','云计算','算力','数据中心','网络安全']});
+context.renderHotDock();context.renderHotTable();
+for(const id of ['hotDockList','hotTableBody']) {
+ assert.match(element(id).innerHTML,/计算机 \/ IT服务/);
+ assert.doesNotMatch(element(id).innerHTML,/华为概念|人工智能|信创|云计算|算力|数据中心|网络安全|概念资料待补全|hot-more-concepts/,'热榜及悬浮提示不再显示概念');
+}
+context.state.hotQuery='it服务';context.renderHotTable();
+assert.match(element('hotTableBody').innerHTML,/hot-stock-name/,'支持按行业过滤');
+context.state.hotQuery='华为概念';context.renderHotTable();
+assert.match(element('hotTableBody').innerHTML,/未匹配到符合条件的热榜股票/,'热榜筛选与可见字段一致');
+context.state.hotQuery='';context.state.hotData.stale=true;
+context.renderHotDock();context.renderHotTable();
+for(const id of ['hotDockList','hotTableBody']) {
+ assert.doesNotMatch(element(id).innerHTML,/>99\.00<|涨停/,'保留榜单不能把旧价格显示为有效报价');
+ assert.match(element(id).innerHTML,/报价待更新/);
+}
+context.state.hotData.stale=false;
 assert.equal(context.starMapLayoutWeight({cap:null,weight:1},'cap'),1);
 context.state.smArea='cap';
 context.updateStarMapPopover({sec:{name:'A',stocks:[]},stock:{n:'missing',cap:null,net:null,amt:null,p:null,pct:null}},{clientX:10,clientY:20});
@@ -158,5 +175,37 @@ Object.assign(context, {URLSearchParams, apiJson:async()=>({available:false})});
   assert.equal(context.state.mfData.available,false);
   assert.equal(element('mfTopIn').textContent,'--');
   assert.equal(element('mfMainNet').textContent,'--');
+  const timers=new Map(), pending=[];
+  let timerId=0;
+  Object.assign(context, {
+    setTimeout(fn,ms){timers.set(++timerId,{fn,ms});return timerId;},
+    clearTimeout(id){timers.delete(id);},showToast(){},renderDockList(){},
+    apiJson:()=>new Promise((resolve,reject)=>pending.push({resolve,reject})),
+  });
+  Object.assign(context.state,{view:'hot',hotData:null,hotBoard:'em',hotLoading:false,dockTab:'signals'});
+  const current={available:true,stale:false,trade_date:day,updated_at:'14:00:00',ths:[{code}],em:[],dual:[],sources:{ths_ok:true,em_ok:false}};
+  const first=context.loadHotRanks();
+  await context.loadHotRanks();
+  assert.equal(pending.length,1,'热榜慢请求不能重复启动');
+  pending[0].resolve(current);await first;
+  assert.equal(context.state.hotBoard,'ths','当前源暂缺时应显示有数据的榜单');
+  assert.equal(timers.get(context.state.hotTimer).ms,30000);
+  const empty=context.loadHotRanks(true);
+  pending[1].resolve({ths:[],em:[],dual:[],notice:'上游暂无榜单'});await empty;
+  assert.equal(context.state.hotData.ths.length,1,'空响应不能清空已有榜单');
+  assert.equal(context.state.hotData.stale,true);
+  assert.equal(timers.get(context.state.hotTimer).ms,5000,'失败后自动重试');
+  const offline=context.loadHotRanks();
+  pending[2].reject(Error('offline'));await offline;
+  assert.equal(context.state.hotData.ths.length,1);
+  assert.match(element('hotMetaSub').textContent,/5秒后重试/);
+  const recovery=context.loadHotRanks();
+  pending[3].resolve({...current,stale:false,updated_at:'14:00:10'});await recovery;
+  assert.equal(context.state.hotData.stale,false);
+  assert.equal(timers.get(context.state.hotTimer).ms,30000);
+  context.document.hidden=true;context.scheduleHotRefresh();
+  assert.equal(timers.size,0,'隐藏页面暂停刷新');
+  context.document.hidden=false;context.state.view='paper';context.scheduleHotRefresh();
+  assert.equal(timers.size,0,'离开热榜后停止刷新');
 })().catch(err=>{console.error(err);process.exitCode=1});
 console.log('Market UI missing values, partial books, hot quotes, honest layout weights and source-event radar passed');

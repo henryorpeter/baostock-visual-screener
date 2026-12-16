@@ -83,6 +83,7 @@ def test_history_must_cover_independently_confirmed_previous_session():
 def test_break_time_and_close_keep_the_actual_quote_time():
     for now, stamp, mode in [
         (NOW.replace(hour=12), "20261211113000", "intraday"),
+        (NOW.replace(hour=12), "20261211115416", "intraday"),
         (NOW.replace(hour=16), "20261211150000", "latest_close"),
         (NOW.replace(day=12, hour=10), "20261211150000", "latest_close"),
     ]:
@@ -331,7 +332,7 @@ def test_calendar_failure_does_not_trust_the_local_last_date(monkeypatch):
     assert sync._live_history_day({CODE: snapshot()}, NOW) == ""
 
 
-@pytest.mark.parametrize("hour,ts", [(12, "20261211115700"), (13, "20261211125959"), (16, "20261211145959")])
+@pytest.mark.parametrize("hour,ts", [(13, "20261211125959"), (16, "20261211145959")])
 def test_latest_rejects_midday_ticks_and_unconfirmed_closes(hour, ts):
     now = NOW.replace(hour=hour, minute=0)
     q = snapshot(quote_ts=ts)

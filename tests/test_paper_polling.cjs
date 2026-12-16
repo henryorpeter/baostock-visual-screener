@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
 const source = fs.readFileSync(path.join(__dirname, "../static/app.js"), "utf8");
-const timers = new Map(), elements = new Map(), requests = [], renders = [];
+const timers = new Map(), elements = new Map(), requests = [], picksRequests = [], renders = [];
 let timerId = 0, ledgerRenders = 0;
 function element(id) {
   if (!elements.has(id)) elements.set(id, {textContent:"", disabled:false, classList:{toggle(){}}, setAttribute(){}});
@@ -21,7 +21,15 @@ vm.runInContext(source.slice(source.indexOf("  const $ ="), source.indexOf("  co
 vm.runInContext(source.slice(source.indexOf("  function paperExecutionReady("), source.indexOf("  function bindPaperEvents(")), context);
 context.renderPaperAll = options => renders.push(options);
 context.renderPaperLedger = () => ledgerRenders++;
+context.renderPaperPicks = () => {};
+context.showToast = () => {};
 context.apiJson = (url, opts) => new Promise((resolve, reject) => {
+  if (url === "/api/paper/picks") {
+    assert.equal(opts.method, "POST");
+    assert.equal(JSON.parse(opts.body).live, true);
+    picksRequests.push({resolve, reject, body: JSON.parse(opts.body)});
+    return;
+  }
   assert.equal(url, "/api/paper/state?live=1");
   assert.equal(opts.method, undefined, "刷新只能读取状态");
   requests.push({resolve, reject, signal:opts.signal});
@@ -45,6 +53,8 @@ const tick = async () => {
   await first;
   assert.equal(renders[0].syncConfig, true);
   assert.equal(context.state.paperState.positions[0].current_price, 10);
+  assert.equal(picksRequests.length, 1, "进入交易台应自动选股");
+  assert.equal(picksRequests[0].body.force, false, "自动选股复用服务端缓存");
   context.state.paperSettingsOpen = true;
   context.state.paperCurveMode = "backtest";
   context.state.paperBtData = {equity:[{total_equity:123}]};
@@ -83,6 +93,31 @@ const tick = async () => {
   await recovered;
   assert.equal(context.state.paperQuoteError, "");
   assert.match(element("ptQuoteStatus").textContent, /行情跟踪中.*每秒刷新/);
+  assert.equal(picksRequests.length, 1, "持仓每秒刷新不能重复扫描全市场");
+
+  const selected = {items:[{code:"sh.600519", price:13}], analysis:{available:true, generated_at:"2026-12-16 13:41:00"}};
+  picksRequests[0].resolve(selected);
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(context.state.paperState.picks, selected);
+  assert.equal(context.state.paperPicksLoading, false);
+  await context.refreshPaperPicks();
+  assert.equal(picksRequests.length, 1, "一分钟内无需重复选股");
+  const failedScan = context.refreshPaperPicks(true);
+  await context.refreshPaperPicks(true);
+  assert.equal(picksRequests.length, 2, "手动和自动请求不能重叠");
+  picksRequests[1].resolve({items:[], analysis:{available:false}, summary:"行情暂不可用"});
+  await failedScan;
+  assert.equal(context.state.paperState.picks.items[0].price, 13, "失败应保留上次有效候选");
+  assert.equal(context.state.paperState.picks.display_only, true, "保留结果只能查看");
+  assert.match(context.state.paperPicksError, /行情暂不可用/);
+
+  context.state.paperPicksAt = Date.now() - 61000;
+  const retryScan = context.refreshPaperPicks();
+  assert.equal(picksRequests.length, 3, "一分钟后自动重试");
+  picksRequests[2].resolve({items:[], analysis:{available:true}, summary:"当前无符合条件的候选"});
+  await retryScan;
+  assert.equal(context.state.paperState.picks.items.length, 0, "有效的空结果应替换过期候选");
+  assert.equal(context.state.paperPicksError, "");
 
   for (const mode of ["hidden", "away", "action"]) {
     context.stopPaperPolling();
@@ -90,7 +125,9 @@ const tick = async () => {
     context.state.view = mode === "away" ? "terminal" : "paper";
     context.state.paperActionBusy = mode === "action";
     await context.loadPaperState();
+    await context.refreshPaperPicks(true);
     assert.equal(requests.length, 6, `${mode} 时暂停轮询`);
+    assert.equal(picksRequests.length, 3, `${mode} 时暂停自动选股`);
     assert.equal(timers.size, 0);
   }
   console.log("paper polling: serial refresh, stale responses, retry, drafts, replay and pause passed");
