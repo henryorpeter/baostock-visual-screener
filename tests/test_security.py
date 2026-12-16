@@ -324,3 +324,13 @@ def test_cancelled_paper_task_keeps_slot_until_worker_finishes(monkeypatch, path
         asyncio.run(run())
     finally:
         release.set()
+
+
+def test_web_only_page_has_no_desktop_assets_or_installer_routes():
+    status, _, content = _call("GET", "/")
+    assert status == 200
+    assert b"desktop.js" not in content and b"desktop.css" not in content
+    assert b"softwareUpdateTitle" not in content
+    assert "设置".encode() in content and b"autoSyncTime" in content
+    for path in ("/api/update/status", "/api/update/install", "/static/desktop.js", "/static/desktop.css"):
+        assert _call("GET", path)[0] == 404, path

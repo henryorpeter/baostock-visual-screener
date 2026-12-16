@@ -4,14 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <script src="/static/desktop.js?v=1"></script>
-  <link rel="stylesheet" href="/static/app.css?v=184" />
+  <link rel="stylesheet" href="/static/app.css?v=185" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=166" />
-  <link rel="stylesheet" href="/static/desktop.css?v=1" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=192" defer></script>
+  <script src="/static/app.js?v=193" defer></script>
   <script src="/static/review-toolbox.js?v=163" defer></script>
 </head>
 <body>
@@ -1255,7 +1253,7 @@
       <div class="page-head">
         <div>
           <h2 class="page-title">设置</h2>
-          <p class="page-sub">行情数据、自动同步与软件更新。</p>
+          <p class="page-sub">行情数据与自动同步设置。</p>
         </div>
         <button class="btn-primary" id="btnManualSync" type="button">立即增量同步</button>
       </div>
@@ -1310,25 +1308,6 @@
           <div class="sync-note mono" id="cacheDbPath"></div>
         </div>
       </div>
-      <section class="software-update" aria-labelledby="softwareUpdateTitle">
-        <div class="software-update-head">
-          <div><h3 id="softwareUpdateTitle">软件更新</h3><p>检查新版本，查看更新内容。</p></div>
-          <button class="btn-ghost" id="btnCheckUpdate" type="button">检查更新</button>
-        </div>
-        <div class="software-update-row">
-          <div class="software-version"><span>当前版本</span><strong id="softwareCurrentVersion">--</strong><span id="softwareLatestVersion"></span></div>
-          <label class="switch-row"><input type="checkbox" id="softwareAutoCheck" disabled /><span>启动时自动检查更新</span></label>
-        </div>
-        <p class="software-update-status" id="softwareUpdateStatus" role="status" aria-live="polite">正在读取版本信息…</p>
-        <div class="software-update-links">
-          <button class="btn-primary hidden" id="btnInstallUpdate" type="button">一键更新</button>
-          <a class="btn-primary hidden" id="softwareDownload" target="_blank" rel="noopener noreferrer">下载新版本</a>
-          <a class="software-release-link hidden" id="softwareRelease" target="_blank" rel="noopener noreferrer">查看发布页 ↗</a>
-          <span class="muted" id="softwareCheckedAt"></span>
-        </div>
-        <details class="software-release-notes hidden" id="softwareNotesWrap"><summary>更新说明</summary><pre id="softwareNotes"></pre></details>
-        <p class="sync-note">仅检查正式发布版本。下载后更新程序，账户数据保留；检查更新不会中断后台运行。</p>
-      </section>
     </div>
   </main>
 

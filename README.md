@@ -214,12 +214,6 @@ python web_server.py --port 8506
 
 ---
 
-桌面版：Windows 源码环境双击 `start-desktop.bat`，直接打开独立交易窗口。可打包为无需安装 Python 的桌面程序，详见 [桌面启动与各系统打包说明](docs/desktop.md)。
-
-[下载 Windows x64 桌面版](https://github.com/henryorpeter/baostock-visual-screener/releases/latest/download/KLineRadar-Windows-x64.zip)：解压完整文件夹后运行 `KLineRadar.exe`，无需安装 Python。适用于 Windows 10/11，需有 Microsoft Edge WebView2 Runtime；其他系统的构建方法见桌面说明。
-
----
-
 ### 离线行情缓存跨机迁移
 
 本地行情与自选池保存在项目根目录的 `stock_cache.sqlite3` 中。复制前先正常停止源服务，等待 SQLite 关闭并完成 WAL 检查点；不要在服务写入时只拷贝主数据库文件。目标电脑先备份原库、停止服务，再放入数据库并启动。在线备份请使用 Python 标准库的 `sqlite3.Connection.backup()`。

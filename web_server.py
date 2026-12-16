@@ -43,7 +43,6 @@ import paper_trader
 import patterns
 import review
 import sync
-import software_update
 from launcher import source_revision, wait_for_instance
 from app_paths import DATA_DIR
 
@@ -1500,30 +1499,6 @@ async def api_sync_start(_request):
     return JSONResponse(await asyncio.to_thread(_run))
 
 
-async def api_update_status(_request):
-    return JSONResponse(await asyncio.to_thread(software_update.status))
-
-
-async def api_update_check(_request):
-    return JSONResponse(await asyncio.to_thread(software_update.check))
-
-
-async def api_update_config(request):
-    body, error = await _read_json_dict(request, max_bytes=1024)
-    if error is not None:
-        return JSONResponse({"error": error[0]}, status_code=error[1])
-    if type(body.get("auto_check")) is not bool:
-        return JSONResponse({"error": "auto_check 必须是布尔值"}, status_code=400)
-    return JSONResponse(await asyncio.to_thread(software_update.save_config, body["auto_check"]))
-
-
-async def api_update_install(_request):
-    try:
-        return JSONResponse(await asyncio.to_thread(software_update.start_install))
-    except ValueError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
-
-
 async def api_sync_status(_request):
     local_status, st = await asyncio.to_thread(_local_sync_status)
     return JSONResponse({"status": local_status, "auto_sync": st})
@@ -1878,10 +1853,6 @@ routes = [
     Route("/api/sync/start", api_sync_start, methods=["POST"]),
     Route("/api/sync/status", api_sync_status, methods=["GET"]),
     Route("/api/sync/config", api_sync_config, methods=["POST"]),
-    Route("/api/update/status", api_update_status, methods=["GET"]),
-    Route("/api/update/check", api_update_check, methods=["POST"]),
-    Route("/api/update/config", api_update_config, methods=["POST"]),
-    Route("/api/update/install", api_update_install, methods=["POST"]),
     Route("/api/radar/status", api_radar_status, methods=["GET"]),
     Route("/api/radar/stats", api_radar_stats, methods=["GET"]),
     Route("/api/radar/config", api_radar_config, methods=["POST"]),
