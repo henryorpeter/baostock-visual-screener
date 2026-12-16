@@ -16,13 +16,21 @@ def test_existing_backend_is_reused_without_spawning(monkeypatch):
 
 def test_other_port_owner_is_never_opened_or_stopped(monkeypatch):
     monkeypatch.setattr(desktop, "running_instance", lambda port: "other")
+    monkeypatch.setattr(desktop, "wait_for_instance", lambda port: "other")
     monkeypatch.setattr(desktop.subprocess, "Popen", lambda *a, **k: pytest.fail("occupied port"))
     with pytest.raises(RuntimeError, match="其他程序"):
         desktop.ensure_server(8506)
 
 
+def test_starting_backend_is_reused_without_spawning(monkeypatch):
+    monkeypatch.setattr(desktop, "running_instance", lambda port: "other")
+    monkeypatch.setattr(desktop, "wait_for_instance", lambda port: "ours")
+    monkeypatch.setattr(desktop.subprocess, "Popen", lambda *a, **k: pytest.fail("duplicate backend"))
+    desktop.ensure_server(8506)
+
+
 def test_spawn_waits_for_verified_health_and_detaches(monkeypatch, tmp_path):
-    states = iter(("none", "none", "ours"))
+    states = iter(("none", "none", "other", "ours"))
     monkeypatch.setattr(desktop, "DATA_DIR", tmp_path)
     monkeypatch.setattr(desktop, "running_instance", lambda port: next(states))
     monkeypatch.setattr(desktop.time, "sleep", lambda delay: None)
@@ -44,6 +52,19 @@ def test_crashed_backend_reports_log_instead_of_opening_window(monkeypatch, tmp_
     monkeypatch.setattr(desktop.subprocess, "Popen", lambda *a, **k: SimpleNamespace(poll=lambda: 1))
     with pytest.raises(RuntimeError, match="desktop-server.log"):
         desktop.ensure_server(8506)
+
+
+def test_backend_failure_returns_error_without_unhandled_native_exception(monkeypatch, tmp_path, caplog):
+    import logging
+    import logging.handlers
+    import web_server
+    monkeypatch.setattr(desktop, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(logging.handlers, "RotatingFileHandler", lambda *a, **kw: logging.NullHandler())
+    def fail(**kwargs):
+        raise OSError(10048, "address already in use")
+    monkeypatch.setattr(web_server, "run_server", fail)
+    assert desktop.main(["--server", "--port", "8506"]) == 1
+    assert "后台服务启动失败" in caplog.text and "10048" in caplog.text
 
 
 def test_first_packaged_launch_creates_missing_profile_parents(monkeypatch, tmp_path):

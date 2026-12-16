@@ -30,10 +30,12 @@ def main():
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
-        with (profile / "process.log").open("wb") as log:
-            process = subprocess.Popen([str(executable), "--server", "--port", str(port)],
-                env=environment, cwd=profile, stdout=log, stderr=log)
+        processes = []
         try:
+            with (profile / "process.log").open("wb") as log:
+                for _ in range(2):
+                    processes.append(subprocess.Popen([str(executable), "--server", "--port", str(port)],
+                        env=environment, cwd=profile, stdout=log, stderr=log))
             opener = build_opener(ProxyHandler({}))
             deadline = time.monotonic() + 60
             while True:
@@ -42,9 +44,14 @@ def main():
                         assert json.load(response) == {"app": "KLineRadar", "status": "ok"}
                     break
                 except OSError:
-                    if process.poll() is not None or time.monotonic() > deadline:
+                    if all(process.poll() is not None for process in processes) or time.monotonic() > deadline:
                         raise RuntimeError((profile / "process.log").read_text(errors="replace"))
                     time.sleep(.2)
+            deadline = time.monotonic() + 15
+            while all(process.poll() is None for process in processes) and time.monotonic() < deadline:
+                time.sleep(.2)
+            codes = [process.poll() for process in processes]
+            assert codes.count(None) == 1 and codes.count(0) == 1, (codes, (profile / "process.log").read_text(errors="replace"))
             for path in ("/?desktop=1", "/api/capabilities", "/api/update/status"):
                 with opener.open(f"http://127.0.0.1:{port}{path}", timeout=5) as response:
                     assert response.status == 200, path
@@ -58,10 +65,12 @@ def main():
                 with opener.open(f"http://127.0.0.1:{port}/static/{name}", timeout=5) as response:
                     assert response.read() == (ROOT / "static" / name).read_bytes(), name
             assert (data / ".runtime/resident.log").exists()
-            print("Packaged backend: fresh profile, health, exact UI assets, version and source revision passed")
+            print("Packaged backend: concurrent starts reuse one server; fresh profile, health, exact UI assets, version and source revision passed")
         finally:
-            process.terminate()
-            process.wait(timeout=15)
+            for process in processes:
+                if process.poll() is None:
+                    process.terminate()
+                process.wait(timeout=15)
 
 
 if __name__ == "__main__":

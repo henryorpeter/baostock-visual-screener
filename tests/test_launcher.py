@@ -34,10 +34,22 @@ def test_launcher_only_reuses_identified_app(monkeypatch):
 
 def test_launcher_busy_port_does_not_install_or_stop_other_process(monkeypatch):
     monkeypatch.setattr(launcher, "running_instance", lambda port: "other")
+    monkeypatch.setattr(launcher, "wait_for_instance", lambda port: "other")
     def unexpected(*args, **kwargs):
         raise AssertionError("must not spawn or stop a process on an occupied port")
     monkeypatch.setattr(launcher.subprocess, "run", unexpected)
     assert launcher.main(["--prepare", "--no-browser"]) == 1
+
+
+def test_wait_for_instance_retries_starting_server_but_is_bounded(monkeypatch):
+    states = iter(("other", "none", "ours"))
+    delays = []
+    monkeypatch.setattr(launcher, "running_instance", lambda port: next(states))
+    monkeypatch.setattr(launcher.time, "sleep", delays.append)
+    assert launcher.wait_for_instance(8506) == "ours"
+    assert delays == [.2, .2]
+    monkeypatch.setattr(launcher, "running_instance", lambda port: "other")
+    assert launcher.wait_for_instance(8506, timeout=0) == "other"
 
 
 def test_launcher_stale_server_keeps_requested_port(monkeypatch, capsys):
@@ -123,5 +135,6 @@ def test_launcher_replace_stale_restarts_only_verified_own_server(monkeypatch, c
 
     # Unrelated service on port must never trigger _stop_stale_own_server.
     monkeypatch.setattr(launcher, "running_instance", lambda port: "other")
+    monkeypatch.setattr(launcher, "wait_for_instance", lambda port: "other")
     monkeypatch.setattr(launcher, "_stop_stale_own_server", lambda port: (_ for _ in ()).throw(AssertionError("must not touch other")))
     assert launcher.main(["--prepare", "--replace-stale", "--no-browser"]) == 1

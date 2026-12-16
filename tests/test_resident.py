@@ -182,16 +182,28 @@ def test_background_thread_is_unique_and_recovers_from_configuration_read_error(
     assert len(reads) == 2 and "temporary lock" in manager._last_run_msg
 
 
-def test_occupied_port_never_starts_a_second_trader(monkeypatch):
+@pytest.mark.parametrize("status", ["ours", "other", "none"])
+def test_occupied_port_never_starts_a_second_trader(monkeypatch, status):
     def unexpected(*args, **kwargs):
         pytest.fail("occupied port started background work")
     monkeypatch.setattr(web.db, "_init_cache", unexpected)
+    monkeypatch.setattr(web.sync, "get_sync_manager_singleton", unexpected)
+    monkeypatch.setattr(web.sync, "get_radar_singleton", unexpected)
     monkeypatch.setattr(web.paper_trader, "get_manager", unexpected)
+    monkeypatch.setattr(web, "wait_for_instance", lambda port: status)
+    opened = []
+    monkeypatch.setattr(web.webbrowser, "open", opened.append)
     with socket.socket() as occupied:
         occupied.bind(("127.0.0.1", 0))
         occupied.listen()
-        with pytest.raises(OSError):
-            web.run_server(port=occupied.getsockname()[1])
+        port = occupied.getsockname()[1]
+        if status == "ours":
+            web.run_server(port=port, open_browser=True)
+            assert opened == [f"http://127.0.0.1:{port}"]
+        else:
+            with pytest.raises(RuntimeError, match="端口.*未能确认"):
+                web.run_server(port=port, open_browser=True)
+            assert opened == []
 
 
 @pytest.mark.parametrize("other_switch", ["enabled", "tail_nextday_enabled"])
@@ -251,6 +263,7 @@ def test_resident_probe_does_not_boot_disabled_or_duplicate_backend(tmp_path, mo
     monkeypatch.setattr(launcher, "running_instance", lambda port: "ours")
     assert resident.main() == 0
     monkeypatch.setattr(launcher, "running_instance", lambda port: "other")
+    monkeypatch.setattr(launcher, "wait_for_instance", lambda port: "other")
     assert resident.main() == 1
 
 

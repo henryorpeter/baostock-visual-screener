@@ -74,6 +74,16 @@ def running_instance(port):
         return "other"
 
 
+def wait_for_instance(port, timeout=10):
+    """A bound port can precede HTTP readiness during a concurrent startup."""
+    deadline = time.monotonic() + timeout
+    while True:
+        status = running_instance(port)
+        if status == "ours" or time.monotonic() >= deadline:
+            return status
+        time.sleep(.2)
+
+
 def capabilities(port):
     try:
         opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
@@ -170,6 +180,8 @@ def main(argv=None):
         parser.error("端口必须在 1–65535 之间")
     try:
         status = running_instance(args.port)
+        if status == "other":
+            status = wait_for_instance(args.port)
         if status == "other":
             raise RuntimeError(f"端口 {args.port} 已被其他程序占用，请先关闭该程序，再重新启动。")
         if status == "ours":

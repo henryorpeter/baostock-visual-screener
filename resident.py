@@ -279,8 +279,10 @@ def main():
     try:
         if not _auto_enabled():
             return 0
-        from launcher import running_instance
+        from launcher import running_instance, wait_for_instance
         instance = running_instance(PORT)
+        if instance == "other":
+            instance = wait_for_instance(PORT)
         if instance == "ours":
             return 0
         if instance == "other":

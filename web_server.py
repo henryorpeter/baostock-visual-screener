@@ -9,6 +9,7 @@ import base64
 from bisect import bisect_left, bisect_right
 import binascii
 from datetime import date, datetime, timedelta
+import errno
 import hashlib
 import hmac
 import json
@@ -43,7 +44,7 @@ import patterns
 import review
 import sync
 import software_update
-from launcher import source_revision
+from launcher import source_revision, wait_for_instance
 from app_paths import DATA_DIR
 
 
@@ -2099,7 +2100,16 @@ def run_server(host="127.0.0.1", port=8506, open_browser=False, allowed_hosts=No
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         else:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((host, port))
+        try:
+            listener.bind((host, port))
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE and getattr(exc, "winerror", None) != 10048:
+                raise
+            if host in ("127.0.0.1", "localhost", "0.0.0.0") and wait_for_instance(port) == "ours":
+                if open_browser:
+                    webbrowser.open(f"http://127.0.0.1:{port}")
+                return
+            raise RuntimeError(f"端口 {port} 已被占用，未能确认后台服务，请稍后重试。") from exc
         listener.listen(socket.SOMAXCONN)
         listener.setblocking(False)
         db._init_cache()

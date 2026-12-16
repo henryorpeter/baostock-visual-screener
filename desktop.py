@@ -7,7 +7,7 @@ import sys
 import time
 
 from app_paths import DATA_DIR, RESOURCE_DIR
-from launcher import running_instance
+from launcher import running_instance, wait_for_instance
 
 
 def server_command(port):
@@ -20,6 +20,8 @@ def ensure_server(port, timeout=90):
     if status == "ours":
         return
     if status == "other":
+        if wait_for_instance(port) == "ours":
+            return
         raise RuntimeError(f"端口 {port} 被其他程序占用，未启动第二个服务。")
     runtime = DATA_DIR / ".runtime"
     runtime.mkdir(parents=True, exist_ok=True)
@@ -31,9 +33,9 @@ def ensure_server(port, timeout=90):
         status = running_instance(port)
         if status == "ours":
             return
-        if status == "other":
-            raise RuntimeError(f"端口 {port} 被其他程序占用，未连接该程序。")
         if process.poll() is not None:
+            if status == "other":
+                raise RuntimeError(f"端口 {port} 被其他程序占用，未连接该程序。")
             raise RuntimeError(f"后台服务启动失败，请查看 {runtime / 'desktop-server.log'}")
         time.sleep(.2)
     raise RuntimeError("后台服务启动超时，请查看 desktop-server.log 后重试。")
@@ -63,10 +65,14 @@ def main(argv=None):
         import resident
         return resident.main()
     if args.server:
-        import resident
-        from web_server import run_server
-        run_server(port=args.port, log_config=resident._logging_config())
-        return 0
+        try:
+            import resident
+            from web_server import run_server
+            run_server(port=args.port, log_config=resident._logging_config())
+            return 0
+        except Exception:
+            logging.exception("后台服务启动失败")
+            return 1
     import webview
     try:
         logging.warning("Initializing desktop renderer")
