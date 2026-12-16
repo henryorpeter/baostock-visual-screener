@@ -711,6 +711,7 @@ _DIRECT_URL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({})
 
 def _urllib_json(url, params, referer, timeout=4.5):
     """直连标准库 urllib 短连接请求（绕过失效 VPN 代理，保留逗号不转义；仅直连失败且存在系统代理时回退）。"""
+    global _PROXY_DEAD_UNTIL
     qs = urllib.parse.urlencode(params, safe=",")
     req = urllib.request.Request(
         f"{url}?{qs}",
@@ -5175,8 +5176,9 @@ def _fetch_em_hot(limit=100):
 
 def _hot_stock_profiles(codes):
     """Reuse seven-day company profiles; bound cold metadata work so ranks stay responsive."""
-    profiles = {code: db.stock_profile_get(code) for code in codes}
-    pending = {_IO_POOL.submit(fetch_stock_profile, code): code for code, value in profiles.items() if not value}
+    codes = list(dict.fromkeys(codes))
+    profiles = db.stock_profiles_get(codes)
+    pending = {_IO_POOL.submit(fetch_stock_profile, code): code for code in codes if code not in profiles}
     try:
         for future in as_completed(pending, timeout=3):
             try:

@@ -10290,6 +10290,7 @@
       if (seq !== state.paperReqSeq) return;
       if (!data.quotes || data.positions?.some((p) => !p.quote_status)) throw new Error("行情服务需更新，请重新启动本地程序");
       const previous = state.paperState;
+      if (previous && JSON.stringify(previous.trades) === JSON.stringify(data.trades)) data.trades = previous.trades;
       if (previous && picksAt !== state.paperPicksAt && JSON.stringify(previous.config) === JSON.stringify(data.config)) data.picks = previous.picks;
       const picksKey = (st) => JSON.stringify([st?.picks, st?.positions?.map((p) => p.code), paperExecutionReady(st?.risk)]);
       state.paperState = data;

@@ -83,12 +83,38 @@ def test_partial_source_failure_returns_current_single_board(hot_env, monkeypatc
 def test_profile_loader_uses_cache_and_only_fetches_missing(hot_env, monkeypatch):
     cached = {"available": True, "industries": ["计算机"], "concepts": ["信创"]}
     calls = []
-    monkeypatch.setattr(db, "stock_profile_get", lambda code: cached if code == CODE else None)
+    db.stock_profile_save(CODE, cached)
     monkeypatch.setattr(sync, "fetch_stock_profile", lambda code: calls.append(code) or {
         "available": True, "industries": ["机械设备"], "concepts": ["机器人"]})
-    profiles = PROFILE_LOADER([CODE, "sz.002031"])
-    assert profiles[CODE] is cached and calls == ["sz.002031"]
+    profiles = PROFILE_LOADER([CODE, "sz.002031", "sz.002031"])
+    assert profiles[CODE]["industries"] == cached["industries"] and calls == ["sz.002031"]
     assert profiles["sz.002031"]["industries"] == ["机械设备"]
+
+
+def test_profile_batch_preserves_expiry_and_skips_corrupt_rows(hot_env, monkeypatch):
+    monkeypatch.setattr(db, "datetime", sync.datetime)
+    db._init_cache()
+    codes = [f"sz.{i:06d}" for i in range(503)]
+    with db.connect() as conn:
+        conn.executemany("INSERT INTO stock_profile VALUES(?,?,?,?,?,?)", [
+            (code, '["计算机"]', "湖南", '["信创"]', '[]', "2026-12-09") for code in codes])
+        conn.execute("UPDATE stock_profile SET updated_at='2026-12-08' WHERE code=?", (codes[0],))
+        conn.execute("UPDATE stock_profile SET industries_json='invalid' WHERE code=?", (codes[1],))
+    connect, calls = db.connect, []
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return connect(*args, **kwargs)
+    monkeypatch.setattr(db, "connect", counted)
+    profiles = db.stock_profiles_get(codes + [codes[2], "sh.999999"])
+    assert len(calls) == 1 and set(profiles) == set(codes[2:])
+    for code in (codes[2], codes[499], codes[500], codes[-1]):
+        assert profiles[code] == db.stock_profile_get(code)
+        assert profiles[code]["industries"] == ["计算机"] and profiles[code]["concepts"] == ["信创"]
+    assert db.stock_profile_get(codes[0]) is None
+    assert db.stock_profile_get(codes[1]) is None
+    assert db.stock_profile_get(codes[0], max_age_days=8)["region"] == "湖南"
+    calls.clear()
+    assert db.stock_profiles_get([]) == {} and not calls
 
 
 def test_simultaneous_refreshes_share_one_upstream_scan(hot_env, monkeypatch):

@@ -669,6 +669,41 @@ def test_direct_http_session_and_urllib_bypass_dead_vpn_proxy(monkeypatch):
     assert called == ["direct"]
 
 
+@pytest.mark.parametrize("scenario", ["success", "failure", "cooldown", "no_proxy"])
+def test_urllib_proxy_fallback_and_cooldown(monkeypatch, scenario):
+    direct_error, proxy_error = OSError("direct offline"), OSError("proxy offline")
+    calls = []
+    def direct(*args, **kwargs):
+        raise direct_error
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def read(self): return b'{"ok": true}'
+    def proxy(*args, **kwargs):
+        calls.append(1)
+        if scenario == "failure":
+            raise proxy_error
+        return Response()
+    monkeypatch.setattr(sync._DIRECT_URL_OPENER, "open", direct)
+    monkeypatch.setattr(sync.urllib.request, "urlopen", proxy)
+    monkeypatch.setattr(sync.urllib.request, "getproxies", lambda: {} if scenario == "no_proxy" else {"https": "http://proxy"})
+    monkeypatch.setattr(sync.time, "monotonic", lambda: 100.)
+    monkeypatch.setattr(sync, "_PROXY_DEAD_UNTIL", 110. if scenario == "cooldown" else 0.)
+    args = ("https://example.test/data", {}, "https://example.test/")
+    if scenario == "success":
+        assert sync._urllib_json(*args) == {"ok": True}
+    else:
+        with pytest.raises(OSError) as error:
+            sync._urllib_json(*args)
+        assert error.value is (proxy_error if scenario == "failure" else direct_error)
+    assert len(calls) == int(scenario in {"success", "failure"})
+    if scenario == "failure":
+        assert sync._PROXY_DEAD_UNTIL == 115.
+        with pytest.raises(OSError) as error:
+            sync._urllib_json(*args)
+        assert error.value is direct_error and len(calls) == 1
+
+
 def test_radar_never_scores_expired_intraday_rank_cache(clock, monkeypatch):
     row = {"code": CODE, "quote_date": "2026-12-11", "quote_status": "live"}
     ranks = {"available": True, "stale": False, "trade_date": "2026-12-11", "dual": [row]}

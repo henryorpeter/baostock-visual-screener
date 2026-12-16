@@ -36,6 +36,7 @@ context.apiJson = (url, opts) => new Promise((resolve, reject) => {
 });
 const makeState = price => ({
   positions:[{code:"sh.600519", current_price:price, quote_status:"live"}], picks:{items:[]},
+  trades:[{id:1, code:"sh.600519", price:10, shares:100}],
   metrics:{total_equity:price*100}, config:{max_positions:3},
   quotes:{updated_at:"2026-12-11 14:00:00", live_count:1, estimated_count:0, delayed_count:0},
 });
@@ -53,6 +54,7 @@ const tick = async () => {
   await first;
   assert.equal(renders[0].syncConfig, true);
   assert.equal(context.state.paperState.positions[0].current_price, 10);
+  const originalTrades = context.state.paperState.trades;
   assert.equal(picksRequests.length, 1, "进入交易台应自动选股");
   assert.equal(picksRequests[0].body.force, false, "自动选股复用服务端缓存");
   context.state.paperSettingsOpen = true;
@@ -63,6 +65,7 @@ const tick = async () => {
   requests[1].resolve(makeState(11));
   await second;
   assert.equal(context.state.paperState.metrics.total_equity, 1100);
+  assert.equal(context.state.paperState.trades, originalTrades, "未变化的交割单应复用，避免每秒重建历史表格");
   assert.equal(renders[1].syncConfig, false, "轮询不能覆盖配置草稿");
   assert.equal(renders[1].refreshPicks, false, "行情变化不能重建精选卡片");
   assert.equal(context.state.paperCurveMode, "backtest");
@@ -89,8 +92,12 @@ const tick = async () => {
   assert.match(element("ptQuoteStatus").textContent, /更新失败.*1 秒后重试/);
   assert.equal(ledgerRenders, 1);
   const recovered = tick();
-  requests[5].resolve(makeState(13));
+  const corrected = makeState(13);
+  corrected.trades[0].price = 11;
+  requests[5].resolve(corrected);
   await recovered;
+  assert.notEqual(context.state.paperState.trades, originalTrades, "同一笔成交的内容变化也必须更新");
+  assert.equal(context.state.paperState.trades[0].price, 11);
   assert.equal(context.state.paperQuoteError, "");
   assert.match(element("ptQuoteStatus").textContent, /行情跟踪中.*每秒刷新/);
   assert.equal(picksRequests.length, 1, "持仓每秒刷新不能重复扫描全市场");

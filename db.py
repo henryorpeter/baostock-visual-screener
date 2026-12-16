@@ -529,27 +529,40 @@ def radar_log_stats(days=30):
 
 def stock_profile_get(code, max_age_days=7):
     """读取本地缓存的个股行业/概念档案；超过 max_age_days 返回 None 触发刷新。"""
+    return stock_profiles_get([code], max_age_days).get(code)
+
+
+def stock_profiles_get(codes, max_age_days=7):
+    """在同一读取快照中批量获取未过期档案，缺失或损坏的档案留待刷新。"""
+    codes = list(dict.fromkeys(codes))
+    if not codes:
+        return {}
     _init_cache()
     cutoff = (datetime.now(_CHINA_TZ).date() - timedelta(days=int(max_age_days))).strftime("%Y-%m-%d")
+    profiles = {}
     with connect(timeout=30) as conn:
-        row = conn.execute(
-            "SELECT industries_json, region, concepts_json, themes_json, updated_at "
-            "FROM stock_profile WHERE code=? AND updated_at >= ?",
-            (code, cutoff),
-        ).fetchone()
-    if not row:
-        return None
-    try:
-        return {
-            "available": True,
-            "code": code,
-            "industries": json.loads(row[0] or "[]"),
-            "region": row[1] or "",
-            "concepts": json.loads(row[2] or "[]"),
-            "themes": json.loads(row[3] or "[]"),
-        }
-    except Exception:
-        return None
+        conn.execute("BEGIN")
+        for offset in range(0, len(codes), 500):
+            chunk = codes[offset:offset + 500]
+            ph = ",".join("?" * len(chunk))
+            rows = conn.execute(
+                f"SELECT code, industries_json, region, concepts_json, themes_json "
+                f"FROM stock_profile WHERE code IN ({ph}) AND updated_at >= ?",
+                [*chunk, cutoff],
+            )
+            for code, industries, region, concepts, themes in rows:
+                try:
+                    profiles[code] = {
+                        "available": True,
+                        "code": code,
+                        "industries": json.loads(industries or "[]"),
+                        "region": region or "",
+                        "concepts": json.loads(concepts or "[]"),
+                        "themes": json.loads(themes or "[]"),
+                    }
+                except Exception:
+                    continue
+    return profiles
 
 
 def stock_profile_save(code, profile):

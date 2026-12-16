@@ -84,6 +84,31 @@ def test_db_schema_indexes_and_settings(isolated_db):
     assert cfg["sync_time"] == "16:00"
 
 
+def test_watchlist_latest_traded_bar_preserves_missing_and_suspended(isolated_db):
+    import web_server
+    codes = ["sh.600001", "sh.600002", "sh.600003", "sh.600004"]
+    for code in codes:
+        db.watchlist_add(code, code)
+    with db.connect() as conn:
+        conn.executemany(
+            "INSERT INTO daily(code,date,close,pctChg,turn,turn_source,volume,amount) VALUES(?,?,?,?,?,?,?,?)", [
+                (codes[0], "2026-12-14", 10., 1., 3., "test", 1000., 10000.),
+                (codes[0], "2026-12-15", 11., 10., 4., "test", 1000., 11000.),
+                (codes[0], "2026-12-16", 11., 0., 0., "test", 0., 0.),
+                (codes[1], "2026-12-16", 20., 2., 7., "", 1000., None),
+                (codes[2], "2026-12-16", 30., 0., 0., "test", 0., 0.),
+            ])
+    items = web_server._watchlist_with_quotes()
+    assert [item["code"] for item in items] == [row[0] for row in db.watchlist_load()]
+    by_code = {item["code"]: item for item in items}
+    assert by_code[codes[0]]["date"] == "2026-12-15" and by_code[codes[0]]["close"] == 11.
+    assert by_code[codes[0]]["turn"] == 4. and by_code[codes[0]]["pctChg"] == 10.
+    assert by_code[codes[1]]["date"] == "2026-12-16" and by_code[codes[1]]["turn"] is None
+    assert by_code[codes[1]]["amount_yi"] is None
+    for code in codes[2:]:
+        assert by_code[code]["date"] == "" and by_code[code]["close"] is None
+
+
 def test_db_cache_read_write_status_and_watchlist(isolated_db):
     df = _make_ohlcv(n=30, code="sh.600519")
     db._cache_write(df)

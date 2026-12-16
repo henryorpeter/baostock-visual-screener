@@ -208,14 +208,11 @@ def _watchlist_with_quotes():
             r[0]: r[1:]
             for r in conn.execute(
                 f"""
-                WITH mx AS (
-                    SELECT w.code, MAX(d.date) AS last_d
-                    FROM wl_q w LEFT JOIN daily d ON d.code = w.code AND d.volume>0
-                    GROUP BY w.code
-                )
-                SELECT m.code, d.date, d.close, d.pctChg,
+                SELECT w.code, d.date, d.close, d.pctChg,
                     CASE WHEN TRIM(d.turn_source)<>'' THEN d.turn END, {db.DAILY_AMOUNT_SQL}
-                FROM mx m LEFT JOIN daily d ON d.code = m.code AND d.date = m.last_d
+                FROM wl_q w LEFT JOIN daily d ON d.code = w.code AND d.date = (
+                    SELECT date FROM daily WHERE code = w.code AND volume>0 ORDER BY date DESC LIMIT 1
+                )
                 """
             )
         }
