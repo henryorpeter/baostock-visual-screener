@@ -1517,6 +1517,13 @@ async def api_update_config(request):
     return JSONResponse(await asyncio.to_thread(software_update.save_config, body["auto_check"]))
 
 
+async def api_update_install(_request):
+    try:
+        return JSONResponse(await asyncio.to_thread(software_update.start_install))
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
 async def api_sync_status(_request):
     local_status, st = await asyncio.to_thread(_local_sync_status)
     return JSONResponse({"status": local_status, "auto_sync": st})
@@ -1874,6 +1881,7 @@ routes = [
     Route("/api/update/status", api_update_status, methods=["GET"]),
     Route("/api/update/check", api_update_check, methods=["POST"]),
     Route("/api/update/config", api_update_config, methods=["POST"]),
+    Route("/api/update/install", api_update_install, methods=["POST"]),
     Route("/api/radar/status", api_radar_status, methods=["GET"]),
     Route("/api/radar/stats", api_radar_stats, methods=["GET"]),
     Route("/api/radar/config", api_radar_config, methods=["POST"]),

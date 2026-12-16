@@ -6366,6 +6366,7 @@
   let softwareUpdateBusy = false;
   let softwareAutoSaving = false;
   let softwareUpdateData = null;
+  let softwareInstallTimer = null;
 
   function officialUpdateUrl(value, download = false) {
     try {
@@ -6379,20 +6380,44 @@
 
   function renderSoftwareUpdate(data) {
     softwareUpdateData = data;
+    const inst = data.install || { state: "idle", progress: 0, message: "", error: "" };
+    const installing = ["downloading", "verifying", "extracting", "restarting"].includes(inst.state);
     $("softwareCurrentVersion").textContent = data.current_version ? `v${data.current_version}` : "--";
     $("softwareLatestVersion").textContent = data.latest_version ? `公开版本 v${data.latest_version}` : "";
     if (!softwareAutoSaving) $("softwareAutoCheck").checked = Boolean(data.auto_check);
-    $("softwareAutoCheck").disabled = softwareAutoSaving;
+    $("softwareAutoCheck").disabled = softwareAutoSaving || installing;
     const messages = {
       unchecked: "尚未检查更新", current: "当前已是最新正式版本", ahead: "当前使用的版本高于公开发行版",
       unpublished: "暂未发布正式版本", available: `发现新版本 v${data.latest_version || ""}`,
       error: data.error || "检查失败，请稍后重试",
     };
-    $("softwareUpdateStatus").textContent = (messages[data.status] || "版本状态暂不可用")
+    let statusText = (messages[data.status] || "版本状态暂不可用")
       + (data.status === "available" && !data.download_url ? "；此版本尚未提供适配本机的桌面包" : "");
-    $("softwareUpdateStatus").dataset.status = data.status || "unchecked";
+    let statusKey = data.status || "unchecked";
+    if (installing) {
+      statusText = inst.message || "正在更新…";
+      statusKey = "available";
+    } else if (inst.state === "error" && inst.error) {
+      statusText = `自动更新失败：${inst.error}`;
+      statusKey = "error";
+    }
+    $("softwareUpdateStatus").textContent = statusText;
+    $("softwareUpdateStatus").dataset.status = statusKey;
     const release = officialUpdateUrl(data.release_url || data.releases_url);
     const download = data.status === "available" ? officialUpdateUrl(data.download_url, true) : "";
+    const canSelf = Boolean(download && data.can_self_update && officialUpdateUrl(data.checksum_url, true));
+    const btnInst = $("btnInstallUpdate");
+    if (btnInst) {
+      btnInst.classList.toggle("hidden", !canSelf);
+      btnInst.disabled = installing || softwareUpdateBusy;
+      btnInst.textContent = installing ? (inst.state === "restarting" ? "正在重启…" : `更新中 ${inst.progress || 0}%`) : "一键更新";
+    }
+    const dlLink = $("softwareDownload");
+    if (dlLink) {
+      dlLink.classList.toggle("btn-ghost", canSelf);
+      dlLink.classList.toggle("btn-primary", !canSelf);
+      dlLink.textContent = canSelf ? "手动下载" : "下载新版本";
+    }
     for (const [id, url] of [["softwareRelease", release], ["softwareDownload", download]]) {
       $(id).classList.toggle("hidden", !url);
       if (url) $(id).href = url; else $(id).removeAttribute("href");
@@ -6402,6 +6427,54 @@
     const stamp = data.checked_at ? new Date(data.checked_at) : null;
     $("softwareCheckedAt").textContent = stamp && Number.isFinite(stamp.getTime())
       ? `上次检查 ${stamp.toLocaleString("zh-CN", { hour12: false })}` : "";
+    if (installing && !softwareInstallTimer) pollSoftwareInstall();
+  }
+
+  function pollSoftwareInstall() {
+    if (softwareInstallTimer) return;
+    let restarting = false;
+    const tick = async () => {
+      try {
+        if (restarting) {
+          const r = await fetch("/api/health", { cache: "no-store" });
+          if (r.ok) {
+            softwareInstallTimer = null;
+            location.reload();
+            return;
+          }
+        } else {
+          const data = await apiJson("/api/update/status", {}, 5000);
+          renderSoftwareUpdate(data);
+          const st = data.install?.state || "idle";
+          if (st === "restarting") {
+            restarting = true;
+          } else if (!["downloading", "verifying", "extracting"].includes(st)) {
+            softwareInstallTimer = null;
+            return;
+          }
+        }
+      } catch (_) {
+        // Server exited while applying the in-place update; wait for new version to come back.
+        restarting = true;
+        $("softwareUpdateStatus").textContent = "正在原地覆盖更新并重启桌面端，请稍候…";
+      }
+      softwareInstallTimer = setTimeout(tick, restarting ? 1200 : 800);
+    };
+    softwareInstallTimer = setTimeout(tick, 800);
+  }
+
+  async function installSoftwareUpdate() {
+    if (softwareUpdateBusy) return;
+    const btnInst = $("btnInstallUpdate");
+    if (btnInst) { btnInst.disabled = true; btnInst.textContent = "准备更新…"; }
+    try {
+      const data = await apiJson("/api/update/install", { method: "POST" }, 15000);
+      renderSoftwareUpdate(data);
+      pollSoftwareInstall();
+    } catch (error) {
+      showToast(`启动自动更新失败：${error.message}`, true);
+      if (softwareUpdateData) renderSoftwareUpdate(softwareUpdateData);
+    }
   }
 
   async function checkSoftwareUpdate() {
@@ -6427,6 +6500,7 @@
     $("btnCheckUpdate").disabled = true;
     $("softwareAutoCheck").disabled = true;
     $("btnCheckUpdate").addEventListener("click", checkSoftwareUpdate);
+    if ($("btnInstallUpdate")) $("btnInstallUpdate").addEventListener("click", installSoftwareUpdate);
     $("softwareAutoCheck").addEventListener("change", async () => {
       if (softwareAutoSaving || $("softwareAutoCheck").disabled) return;
       const previous = Boolean(softwareUpdateData?.auto_check);
