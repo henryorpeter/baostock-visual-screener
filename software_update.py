@@ -18,7 +18,7 @@ import requests
 from app_paths import DATA_DIR
 import db
 
-VERSION = "2.1.3"
+VERSION = "2.1.4"
 REPOSITORY = "henryorpeter/baostock-visual-screener"
 RELEASES_URL = f"https://github.com/{REPOSITORY}/releases"
 API_URL = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
