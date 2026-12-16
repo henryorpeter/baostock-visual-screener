@@ -21,6 +21,7 @@ PORT = 8506
 TASK_NAME = "KLineRadar-8506-" + hashlib.sha256(os.path.normcase(str(ROOT)).encode()).hexdigest()[:10]
 RUNTIME = ROOT / ".runtime"
 _STATUS_LOCK = threading.Lock()
+_STATUS_REFRESH_LOCK = threading.Lock()
 _STATUS_CACHE = (0., None)
 
 # An interactive-token task needs no saved password or administrator privileges.
@@ -217,8 +218,25 @@ def _native(operation):
     return dict(value, supported=True, platform=sys.platform, recovery_seconds=60)
 
 
-def status(refresh=False):
+def _refresh_status_in_background():
+    try:
+        status(refresh=True)
+    finally:
+        _STATUS_REFRESH_LOCK.release()
+
+
+def status(refresh=False, *, background=False):
     global _STATUS_CACHE
+    if background and not refresh:
+        stamp, value = _STATUS_CACHE
+        pending = value is None or time.monotonic() - stamp >= 30
+        if pending and _STATUS_REFRESH_LOCK.acquire(blocking=False):
+            try:
+                threading.Thread(target=_refresh_status_in_background, daemon=True, name="resident-status").start()
+            except RuntimeError:
+                _STATUS_REFRESH_LOCK.release()
+                logging.exception("无法启动后台状态查询")
+        return dict(value or {"supported": None, "installed": None, "enabled": None}, pending=pending)
     # State is read every second by the UI; query Windows at most once per 30 seconds.
     with _STATUS_LOCK:
         if refresh or _STATUS_CACHE[1] is None or time.monotonic() - _STATUS_CACHE[0] >= 30:

@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -125,6 +126,35 @@ def test_service_status_is_cached_and_failures_never_report_success(monkeypatch)
     assert REAL_STATUS()["error"] == "native service unavailable"
     with pytest.raises(ValueError):
         REAL_SET_ENABLED(1)
+
+
+@pytest.mark.parametrize("cached", [None, {"installed": True, "enabled": False}])
+def test_quote_status_never_waits_for_native_probe_and_refreshes_once(monkeypatch, cached):
+    monkeypatch.setattr(resident, "status", REAL_STATUS)
+    entered, release = threading.Event(), threading.Event()
+    refresh_lock = threading.Lock()
+    calls = []
+    monkeypatch.setattr(resident, "_STATUS_CACHE", (-100., cached))
+    monkeypatch.setattr(resident, "_STATUS_REFRESH_LOCK", refresh_lock)
+    def probe(op):
+        calls.append(op)
+        entered.set()
+        assert release.wait(10)
+        return {"installed": True, "enabled": True}
+    monkeypatch.setattr(resident, "_native", probe)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            request = pool.submit(REAL_STATUS, background=True)
+            assert entered.wait(3)
+            value = request.result(timeout=2)
+        assert value["pending"] and value["enabled"] == (cached or {}).get("enabled")
+        assert all(REAL_STATUS(background=True)["pending"] for _ in range(8))
+        assert calls == ["status"]
+    finally:
+        release.set()
+        assert refresh_lock.acquire(timeout=3)
+        refresh_lock.release()
+    assert REAL_STATUS(background=True) == {"installed": True, "enabled": True, "pending": False}
 
 
 def test_auto_switch_registers_before_enable_and_pauses_before_native_failure(monkeypatch):

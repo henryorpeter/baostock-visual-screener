@@ -30,6 +30,7 @@ import numpy as np
 import pandas as pd
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
@@ -1821,7 +1822,7 @@ async def _handle_unexpected_error(_request, exc):
 
 
 routes = [
-    Route("/", api_index),
+    Route("/", api_index, middleware=[Middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)]),
     Route("/login", api_access_page),
     Route("/api/access/login", api_access_login, methods=["POST"]),
     Route("/api/access/session", api_access_session),
@@ -1868,7 +1869,8 @@ routes = [
     Route("/api/paper/backtest", api_paper_backtest, methods=["POST"]),
     Route("/api/paper/notify/test", api_paper_notify_test, methods=["POST"]),
     Route("/api/export", api_export, methods=["POST"]),
-    Mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static"),
+    Mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static",
+          middleware=[Middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)]),
 ]
 
 class _SecurityMiddleware:

@@ -4198,6 +4198,25 @@
       .join("");
   }
 
+  function updateIntradaySeries(series, data) {
+    const previous = series.data();
+    let first = 0;
+    while (first < Math.min(previous.length, data.length)) {
+      const a = previous[first], b = data[first];
+      if (a.time !== b.time || a.value !== b.value || a.color !== b.color ||
+          a.topLineColor !== b.topLineColor || a.bottomLineColor !== b.bottomLineColor) break;
+      first++;
+    }
+    if (first === previous.length && first === data.length) return;
+    // Historical corrections, removed points and changed time slots need a full replacement.
+    if (!previous.length || data.length < previous.length || first < previous.length - 1 ||
+        (first < previous.length && data[first]?.time !== previous[first].time)) {
+      series.setData(data);
+      return;
+    }
+    for (let i = first; i < data.length; i++) series.update(data[i]);
+  }
+
   function updateIntradayInPlace(data) {
     const ctx = state.intradayCtx;
     if (!ctx || !state.chart) return;
@@ -4211,6 +4230,7 @@
     const built = buildIntradaySeriesData(data, p);
     $("intradayInfoText").textContent = formatIntradayInfoLine(data, built);
 
+    const prevCloseChanged = ctx.prevClose !== built.prevClose;
     ctx.prevClose = built.prevClose;
     ctx.limitUp = built.limitUp;
     ctx.limitDown = built.limitDown;
@@ -4220,13 +4240,13 @@
     ctx.yMax = built.yMax;
     ctx.latestPt = built.latestPt;
 
-    if (built.prevClose > 0) {
+    if (prevCloseChanged && built.prevClose > 0) {
       ctx.priceSeries.applyOptions({ baseValue: { type: "price", price: built.prevClose } });
     }
     const lob = matchingIntradayQuote(data);
-    ctx.priceSeries.setData(built.priceData);
-    ctx.avgSeries.setData(built.avgData);
-    ctx.volSeries.setData(built.volData);
+    updateIntradaySeries(ctx.priceSeries, built.priceData);
+    updateIntradaySeries(ctx.avgSeries, built.avgData);
+    updateIntradaySeries(ctx.volSeries, built.volData);
     ctx.lastSeriesTs = built.priceData.length ? built.priceData[built.priceData.length - 1].time : undefined;
 
     if (ctx.hasAuc) {
@@ -9463,8 +9483,9 @@
     if (host) {
       const error = state.paperServiceError || service?.error;
       const enabled = cfg.enabled || cfg.tail_nextday_enabled;
-      const mismatch = enabled && !service?.enabled;
-      host.textContent = error || (enabled ? (service?.enabled
+      const pending = service?.pending;
+      const mismatch = enabled && !pending && !service?.enabled;
+      host.textContent = error || (enabled && pending ? "正在确认后台常驻状态…" : enabled ? (service?.enabled
         ? "后台常驻已开启 · 关闭网页仍运行 · 登录后自动启动 · 退出后自动恢复"
         : "常驻尚未启用，请重新开启对应策略；关闭程序后无法自动恢复")
         : "两套策略均已暂停 · 开启任一策略后可在后台持续运行");
@@ -9735,14 +9756,6 @@
         const canRequestBuy = serviceReady && !picks.display_only && !state.paperPicksError;
         const stratTags = (it.strategies || []).slice(0, 2).map((s) => `<span class="pt-tag">${escHtml(s)}</span>`).join("");
         const drawTags = (it.tags || []).slice(0, 5).map((t) => `<span class="pt-tag is-draw">${escHtml(t)}</span>`).join("");
-        const audit = picks.score_version === "paper-rules-v2" ? `
-            <details class="pt-pick-audit">
-              <summary>候选 #${escHtml(it.rank)} · ${(it.strategies || []).length} 项策略 · 查看积分依据</summary>
-              <div>${(it.score_components || []).map(p => `<span>${escHtml(p.label)} <b class="mono">${finiteNumber(p.value) > 0 ? "+" : ""}${fmtNum(p.value, 0)}</b></span>`).join("")}</div>
-              <p>${escHtml(picks.ranking_rule || "")}。分析时点实际累计成交额 ${fmtNum(it.amount_yi, 4)} 亿。</p>
-              <p>价格源按上方标注；实时模式的人气因子来自同花顺 / 东方财富热榜，分别获取。</p>
-              <p>按规则积分及同分排序依据排列，积分不代表胜率。自动买入使用设置的最低积分，数量按单股仓位和可用现金计算，成交前核验最新报价与费用。</p>
-            </details>` : `<div class="pt-stock-code">旧版评分结果，请重新精选以查看原始积分及排序依据。</div>`;
         const lvls = [
           it.stop_loss ? `止损 ${fmtNum(it.stop_loss, 2)}` : "",
           it.take_profit ? `目标阻 ${fmtNum(it.take_profit, 2)}` : "",
@@ -9779,9 +9792,7 @@
               </div>
             </div>
             <div class="pt-pick-tags">${stratTags}${drawTags}</div>
-            <div class="pt-pick-source">${it.signal_ts && it.signal_date === it.quote_date ? `行情与信号截至 ${escHtml(fmtQuoteTime(it.signal_ts))} · ${it.analysis_mode === "intraday" ? "盘中未收盘" : "收盘快照"}` : `价格 ${escHtml(it.quote_date || picks.date || "")} · 信号 ${escHtml(it.signal_date || picks.date || "")}`} · ${escHtml(it.quote_source || "来源未标注")}</div>
             ${serviceReady ? "" : '<div class="pt-pick-source" role="status">交易服务待更新，请重新启动本地程序。</div>'}
-            ${audit}
             <div class="pt-pick-foot">
               <div class="pt-pick-levels mono">${escHtml(lvls || it.reason || "")}</div>
               <div class="pt-pick-btns">

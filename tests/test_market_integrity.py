@@ -1,5 +1,7 @@
 """No fabricated zeros, valuations, or dates in market overview providers."""
 from datetime import datetime
+from concurrent.futures import Future, ThreadPoolExecutor
+import threading
 
 import pytest
 
@@ -9,6 +11,74 @@ import sync
 
 DAY = "2026-12-11"
 CODE = "sh.600001"
+
+
+@pytest.mark.parametrize("kind", ["flow", "hotmap"])
+@pytest.mark.parametrize("outcome", ["success", "unavailable", "error"])
+def test_market_refreshes_coalesce_waiters_and_allow_sequential_force(monkeypatch, clock, kind, outcome):
+    entered, release, waiting = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+    result = dict(available=outcome == "success", fetched_date=DAY)
+    class ObservedFuture(Future):
+        def result(self, timeout=None):
+            waiting.set()
+            return super().result(timeout)
+    monkeypatch.setattr(sync, "Future", ObservedFuture)
+    monkeypatch.setattr(sync, "_MFLOW_CACHE", {})
+    monkeypatch.setattr(sync, "_MFLOW_PENDING", {})
+    monkeypatch.setattr(sync, "_HOTMAP_CACHE", {"ts": 0., "data": None})
+    monkeypatch.setattr(sync, "_HOTMAP_PENDING", None)
+    def refresh(*args):
+        calls.append(args)
+        entered.set()
+        assert release.wait(10)
+        if outcome == "error":
+            raise RuntimeError("upstream unavailable")
+        return result
+    monkeypatch.setattr(sync, "_refresh_market_flow" if kind == "flow" else "_refresh_market_hotmap", refresh)
+    fetch = sync.fetch_market_flow if kind == "flow" else sync.fetch_market_hotmap
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(fetch, force=True)
+        try:
+            assert entered.wait(3)
+            second = pool.submit(fetch, force=False)
+            assert waiting.wait(3)
+        finally:
+            release.set()
+        for request in (first, second):
+            if outcome == "error":
+                with pytest.raises(RuntimeError, match="upstream unavailable"):
+                    request.result(timeout=3)
+            else:
+                assert request.result(timeout=3) is result
+    assert len(calls) == 1
+    if outcome == "error":
+        with pytest.raises(RuntimeError):
+            fetch(force=True)
+    else:
+        assert fetch(force=True) is result
+    assert len(calls) == 2 and not sync._MFLOW_PENDING and sync._HOTMAP_PENDING is None
+
+
+def test_market_flow_different_queries_do_not_block_each_other(monkeypatch, clock):
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(sync, "_MFLOW_CACHE", {})
+    monkeypatch.setattr(sync, "_MFLOW_PENDING", {})
+    def refresh(board, sort_by, force):
+        if board == "industry" and sort_by == "net":
+            entered.set()
+            assert release.wait(10)
+        return board, sort_by
+    monkeypatch.setattr(sync, "_refresh_market_flow", refresh)
+    with ThreadPoolExecutor(3) as pool:
+        first = pool.submit(sync.fetch_market_flow, force=True)
+        try:
+            assert entered.wait(3)
+            assert pool.submit(sync.fetch_market_flow, "concept").result(timeout=2) == ("concept", "net")
+            assert pool.submit(sync.fetch_market_flow, "industry", "pct").result(timeout=2) == ("industry", "pct")
+        finally:
+            release.set()
+        assert first.result(timeout=3) == ("industry", "net")
 
 
 @pytest.fixture

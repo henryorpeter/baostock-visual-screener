@@ -232,7 +232,7 @@ def test_only_current_complete_verified_mainline_can_add_sector_score(
     leaders = dict({"available": True, "complete": True, "trade_date": "2026-12-11",
                     "leader_map": {}, "sectors": [sector]}, **change)
     monkeypatch.setattr(sync, "fetch_market_leaders", lambda *a, **kw: leaders)
-    monkeypatch.setattr(db, "stock_profile_get", lambda *a, **kw: {"industries": ["测试行业"]})
+    monkeypatch.setattr(db, "stock_profiles_get", lambda codes, **kw: {c: {"industries": ["测试行业"]} for c in codes})
     cfg = dict(pt.DEFAULT_CONFIG, strategies=["海龟突破策略"], min_amount_yi=0, use_drawing_filter=False)
     result = pt.select_good_stocks(cfg)
     assert len(result["items"]) == 1
@@ -271,7 +271,7 @@ def _flow_pick(monkeypatch, breadth, flow, **change):
             return dict(base, inflow=[{"code": CODE, "net_yi": 10.}], outflow=[])
         return dict(base, inflow=[{"name": "测试行业"}], outflow=[], breadth=breadth, market_flow=flow)
     monkeypatch.setattr(sync, "fetch_market_flow", fetch)
-    monkeypatch.setattr(db, "stock_profile_get", lambda *a, **kw: {"industries": ["测试行业"]})
+    monkeypatch.setattr(db, "stock_profiles_get", lambda codes, **kw: {c: {"industries": ["测试行业"]} for c in codes})
     cfg = dict(pt.DEFAULT_CONFIG, strategies=["海龟突破策略"], min_amount_yi=0, use_drawing_filter=False)
     result = pt.select_good_stocks(cfg)
     assert len(result["items"]) == 1
@@ -362,13 +362,34 @@ def test_scoring_requires_auction_basis_and_complete_active_volume(market, monke
 def test_hot_sector_only_needs_verified_data_and_uses_pct_chg(market, monkeypatch):
     cfg = dict(pt.DEFAULT_CONFIG, strategies=["海龟突破策略"], min_amount_yi=0, use_drawing_filter=False,
                hot_sector_only=True, hot_sector_top_n=1)
-    monkeypatch.setattr(db, "stock_profile_get", lambda *a, **kw: {"industries": ["测试行业"]})
+    monkeypatch.setattr(db, "stock_profiles_get", lambda codes, **kw: {c: {"industries": ["测试行业"]} for c in codes})
     assert not pt.select_good_stocks(cfg)["items"]
     flow = dict(available=True, trade_date="2026-12-11", stale=False,
                 inflow=[{"name": "其他", "pct_chg": 1., "net_yi": 4.}],
                 outflow=[{"name": "测试行业", "pct_chg": 3., "net_yi": -1.}])
     monkeypatch.setattr(sync, "fetch_market_flow", lambda *a, **kw: flow)
     assert pt.select_good_stocks(cfg)["items"][0]["code"] == CODE
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_selection_reuses_one_profile_snapshot_and_successful_prefetch(market, monkeypatch, missing):
+    profile = dict(available=True, code=CODE, industries=["测试行业"], concepts=["测试概念"])
+    reads, fetched = [], []
+    def batch(codes, max_age_days):
+        reads.append((list(codes), max_age_days))
+        return {} if missing else {CODE: profile}
+    monkeypatch.setattr(db, "stock_profiles_get", batch)
+    monkeypatch.setattr(db, "stock_profile_get", lambda *a, **kw: pytest.fail("repeated singleton profile read"))
+    monkeypatch.setattr(sync, "fetch_stock_profile", lambda code: fetched.append(code) or dict(profile))
+    monkeypatch.setattr(sync, "fetch_market_flow", lambda *a, **kw: dict(
+        available=True, stale=False, trade_date="2026-12-11",
+        inflow=[dict(name="测试行业", pct_chg=3., net_yi=1.)]))
+    cfg = dict(pt.DEFAULT_CONFIG, strategies=["海龟突破策略"], min_amount_yi=0,
+               use_drawing_filter=False, hot_sector_only=True, max_per_industry=1)
+    item, = pt.select_good_stocks(cfg)["items"]
+    assert item["industries"] == profile["industries"] and item["concepts"] == profile["concepts"]
+    assert reads == [([CODE], 30)] and fetched == ([CODE] if missing else [])
+    assert any(part["label"] == "资金板块·测试行业" for part in item["score_components"])
 
 
 def test_live_market_guard_checks_enabled_inputs_only(market, monkeypatch):

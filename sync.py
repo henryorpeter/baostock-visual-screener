@@ -1,6 +1,6 @@
 """全市场行情同步引擎：交易日预检、批量截面日更、历史并发回补与收盘自动调度。"""
 from collections import OrderedDict, deque
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from datetime import date, datetime, timedelta, timezone
 import email.utils
 from decimal import Decimal, ROUND_HALF_UP
@@ -4162,6 +4162,7 @@ def fetch_stock_fundamentals(code, force=False, include_valuation=True):
 
 _MFLOW_LOCK = threading.Lock()
 _MFLOW_CACHE = {}
+_MFLOW_PENDING = {}
 _MFLOW_SHARED_MEM = {"mflow_ts": 0.0, "mflow": None, "br_ts": 0.0, "breadth": None}
 _MFLOW_PERSIST_TS = {}  # ckey -> last SQLite persist monotonic time
 _MFLOW_TTL_LIVE = 10.0
@@ -4564,22 +4565,45 @@ def _local_latest_breadth():
 
 
 def fetch_market_flow(board="industry", sort_by="net", force=False):
-    """实时获取东财两市分时主力资金曲线、全市场涨跌家数与行业/概念/个股主力净流入流出（盘中 10s 缓存 / 12s 刷新 + SQLite 收盘持久化）。"""
+    """同一板块及排序的并发刷新共用一次请求，包括上游暂时不可用的结果。"""
     b_low = str(board).strip().lower()
     board = b_low if b_low in ("industry", "concept", "stock") else "industry"
     sort_by = "pct" if str(sort_by).strip().lower() == "pct" else "net"
     ckey = (board, sort_by)
+    today = datetime.now(_CHINA_TZ).date().isoformat()
+    ttl = _MFLOW_TTL_LIVE if _is_mflow_trading_time() else _MFLOW_TTL_IDLE
+    with _MFLOW_LOCK:
+        cached = _MFLOW_CACHE.get(ckey)
+        if (not force and cached is not None and cached[1].get("fetched_date") == today
+                and time.monotonic() - cached[0] < ttl):
+            return cached[1]
+        pending = _MFLOW_PENDING.get(ckey)
+        owner = pending is None
+        if owner:
+            pending = _MFLOW_PENDING[ckey] = Future()
+    if not owner:
+        return pending.result()
+    try:
+        result = _refresh_market_flow(board, sort_by, force)
+        with _MFLOW_LOCK:
+            _MFLOW_PENDING.pop(ckey, None)
+            pending.set_result(result)
+        return result
+    except BaseException as exc:
+        with _MFLOW_LOCK:
+            _MFLOW_PENDING.pop(ckey, None)
+            pending.set_exception(exc)
+        raise
+
+
+def _refresh_market_flow(board, sort_by, force):
+    ckey = (board, sort_by)
     now = time.monotonic()
     today = datetime.now(_CHINA_TZ).date().isoformat()
     is_live = _is_mflow_trading_time()
-    ttl = _MFLOW_TTL_LIVE if is_live else _MFLOW_TTL_IDLE
-    prev_good = None
     with _MFLOW_LOCK:
         cached = _MFLOW_CACHE.get(ckey)
-        if cached is not None:
-            prev_good = cached[1]
-            if not force and cached[1].get("fetched_date") == today and (now - cached[0]) < ttl:
-                return cached[1]
+        prev_good = cached[1] if cached is not None else None
     persisted_snap, persisted_shared = _mflow_load_persisted(ckey)
     # 忽略历史遗留的非东财快照，确保始终展示东财口径
     if persisted_snap and persisted_snap.get("source") != "eastmoney":
@@ -4797,13 +4821,15 @@ def fetch_market_flow(board="industry", sort_by="net", force=False):
 
 
 _HOTMAP_LOCK = threading.Lock()
+_HOTMAP_PENDING = None
 _HOTMAP_CACHE = {"ts": 0.0, "data": None}
 _HOTMAP_TTL_LIVE = 30.0
 _HOTMAP_TTL_IDLE = 120.0
 
 
 def fetch_market_hotmap(force=False):
-    """全屏「大盘星图」嵌套行业×个股数据：融合东财市值/成交额龙头 + 本地行业画像实时截面，避免多页翻页触发东财风控。"""
+    """星图的并发刷新共用一次请求，独立的强制刷新仍重新获取数据。"""
+    global _HOTMAP_PENDING
     now = time.monotonic()
     today = datetime.now(_CHINA_TZ).date().isoformat()
     is_live = _is_mflow_trading_time()
@@ -4812,6 +4838,28 @@ def fetch_market_hotmap(force=False):
         if ((not force) and _HOTMAP_CACHE["data"] and _HOTMAP_CACHE["data"].get("fetched_date") == today
                 and (now - _HOTMAP_CACHE["ts"]) < ttl):
             return _HOTMAP_CACHE["data"]
+        pending = _HOTMAP_PENDING
+        owner = pending is None
+        if owner:
+            pending = _HOTMAP_PENDING = Future()
+    if not owner:
+        return pending.result()
+    try:
+        result = _refresh_market_hotmap()
+        with _HOTMAP_LOCK:
+            _HOTMAP_PENDING = None
+            pending.set_result(result)
+        return result
+    except BaseException as exc:
+        with _HOTMAP_LOCK:
+            _HOTMAP_PENDING = None
+            pending.set_exception(exc)
+        raise
+
+
+def _refresh_market_hotmap():
+    today = datetime.now(_CHINA_TZ).date().isoformat()
+    is_live = _is_mflow_trading_time()
     trade_date = _probe_snapshot_date()
 
     # Persist only classification metadata; a previous quote's cap is not a live valuation.

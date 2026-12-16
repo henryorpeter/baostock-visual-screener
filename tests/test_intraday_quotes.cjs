@@ -22,6 +22,42 @@ load("  function stopIntradayPolling(", "  function startIntradayPolling(");
 load("  function startIntradayPolling(", "  async function openStock(");
 load("  async function loadIntraday(", "  // 行情源可能同时返回上午收盘");
 load("  const INTRADAY_SLOTS =", "  function renderIntradayLegendBar(");
+load("  function updateIntradaySeries(", "  function updateIntradayInPlace(");
+const series = (points) => ({
+  points:structuredClone(points), replaced:0, updated:0,
+  data(){return this.points;},
+  setData(data){this.replaced++;this.points=structuredClone(data);},
+  update(point){
+    this.updated++;
+    assert.ok(!this.points.length || point.time>=this.points.at(-1).time);
+    if(this.points.at(-1)?.time===point.time)this.points[this.points.length-1]=structuredClone(point);
+    else this.points.push(structuredClone(point));
+  },
+});
+const initial=[{time:1,value:10},{time:2,value:11},{time:3,value:12}];
+for(const [next,replaced,updated] of [
+  [initial,0,0],
+  [[...initial.slice(0,2),{time:3,value:13}],0,1],
+  [[...initial,{time:4,value:14}],0,1],
+  [[...initial.slice(0,2),{time:3,value:13},{time:4,value:14}],0,2],
+  [[{time:1,value:9},...initial.slice(1)],1,0],
+  [initial.slice(0,2),1,0],
+  [[...initial.slice(0,2),{time:4,value:13}],1,0],
+  [[],1,0],
+  [[...initial.slice(0,2),{time:3}],0,1],
+  [[...initial.slice(0,2),{time:3,value:12,color:"green"}],0,1],
+  [[...initial.slice(0,2),{time:3,value:12,topLineColor:"white",bottomLineColor:"white"}],0,1],
+]){
+  const chartSeries=series(initial);
+  context.updateIntradaySeries(chartSeries,next);
+  assert.deepEqual(chartSeries.points,next,"增量刷新和完整数据必须完全一致，包括修正、缺值和颜色");
+  assert.equal(chartSeries.replaced,replaced);
+  assert.equal(chartSeries.updated,updated);
+}
+const emptySeries=series([]);
+context.updateIntradaySeries(emptySeries,initial);
+assert.deepEqual(emptySeries.points,initial);
+assert.equal(emptySeries.replaced,1);
 vm.runInContext("this.state=state; this.slots=INTRADAY_SLOTS;",context);
 const data = () => ({code:"sz.000001",date:"2026-12-11",is_live:true,quote_time:"09:31:59",prev_close:10,
   points:[{hhmm:"09:30",price:10,avg:10,vol:100},{hhmm:"09:31",price:10.1,avg:10.05,vol:200}]});

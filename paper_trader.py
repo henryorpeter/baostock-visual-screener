@@ -1505,22 +1505,26 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
     max_5d_gain = float(c.get("max_5d_gain_pct", 0.0))
     min_vol_ratio = float(c.get("min_vol_ratio", 0.0))
     hot_sector_only = bool(c.get("hot_sector_only", False))
+    try:
+        profiles = db.stock_profiles_get([ent["code"] for ent in shortlist], max_age_days=30)
+    except Exception:
+        profiles = {}
     need_ind_prefetch = live and (hot_sector_only or int(c.get("max_per_industry", 0)) > 0)
+    profile_futures = {}
     if need_ind_prefetch and shortlist:
         miss_ind_codes = []
         for ent_p in shortlist:
-            try:
-                p_c = db.stock_profile_get(ent_p["code"], max_age_days=30) or {}
-            except Exception:
-                p_c = {}
+            p_c = profiles.get(ent_p["code"]) or {}
             if not (p_c.get("industries") or []):
                 miss_ind_codes.append(ent_p["code"])
         if miss_ind_codes:
-            pfuts = [_PICK_IO_POOL.submit(sync.fetch_stock_profile, mc) for mc in miss_ind_codes[:28]]
+            profile_futures = {mc: _PICK_IO_POOL.submit(sync.fetch_stock_profile, mc) for mc in miss_ind_codes[:28]}
             p_dead = time.monotonic() + 2.0
-            for pf in pfuts:
+            for code, pf in profile_futures.items():
                 try:
-                    pf.result(timeout=max(0., p_dead - time.monotonic()))
+                    profile = pf.result(timeout=max(0., p_dead - time.monotonic()))
+                    if profile and profile.get("available") and profile.get("code") == code:
+                        profiles[code] = profile
                 except Exception:
                     pass
 
@@ -1576,10 +1580,7 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
             if not hot_sector_set:
                 rejected.append({"code": code, "name": ent["name"], "reason": "强势板块数据不可用，无法核验所属板块"})
                 continue
-            try:
-                prof_chk = db.stock_profile_get(code, max_age_days=30) or {}
-            except Exception:
-                prof_chk = {}
+            prof_chk = profiles.get(code) or {}
             inds_chk = [str(x).strip() for x in (prof_chk.get("industries") or []) if str(x).strip()]
             if not inds_chk or not any(ind in hot_sector_set for ind in inds_chk):
                 sec_lbl = inds_chk[0] if inds_chk else "未知板块"
@@ -1629,7 +1630,7 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
             elif code in stock_outflow_set:
                 components.append({"label": "个股资金流出前排", "value": -8.0})
             try:
-                prof = db.stock_profile_get(code, max_age_days=30) or {}
+                prof = profiles.get(code) or {}
                 inds = prof.get("industries") or []
                 matched_in = next((ind for ind in inds if ind in inflow_sec_set), None)
                 matched_ldr = next((ind for ind in inds if ind in leader_sec_set), None)
@@ -1698,11 +1699,7 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
     missing_prof = []
     for rank, item in enumerate(picked, 1):
         item["rank"] = rank
-        prof = None
-        try:
-            prof = db.stock_profile_get(item["code"], max_age_days=30)
-        except Exception:
-            prof = None
+        prof = profiles.get(item["code"])
         inds = [str(x).strip() for x in (prof or {}).get("industries") or [] if str(x).strip()]
         cons = [str(x).strip() for x in (prof or {}).get("concepts") or [] if str(x).strip()]
         item["industries"] = inds[:2]
@@ -1710,7 +1707,8 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
         if live and not inds and not cons:
             missing_prof.append(item)
     if missing_prof:
-        futs = {_PICK_IO_POOL.submit(sync.fetch_stock_profile, it["code"]): it for it in missing_prof}
+        futs = {profile_futures.get(it["code"]) or _PICK_IO_POOL.submit(sync.fetch_stock_profile, it["code"]): it
+                for it in missing_prof}
         deadline = time.monotonic() + 2.0
         for fut, it in futs.items():
             try:
@@ -2903,7 +2901,7 @@ class PaperTradingManager:
                        "live_count": sum(p["quote_status"] == "live" for p in enriched_pos)},
             "runtime": {
                 "running": bool(cfg.get("enabled") and self._thread and self._thread.is_alive()),
-                "service": resident.status(),
+                "service": resident.status(background=True),
                 "last_run_at": self._last_run_at,
                 "last_run_msg": self._last_run_msg,
                 "tail": {**self._tail_runtime,

@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import csv
+import gzip
 import hashlib
 import io
 import json
@@ -51,6 +52,26 @@ def _call(method="GET", path="/", body=None, headers=None, server="127.0.0.1", s
         start = next(m for m in messages if m["type"] == "http.response.start")
         return start["status"], dict(start["headers"]), b"".join(m.get("body", b"") for m in messages)
     return asyncio.run(run())
+
+
+def test_static_gzip_preserves_bytes_security_headers_and_conditional_requests():
+    plain = [("host", "localhost:8506")]
+    compressed = [*plain, ("accept-encoding", "gzip")]
+    for url, filename in (("/", "index.html"), ("/static/app.js", "app.js"), ("/static/app.css", "app.css")):
+        expected = (web.STATIC_DIR / filename).read_bytes()
+        status, headers, body = _call(path=url, headers=compressed)
+        assert status == 200 and headers[b"content-encoding"] == b"gzip"
+        assert gzip.decompress(body) == expected and len(body) < len(expected) // 2
+        assert b"Accept-Encoding" in headers[b"vary"] and headers[b"x-content-type-options"] == b"nosniff"
+        if url == "/":
+            assert headers[b"cache-control"] == b"no-cache"
+        else:
+            assert _call(path=url, headers=[*compressed, ("if-none-match", headers[b"etag"].decode())])[0] == 304
+        status, headers, body = _call(path=url, headers=plain)
+        assert status == 200 and b"content-encoding" not in headers and body == expected
+    status, headers, body = _call(path="/static/app.js", headers=[*compressed, ("range", "bytes=0-99")])
+    assert status == 206 and b"content-encoding" not in headers and len(body) == 100
+    assert b"content-encoding" not in _call(path="/api/health", headers=compressed)[1]
 
 
 def test_host_origin_and_csp_boundaries(monkeypatch):
