@@ -3,6 +3,12 @@
   "use strict";
   const $ = id => document.getElementById(id);
   const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  function dataNotice(value) {
+    const text = String(value ?? "");
+    if (!/(?:数据源|数据来源|行情来源|来源[：:]|口径|fetch_[a-z_]+|https?:\/\/|(?:东方财富|同花顺|腾讯|新浪|baostock|eastmoney|tushare).*(?:行情|日线|接口|数据|请求|返回|超时))/i.test(text)) return text;
+    return /缺失|失败|异常|不可用|超时|不一致|未通过|不足|未核验/.test(text) ? "部分数据暂不可用，请稍后重试。" : "";
+  }
+
   const number = value => typeof value === "number" && Number.isFinite(value) ? value : null;
   const fixed = (value, digits = 2) => number(value) === null ? "--" : value.toFixed(digits);
   const pct = value => number(value) === null ? "--" : `${value > 0 ? "+" : ""}${fixed(value)}%`;
@@ -91,9 +97,9 @@
     const response = await fetch(`/api/review/${kind}?${new URLSearchParams(params)}`, { signal });
     if (response.status === 404) throw new Error("当前后台尚未更新此功能，请重新启动交易终端后重试");
     let result;
-    try { result = await response.json(); } catch (_) { throw new Error("数据接口尚未就绪，请重新启动更新后的程序"); }
-    if (!response.ok) throw new Error(result.error || `数据请求失败 (${response.status})`);
-    if (!result?.data || typeof result.data !== "object") throw new Error("数据源返回格式异常");
+    try { result = await response.json(); } catch (_) { throw new Error("服务尚未就绪，请重新启动程序"); }
+    if (!response.ok) throw new Error(dataNotice(result.error) || `数据请求失败 (${response.status})`);
+    if (!result?.data || typeof result.data !== "object") throw new Error("数据格式异常，请稍后重试");
     return result;
   }
 
@@ -108,14 +114,9 @@
   function empty(message, error = false) { return `<div class="review-empty${error ? " review-error" : ""}">${esc(message)}</div>`; }
   function setSource(result, fallbackNotice = "") {
     const d = result.data;
-    if (d.engine === "local") {
-      $("reviewSourceStatus").textContent = d.code ? `本地异动计算 · 收盘交易日 ${d.trade_date} · 计算 ${clock(result.fetched_at)} · 行情核验信息见下方说明` : `本地异动计算 · 规则版本 ${d.rule_version} · 选择股票后开始核验行情`;
-      return;
-    }
-    const snapshot = d.source_synced_at || (d.intraday_points?.length ? `${d.trade_date} ${d.intraday_points.at(-1).minute_time}` : d.updatedAt);
-    const dragonNote = fallbackNotice || (state.tab === "dragon" && d.trade_date && d.trade_date < today() && !state.date
-      ? `今日龙虎榜尚未公布，已自动展示上一交易日 ${d.trade_date}` : "");
-    $("reviewSourceStatus").textContent = [dragonNote || (state.tab === "abnormal" ? "本地异动计算" : "复盘数据"), !dragonNote && d.trade_date ? `数据日 ${d.trade_date}` : "", snapshot ? `源快照 ${clock(snapshot)}` : "", `获取 ${clock(result.fetched_at)}`, result.cached ? "短缓存" : state.tab === "abnormal" ? "收盘行情交叉核验" : "已更新"].filter(Boolean).join(" · ");
+    const previous = fallbackNotice || (state.tab === "dragon" && d.trade_date && d.trade_date < today() && !state.date
+      ? `今日龙虎榜尚未公布，已展示上一交易日 ${d.trade_date}` : "");
+    $("reviewSourceStatus").textContent = [previous, d.trade_date ? `交易日 ${d.trade_date}` : "", `更新 ${clock(result.fetched_at)}`].filter(Boolean).join(" · ");
   }
   async function loadTab() {
     resetSeatHistory();
@@ -127,13 +128,13 @@
     const request = ++state.request;
     state.detail++; state.data = null; state.selected = null;
     removeChart();
-    const historical = ["live", "dragon"].includes(state.tab);
+    const historical = state.tab === "dragon";
     $("reviewDateWrap").classList.toggle("hidden", !historical);
     $("reviewLatest").classList.toggle("hidden", !historical);
     $("reviewDate").max = today();
     $("reviewDate").value = state.date;
     document.querySelectorAll("[data-review-tab]").forEach(button => button.setAttribute("aria-pressed", String(button.dataset.reviewTab === state.tab)));
-    $("reviewSourceStatus").textContent = "正在读取公开数据…";
+    $("reviewSourceStatus").textContent = "正在加载…";
     $("reviewRefresh").disabled = true;
     $("reviewContent").setAttribute("aria-busy", "true");
     $("reviewContent").innerHTML = empty("正在加载，请稍候…");
@@ -160,7 +161,6 @@
       setSource(result, fallbackNotice);
       if (state.tab === "themes") renderThemes();
       if (state.tab === "abnormal") renderAbnormal();
-      if (state.tab === "live") renderLive();
       if (state.tab === "dragon") renderDragon();
     } catch (error) {
       if (error.name === "AbortError" || request !== state.request) return;
@@ -230,141 +230,6 @@
     state.chart = chart;
     return chart;
   }
-  function liveSnapshot(snapshots, minute) {
-    return (snapshots || []).filter(s => /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(s.snapshot_time) && s.snapshot_time <= minute).sort((a, b) => a.snapshot_time.localeCompare(b.snapshot_time)).at(-1) || null;
-  }
-  function renderLive() {
-    const d = state.data;
-    const points = d.intraday_points || [], items = d.live_items || [];
-    $("reviewContent").innerHTML = `<div class="review-layout review-live-layout"><aside class="review-sidebar"><div class="review-sidebar-tools"><strong>大盘直播记录 · ${items.length} 条</strong></div><div class="review-sidebar-list">${items.map((item, index) => `<article class="review-live-item" id="reviewEvent${index}"><time>${esc(clock(item.published_at))}</time><p>${esc(item.comment)}</p><div class="review-related">${(item.related_stocks || []).map(stock => `<button type="button" data-stock-code="${esc(stock.code)}" data-stock-name="${esc(stock.name)}">${esc(stock.name)} <span class="${tone(stock.change_percent)}">${pct(stock.change_percent)}</span></button>`).join("")}</div></article>`).join("") || empty("该交易日暂无直播记录")}</div></aside><section class="review-detail"><h3>上证指数 · 盘中事件</h3><div class="review-muted">${esc(d.trade_date)} · 红色标记可点击定位对应直播 · 金线为领先指数</div><div class="review-stats"><span>昨收<b>${fixed(d.previous_close)}</b></span><span>最新快照<b>${fixed(points.at(-1)?.index_value)}</b></span><span>最后分钟<b>${esc(points.at(-1)?.minute_time || "--")}</b></span></div><div id="reviewLiveChart" class="review-chart"></div><p class="review-muted">下方为成交量（数据源单位）。图中仅绘制接口实际返回的分钟点；未返回的数据不补零。</p><div id="reviewEventDetail" class="review-access">点击图上事件标记，或从左侧查看盘中记录与关联股票。</div></section></div>`;
-    if (!points.length) return;
-    const host = $("reviewLiveChart");
-    host.parentElement.classList.add("review-live-detail");
-    const chart = createChart("reviewLiveChart");
-    const stamp = time => Math.floor(Date.parse(`${d.trade_date}T${time}Z`) / 1000);
-    chart.applyOptions({ handleScale: false, handleScroll: false, localization: { timeFormatter: time => new Date(Number(time) * 1000).toISOString().slice(11, 16) } });
-    const line = chart.addSeries(LightweightCharts.LineSeries, { color: getComputedStyle($("reviewDialog")).getPropertyValue("--text-primary").trim(), lineWidth: 2, priceLineVisible: false });
-    const leading = chart.addSeries(LightweightCharts.LineSeries, { color: "#d99b26", lineWidth: 2, priceLineVisible: false });
-    const volume = chart.addSeries(LightweightCharts.HistogramSeries, { priceFormat: { type: "volume" }, priceLineVisible: false, lastValueVisible: false }, 1);
-    line.setData(points.filter(p => number(p.index_value) !== null).map(p => ({ time: stamp(p.minute_time), value: p.index_value })));
-    leading.setData(points.filter(p => number(p.leading_index_value) !== null).map(p => ({ time: stamp(p.minute_time), value: p.leading_index_value })));
-    volume.setData(points.filter(p => number(p.minute_volume) !== null).map(p => ({ time: stamp(p.minute_time), value: p.minute_volume, color: p.direction_flag === 1 ? "#e05263" : "#22b87e" })));
-    const events = new Map();
-    items.forEach((item, i) => {
-      const dt = new Date(item.published_at);
-      if (Number.isNaN(dt.getTime())) return;
-      const hhmm = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hour12: false }).format(dt);
-      const time = stamp(hhmm + ":00");
-      if (!points.some(p => stamp(p.minute_time) === time && number(p.index_value) !== null)) return;
-      if (!events.has(time)) events.set(time, []);
-      events.get(time).push(i);
-    });
-    LightweightCharts.createSeriesMarkers(line, Array.from(events.keys()).sort((a, b) => a - b).map(time => ({ time, position: "inBar", shape: "circle", color: "#e05263", size: .7 })));
-    const pointMap = new Map(points.map(p => [stamp(p.minute_time), p]));
-    const change = p => number(p.index_value) !== null && number(d.previous_close) !== null && d.previous_close > 0 ? (p.index_value / d.previous_close - 1) * 100 : null;
-    const eventText = indexes => indexes.map(i => `<p><b>${esc(clock(items[i].published_at).split(" ").at(-1))}</b> ${esc(items[i].comment)}</p>`).join("");
-    const focusEvent = (time, scroll = false) => {
-      const indexes = events.get(time) || [];
-      document.querySelectorAll(".review-event-focus").forEach(el => el.classList.remove("review-event-focus"));
-      if (!indexes.length) return;
-      $("reviewEventDetail").innerHTML = eventText(indexes);
-      indexes.forEach(i => $("reviewEvent" + i).classList.add("review-event-focus"));
-      if (scroll) $("reviewEvent" + indexes[0]).scrollIntoView({ block: "nearest", behavior: "smooth" });
-    };
-    const tooltip = document.createElement("div"), nodes = document.createElement("div");
-    tooltip.className = "review-live-tooltip"; tooltip.hidden = true; tooltip.setAttribute("role", "status");
-    nodes.className = "review-live-nodes";
-    host.append(nodes, tooltip);
-    const showPoint = (time, point) => {
-      const p = pointMap.get(time);
-      if (!p) { tooltip.hidden = true; return; }
-      const minute = p.minute_time.slice(0, 5);
-      const snapshot = liveSnapshot(d.industry_fund_flow_snapshots, minute);
-      const ranking = (title, rows) => `<section><strong>${title}</strong>${(rows || []).slice(0, 5).map(r => `<div class="review-flow-row"><span>${esc(r.rank)} ${esc(r.name)}</span><b class="${tone(r.net_amount)}">${fixed(r.net_amount)}</b><span class="${tone(r.change_percent)}">${pct(r.change_percent)}</span></div>`).join("") || '<p>暂无数据</p>'}</section>`;
-      tooltip.innerHTML = `<strong>${esc(minute)}</strong><dl><dt>上证指数</dt><dd>${fixed(p.index_value)}</dd><dt>领先指数</dt><dd>${fixed(p.leading_index_value)}</dd><dt>涨跌幅</dt><dd class="${tone(change(p))}">${pct(change(p))}</dd><dt>成交量</dt><dd>${number(p.minute_volume) === null ? "--" : p.minute_volume.toLocaleString("zh-CN")}</dd></dl>${snapshot ? `<div class="review-muted">行业资金 · ${esc(snapshot.snapshot_time)} 快照 · 源单位</div>${ranking("流入前 5", snapshot.top)}${ranking("流出前 5", snapshot.bottom)}` : '<p class="review-muted">该时刻暂无行业资金快照</p>'}${events.has(time) ? `<section class="review-tooltip-events">${eventText(events.get(time))}</section>` : ""}`;
-      tooltip.hidden = false;
-      const hostRect = host.getBoundingClientRect(), panelRect = host.parentElement.getBoundingClientRect();
-      const visibleTop = Math.max(4, panelRect.top - hostRect.top + 4, 4 - hostRect.top);
-      const visibleBottom = Math.min(host.clientHeight - 4, panelRect.bottom - hostRect.top - 4, innerHeight - hostRect.top - 4);
-      tooltip.style.maxHeight = `${Math.max(0, visibleBottom - visibleTop)}px`;
-      const width = tooltip.offsetWidth, height = tooltip.offsetHeight;
-      tooltip.style.left = `${Math.max(4, Math.min(host.clientWidth - width - 4, point.x + 18 + width > host.clientWidth ? point.x - width - 18 : point.x + 18))}px`;
-      tooltip.style.top = `${Math.max(visibleTop, Math.min(visibleBottom - height, point.y - 30))}px`;
-    };
-    chart.subscribeCrosshairMove(param => {
-      if (!param.point || param.point.x < 0 || param.point.y < 0 || param.point.x > host.clientWidth || param.point.y > host.clientHeight) { tooltip.hidden = true; return; }
-      showPoint(param.time, param.point);
-      focusEvent(param.time);
-    });
-    chart.subscribeClick(param => { showPoint(param.time, param.point || { x: 10, y: 10 }); focusEvent(param.time, true); });
-    document.querySelectorAll(".review-live-item").forEach((el, i) => {
-      const time = Array.from(events.keys()).find(t => events.get(t).includes(i));
-      if (time === undefined) return;
-      el.tabIndex = 0;
-      const select = () => { focusEvent(time); const x = chart.timeScale().timeToCoordinate(time); if (x !== null) { chart.setCrosshairPosition(pointMap.get(time).index_value, time, line); showPoint(time, { x, y: 60 }); } };
-      el.addEventListener("click", e => { if (!e.target.closest("button")) select(); });
-      el.addEventListener("keydown", e => { if (e.target === el && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); select(); } });
-    });
-    // One representative live record per time segment, with room for its full text.
-    const times = Array.from(events.keys()).sort((a, b) => a - b);
-    const selectedTimes = Array.from({ length: Math.min(4, times.length) }, (_, i) => times[Math.min(times.length - 1, Math.floor((i + .5) * times.length / Math.min(4, times.length)))]);
-    const connectors = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    connectors.setAttribute("aria-hidden", "true"); nodes.append(connectors);
-    const annotations = [];
-    selectedTimes.forEach((time, i) => {
-      const button = document.createElement("button");
-      button.type = "button"; button.className = "review-live-node";
-      button.innerHTML = `<b>${esc(pointMap.get(time).minute_time.slice(0, 5))}</b> ${esc(items[events.get(time)[0]].comment)}`;
-      button.title = items[events.get(time)[0]].comment;
-      button.style.left = `${(i % 2) * 50 + 2}%`; button.style.top = i % 2 === 0 ? "8px" : "55%";
-      button.addEventListener("click", () => { focusEvent(time, true); chart.setCrosshairPosition(pointMap.get(time).index_value, time, line); showPoint(time, { x: chart.timeScale().timeToCoordinate(time) ?? 10, y: 100 }); });
-      nodes.append(button);
-      const path = document.createElementNS("http://www.w3.org/2000/svg", "path"); connectors.append(path);
-      annotations.push({ time, button, path, i });
-    });
-    const positionNodes = () => annotations.forEach(({ time, button, path, i }) => {
-      const x = chart.timeScale().timeToCoordinate(time), y = line.priceToCoordinate(pointMap.get(time).index_value);
-      const compact = host.clientWidth < 500;
-      const visible = x !== null && y !== null && x >= 0 && x <= host.clientWidth - 55 && (!compact || i === 0 || i === annotations.length - 1);
-      button.hidden = !visible;
-      if (!visible) { path.setAttribute("d", ""); return; }
-      const left = compact || i < 2 ? 4 : (host.clientWidth - 60) / 2 + 4;
-      button.style.left = `${left}px`;
-      const edge = button.offsetTop + (i % 2 === 0 ? button.offsetHeight : 0);
-      path.setAttribute("d", `M${left + button.offsetWidth / 2},${edge} L${x},${edge} L${x},${y}`);
-    });
-    let nodeFrame;
-    const layoutNodes = () => {
-      const compact = host.clientWidth < 500;
-      annotations.forEach(({button, i}) => {
-        button.hidden = compact && i !== 0 && i !== annotations.length - 1;
-        button.style.width = `${compact ? host.clientWidth - 65 : (host.clientWidth - 70) / 2 - 8}px`;
-      });
-      const height = parity => Math.max(0, ...annotations.filter(a => !a.button.hidden && a.i % 2 === parity).map(a => a.button.offsetHeight));
-      const top = height(0) + 20, bottom = height(1) + 20;
-      host.style.minHeight = `${top + bottom + 260 + 90 + 32}px`;
-      chart.panes()[1].setHeight(90);
-      cancelAnimationFrame(nodeFrame);
-      nodeFrame = requestAnimationFrame(() => {
-        const paneHeight = chart.panes()[0].getHeight();
-        if (paneHeight > top + bottom + 100) chart.priceScale("right").applyOptions({ autoScale: true, scaleMargins: { top: top / paneHeight, bottom: bottom / paneHeight } });
-        annotations.forEach(({button, i}) => { button.style.top = `${i % 2 === 0 ? 8 : paneHeight - bottom + 12}px`; });
-        positionNodes();
-      });
-    };
-    chart.timeScale().subscribeVisibleLogicalRangeChange(positionNodes);
-    let layoutFrame;
-    const observer = new ResizeObserver(() => {
-      cancelAnimationFrame(layoutFrame);
-      layoutFrame = requestAnimationFrame(() => { chart.timeScale().fitContent(); layoutNodes(); });
-    }); observer.observe(host);
-    const leave = () => { tooltip.hidden = true; };
-    host.addEventListener("mouseleave", leave);
-    state.chartCleanup = () => { observer.disconnect(); cancelAnimationFrame(layoutFrame); cancelAnimationFrame(nodeFrame); host.removeEventListener("mouseleave", leave); chart.timeScale().unsubscribeVisibleLogicalRangeChange(positionNodes); };
-    chart.timeScale().fitContent();
-    layoutNodes();
-  }
-
   function renderDragon() {
     const rows = state.data.stocks || [];
     const quotes = new Map(rows.map(row => [row.stock_code, row]));
@@ -410,7 +275,7 @@
       const result = await getData("dragon-seat", { code, date, id, page }, controller.signal);
       if (seq !== state.detail || state.tab !== "dragon" || !state.seat) return;
       const d = result.data;
-      $("reviewDetail").innerHTML = `${header}<p class="review-seat-caption">历史买入记录 · 截至 ${esc(d.as_of)} · ${esc(d.source_name)}</p><p class="review-seat-fullname">${esc(d.department_name)}</p><p class="review-seat-notice">${esc(d.notice)}</p><div class="review-section-heading"><h4>公开披露 ${esc(d.total)} 条</h4><span>点击股票查看日K买卖标记</span></div><div class="review-table-wrap"><table class="review-table review-seat-history"><thead><tr><th>交易日 / 统计原因</th><th>股票</th><th>买入额</th><th>卖出额</th><th>净买入</th></tr></thead><tbody>${d.items.map(row => `<tr><td>${esc(row.trade_date)}<small>${esc(row.reason)}</small></td><td><button type="button" class="review-seat-link" data-seat-stock-code="${esc(row.stock_code)}" data-stock-name="${esc(row.stock_name)}" title="查看该席位的日K买卖披露">${esc(row.stock_name)}</button><small>${esc(row.stock_code)}</small></td><td class="up">${money(row.buy_amount)}</td><td>${money(row.sell_amount)}</td><td class="${tone(row.net_buy_amount)}">${money(row.net_buy_amount)}</td></tr>`).join("")}</tbody></table></div>${d.items.length ? "" : empty("截至该榜单日暂无公开买入记录")}<footer class="review-seat-pagination"><span>第 ${esc(d.page)} / ${esc(Math.max(1, d.pages))} 页 · 获取 ${esc(clock(result.fetched_at))}</span><div><button type="button" data-seat-page="${d.page - 1}" ${d.page <= 1 ? "disabled" : ""}>上一页</button><button type="button" data-seat-page="${d.page + 1}" ${d.page >= d.pages ? "disabled" : ""}>下一页</button></div></footer>`;
+      $("reviewDetail").innerHTML = `${header}<p class="review-seat-caption">历史买入记录 · 截至 ${esc(d.as_of)}</p><p class="review-seat-fullname">${esc(d.department_name)}</p><p class="review-seat-notice">${esc(dataNotice(d.notice))}</p><div class="review-section-heading"><h4>公开披露 ${esc(d.total)} 条</h4><span>点击股票查看日K买卖标记</span></div><div class="review-table-wrap"><table class="review-table review-seat-history"><thead><tr><th>交易日 / 统计原因</th><th>股票</th><th>买入额</th><th>卖出额</th><th>净买入</th></tr></thead><tbody>${d.items.map(row => `<tr><td>${esc(row.trade_date)}<small>${esc(row.reason)}</small></td><td><button type="button" class="review-seat-link" data-seat-stock-code="${esc(row.stock_code)}" data-stock-name="${esc(row.stock_name)}" title="查看该席位的日K买卖披露">${esc(row.stock_name)}</button><small>${esc(row.stock_code)}</small></td><td class="up">${money(row.buy_amount)}</td><td>${money(row.sell_amount)}</td><td class="${tone(row.net_buy_amount)}">${money(row.net_buy_amount)}</td></tr>`).join("")}</tbody></table></div>${d.items.length ? "" : empty("截至该榜单日暂无公开买入记录")}<footer class="review-seat-pagination"><span>第 ${esc(d.page)} / ${esc(Math.max(1, d.pages))} 页 · 获取 ${esc(clock(result.fetched_at))}</span><div><button type="button" data-seat-page="${d.page - 1}" ${d.page <= 1 ? "disabled" : ""}>上一页</button><button type="button" data-seat-page="${d.page + 1}" ${d.page >= d.pages ? "disabled" : ""}>下一页</button></div></footer>`;
       $("reviewSeatTitle").focus({ preventScroll: true });
       $("reviewSeatHeader").scrollIntoView({ block: "start" });
     } catch (error) {
@@ -434,7 +299,7 @@
       const result = await getData("dragon-seat-stock", { code: state.selected, date: state.data.trade_date, id: seat.id, stock: code }, controller.signal);
       if (seq !== state.detail || state.tab !== "dragon" || state.seat !== seat) return;
       const d = result.data, bars = d.daily_k_lines, items = d.items;
-      $("reviewDetail").innerHTML = `${header}<div class="review-seat-stock-meta"><span>${esc(d.seat_name)} · 截至 ${esc(d.as_of)}</span><button type="button" data-stock-code="${esc(code)}" data-stock-name="${esc(d.stock_name)}">个股行情 ↗</button></div><section class="review-chart-section"><div class="review-chart-heading"><h4>全历史日K <span class="review-volume-unit">${esc(d.adjustment)} · 成交量：${esc(d.volume_unit)}</span></h4><div class="review-seat-chart-actions"><button type="button" id="reviewSeatAll">全部</button><button type="button" id="reviewSeatRecent">近120日</button></div></div><div class="review-seat-bar-info" id="reviewSeatBarInfo" aria-label="日K价量"></div><div id="reviewSeatStockChart" class="review-chart review-seat-stock-chart" aria-label="全历史日K及席位买卖披露标记"></div><div class="review-seat-chart-caption"><span><b class="up">▲ 买入披露</b>　<b class="down">▼ 卖出披露</b> · 点击K线查看当日披露</span><span>${esc(d.first_date)} — ${esc(d.last_date)} · ${bars.length} 根</span></div></section><div id="reviewSeatDayDetail" class="review-seat-day-detail" aria-live="polite"></div>${d.missing_bar_dates.length ? `<p class="review-seat-notice">以下披露日未取得对应日K，保留原始记录、不在其他日期标记：${d.missing_bar_dates.map(esc).join("、")}</p>` : ""}<details class="review-seat-disclosures" open><summary>全部公开披露 · ${esc(d.total)} 条</summary><div class="review-table-wrap"><table class="review-table review-seat-history"><thead><tr><th>披露日 / 统计原因</th><th>买入额</th><th>卖出额</th><th>净买入</th></tr></thead><tbody>${items.map(row => `<tr><td><button type="button" class="review-seat-link" data-seat-day="${esc(row.trade_date)}">${esc(row.trade_date)}</button><small>${esc(row.period_label)} · ${esc(row.reason)}</small></td><td class="up" title="${esc(row.buy_amount ?? "未披露")} 元">${money(row.buy_amount)}</td><td class="down" title="${esc(row.sell_amount ?? "未披露")} 元">${money(row.sell_amount)}</td><td class="${tone(row.net_buy_amount)}" title="${esc(row.net_buy_amount ?? "未披露")} 元">${money(row.net_buy_amount)}</td></tr>`).join("")}</tbody></table></div></details><p class="review-seat-notice">${esc(d.notice)}</p>`;
+      $("reviewDetail").innerHTML = `${header}<div class="review-seat-stock-meta"><span>${esc(d.seat_name)} · 截至 ${esc(d.as_of)}</span><button type="button" data-stock-code="${esc(code)}" data-stock-name="${esc(d.stock_name)}">个股行情 ↗</button></div><section class="review-chart-section"><div class="review-chart-heading"><h4>全历史日K <span class="review-volume-unit">${esc(d.adjustment)} · 成交量：${esc(d.volume_unit)}</span></h4><div class="review-seat-chart-actions"><button type="button" id="reviewSeatAll">全部</button><button type="button" id="reviewSeatRecent">近120日</button></div></div><div class="review-seat-bar-info" id="reviewSeatBarInfo" aria-label="日K价量"></div><div id="reviewSeatStockChart" class="review-chart review-seat-stock-chart" aria-label="全历史日K及席位买卖披露标记"></div><div class="review-seat-chart-caption"><span><b class="up">▲ 买入披露</b>　<b class="down">▼ 卖出披露</b> · 点击K线查看当日披露</span><span>${esc(d.first_date)} — ${esc(d.last_date)} · ${bars.length} 根</span></div></section><div id="reviewSeatDayDetail" class="review-seat-day-detail" aria-live="polite"></div>${d.missing_bar_dates.length ? `<p class="review-seat-notice">以下披露日未取得对应日K，保留原始记录、不在其他日期标记：${d.missing_bar_dates.map(esc).join("、")}</p>` : ""}<details class="review-seat-disclosures" open><summary>全部公开披露 · ${esc(d.total)} 条</summary><div class="review-table-wrap"><table class="review-table review-seat-history"><thead><tr><th>披露日 / 统计原因</th><th>买入额</th><th>卖出额</th><th>净买入</th></tr></thead><tbody>${items.map(row => `<tr><td><button type="button" class="review-seat-link" data-seat-day="${esc(row.trade_date)}">${esc(row.trade_date)}</button><small>${esc(row.period_label)} · ${esc(row.reason)}</small></td><td class="up" title="${esc(row.buy_amount ?? "未披露")} 元">${money(row.buy_amount)}</td><td class="down" title="${esc(row.sell_amount ?? "未披露")} 元">${money(row.sell_amount)}</td><td class="${tone(row.net_buy_amount)}" title="${esc(row.net_buy_amount ?? "未披露")} 元">${money(row.net_buy_amount)}</td></tr>`).join("")}</tbody></table></div></details><p class="review-seat-notice">${esc(dataNotice(d.notice))}</p>`;
       const chart = createChart("reviewSeatStockChart");
       const candles = chart.addSeries(LightweightCharts.CandlestickSeries, { upColor: "#e05263", downColor: "#22b87e", borderVisible: false, wickUpColor: "#e05263", wickDownColor: "#22b87e", priceLineVisible: false, lastValueVisible: false });
       candles.setData(bars.map(bar => ({ time: bar.trade_date, open: bar.open_price, high: bar.high_price, low: bar.low_price, close: bar.close_price })));
@@ -507,7 +372,7 @@
       const result = await getData("dragon-detail", { code, date: state.data.trade_date }, state.controller.signal);
       if (seq !== state.detail || state.tab !== "dragon") return;
       const d = result.data, groups = d.reason_groups || [];
-      $("reviewDetail").innerHTML = `<header class="review-quote-hero"><div><div class="review-quote-title"><h3>${esc(d.stock_name)}</h3><span class="review-change ${tone(d.quote_change)}">${pct(d.quote_change)}</span></div><div class="review-quote-code">${esc(code)}<span>榜单日 ${esc(d.trade_date)}</span></div></div><button type="button" data-stock-code="${esc(code)}" data-stock-name="${esc(d.stock_name)}">个股行情 ↗</button></header><div class="review-quote-facts"><span>价格 <b>${fixed(d.current_price)}</b></span><span>换手率 <b>${number(d.turnover_rate) === null ? "--" : fixed(d.turnover_rate) + "%"}</b></span>${number(d.circulation_market_cap) !== null ? `<span>流通市值 <b>${money(d.circulation_market_cap)}</b></span>` : ""}</div><section class="review-chart-section"><div class="review-chart-heading"><h4>日线 / 成交量<span class="review-volume-unit">量：源单位</span></h4><div class="review-chart-legend" aria-label="均线图例"><span class="ma5">MA5</span><span class="ma10">MA10</span><span class="ma20">MA20</span><span class="ma60">MA60</span></div></div><div id="reviewDragonChart" class="review-chart"></div></section>${groups.map(group => `<section class="review-reason-section"><div class="review-section-heading"><h4>${esc(group.reason_label)}</h4><span>席位资金明细</span></div><div class="review-stats review-fund-stats"><span>买入额<b class="up">${money(group.buy_total)}</b></span><span>卖出额<b class="down">${money(group.sell_total)}</b></span><span>净买入<b class="${tone(group.net_buy_total)}">${money(group.net_buy_total)}</b></span></div><div class="review-table-wrap"><table class="review-table"><thead><tr><th>方向</th><th>席位名称</th><th>买入额</th><th>卖出额</th><th>净买入</th></tr></thead><tbody>${(group.seats || []).map(seat => `<tr><td class="${seat.side === "buy" ? "up" : "down"}">${seat.side === "buy" ? "买入" : seat.side === "sell" ? "卖出" : esc(seat.side)} ${esc(seat.rank)}</td><td class="review-seat-name">${seatHistoryButton(seat)}${seat.group_name ? `<span class="review-pill">${esc(seat.group_name)}</span>` : ""}</td><td>${money(seat.buy_amount)}</td><td>${money(seat.sell_amount)}</td><td class="${tone(seat.net_buy_amount)}">${money(seat.net_buy_amount)}</td></tr>`).join("")}</tbody></table></div></section>`).join("") || empty("此股暂无公开席位明细")}`;
+      $("reviewDetail").innerHTML = `<header class="review-quote-hero"><div><div class="review-quote-title"><h3>${esc(d.stock_name)}</h3><span class="review-change ${tone(d.quote_change)}">${pct(d.quote_change)}</span></div><div class="review-quote-code">${esc(code)}<span>榜单日 ${esc(d.trade_date)}</span></div></div><button type="button" data-stock-code="${esc(code)}" data-stock-name="${esc(d.stock_name)}">个股行情 ↗</button></header><div class="review-quote-facts"><span>价格 <b>${fixed(d.current_price)}</b></span><span>换手率 <b>${number(d.turnover_rate) === null ? "--" : fixed(d.turnover_rate) + "%"}</b></span>${number(d.circulation_market_cap) !== null ? `<span>流通市值 <b>${money(d.circulation_market_cap)}</b></span>` : ""}</div><section class="review-chart-section"><div class="review-chart-heading"><h4>日线 / 成交量</h4><div class="review-chart-legend" aria-label="均线图例"><span class="ma5">MA5</span><span class="ma10">MA10</span><span class="ma20">MA20</span><span class="ma60">MA60</span></div></div><div id="reviewDragonChart" class="review-chart"></div></section>${groups.map(group => `<section class="review-reason-section"><div class="review-section-heading"><h4>${esc(group.reason_label)}</h4><span>席位资金明细</span></div><div class="review-stats review-fund-stats"><span>买入额<b class="up">${money(group.buy_total)}</b></span><span>卖出额<b class="down">${money(group.sell_total)}</b></span><span>净买入<b class="${tone(group.net_buy_total)}">${money(group.net_buy_total)}</b></span></div><div class="review-table-wrap"><table class="review-table"><thead><tr><th>方向</th><th>席位名称</th><th>买入额</th><th>卖出额</th><th>净买入</th></tr></thead><tbody>${(group.seats || []).map(seat => `<tr><td class="${seat.side === "buy" ? "up" : "down"}">${seat.side === "buy" ? "买入" : seat.side === "sell" ? "卖出" : esc(seat.side)} ${esc(seat.rank)}</td><td class="review-seat-name">${seatHistoryButton(seat)}${seat.group_name ? `<span class="review-pill">${esc(seat.group_name)}</span>` : ""}</td><td>${money(seat.buy_amount)}</td><td>${money(seat.sell_amount)}</td><td class="${tone(seat.net_buy_amount)}">${money(seat.net_buy_amount)}</td></tr>`).join("")}</tbody></table></div></section>`).join("") || empty("此股暂无公开席位明细")}`;
       const bars = (d.daily_k_lines || []).filter(bar => number(bar.open_price) !== null && number(bar.high_price) !== null && number(bar.low_price) !== null && number(bar.close_price) !== null && bar.trade_date <= d.trade_date);
       if (bars.length) {
         const chart = createChart("reviewDragonChart");
@@ -588,7 +453,7 @@
     };
     const turnover = d.turnover;
     const repeat = d.repeated_events;
-    $("reviewAbnormalDetail").innerHTML = `<section class="review-card review-calc-heading"><div class="review-detail-actions"><h3>${esc(d.name)} <small>${esc(d.code)}</small></h3><button type="button" data-stock-code="${esc(d.code.split(".")[1])}" data-stock-name="${esc(d.name)}">打开个股行情 ↗</button></div><div class="review-stats"><span>收盘价<b>${fixed(d.price)}</b></span><span>收盘交易日<b>${esc(d.trade_date)}</b></span><span>交易板块<b>${esc(d.rules.board)}</b></span><span>对应基准<b>${esc(d.rules.benchmark_name)}</b></span></div><p class="review-muted">规则版本 ${esc(d.rule_version)} · ${esc(d.formula)}<br>下一交易日基准指数涨跌幅假设 ${pct(d.index_assumption)}。临界价按 0.01 元最小变动单位，上行向上取整、下行向下取整。</p></section><div class="review-columns review-calc-metrics">${d.metrics.map(metric).join("")}</div><div class="review-calc-fields review-calc-extra"><section class="review-card"><h4>主板换手率条件</h4>${turnover.available ? `<p>近 3 日日均换手 / 前 5 日日均换手：<b>${fixed(turnover.ratio, 4)} 倍</b></p><p>近 3 日累计换手：<b>${fixed(turnover.total, 4)}%</b></p><p>${turnover.hit === null ? "接近阈值，公开换手率精度不足以判定" : turnover.hit ? "达到 30 倍且累计 20% 的数值条件" : "当前未同时达到 30 倍与累计 20% 的数值条件"}</p>` : '<p class="review-muted">当前板块不适用，或重置后数据不足，无法核验本条件。</p>'}</section><section class="review-card"><h4>10 日内多次同向异动</h4><p>本板块要求 ${repeat.required} 次同向价格异动。</p><p>录入的上涨事件 ${repeat.up} 次 / 下跌事件 ${repeat.down} 次。</p><p class="review-muted">仅统计已录入公告事件，不推定事件清单完整。事件认定和重置日期须按公告核对，未录入不代表未发生。</p></section></div><div class="review-access">${d.warnings.map(message => `<div>${esc(message)}</div>`).join("")}</div><details class="review-calc-daily"><summary>逐日核对明细 · 最近 ${d.daily.length} 个交易日</summary><div class="review-table-wrap"><table class="review-table"><thead><tr><th>交易日</th><th>收盘价</th><th>参考前收盘</th><th>股票涨跌</th><th>指数收盘</th><th>指数前收盘</th><th>指数涨跌</th><th>当日偏离</th></tr></thead><tbody>${d.daily.map(row => `<tr><td>${esc(row.date)}${row.excluded ? "（不参与）" : ""}</td><td>${fixed(row.close)}</td><td>${fixed(row.preclose)}</td><td class="${tone(row.stock_change)}">${row.stock_change === null ? "--" : fixed(row.stock_change, 4) + "%"}</td><td>${fixed(row.index_close, 3)}</td><td>${fixed(row.index_preclose, 3)}</td><td>${row.index_change === null ? "--" : fixed(row.index_change, 4) + "%"}</td><td class="${tone(row.deviation)}">${fixed(row.deviation, 4)}</td></tr>`).join("")}</tbody></table></div></details>`;
+    $("reviewAbnormalDetail").innerHTML = `<section class="review-card review-calc-heading"><div class="review-detail-actions"><h3>${esc(d.name)} <small>${esc(d.code)}</small></h3><button type="button" data-stock-code="${esc(d.code.split(".")[1])}" data-stock-name="${esc(d.name)}">打开个股行情 ↗</button></div><div class="review-stats"><span>收盘价<b>${fixed(d.price)}</b></span><span>收盘交易日<b>${esc(d.trade_date)}</b></span><span>交易板块<b>${esc(d.rules.board)}</b></span><span>对应基准<b>${esc(d.rules.benchmark_name)}</b></span></div><p class="review-muted">规则版本 ${esc(d.rule_version)} · ${esc(d.formula)}<br>下一交易日基准指数涨跌幅假设 ${pct(d.index_assumption)}。临界价按 0.01 元最小变动单位，上行向上取整、下行向下取整。</p></section><div class="review-columns review-calc-metrics">${d.metrics.map(metric).join("")}</div><div class="review-calc-fields review-calc-extra"><section class="review-card"><h4>主板换手率条件</h4>${turnover.available ? `<p>近 3 日日均换手 / 前 5 日日均换手：<b>${fixed(turnover.ratio, 4)} 倍</b></p><p>近 3 日累计换手：<b>${fixed(turnover.total, 4)}%</b></p><p>${turnover.hit === null ? "接近阈值，公开换手率精度不足以判定" : turnover.hit ? "达到 30 倍且累计 20% 的数值条件" : "当前未同时达到 30 倍与累计 20% 的数值条件"}</p>` : '<p class="review-muted">当前板块不适用，或重置后数据不足，无法核验本条件。</p>'}</section><section class="review-card"><h4>10 日内多次同向异动</h4><p>本板块要求 ${repeat.required} 次同向价格异动。</p><p>录入的上涨事件 ${repeat.up} 次 / 下跌事件 ${repeat.down} 次。</p><p class="review-muted">仅统计已录入公告事件，不推定事件清单完整。事件认定和重置日期须按公告核对，未录入不代表未发生。</p></section></div><div class="review-access">${d.warnings.map(dataNotice).filter(Boolean).map(message => `<div>${esc(message)}</div>`).join("")}</div><details class="review-calc-daily"><summary>逐日核对明细 · 最近 ${d.daily.length} 个交易日</summary><div class="review-table-wrap"><table class="review-table"><thead><tr><th>交易日</th><th>收盘价</th><th>参考前收盘</th><th>股票涨跌</th><th>指数收盘</th><th>指数前收盘</th><th>指数涨跌</th><th>当日偏离</th></tr></thead><tbody>${d.daily.map(row => `<tr><td>${esc(row.date)}${row.excluded ? "（不参与）" : ""}</td><td>${fixed(row.close)}</td><td>${fixed(row.preclose)}</td><td class="${tone(row.stock_change)}">${row.stock_change === null ? "--" : fixed(row.stock_change, 4) + "%"}</td><td>${fixed(row.index_close, 3)}</td><td>${fixed(row.index_preclose, 3)}</td><td>${row.index_change === null ? "--" : fixed(row.index_change, 4) + "%"}</td><td class="${tone(row.deviation)}">${fixed(row.deviation, 4)}</td></tr>`).join("")}</tbody></table></div></details>`;
   }
 
 
@@ -679,7 +544,7 @@
       }
     });
     const saved = window.history.state?.krReview;
-    if (["themes", "abnormal", "live", "dragon"].includes(saved?.tab)) {
+    if (["themes", "abnormal", "dragon"].includes(saved?.tab)) {
       state.tab = saved.tab;
       state.date = /^\d{4}-\d{2}-\d{2}$/.test(saved.date || "") ? saved.date : "";
       if (saved.open) { dialog.showModal(); loadTab(); }

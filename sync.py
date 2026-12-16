@@ -10,6 +10,7 @@ import math
 import re
 import socket
 import sqlite3
+from statistics import median
 import threading
 import time
 import urllib.parse
@@ -5682,7 +5683,21 @@ def _classify_auction_pattern(prev_row, open_pct, auc_amt_wan, auc_ratio, min_am
     return "高开强攻"
 
 
-def scan_call_auction(min_amt_wan=1500, min_ratio_pct=5.0, exclude_st=True, exclude_gem=False, force=False):
+def _auto_auction_thresholds(samples):
+    """Use verified candidate medians, bounded by the existing screening ranges."""
+    values = [(amount / 10000, float(Decimal(str(amount)) * 100 / Decimal(str(previous))))
+              for amount, previous in samples
+              if amount is not None and math.isfinite(amount) and amount > 0
+              and math.isfinite(previous) and previous > 0]
+    # ponytail: fewer than five samples use defaults; calibrate bounds after historical validation.
+    if len(values) < 5:
+        return 1000, 5.0
+    return (max(1000, min(3000, math.floor(median(v[0] for v in values)))),
+            max(5.0, min(10.0, math.floor(median(v[1] for v in values) * 10) / 10)))
+
+
+def scan_call_auction(min_amt_wan=1500, min_ratio_pct=5.0, exclude_st=True, exclude_gem=False, force=False,
+                      *, auto_filter=False):
     """09:25 集合竞价选股引擎：
     - 09:25~09:29：优先读取当前竞价快照金额，并冻结落库 auction_log。
     - 09:15~09:24：撮合前挂单仍可撤单，拒绝输出失真数据并明确提示待 09:25 锁定。
@@ -5693,7 +5708,7 @@ def scan_call_auction(min_amt_wan=1500, min_ratio_pct=5.0, exclude_st=True, excl
     min_ratio_pct = max(1.0, min(50.0, float(min_ratio_pct)))
     exclude_st = bool(exclude_st)
     exclude_gem = bool(exclude_gem)
-    cache_key = (min_amt_wan, min_ratio_pct, exclude_st, exclude_gem, _market_phase(datetime.now(_CHINA_TZ)))
+    cache_key = (auto_filter, min_amt_wan, min_ratio_pct, exclude_st, exclude_gem, _market_phase(datetime.now(_CHINA_TZ)))
 
     now_mono = time.monotonic()
     if not force:
@@ -5857,6 +5872,10 @@ def scan_call_auction(min_amt_wan=1500, min_ratio_pct=5.0, exclude_st=True, excl
     verified_count = len(verified_codes)
     missing_count = len(candidates) - verified_count
 
+    if auto_filter:
+        min_amt_wan, min_ratio_pct = _auto_auction_thresholds(
+            (exact_auc_amt.get(item[0]), item[4]["amount"]) for item in candidates)
+
     # 第三步：按精确竞价金额与昨额占比过滤，补齐所属行业板块并统计板块共振
     matched = []
     min_amt_yuan = float(min_amt_wan) * 10000.0
@@ -5991,6 +6010,8 @@ def scan_call_auction(min_amt_wan=1500, min_ratio_pct=5.0, exclude_st=True, excl
 
     if ledger_failed:
         notice += " · 竞价台账写入失败，本次复盘记录可能不完整。"
+    if auto_filter and verified_count:
+        notice = "已自动筛选 · " + notice
     sources = [source for source, codes in (("snapshot_0925", snapshot_codes), ("trends_0925", trends_codes),
         ("trades_0925", ticks_codes), ("verified_auction_log", log_codes)) if codes]
     res = {
@@ -6005,6 +6026,7 @@ def scan_call_auction(min_amt_wan=1500, min_ratio_pct=5.0, exclude_st=True, excl
         "auction_candidates": len(candidates),
         "auction_verified": verified_count,
         "auction_missing": missing_count,
+        "filters": {"automatic": auto_filter, "min_amt_wan": min_amt_wan, "min_ratio_pct": min_ratio_pct},
         "scanned": len(snaps),
         "items": top_items,
         "sectors": sectors_summary,

@@ -4,13 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=187" />
-  <link rel="stylesheet" href="/static/review-toolbox.css?v=166" />
+  <link rel="stylesheet" href="/static/app.css?v=189" />
+  <link rel="stylesheet" href="/static/review-toolbox.css?v=168" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=196" defer></script>
-  <script src="/static/review-toolbox.js?v=163" defer></script>
+  <script src="/static/app.js?v=198" defer></script>
+  <script src="/static/review-toolbox.js?v=165" defer></script>
+  <script src="/static/market-live.js?v=2" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -30,7 +31,7 @@
 
       <nav class="nav-tabs" id="navTabs">
         <button class="nav-tab active" data-view="terminal" type="button">行情终端</button>
-        <button class="nav-tab" data-view="market" type="button" title="实时监听两市主力资金流向、涨跌家数与板块资金热力地图">盘面监控</button>
+        <span class="nav-market-control"><select class="nav-tab" id="navMarketSelect" aria-label="盘面监控"><option value="" hidden>盘面监控</option><option value="market">资金监控</option><option value="live">大盘直播</option></select></span>
         <button class="nav-tab" data-view="leaders" type="button" title="沪深 A 股涨停池、行业聚类与龙头候选依据">主线龙头</button>
         <button class="nav-tab" data-view="auction" type="button" title="09:25 集合竞价爆量抢筹与弱转强选股">竞价选股</button>
         <button class="nav-tab" data-view="paper" type="button" title="模拟持仓、策略巡检与尾盘战法">模拟交易</button>
@@ -63,7 +64,7 @@
         <span id="navStatusText">加载缓存中...</span>
       </button>
 
-      <button class="btn-ghost btn-review-nav" id="navReviewBtn" type="button" title="打开复盘工具箱（题材库 / 异动计算器 / 大盘直播 / 龙虎榜）" aria-haspopup="dialog" aria-controls="reviewDialog">
+      <button class="btn-ghost btn-review-nav" id="navReviewBtn" type="button" title="打开复盘工具箱（题材库 / 异动计算器 / 龙虎榜）" aria-haspopup="dialog" aria-controls="reviewDialog">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" aria-hidden="true"><path d="M5 13v8M12 8v10M19 3v11" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><rect x="2.8" y="14.5" width="4.4" height="5" rx="0.9" fill="currentColor"/><rect x="9.8" y="10" width="4.4" height="6" rx="0.9" fill="currentColor"/><rect x="16.8" y="5" width="4.4" height="7" rx="0.9" fill="currentColor"/></svg>
         <span>复盘</span>
       </button>
@@ -247,7 +248,7 @@
           <!-- Ticker Strip -->
           <div class="ticker-strip" id="tickerStrip">
             <div class="ticker-id">
-              <button class="btn-back-hot hidden" id="btnBackHot" type="button" aria-keyshortcuts="Escape" title="返回来源页面（Esc / 鼠标侧键，保留滚动位置）">← 热榜</button>
+              <button class="btn-back-hot hidden" id="btnBackHot" type="button" aria-keyshortcuts="Escape" title="返回上一页面（Esc / 鼠标侧键，保留滚动位置）">← 热榜</button>
               <button class="btn-star" id="btnToggleWatchlist" type="button" title="加入 / 移出自选池">☆</button>
               <div class="ticker-title-wrap">
                 <span class="ticker-name" id="tickerName">--</span>
@@ -338,7 +339,7 @@
               </div>
             </div>
 
-            <button class="ind-chip toolbar-action tf-toggle-btn active" id="btnToggleTermFlow" type="button" title="定位或展开/收起底部东财个股实时资金流向面板"><span>资金流</span></button>
+            <button class="ind-chip toolbar-action tf-toggle-btn active" id="btnToggleTermFlow" type="button" title="定位或展开/收起底部个股实时资金流向面板"><span>资金流</span></button>
             </div>
 
             <div class="tb-intraday-meta hidden" id="intradayToolbarMeta">
@@ -388,7 +389,7 @@
                     <button class="tf-tab" data-mode="daily" type="button">盘后资金流向趋势</button>
                   </div>
                   <div class="tf-head-actions">
-                    <button class="btn-mini" id="btnTfRefresh" type="button" title="立即刷新东财资金流">刷新</button>
+                    <button class="btn-mini" id="btnTfRefresh" type="button" title="立即刷新资金流">刷新</button>
                     <button class="btn-mini" id="btnTfClose" type="button" title="收起资金流面板">收起</button>
                   </div>
                 </div>
@@ -471,7 +472,7 @@
           <div class="seg-mini">
             <button class="seg-btn active" id="modeAggBtn" type="button">共振聚合</button>
             <button class="seg-btn" id="modeAllBtn" type="button">全部信号</button>
-            <button class="seg-btn" id="modeHotBtn" type="button" title="技术选股命中 + 今日人气热榜（同花顺/东财）交集融合">热榜融合</button>
+            <button class="seg-btn" id="modeHotBtn" type="button" title="技术选股与今日人气热榜交集">热榜融合</button>
           </div>
           <select class="dock-select" id="dockSortSelect" title="排序方式">
             <option value="resonance">按共振</option>
@@ -516,8 +517,8 @@
           <div class="hot-dock-bar">
             <div class="seg-mini" id="hotDockSeg">
               <button class="seg-btn active" data-board="dual" type="button">双榜</button>
-              <button class="seg-btn" data-board="ths" type="button">同花顺</button>
-              <button class="seg-btn" data-board="em" type="button">东财</button>
+              <button class="seg-btn" data-board="ths" type="button">热度榜</button>
+              <button class="seg-btn" data-board="em" type="button">人气榜</button>
             </div>
             <div class="radar-actions">
               <button class="btn-mini" id="btnHotDockFull" type="button" title="打开全屏人气热榜详情页">大页</button>
@@ -575,7 +576,7 @@
           </div>
           <div class="radar-status-row">
             <div class="radar-status-bar" id="radarStatusBar">已关闭 · 默认不占资源</div>
-            <button class="radar-sort-btn" id="btnRadarSort" type="button" title="切换最新时间或分组排序：窗口信号按冲板指数，来源异动按事件类型优先级（非强度评分）">最新 ⇅</button>
+            <button class="radar-sort-btn" id="btnRadarSort" type="button" title="切换最新时间或分组排序：窗口信号按冲板指数，异动事件按类型优先级（非强度评分）">最新 ⇅</button>
           </div>
           <div class="radar-list" id="radarAlertList"></div>
         </div>
@@ -591,13 +592,7 @@
           <h2 class="page-title">主线龙头</h2>
           <p class="leaders-dateline" id="leadersDateline">正在核验交易日</p>
         </div>
-        <details class="leaders-data-notes">
-          <summary>数据与口径</summary>
-          <div class="leaders-notes-body">
-            <p class="page-sub" id="leadersMeta">正在核对数据日期与候选依据</p>
-            <p>角色为规则筛选候选；题材来源观点与封板先后不能证明因果带动。缺失数据不补算，周期总龙须有完整周期证据。</p>
-          </div>
-        </details>
+        <p class="hidden" id="leadersMeta"></p>
       </div>
       <div class="leaders-command-bar">
         <nav id="leadersNav" aria-label="主线龙头分页">
@@ -670,25 +665,6 @@
           <p class="page-sub hidden" id="aucNotice"></p>
         </div>
         <div class="hot-head-actions">
-          <label class="radar-thresh">
-            <span>竞价额≥</span>
-            <select class="dock-select" id="aucMinAmt">
-              <option value="500">500万</option>
-              <option value="1000">1000万</option>
-              <option value="1500" selected>1500万</option>
-              <option value="3000">3000万</option>
-              <option value="5000">5000万</option>
-            </select>
-          </label>
-          <label class="radar-thresh">
-            <span>昨额占比≥</span>
-            <select class="dock-select" id="aucMinRatio">
-              <option value="3">3%</option>
-              <option value="5" selected>5%</option>
-              <option value="8">8%</option>
-              <option value="10">10%</option>
-            </select>
-          </label>
           <button class="btn-secondary" id="btnAucExcludeGem" type="button" title="排除 300/301 创业板与 688/689 科创板">排除双创</button>
           <button class="btn-secondary" id="btnAucStats" type="button" title="查看近 30 日竞价选股开盘买至收盘胜率与封板率">复盘统计</button>
           <button class="btn-primary" id="btnAucScan" type="button">立即扫描</button>
@@ -727,13 +703,13 @@
       <div class="page-head">
         <div>
           <h2 class="page-title">人气热榜</h2>
-          <p class="page-sub" id="hotMetaSub">同花顺与东方财富 · 点击股票查看分时</p>
+          <p class="page-sub" id="hotMetaSub">点击股票查看分时</p>
         </div>
         <div class="hot-head-actions">
           <div class="seg-mini hot-seg" id="hotBoardSeg">
             <button class="seg-btn active" data-board="dual" type="button">双榜共振 <span class="mono" id="hotCntDual">0</span></button>
-            <button class="seg-btn" data-board="ths" type="button">同花顺热榜 <span class="mono" id="hotCntThs">0</span></button>
-            <button class="seg-btn" data-board="em" type="button">东财人气榜 <span class="mono" id="hotCntEm">0</span></button>
+            <button class="seg-btn" data-board="ths" type="button">热度榜 <span class="mono" id="hotCntThs">0</span></button>
+            <button class="seg-btn" data-board="em" type="button">人气榜 <span class="mono" id="hotCntEm">0</span></button>
           </div>
           <input class="dock-search hot-search" id="hotSearchInput" type="text" placeholder="过滤代码 / 名称 / 行业" aria-label="过滤人气热榜" />
           <button class="btn-secondary" id="btnHotRefresh" type="button">刷新</button>
@@ -758,6 +734,22 @@
             <tr><td colspan="8" class="hot-empty">正在加载实时人气热榜…</td></tr>
           </tbody>
         </table>
+      </div>
+    </div>
+  </main>
+
+  <main class="view" id="view-live" aria-label="大盘直播">
+    <div class="page-wrap market-live-wrap">
+      <div class="review-dialog market-live-surface" id="marketLiveSurface">
+        <header class="market-live-header">
+          <div><span class="market-live-breadcrumb">盘面监控</span><h1>大盘直播</h1></div>
+          <div class="market-live-controls">
+            <label for="marketLiveDate">交易日</label><input type="date" id="marketLiveDate" aria-label="大盘直播交易日" />
+            <button type="button" id="marketLiveLatest">最新</button><button type="button" id="marketLiveRefresh">刷新</button>
+          </div>
+        </header>
+        <p class="market-live-status" id="marketLiveStatus" role="status" aria-live="polite">等待加载</p>
+        <div class="market-live-content" id="marketLiveContent"></div>
       </div>
     </div>
   </main>
@@ -1071,7 +1063,7 @@
                 <span>Token / SendKey / Webhook URL</span>
                 <input type="password" id="ptNotifyToken" autocomplete="off" placeholder="留空表示保持已保存密钥不变" />
               </label>
-              <div class="pt-notify-hint" id="ptNotifyHint">PushPlus 使用大字价格卡片，可点击名称/代码复制并查看同花顺行情；若客户端不支持一键复制，可长按。其他通道支持长按复制。密钥仅存本机，历史回放不推送。</div>
+              <div class="pt-notify-hint" id="ptNotifyHint">PushPlus 使用大字价格卡片，可点击名称/代码复制并查看个股行情；若客户端不支持一键复制，可长按。其他通道支持长按复制。密钥仅存本机，历史回放不推送。</div>
             </div>
             <div class="pt-set-btns">
               <button class="btn-ghost" id="btnPtTestNotify" type="button">发送测试消息</button>
@@ -1370,8 +1362,7 @@
     <nav class="review-tabs" aria-label="复盘功能">
       <button type="button" data-review-tab="themes" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"/></svg>题材库<span>01</span></button>
       <button type="button" data-review-tab="abnormal" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 7h8M8 11h1m3 0h1m3 0h.1M8 15h1m3 0h1m3 0h.1M8 18h1m3 0h1m3 0h.1"/></svg>异动计算器<span>02</span></button>
-      <button type="button" data-review-tab="live" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>大盘直播<span>03</span></button>
-      <button type="button" data-review-tab="dragon" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10m6 10V4m6 16v-7m5 7H2M3 6l7-3 6 6 5-5"/></svg>龙虎榜复盘<span>04</span></button>
+      <button type="button" data-review-tab="dragon" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10m6 10V4m6 16v-7m5 7H2M3 6l7-3 6 6 5-5"/></svg>龙虎榜复盘<span>03</span></button>
     </nav>
     <div class="review-toolbar">
       <label id="reviewDateWrap" class="hidden">交易日 <input id="reviewDate" type="date" aria-label="复盘交易日期" /></label>

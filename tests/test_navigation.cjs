@@ -26,10 +26,11 @@ for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) {
   }));
 }
 const get = id => elements.get(id);
-const views = ["terminal", "paper", "leaders", "auction", "hot", "market", "cache", "strategies"];
+const views = ["terminal", "paper", "leaders", "auction", "hot", "market", "live", "cache", "strategies"];
 for (const view of views) get(`view-${view}`).wrap = { scrollTop: 0 };
 const popovers = ["stratPickerPopover", "moreFilterPopover", "exportDropdown", "globalSearchResults", "drawPickerPopover", "diagPickerPopover"];
 const document = emitter({
+  dispatchEvent(event) { this.fire(event.type, event); },
   activeElement: { tagName: "BODY" },
   getElementById: get,
   querySelector() { return popovers.map(get).find(el => !el.classList.contains("hidden")) || null; },
@@ -47,7 +48,7 @@ const window = emitter({ history: {
   forward() { queue.push(() => { if (cursor + 1 < entries.length) window.fire("popstate", { state: entries[++cursor] }); }); },
 } });
 const context = vm.createContext({
-  document, window, console, URLSearchParams,
+  document, window, console, URLSearchParams, CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options.detail; } },
   localStorage: { getItem() { return null; } },
   setTimeout() {}, clearTimeout() {}, requestAnimationFrame(fn) { fn(); },
 });
@@ -175,7 +176,7 @@ async function detail(origin, code = "sh.600519") {
   window.fire("pageshow",{});
   assert.notEqual(document.activeElement,searchInput,"刷新展示时不恢复搜索框焦点");
   assert.equal(searchResults.classList.contains("hidden"),true);
-  for (const view of ["paper","leaders","auction","hot","market","cache","strategies"]) {
+  for (const view of ["paper","leaders","auction","hot","market","live","cache","strategies"]) {
     context.switchView(view);
     const saved=structuredClone(window.history.state.krNavigation);
     context.state.view="terminal";

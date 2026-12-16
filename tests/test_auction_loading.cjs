@@ -33,13 +33,16 @@ const stale=()=>{
   stale();
   const first=context.loadCallAuction(true);
   assert.equal(requests.length,1);
+  const query=new URL(requests[0].url,'http://localhost').searchParams;
+  assert.equal(query.has('min_amt'),false,'竞价金额由后端自动筛选');
+  assert.equal(query.has('min_ratio'),false,'昨额占比由后端自动筛选');
   assert.equal(get('btnAucScan').disabled,true);
   assert.match(get('aucTableBody').innerHTML,/正在扫描/);
   assert.equal(context.state.aucData,null,'新扫描不能保留旧榜作为当前数据');
   for(const id of ['aucSummaryStrip','aucSectors','aucStatsWrap','aucNotice'])assert(get(id).classList.contains('hidden'),`${id}不能冒充本次扫描`);
   await context.loadCallAuction(false);
   assert.equal(requests.length,1,'离页重进时相同筛选复用未完成的扫描');
-  get('aucMinAmt').value='500';
+  context.state.aucExcludeGem=true;
   const second=context.loadCallAuction(false);
   assert.equal(requests.length,2);
   assert.equal(requests[0].options.signal.aborted,true,'筛选改变必须中止旧传输');
@@ -54,6 +57,10 @@ const stale=()=>{
   assert.match(get('aucNotice').textContent,/7\/10.*缺失 3/,'展示后端核验覆盖及缺失数量');
   assert.match(get('aucNotice').textContent,/结果不完整/);
   assert.match(get('aucTableBody').innerHTML,/暂无可用的竞价数据/,'source_missing无notice时不能空白');
+  context.state.aucData={items:[]};
+  context.renderCallAuction();
+  assert.match(get('aucTableBody').innerHTML,/自动筛选暂无符合条件/);
+  assert.doesNotMatch(get('aucTableBody').innerHTML,/放宽|昨额占比/,'不再要求小白手动调整门槛');
   stale();
   const failure=context.loadCallAuction(true);
   requests[2].reject(new Error('<网络失败>'));

@@ -1496,6 +1496,11 @@ def test_call_auction_screener_accuracy_and_modes(isolated_db, monkeypatch):
     top = res["items"][0]
     assert top["code"] == "sz.002261" and top["pattern"] == "弱转强"
     assert abs(top["auc_ratio"] - 15.0) < 0.05 and top["sector"] == "软件开发" and top["hot_dual"] is True
+    assert res["filters"]["automatic"] is False
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/auction", "force=1")
+    automatic = json.loads(raw)
+    assert st == 200 and automatic["filters"] == dict(automatic=True, min_amt_wan=1000, min_ratio_pct=5.)
+    assert [item["code"] for item in automatic["items"]] == [top["code"]]
 
     # 3. 复盘统计接口正常返回
     st, _, raw_s = _asgi_call(web_server.web_app, "GET", "/api/auction/stats", "days=30")

@@ -1383,6 +1383,7 @@ async def api_hot(request):
 
 async def api_auction(request):
     """09:25 集合竞价选股，盘后可补取带日期的竞价原始成交额。"""
+    auto_filter = not any(key in request.query_params for key in ("min_amt", "min_ratio"))
     min_amt, err1 = _parse_bounded_int(request.query_params.get("min_amt"), 1500, 100, 50000, "min_amt")
     if err1:
         return JSONResponse({"error": err1}, status_code=400)
@@ -1399,6 +1400,7 @@ async def api_auction(request):
         sync.scan_call_auction,
         min_amt_wan=min_amt,
         min_ratio_pct=min_ratio,
+        auto_filter=auto_filter,
         exclude_st=exclude_st,
         exclude_gem=exclude_gem,
         force=force,

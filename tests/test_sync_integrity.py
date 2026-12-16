@@ -613,6 +613,38 @@ def test_auction_filter_exact_thresholds_and_missing_yesterday(cache_db, clock, 
     assert not item["hot_dual"], "unverified ranks cannot add resonance points"
 
 
+def test_auction_auto_thresholds_and_manual_cache_stay_separate(cache_db, clock, monkeypatch):
+    assert sync._auto_auction_thresholds([]) == (1000, 5.)
+    assert sync._auto_auction_thresholds([(50e6, 1e8)] * 4) == (1000, 5.)
+    assert sync._auto_auction_thresholds([(1e6, 1e8)] * 5) == (1000, 5.)
+    assert sync._auto_auction_thresholds([(50e6, 1e8)] * 5) == (3000, 10.)
+    assert sync._auto_auction_thresholds([(None, 1e8), (float("nan"), 1e8),
+        (float("inf"), 1e8), (0, 1e8), (1e6, 0), (1e6, float("inf"))]) == (1000, 5.)
+    codes = [f"sh.{600001 + i}" for i in range(7)]
+    db._cache_write(pd.concat([bars(["2026-12-10"], 10.).assign(code=code, amount=2e8) for code in codes]))
+    db.cache_universe_save(pd.DataFrame([{"code": code, "code_name": "test"} for code in codes]))
+    snaps = {code: dict(code=code, date="2026-12-11", quote_ts="20261211150000", name="sample",
+        open=10.5, high=10.5, low=10.5, close=10.5, prev_close=10., pctChg=5., limit_up=11.) for code in codes}
+    snaps[codes[-1]]["open"] = 10.  # No high opening: its extreme amount cannot bias the sample.
+    amounts = dict(zip(codes, [5e6, 17e6, 20e6, 30e6, 40e6, None, 1e12]))
+    monkeypatch.setattr(sync, "_AUCTION_CACHE", OrderedDict())
+    monkeypatch.setattr(sync, "_live_history_day", lambda *a: "2026-12-10")
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda *a, **k: snaps)
+    monkeypatch.setattr(sync, "fetch_hot_ranks", lambda *a, **k: {})
+    monkeypatch.setattr(sync, "fetch_stock_profile", lambda *a, **k: {})
+    monkeypatch.setattr(sync, "fetch_auction_amount", lambda code, *a: amounts[code])
+    monkeypatch.setattr(sync, "fetch_tencent_auction_amount", lambda *a: None)
+    automatic = sync.scan_call_auction(auto_filter=True)
+    assert automatic["filters"] == dict(automatic=True, min_amt_wan=2000, min_ratio_pct=10.)
+    assert {item["code"] for item in automatic["items"]} == set(codes[2:5])
+    assert automatic["auction_verified"] == 5 and automatic["auction_missing"] == 1
+    assert "已自动筛选" in automatic["notice"] and automatic["source_missing"]
+    manual = sync.scan_call_auction()
+    assert manual["filters"]["automatic"] is False
+    assert {item["code"] for item in manual["items"]} == set(codes[1:5])
+    assert sync.scan_call_auction(auto_filter=True) is automatic
+
+
 @pytest.mark.parametrize("bad", [
     {"date": None}, {"date": "2026-02-30"}, {"date": "2026-12-12"}, {"code": "sh.600003"},
     {"prev_close": None}, {"prev_close": 0}, {"prev_close": float("nan")},

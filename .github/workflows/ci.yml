@@ -31,6 +31,7 @@ jobs:
       - run: node tests/test_radar_polling.cjs
       - run: node tests/test_navigation.cjs
       - run: node tests/test_review_toolbox.cjs
+      - run: node tests/test_market_live.cjs
       - run: node tests/test_intraday_quotes.cjs
       - run: node tests/test_auction_loading.cjs
       - run: node tests/test_resident_ui.cjs

@@ -39,7 +39,8 @@ const data = {requested_days:5,days:1,trade_date:'2026-12-09',date_range:'2026-1
   assert.match(element('leadersTableBody').innerHTML,/23\.45亿.*6\.78亿/s,'peak columns must use peak fields, not the last pool-day values');
   assert.doesNotMatch(element('leadersTableBody').innerHTML,/1\.11亿/);
   assert.match(element('leadersNotice').textContent,/上游日期缺失.*样本不完整.*2026-12-10/);
-  assert.match(element('leadersMeta').textContent,/东方财富涨停池.*非题材归因.*2026-12-09/);
+  assert.match(element('leadersMeta').textContent,/2026-12-09/);
+  assert.doesNotMatch(element('leadersMeta').textContent,/东方财富|腾讯|来源|口径/);
   assert.match(element('leadersDateline').textContent,/样本日 2026-12-09 · 行情待核验/,'the overview must keep the source date and incomplete status');
   assert.match(element('leadersSectors').innerHTML,/展示 1 \/ 200只/);
   assert.doesNotMatch(element('leadersKpi').innerHTML,/测试股票/,'a candidate name must not inherit another stock highest board count');
@@ -52,12 +53,13 @@ const data = {requested_days:5,days:1,trade_date:'2026-12-09',date_range:'2026-1
   data.theme_leaders=[{code:'sz.000002',name:'题材候选',theme:'测试题材',role:'题材领涨候选',current_lbc:2,same_theme_sealed:2,later_sealed_count:1,reason:'<img src=x onerror=evil()>',first_seal:'09:31:00',quote_asof:'2026-12-11 15:00:00'}];
   row.theme_reason='<script>bad</script>';row.theme_source_date='2026-12-09';
   context.renderLeaders();
-  assert.match(element('leadersThemes').innerHTML,/题材日期缺失.*来源观点/s);
+  assert.match(element('leadersThemes').innerHTML,/题材日期缺失/);
+  assert.doesNotMatch(element('leadersThemes').innerHTML,/来源与范围|同花顺|来源观点/);
   assert.doesNotMatch(element('leadersThemes').innerHTML,/题材领涨候选|过往题材|主线观察/,'incomplete source cannot promote a theme candidate, nor display past-only themes as current');
-  assert.match(element('leadersTableBody').innerHTML,/同花顺涨停原因 · 2026-12-09：&lt;script&gt;/);
+  assert.match(element('leadersTableBody').innerHTML,/涨停原因 · 2026-12-09：&lt;script&gt;/);
   data.complete=true;data.theme_complete=true;context.renderLeaders();
   assert.match(element('leadersDateline').textContent,/样本日 2026-12-09 · 行情样本完整/);
-  assert.match(element('leadersThemes').innerHTML,/<details[^>]*data-leader-key="theme:source"/,'source boundaries remain available through native disclosure');
+  assert.doesNotMatch(element('leadersThemes').innerHTML,/data-leader-key="theme:source"/,'来源说明不再显示');
   assert.match(element('leadersThemes').innerHTML,/题材领涨候选.*测试题材.*同题材封板 2只.*此后封板 1只/s);
   assert.doesNotMatch(element('leadersThemes').innerHTML,/<img/,'theme source text must be escaped');
   assert.match(element('leadersThemes').innerHTML,/时间先后不等于因果带动/);

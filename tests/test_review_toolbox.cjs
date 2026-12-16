@@ -33,13 +33,6 @@ const context = vm.createContext({
 vm.runInContext(source.slice(source.indexOf("  const $ ="), source.lastIndexOf('  document.addEventListener("DOMContentLoaded"')) +
   "\nthis.state = state; this.clampPosition = clampPosition; this.clock = clock; this.stockCode = stockCode; this.stockButton = stockButton;", context);
 context.bindLauncher();
-const liveSnapshot = vm.runInContext('liveSnapshot', context);
-const snapshots = [{snapshot_time:"14:12", top:[]}, {snapshot_time:"09:31", top:[]}, {snapshot_time:"13:34", top:[]}];
-assert.equal(liveSnapshot(snapshots, "13:35").snapshot_time, "13:34", "hover must not use a future funds snapshot");
-assert.equal(liveSnapshot(snapshots, "14:12").snapshot_time, "14:12");
-assert.equal(liveSnapshot(snapshots, "09:30"), null, "no earlier snapshot stays missing");
-assert.equal(liveSnapshot(null, "14:12"), null);
-assert.equal(liveSnapshot([{snapshot_time:"14:99"}], "15:00"), null);
 const launcher = element("reviewLauncher");
 const pointer = (x, y) => ({ pointerId: 7, isPrimary: true, button: 0, clientX: x, clientY: y });
 launcher.fire("pointerdown", pointer(40, 840));
@@ -149,10 +142,10 @@ assert.match(context.clock("2026/12/10 11:30:00"), /11:30:00/);
   await context.selectAbnormal("000555");
   assert.match(element("reviewAbnormalDetail").innerHTML, /收盘价两路不一致/);
   assert.doesNotMatch(element("reviewAbnormalDetail").innerHTML, /old stock result/);
-  context.window.history.state={krReview:{open:true,tab:"live",date:"2026-12-10"},krNavigation:{view:"paper"}};
+  context.window.history.state={krReview:{open:true,tab:"dragon",date:"2026-12-10"},krNavigation:{view:"paper"}};
   context.state.controller=null;
   context.init();
-  assert.equal(context.state.tab,"live","刷新保留复盘工具子页面");
+  assert.equal(context.state.tab,"dragon","刷新保留复盘工具子页面");
   assert.equal(context.state.date,"2026-12-10");
   assert.equal(element("reviewDialog").open,true,"刷新保留打开的工具箱");
   element("reviewDialog").fire("close",{});
