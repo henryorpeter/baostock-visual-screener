@@ -77,6 +77,40 @@ def test_wrong_day_identity_nonfinite_and_chart_integrity():
     assert review._validate("abnormal-detail", restricted, {"id": "781"})["empty_reason"] == "unauthenticated"
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+def test_theme_flat_or_grouped_stocks_keep_source_values_and_cache(monkeypatch, grouped):
+    stock = {"code": "000001", "name": "测试", "price": None, "changePercent": 1.23456789}
+    payload = {"id": "193", "name": "题材", "changePercent": 2.13,
+               "categories": [{"name": "分类", "stocks": [stock], "children": []}] if grouped else None,
+               "stocks": None if grouped else [stock]}
+    class Response:
+        status_code = 200
+        def raise_for_status(self): pass
+        def json(self): return deepcopy(payload)
+    class Session:
+        def get(self, *args, **kwargs): return Response()
+    monkeypatch.setattr(review.sync, "_http_session", Session)
+    result = review.fetch("theme", id="193")
+    assert result["data"] == payload and result["cached"] is False
+    assert review.fetch("theme", id="193")["cached"] is True
+    stock["code"] = "invalid"
+    with pytest.raises(review.SourceError, match="股票身份"):
+        review._validate("theme", payload, {"id": "193"})
+    stock["code"], stock["price"] = "000001", "1万"
+    with pytest.raises(review.SourceError, match="数值类型"):
+        review._validate("theme", payload, {"id": "193"})
+
+
+@pytest.mark.parametrize("collections", [
+    {}, {"categories": None, "stocks": None},
+    {"categories": {}, "stocks": []}, {"categories": [], "stocks": {}},
+    {"categories": False, "stocks": []}, {"categories": [], "stocks": "bad"},
+])
+def test_theme_missing_or_malformed_collections_still_fail(collections):
+    with pytest.raises(review.SourceError, match="格式异常|缺少分类和成分股"):
+        review._validate("theme", {"id": "193", **collections}, {"id": "193"})
+
+
 @pytest.mark.parametrize("amount_key,seat_level", [
     ("buy_total", False), ("sell_total", False),
     ("buy_amount", True), ("sell_amount", True),

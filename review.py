@@ -45,7 +45,7 @@ def _validate(kind, data, params):
         raise SourceError("上游返回格式异常")
     _finite_json(data)
     arrays = {
-        "themes": ("items",), "theme": ("categories",),
+        "themes": ("items",),
         "live": ("intraday_points", "live_items"),
         "dragon": ("stocks",), "dragon-detail": ("reason_groups", "daily_k_lines"),
     }
@@ -83,8 +83,14 @@ def _validate(kind, data, params):
             if not re.fullmatch(r"[0-9]{1,10}", str(row.get("id", ""))) or not isinstance(row.get("name"), str):
                 raise SourceError("上游题材身份格式异常")
     if kind == "theme":
+        # Flat themes return categories=null; grouped themes can return stocks=null.
+        for key in ("categories", "stocks"):
+            if data.get(key) is not None and not isinstance(data[key], list):
+                raise SourceError("上游返回格式异常：" + key)
+        if not any(isinstance(data.get(key), list) for key in ("categories", "stocks")):
+            raise SourceError("上游题材缺少分类和成分股")
         numeric(data, "changePercent")
-        categories(data["categories"])
+        categories(data.get("categories") or [])
         for row in data.get("stocks") or []:
             stock(row, "code", "name", "price", "changePercent")
     if kind == "live":
