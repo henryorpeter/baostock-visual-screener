@@ -3829,15 +3829,17 @@
     const p = intradayPalette();
     g.clearRect(0, 0, w, h);
 
-    // 读取右侧 LightweightCharts 主图与成交量副图的精确像素分界，实现 0px 错位对齐
+    // 跟随右侧真实副图和零轴位置；成交量零轴与底部时间轴不是同一条线。
     const ps = state.chart?.panes?.() || [];
     const p0H = ps.length > 1 && ps[0].getHeight ? ps[0].getHeight() : Math.floor(h * 0.72);
-    const timeAxisH = 26;
-    const volTop = p0H + 2;
-    const volBot = Math.max(volTop + 24, h - timeAxisH);
+    const volRect = ps[1]?.getHTMLElement?.()?.getBoundingClientRect();
+    const timeAxisH = state.chart?.timeScale?.().height?.() || 26;
+    const volTop = volRect?.height > 0 ? volRect.top - rect.top : p0H + 2;
+    const axisTop = volRect?.height > 0 ? volRect.bottom - rect.top : h - timeAxisH;
+    const zeroY = ctx.volSeries?.priceToCoordinate?.(0);
+    const volBot = Number.isFinite(zeroY) ? volTop + zeroY : axisTop;
     const padL = 10;
-    const padR = 14;
-    const plotW = Math.max(40, w - padL - padR);
+    const plotW = Math.max(40, w - padL);
 
     const secToX = (sec) => padL + (Math.min(600, Math.max(0, sec)) / 600) * plotW;
     const priceToY = (val) => {
@@ -3854,9 +3856,9 @@
     const xMid = secToX(300); // 09:20 不可撤单分界线
     // 1. 极淡双阶段背景分区（不抢视觉）
     g.fillStyle = dark ? "rgba(148, 163, 184, 0.025)" : "rgba(100, 116, 139, 0.03)";
-    g.fillRect(0, 0, xMid, volBot);
+    g.fillRect(0, 0, xMid, axisTop);
     g.fillStyle = dark ? "rgba(217, 83, 103, 0.025)" : "rgba(207, 58, 82, 0.025)";
-    g.fillRect(xMid, 0, w - xMid, volBot);
+    g.fillRect(xMid, 0, w - xMid, axisTop);
 
     // 2. 09:20 不可撤单垂直虚线
     g.save();
@@ -3865,7 +3867,7 @@
     g.setLineDash([3, 3]);
     g.beginPath();
     g.moveTo(Math.round(xMid) + 0.5, 4);
-    g.lineTo(Math.round(xMid) + 0.5, volBot);
+    g.lineTo(Math.round(xMid) + 0.5, axisTop);
     g.stroke();
     g.restore();
 
@@ -3930,8 +3932,8 @@
     g.strokeStyle = p.sep;
     g.lineWidth = 1;
     g.beginPath();
-    g.moveTo(0, Math.round(p0H) + 0.5);
-    g.lineTo(w, Math.round(p0H) + 0.5);
+    g.moveTo(0, Math.round(volTop) + 0.5);
+    g.lineTo(w, Math.round(volTop) + 0.5);
     g.stroke();
 
     const upLine = dark ? "#e85d70" : "#cf3a52";
@@ -3965,8 +3967,8 @@
     g.strokeStyle = p.border;
     g.lineWidth = 1;
     g.beginPath();
-    g.moveTo(0, Math.round(volBot) + 0.5);
-    g.lineTo(w, Math.round(volBot) + 0.5);
+    g.moveTo(0, Math.round(axisTop) + 0.5);
+    g.lineTo(w, Math.round(axisTop) + 0.5);
     g.stroke();
 
     g.font = "11px 'Inter', -apple-system, 'PingFang SC', sans-serif";
@@ -3976,7 +3978,7 @@
     g.textAlign = "center";
     g.fillText("09:20", xMid, h - 8);
     g.textAlign = "right";
-    g.fillText("09:25", w - padR + 4, h - 8);
+    g.fillText("09:25", w - 6, h - 8);
 
     // 8. 鼠标悬停十字星（精致小圆点）
     if (ctx.aucHoverIdx !== null && ctx.aucHoverIdx >= 0 && ctx.aucHoverIdx < coords.length) {
@@ -3987,7 +3989,7 @@
       g.setLineDash([3, 3]);
       g.beginPath();
       g.moveTo(Math.round(hc.x) + 0.5, 0);
-      g.lineTo(Math.round(hc.x) + 0.5, volBot);
+      g.lineTo(Math.round(hc.x) + 0.5, axisTop);
       g.moveTo(0, Math.round(hc.y) + 0.5);
       g.lineTo(w, Math.round(hc.y) + 0.5);
       g.stroke();
@@ -4004,10 +4006,10 @@
       const ltw = g.measureText(tLbl).width + 10;
       const lx = Math.min(w - ltw - 2, Math.max(2, hc.x - ltw / 2));
       g.fillStyle = p.labelBg;
-      g.fillRect(lx, volBot + 2, ltw, 19);
+      g.fillRect(lx, axisTop + 2, ltw, 19);
       g.fillStyle = "#ffffff";
       g.textAlign = "center";
-      g.fillText(tLbl, lx + ltw / 2, volBot + 15);
+      g.fillText(tLbl, lx + ltw / 2, axisTop + 15);
       g.restore();
     }
   }
@@ -4519,8 +4521,7 @@
         const rect = aucCanvas.getBoundingClientRect();
         const mx = ev.clientX - rect.left;
         const padL = 10;
-        const padR = 14;
-        const targetSec = Math.min(600, Math.max(0, ((mx - padL) / Math.max(40, rect.width - padL - padR)) * 600));
+        const targetSec = Math.min(600, Math.max(0, ((mx - padL) / Math.max(40, Math.max(120, Math.floor(rect.width)) - padL)) * 600));
         let bestIdx = 0;
         let bestDist = Infinity;
         for (let i = 0; i < ctx.aucPts.length; i++) {

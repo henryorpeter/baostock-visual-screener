@@ -2533,7 +2533,6 @@ textarea:focus-visible {
   flex: 0 0 228px;
   width: 228px;
   position: relative;
-  border-right: 1px solid var(--border);
   background: var(--bg-panel);
   user-select: none;
   overflow: hidden;

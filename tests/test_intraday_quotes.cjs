@@ -59,6 +59,41 @@ context.updateIntradaySeries(emptySeries,initial);
 assert.deepEqual(emptySeries.points,initial);
 assert.equal(emptySeries.replaced,1);
 vm.runInContext("this.state=state; this.slots=INTRADAY_SLOTS;",context);
+load("  function chartPalette(", "  function applyTheme(");
+load("  function drawAuctionCanvas(", "  function fmtBookVal(");
+context.window={devicePixelRatio:1};
+for (const [width,height,top,zero,theme,dpr] of [
+  [228,360,264,57,"dark",1], [184,480,345,95,"light",2],
+  [228,620,420,142,"dark",1.25], [184,360,180,137,"dark",1],
+  [228,360,264,null,"dark",1],
+]) {
+  const bars=[],ends=[],lines=[],labels=[];
+  const graphics=new Proxy({
+    fillRect(x,y,w,h){bars.push({x,y,w,h,color:this.fillStyle});},
+    lineTo(x,y){lines.push({x,y});},
+    arc(x,y){ends.push({x,y});},
+    fillText(text,x,y){labels.push({text,x,y});},
+    measureText(){return {width:42};},
+  },{get(target,key){return key in target?target[key]:()=>{};}});
+  context.window.devicePixelRatio=dpr;
+  context.state.theme=theme;
+  context.state.chart={
+    panes:()=>[{getHeight:()=>top-1},{getHTMLElement:()=>({getBoundingClientRect:()=>({top:top+100,bottom:height+100-28,height:height-28-top})})}],
+    timeScale:()=>({height:()=>28}),
+  };
+  const auction={aucCanvas:{getBoundingClientRect:()=>({width,height,top:100}),getContext:()=>graphics},
+    aucPts:[{sec:0,price:9,vol:100,time:"09:15"},{sec:600,price:11,vol:200,time:"09:25"}],
+    prevClose:10,yMin:9,yMax:11,aucHoverIdx:1,volSeries:{priceToCoordinate:()=>zero}};
+  const original=JSON.stringify(auction.aucPts);
+  context.drawAuctionCanvas(auction);
+  const volumeBars=bars.filter(b=>b.color=== (theme==="light"?"#cf3a52":"#e85d70") || b.color===(theme==="light"?"rgba(21, 153, 103, 0.32)":"rgba(34, 181, 126, 0.36)"));
+  assert.equal(volumeBars.length,2,"成交量保留涨跌配色");
+  for(const bar of volumeBars) assert.equal(bar.y+bar.h,zero===null?height-28:top+zero,"竞价柱底跟随右侧实际零轴，包括调整副图高度");
+  assert.equal(ends[0].x,width,"09:25 端点贴合右侧分时图，不再留空");
+  assert.ok(lines.some(p=>p.x===width && p.y===height-28+0.5),"时间轴独立于成交量零轴");
+  assert.equal(labels.find(p=>p.text==="09:25" && p.y===height-28+15)?.x,width-28,"悬停时间留在时间轴内");
+  assert.equal(JSON.stringify(auction.aucPts),original,"布局不能修改竞价行情数据");
+}
 const data = () => ({code:"sz.000001",date:"2026-12-11",is_live:true,quote_time:"09:31:59",prev_close:10,
   points:[{hhmm:"09:30",price:10,avg:10,vol:100},{hhmm:"09:31",price:10.1,avg:10.05,vol:200}]});
 const quote = overrides => ({code:"sz.000001",date:"2026-12-11",quote_ts:"20261211093201",quote_time:"09:32:01",price:10.2,pctChg:2,...overrides});
