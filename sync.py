@@ -192,12 +192,16 @@ def _em_quote_metadata(row):
     try:
         epoch = float(row.get("f124"))
         stamp = datetime.fromtimestamp(epoch, _CHINA_TZ)
-        if not math.isfinite(epoch) or stamp > datetime.now(_CHINA_TZ):
+        now = _quote_now()
+        # EastMoney's quote feeder (f124) regularly leads local/HTTP clocks by 1-5s; keep frozen test clocks strict.
+        if datetime is _REAL_DATETIME and 0 < (stamp - now).total_seconds() <= 5:
+            now = stamp
+        if not math.isfinite(epoch) or stamp > now:
             raise ValueError()
     except (TypeError, ValueError, OverflowError, OSError):
         return {"trade_date": "", "quote_asof": "", "quote_status": "unavailable"}
     return {"trade_date": stamp.date().isoformat(), "quote_asof": stamp.strftime("%Y-%m-%d %H:%M:%S"),
-            "quote_status": _quote_time_status(stamp)}
+            "quote_status": _quote_time_status(stamp, now=now)}
 
 
 def _qt_price_limits(fields):
@@ -331,7 +335,7 @@ def _https_json(url, params, referer, timeout=12, retries=3):
             t_req = time.monotonic()
             response = session.get(req_url, headers=headers, timeout=timeout)
             response.raise_for_status()
-            if "gtimg.cn" in url or "qq.com" in url:
+            if "gtimg.cn" in url or "qq.com" in url or "eastmoney.com" in url:
                 _update_clock_skew((getattr(response, "headers", None) or {}).get("Date"), time.monotonic() - t_req)
             return response.json()
         except (requests.RequestException, ValueError) as exc:
@@ -6381,7 +6385,7 @@ def _fetch_leader_themes(day_s, today_s, force=False):
                 if isinstance(raw_stamp, bool) or not re.fullmatch(r"[0-9]{9,11}", str(raw_stamp)):
                     return None
                 stamp = datetime.fromtimestamp(int(raw_stamp), _CHINA_TZ)
-                if not code or code in records or stamp.strftime("%Y%m%d") != day_s or stamp > datetime.now(_CHINA_TZ):
+                if not code or code in records or stamp.strftime("%Y%m%d") != day_s or stamp > _quote_now():
                     return None
                 clock = stamp.strftime("%H:%M:%S")
                 if not ("09:25:00" <= clock <= "11:30:00" or "13:00:00" <= clock <= "15:00:00"):

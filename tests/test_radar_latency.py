@@ -232,3 +232,14 @@ def test_cached_http_date_cannot_move_clock_and_calibration_expires(monkeypatch)
     assert sync._quote_now() > now + timedelta(seconds=3)
     monkeypatch.setattr(sync, "_CLOCK_SKEW_UNTIL", 0.)
     assert sync._quote_now() < now + timedelta(seconds=2)
+
+
+def test_em_quote_metadata_allows_small_feeder_lead_but_rejects_future(monkeypatch):
+    monkeypatch.setattr(sync, "_CLOCK_SKEW_SEC", 0.)
+    monkeypatch.setattr(sync, "_CLOCK_SKEW_UNTIL", 0.)
+    now = datetime.now(sync._CHINA_TZ)
+    lead_dt = now + timedelta(seconds=2)
+    lead = sync._em_quote_metadata({"f124": int(lead_dt.timestamp())})
+    assert lead["trade_date"] == lead_dt.date().isoformat()
+    far_future = sync._em_quote_metadata({"f124": int((now + timedelta(seconds=30)).timestamp())})
+    assert far_future == {"trade_date": "", "quote_asof": "", "quote_status": "unavailable"}

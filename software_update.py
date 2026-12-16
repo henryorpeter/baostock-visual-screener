@@ -11,7 +11,7 @@ import requests
 
 import db
 
-VERSION = "2.1.1"
+VERSION = "2.1.2"
 REPOSITORY = "henryorpeter/baostock-visual-screener"
 RELEASES_URL = f"https://github.com/{REPOSITORY}/releases"
 API_URL = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"

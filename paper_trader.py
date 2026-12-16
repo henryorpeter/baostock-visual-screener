@@ -1426,6 +1426,15 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
                     and br["up"] + br["down"] > 0):
                 up_cnt, down_cnt = br["up"], br["down"]
                 up_ratio = up_cnt / (up_cnt + down_cnt)
+            elif len(live_snaps) >= 2000:
+                # 东财涨跌家数接口被拦截时，用已通过 merge_live_market 核验的全市场腾讯实时快照统计当日涨跌家数。
+                snap_up = sum(1 for q in live_snaps.values() if q["close"] > q["prev_close"])
+                snap_dn = sum(1 for q in live_snaps.values() if q["close"] < q["prev_close"])
+                if snap_up + snap_dn > 0:
+                    up_cnt, down_cnt = snap_up, snap_dn
+                    up_ratio = up_cnt / (up_cnt + down_cnt)
+                else:
+                    data_warnings.append("两市涨跌家数未通过当日核验，未计入盘面情绪")
             else:
                 data_warnings.append("两市涨跌家数未通过当日核验，未计入盘面情绪")
             flow = mf_ind.get("market_flow")
