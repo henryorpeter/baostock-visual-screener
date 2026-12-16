@@ -5196,13 +5196,16 @@ def _hot_stock_profiles(codes):
 def fetch_hot_ranks(force=False):
     """Coalesce viewers and preserve explicitly stale ranks when both providers fail."""
     requested_at = time.monotonic()
+    # Clock readings can repeat; only a new result proves another request refreshed the cache.
+    with _HOT_LOCK:
+        observed = _HOT_CACHE["data"]
     with _HOT_FETCH_LOCK:
         today = datetime.now(_CHINA_TZ).date().isoformat()
         with _HOT_LOCK:
             cached = _HOT_CACHE["data"]
             ttl = 5 if cached and cached.get("stale") else _HOT_TTL
             if (cached is not None and _HOT_CACHE.get("day") == today
-                    and (_HOT_CACHE["ts"] >= requested_at or (not force and requested_at - _HOT_CACHE["ts"] < ttl))):
+                    and (cached is not observed or (not force and requested_at - _HOT_CACHE["ts"] < ttl))):
                 return cached
         result = _refresh_hot_ranks()
         if not any(result["sources"].values()):

@@ -70,7 +70,10 @@ def test_empty_and_failed_providers_preserve_rank_after_restart(hot_env, monkeyp
     assert persisted["ths"][0]["price"] == 11., "Failure must not replace the saved successful result."
 
 
-def test_partial_source_failure_returns_current_single_board(hot_env, monkeypatch):
+@pytest.mark.parametrize("same_tick", [False, True])
+def test_partial_source_failure_returns_current_single_board(hot_env, monkeypatch, same_tick):
+    if same_tick:
+        monkeypatch.setattr(sync.time, "monotonic", lambda: 100.)
     sync.fetch_hot_ranks(force=True)
     monkeypatch.setattr(sync, "_fetch_ths_hot", lambda *a: [])
     current = sync.fetch_hot_ranks(force=True)
@@ -117,8 +120,19 @@ def test_profile_batch_preserves_expiry_and_skips_corrupt_rows(hot_env, monkeypa
     assert db.stock_profiles_get([]) == {} and not calls
 
 
-def test_simultaneous_refreshes_share_one_upstream_scan(hot_env, monkeypatch):
-    entered, release = threading.Event(), threading.Event()
+@pytest.mark.parametrize("force", [False, True])
+def test_simultaneous_refreshes_share_one_upstream_scan(hot_env, monkeypatch, force):
+    entered, release, second_waiting = threading.Event(), threading.Event(), threading.Event()
+    lock = threading.Lock()
+    class FetchLock:
+        def __enter__(self):
+            if entered.is_set():
+                second_waiting.set()
+            return lock.__enter__()
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
+    monkeypatch.setattr(sync, "_HOT_FETCH_LOCK", FetchLock())
+    monkeypatch.setattr(sync.time, "monotonic", lambda: 100.)
     calls = []
     def blocked(*args):
         calls.append(1)
@@ -127,9 +141,11 @@ def test_simultaneous_refreshes_share_one_upstream_scan(hot_env, monkeypatch):
         return [{"rank": 1, "code": CODE}]
     monkeypatch.setattr(sync, "_fetch_ths_hot", blocked)
     with ThreadPoolExecutor(2) as pool:
-        first = pool.submit(sync.fetch_hot_ranks)
+        first = pool.submit(sync.fetch_hot_ranks, force=force)
         assert entered.wait(3)
-        second = pool.submit(sync.fetch_hot_ranks)
+        second = pool.submit(sync.fetch_hot_ranks, force=force)
+        assert second_waiting.wait(3)
         release.set()
         assert first.result() is second.result()
+    assert sync.fetch_hot_ranks() is first.result()
     assert len(calls) == 1
