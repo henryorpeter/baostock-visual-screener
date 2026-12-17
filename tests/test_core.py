@@ -193,7 +193,80 @@ def test_untrimmed_indicators_match_every_historical_prefix():
         prefix = engine._fast_indicators_np(*(a[:stop] for a in raw))
         for actual, expected in zip(full, prefix):
             np.testing.assert_allclose(actual[24:stop], expected, rtol=1e-12, atol=1e-12, equal_nan=True)
-        assert engine._eval_strategies_np(tuple(a[:stop] for a in full), list(engine.STRATEGIES)) == engine._eval_strategies_np(prefix, list(engine.STRATEGIES))
+        pattern_bars = tuple(a[:stop] for a in (raw[1], raw[2], raw[3]))
+        assert engine._eval_strategies_np(tuple(a[:stop] for a in full), list(engine.STRATEGIES), pattern_bars=pattern_bars) == engine._eval_strategies_np(prefix, list(engine.STRATEGIES), pattern_bars=pattern_bars)
+
+
+def test_falling_wedge_strategy_ready_breakout_failures_and_api(isolated_db, monkeypatch):
+    import web_server as web
+
+    strategy = "下降楔形策略"
+    knots = [(0, 16.), (6, 18.), (14, 13.), (22, 16.4), (30, 12.6),
+             (38, 14.8), (46, 12.2), (54, 13.2), (62, 11.8)]
+    base = np.r_[np.full(35, 16.), np.interp(np.arange(63), *zip(*knots))]
+
+    def bars(tail):
+        close = np.r_[base, tail]
+        frame = _make_ohlcv(n=len(close))
+        frame["date"] = pd.bdate_range(end="2026-12-16", periods=len(close))
+        frame["open"], frame["close"] = close, close
+        frame["high"], frame["low"] = close + .08, close - .08
+        frame["volume"], frame["amount"] = 3e6, close * 3e6
+        frame["pctChg"] = np.r_[0., np.diff(close) / close[:-1] * 100]
+        return frame
+
+    def reason(frame):
+        return engine._falling_wedge_reason(*(frame[col].to_numpy() for col in ("high", "low", "close")))
+
+    ready = bars([11.9, 12.2, 12.1])  # 阴线也可临近上沿。
+    broken = bars([11.9, 12., 12.8])
+    assert strategy in engine.STRATEGY_GROUPS["形态反转"]["items"]
+    assert reason(ready).startswith("准备突破")
+    assert reason(broken).startswith("已突破 · 突破第 1 根")
+    assert "第 5 根" in reason(bars([11.9, 12., 12.8, 12.5, 12.4, 12.4, 12.4]))
+    for tail in ([11.9, 12., 13.6],  # 已涨离上沿。
+                 [11.7, 11.6, 11.5],  # 向下破位。
+                 [11.9, 12., 12.8, 11.7, 12.4],  # 突破后失守。
+                 [11.9, 12., 12.8, 12.5, 12.4, 12.4, 12.4, 12.4]):  # 信号过期。
+        assert reason(bars(tail)) is None
+    flat = ready.copy()
+    flat["high"], flat["low"], flat["close"] = 10.1, 9.9, 10.
+    assert reason(flat) is None
+    tiny = ready.copy()
+    tiny[["high", "low", "close"]] *= .00001
+    assert reason(tiny) is None  # 价格精度不足以区分上下沿时，不计算距离百分比。
+    for col, value in (("high", np.nan), ("low", 0.), ("close", 99.)):
+        invalid = ready.copy()
+        invalid.loc[50, col] = value
+        assert reason(invalid) is None
+    assert reason(ready.iloc[-60:]) is None
+
+    codes = [("sh.600000", "楔形测试")]
+    result, _ = engine.screen(codes, {codes[0][0]: ready}, [strategy], 0, 0, 100)
+    assert len(result) == 1 and result.iloc[0]["信号说明"].startswith("准备突破")
+    assert engine.screen(codes, {codes[0][0]: ready}, [strategy], 2, 0, 100)[0].empty
+    arrays = (tuple(ready.date.dt.strftime("%Y-%m-%d")), *(ready[col].to_numpy() for col in
+              ("open", "high", "low", "close", "volume", "amount", "turn", "pctChg")))
+    array_result, _ = engine.screen(codes, {codes[0][0]: arrays}, [strategy], 0, 0, 100)
+    pd.testing.assert_frame_equal(result, array_result)
+
+    # 用未来完整指标的历史前缀，必须和只提供当时数据的结果一致。
+    future = bars([11.9, 12., 12.8, 12.5, 15., 17.])
+    raw = [future[col].to_numpy() for col in ("open", "high", "low", "close", "volume", "amount", "pctChg")]
+    full = engine._fast_indicators_np(*raw, trim=False)
+    stop = len(broken)
+    actual = engine._eval_strategies_np(tuple(a[:stop] for a in full), [strategy])
+    prefix = engine._fast_indicators_np(*(a[:stop] for a in raw), trim=False)
+    assert actual == engine._eval_strategies_np(prefix, [strategy]) == [(strategy, reason(broken))]
+
+    db._cache_write(ready)
+    monkeypatch.setattr(web, "_today", lambda: datetime(2026, 12, 17).date())
+    monkeypatch.setattr(web, "_get_universe_cached", lambda: codes)
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda *a, **kw: pytest.fail("Historical wedge must not fetch live quotes"))
+    response, error = web._run_screen_core({"strategies": [strategy], "end": "2026-12-16", "live": False})
+    assert error is None and len(response["signals"]) == len(response["aggregated"]) == 1
+    assert response["signals"][0]["reason"] == response["aggregated"][0]["reasons"][strategy] == reason(ready)
+    assert response["aggregated"][0]["signal_date"] == "2026-12-16"
 
 
 def test_swings_keep_confirmed_edges_of_equal_price_plateaus():
@@ -487,7 +560,7 @@ def test_web_server_api_end_to_end(isolated_db, monkeypatch):
     assert st == 200
     boot = json.loads(raw)
     assert boot["status"]["stocks"] == 1
-    assert len(boot["strategies"]) == 20
+    assert boot["strategies"] == engine.STRATEGIES
     assert "BOLL" in boot["main_overlays"] and "KDJ" in boot["sub_indicators"]
 
     # 2. Search

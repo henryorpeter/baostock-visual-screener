@@ -465,7 +465,7 @@ def _detect_fib(high, low, offset):
     }
 
 
-def _detect_triangle_wedge_flag(high, low, close, atr_arr, atr_now, offset, interval):
+def _detect_triangle_wedge_flag(high, low, close, atr_arr, atr_now, offset, interval, *, include_flag=True):
     """自动识别收敛三角形（上升/下降/对称）、楔形（上升/下降）及旗形（牛旗/熊旗）与突破等幅目标。"""
     n = len(close)
     if n < 22:
@@ -714,6 +714,8 @@ def _detect_triangle_wedge_flag(high, low, close, atr_arr, atr_now, offset, inte
                 }
 
     tri_out = {k: v for k, v in best_tri.items() if not k.startswith("_")} if best_tri else None
+    if not include_flag:
+        return tri_out, None
 
     # ---------- 2. 旗形整理（牛旗 / 熊旗） ----------
     valid_c = close[close > 0]

@@ -1940,7 +1940,12 @@
     const hotBadge = !isWl && r._hot
       ? `<span class="hot-fuse-badge${r._hot.dual ? " dual" : ""}" title="${escHtml(r.signal_date)} 人气热榜 ${escHtml(r._hot.label)}">${escHtml(r._hot.label)}</span>`
       : "";
-    const subText = isWl
+    const patternReason = !isWl && (isAggLike
+      ? r.reasons?.["下降楔形策略"]
+      : r.strategy === "下降楔形策略" ? r.reason : "");
+    const subText = patternReason
+      ? `${escHtml(shortCode(r.code))} · ${escHtml(patternReason)}`
+      : isWl
       ? `${escHtml(shortCode(r.code))} ${r.date ? "· " + escHtml(r.date.slice(5)) : ""}`
       : isAggLike
         ? `${escHtml(shortCode(r.code))} · ${escHtml(shortStrat((r.strategies || [])[0]))}`
@@ -1950,7 +1955,7 @@
       : isAggLike
         ? (r.strategies || []).join(" / ")
         : (r.strategy || "");
-    const rowTitle = `${r.name} (${r.code})${r.signal_date ? " · 信号日 " + r.signal_date : ""}${r._hot ? " · " + r._hot.label : ""}${tipStrats && !isWl ? " · " + tipStrats : ""}`;
+    const rowTitle = `${r.name} (${r.code})${r.signal_date ? " · 信号日 " + r.signal_date : ""}${r._hot ? " · " + r._hot.label : ""}${tipStrats && !isWl ? " · " + tipStrats : ""}${patternReason ? " · " + patternReason : ""}`;
     const sparkHtml = isWl
       ? `<button class="row-wl-del" data-del-wl="${escHtml(r.code)}" type="button" title="移出自选池">×</button>`
       : renderSparkline(r.spark, r.pctChg);

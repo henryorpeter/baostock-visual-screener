@@ -435,7 +435,7 @@ def _run_screen_core(body, emit=None):
     if not strategies:
         return None, ("请至少选择 1 套选股策略", 400)
 
-    # 默认最低涨幅 0%（红盘过滤），engine.screen 内部对「上升趋势跌停反包」与「涨停洗盘策略」自动豁免 0% 限制
+    # 默认红盘过滤；回踩/整理类策略允许阴线，显式设置的非零最低涨幅仍生效。
     min_change, err_msg = _parse_finite_float(body.get("min_change"), 0.0, -35.0, 35.0, "min_change")
     if err_msg:
         return None, (err_msg, 400)
@@ -583,6 +583,7 @@ def _run_screen_core(body, emit=None):
                     "name": r["名称"],
                     "count": 1,
                     "strategies": [strat],
+                    "reasons": {strat: r.get("信号说明", "")},
                     "close": close_v,
                     "pctChg": pct_v,
                     "turn": turn_v,
@@ -591,6 +592,7 @@ def _run_screen_core(body, emit=None):
                 }
             elif strat not in entry["strategies"]:
                 entry["strategies"].append(strat)
+                entry["reasons"][strat] = r.get("信号说明", "")
                 entry["count"] = len(entry["strategies"])
         aggregated = list(agg_map.values())
         aggregated.sort(key=lambda x: (x["count"], x["pctChg"] if x["pctChg"] is not None else -999.0), reverse=True)

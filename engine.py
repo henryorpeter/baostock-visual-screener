@@ -1,4 +1,4 @@
-"""纯 NumPy 向量化技术指标、20 套选股策略引擎、历史胜率速验与外部软件导出工具。"""
+"""纯 NumPy 向量化技术指标、选股策略引擎、历史胜率速验与外部软件导出工具。"""
 from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict
 from datetime import datetime, timedelta, timezone
@@ -14,13 +14,14 @@ import pandas as pd
 
 import db
 import charts
+import patterns
 
 _ARRAY_CACHE_LOCK = threading.Lock()
 _ARRAY_LOAD_LOCK = threading.Lock()
 _ARRAY_CACHE = OrderedDict()
 _FEAT_CACHE = OrderedDict()
 MIN_SCREEN_BARS = 70
-_PULLBACK_STRATEGIES = frozenset(("上升趋势跌停反包", "涨停洗盘策略"))
+_PULLBACK_STRATEGIES = frozenset(("上升趋势跌停反包", "涨停洗盘策略", "下降楔形策略"))
 
 
 LIVE_ANALYSIS_VERSION = "snapshot-analysis-v1"
@@ -282,6 +283,7 @@ STRATEGIES = {
     "趋势加速拐点": "上升趋势放量加速",
     "仙人指路策略": "长上影后收复压力位",
     "W底策略": "双底后颈线突破",
+    "下降楔形策略": "下降收敛后接近上沿，或近 5 根 K 线向上突破；过滤破位和涨离过远的形态",
     "趋势起点策略": "短均线向上突破长均线",
     "2560战法": "突破 MA25 + 均量金叉",
     "金三角策略": "均线多头价托初成 + 放量阳线确认",
@@ -320,7 +322,7 @@ STRATEGY_GROUPS = {
         "bg": "rgba(167, 139, 250, 0.13)",
         "tag_color": "purple",
         "desc": "经典 K 线组合与底部结构反转形态识别",
-        "items": ["底部趋势拐点", "启明星策略", "多方炮策略", "仙人指路策略", "W底策略"],
+        "items": ["底部趋势拐点", "启明星策略", "多方炮策略", "仙人指路策略", "W底策略", "下降楔形策略"],
     },
 }
 
@@ -524,8 +526,40 @@ def _fast_indicators_np(o, h, l, c, v, amt, pct, trim=True):
     return _trim_indicators(full_feat)
 
 
-def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None, recent_limit=None):
-    """按需只计算用户勾选的策略（排除 RPS），避免无效分支开销。"""
+def _falling_wedge_reason(high, low, close):
+    """复用图表的楔形识别，仅保留临近上沿和刚突破的阶段。"""
+    if len(close) < MIN_SCREEN_BARS:
+        return None
+    high, low, close = high[-360:], low[-360:], close[-360:]
+    if (not all(np.isfinite(a).all() for a in (high, low, close))
+            or np.any(low <= 0) or np.any(low > close) or np.any(close > high)):
+        return None
+    prev = np.r_[close[0], close[:-1]]
+    tr = np.maximum.reduce((high - low, np.abs(high - prev), np.abs(low - prev)))
+    atr = _ema_1d(tr, 27)  # Wilder ATR14，与图表一致。
+    fallback = max(float(np.median(high - low)), float(close[-1]) * 0.015, 0.01)
+    atr[:13] = fallback
+    atr = np.where(atr > 0, atr, fallback)
+    shape, _ = patterns._detect_triangle_wedge_flag(high, low, close, atr, float(atr[-1]), 0, "日线", include_flag=False)
+    if not shape or shape["kind"] != "falling_wedge" or shape["direction"] != "up":
+        return None
+    upper, lower = shape["hi_end"], shape["lo_end"]
+    if not 0 < lower < upper:
+        return None
+    distance = float(close[-1]) - upper
+    if shape["status"] == "收敛整理":
+        if -min(upper * 0.03, (upper - lower) * 0.35) <= distance <= 0.25 * atr[-1]:
+            return f"准备突破 · 距上沿 {max(0.0, -distance / upper * 100):.1f}%"
+    elif shape["status"] == "向上突破":
+        age = len(close) - 1 - shape["end_idx"]
+        if (0 <= age < 5 and 0 <= distance <= min(upper * 0.08, 2 * atr[-1])
+                and np.all(close[shape["end_idx"]:] >= upper - 0.25 * atr[shape["end_idx"]])):
+            return f"已突破 · 突破第 {age + 1} 根 K 线 · 高于突破位 {distance / upper * 100:.1f}%"
+    return None
+
+
+def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None, recent_limit=None, pattern_bars=None):
+    """按需计算所选策略（排除 RPS）；若指标已裁剪，pattern_bars 传入原始高低收。"""
     o, h, l, c, v, amt, pct, ma5, ma10, ma20, ma25, ma60, rsi, macd, sig, k_arr, d_arr, vol_ma5, vol_ma20 = feat
     matched = []
     cross_ma = None
@@ -536,6 +570,7 @@ def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None
 
     for name in strategies:
         ok = False
+        reason = STRATEGIES.get(name, "")
         if name == "底部趋势拐点":
             ok = rsi[-1] < 32 and pct[-1] >= 2.0 and c[-1] > o[-1] and macd[-1] > macd[-2] and v[-1] > vol_ma5[-1]
         elif name == "涨停回马枪策略":
@@ -600,6 +635,10 @@ def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None
                     and l[-5:-1].size > 0
                     and abs(np.nanmin(l[-10:-5]) - np.nanmin(l[-5:-1])) / c[-1] < 0.04
                 )
+        elif name == "下降楔形策略":
+            # 指标预热/坏值剔除会压缩索引，形态必须使用原始 K 线间距。
+            reason = _falling_wedge_reason(*(pattern_bars if pattern_bars is not None else (h, l, c)))
+            ok = reason is not None
         elif name == "趋势起点策略":
             if ma20[-1] > ma20[-2]:
                 if cross_ma is None:
@@ -634,7 +673,7 @@ def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None
             ok = c[-2] > 0 and ma20[-2] > ma60[-2] and c[-1] <= c[-2] * lim_dn_ratio and v[-1] > vol_ma20[-1] * 2
 
         if bool(ok):
-            matched.append((name, STRATEGIES[name]))
+            matched.append((name, reason))
     return matched
 
 
@@ -745,7 +784,7 @@ def screen(
                             else _cached_indicators(code, item))
                     if feat is not None:
                         limits = _strategy_limit_context(code, "ST" if is_st else "", dates, pct)
-                        for strategy, reason in _eval_strategies_np(feat, active_strats, **limits):
+                        for strategy, reason in _eval_strategies_np(feat, active_strats, pattern_bars=(h, l, c), **limits):
                             _record_spark(code, c)
                             _append_row(strategy, code, name, last_close, last_pct, last_turn, last_amt, reason)
 

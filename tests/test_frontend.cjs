@@ -33,6 +33,17 @@ assert.match(context.analysisStatus({available:false}), /未生成信号/);
 assert.match(context.analysisStatus({mode:"historical", date:"2026-12-10", available:true}), /收盘日线.*2026-12-10/);
 const load = (start, end) => vm.runInContext(source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start))), context);
 load("  function escHtml(", "  function safeHexColor(");
+load("  function buildDockRowHtml(", "  function appendMoreDockRows(");
+context.renderSparkline = () => "";
+const wedgeRow = {code:"sh.600000", name:"测试股", close:12.1, pctChg:-.8,
+  strategies:["W底策略", "下降楔形策略"], count:2,
+  reasons:{"下降楔形策略":"准备突破 · 距上沿 0.7%"}};
+context.state.dockMode = "agg";
+assert.match(context.buildDockRowHtml(wedgeRow, 0, false), /sr-sub mono">600000 · 准备突破/);
+context.state.dockMode = "signals";
+assert.match(context.buildDockRowHtml({...wedgeRow, strategy:"下降楔形策略", reason:"已突破 · 第 1 根"}, 0, false), /sr-sub mono">600000 · 已突破/);
+assert.doesNotMatch(context.buildDockRowHtml(wedgeRow, 0, true), /准备突破/);
+context.state.dockMode = "agg";
 assert.equal(context.dataNotice(null), "");
 assert.equal(context.dataNotice("行情来源：腾讯行情"), "");
 assert.equal(context.dataNotice("腾讯行情请求失败"), "部分数据暂不可用，请稍后重试。");
