@@ -14,7 +14,12 @@ const elements = new Map();
 for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) {
   const classes = new Set(["hidden"]);
   elements.set(id, emitter({
-    id, value: "", dataset: {}, style: {}, textContent: "", scrollTop: 0,
+    id, value: "", dataset: {}, style: {}, textContent: "", scrollTop: 0, open: false,
+    setAttribute(name, value) { this[name] = value; },
+    append(child) { child.parentElement = this; },
+    after(child) { child.parentElement = this.parentElement; },
+    showModal() { this.open = true; },
+    close() { this.open = false; this.fire("close"); },
     classList: {
       add(value) { classes.add(value); }, remove(value) { classes.delete(value); },
       contains(value) { return classes.has(value); },
@@ -22,13 +27,16 @@ for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) {
     },
     querySelector(selector) { return selector === ".page-wrap" ? this.wrap : null; },
     querySelectorAll() { return []; },
+    focus(options) { this.focusOptions = options; document.activeElement = this; },
+    getBoundingClientRect() { return {left:70, bottom:80, width:94}; },
+    click() { this.fire("click", {detail:0, stopPropagation() {}}); },
     blur() { document.activeElement = { tagName: "BODY" }; },
   }));
 }
 const get = id => elements.get(id);
 const views = ["terminal", "paper", "leaders", "auction", "hot", "market", "live", "cache", "strategies"];
 for (const view of views) get(`view-${view}`).wrap = { scrollTop: 0 };
-const popovers = ["stratPickerPopover", "moreFilterPopover", "exportDropdown", "globalSearchResults", "drawPickerPopover", "diagPickerPopover"];
+const popovers = ["stratPickerPopover", "moreFilterPopover", "exportDropdown", "globalSearchResults", "drawPickerPopover", "diagPickerPopover", "navMarketMenu"];
 const document = emitter({
   dispatchEvent(event) { this.fire(event.type, event); },
   activeElement: { tagName: "BODY" },
@@ -40,7 +48,8 @@ const queue = [];
 const entries = [null];
 let cursor = 0;
 let backCalls = 0;
-const window = emitter({ history: {
+const narrow = emitter({matches: false});
+const window = emitter({ innerWidth:343, matchMedia: () => narrow, history: {
   get state() { return entries[cursor]; },
   replaceState(state) { entries[cursor] = structuredClone(state); },
   pushState(state) { entries.splice(++cursor, entries.length, structuredClone(state)); },
@@ -62,6 +71,7 @@ context.startLeadersPolling = () => {};
 context.scheduleHotRefresh = () => {};
 context.stopHotPolling = () => {};
 context.hotViewVisible = () => false;
+context.activeMiniIntradayRoot = () => null;
 context.toggleMfFullscreen = next => { context.state.mfFullscreen = next; };
 const load = (start, end) => vm.runInContext(source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start))), context);
 load("  const $ =", "  const PREFS_KEY");
@@ -90,6 +100,80 @@ async function detail(origin, code = "sh.600519") {
   get(`view-${origin}`).wrap.scrollTop = 0;
 }
 (async () => {
+  const marketNav = html.match(/<span class="nav-market-control popover-anchor">(.*?)<\/span>/)[1];
+  assert.equal((marketNav.match(/<button/g) || []).length, 1, "文字和箭头是同一个按钮");
+  assert.match(marketNav, />盘面监控<\/button>/);
+  const menuHtml = html.match(/id="navMarketMenu"[^>]*>(.*?)<\/nav>/)[1];
+  assert.equal((menuHtml.match(/<button/g) || []).length, 1);
+  assert.match(menuHtml, />大盘直播<\/button>/);
+  assert.doesNotMatch(menuHtml, /盘面监控|资金监控/);
+  const marketButton = get("navMarketButton"), marketMenu = get("navMarketMenu");
+  for (let i = 0; i < 2; i++) {
+    marketButton.fire("click", {stopPropagation() {}});
+    assert.equal(context.state.view, "market", "点击主入口返回盘面监控");
+    assert.equal(marketMenu.classList.contains("hidden"), false);
+    assert.equal(marketButton["aria-expanded"], "true");
+    assert.equal(marketMenu.style.width, "94px", "菜单宽度跟随入口，避免空白过大");
+    assert.equal(marketMenu.style.top, "80px", "菜单紧贴入口底边，不留接缝");
+    document.activeElement = get("navMarketLive");
+    get("navMarketLive").fire("click");
+    assert.equal(context.state.view, "live", "菜单唯一一项打开大盘直播");
+    assert.equal(marketMenu.classList.contains("hidden"), true);
+    assert.equal(document.activeElement, marketButton);
+  }
+  marketButton.fire("click", {stopPropagation() {}});
+  assert.equal(escape().defaultPrevented, true);
+  assert.equal(marketMenu.classList.contains("hidden"), true, "Esc 关闭菜单");
+  marketButton.fire("click", {stopPropagation() {}});
+  marketButton.fire("click", {stopPropagation() {}});
+  assert.equal(marketButton["aria-expanded"], "false", "再次点击整个按钮收起菜单");
+  marketButton.fire("keydown", {key:"ArrowDown", preventDefault() {}});
+  assert.equal(document.activeElement, get("navMarketLive"), "向下键直接进入唯一选项");
+  escape(get("navMarketLive"));
+  assert.equal(document.activeElement, marketButton, "Esc 返回入口焦点");
+  marketButton.fire("click", {stopPropagation() {}});
+  document.fire("click", {target:{closest:()=>null}});
+  assert.equal(marketMenu.classList.contains("hidden"), true, "点击外部关闭菜单");
+  marketButton.fire("click", {stopPropagation() {}});
+  document.activeElement = get("navMarketLive");
+  document.fire("scroll");
+  assert.equal(marketMenu.classList.contains("hidden"), true, "页面或内部容器滚动时关闭悬空导航菜单");
+  assert.equal(marketButton["aria-expanded"], "false");
+  assert.equal(document.activeElement, marketButton);
+  assert.equal(marketButton.focusOptions.preventScroll, true, "收起菜单时不能把已下滑的页面拉回顶部");
+  get("drawPickerPopover").classList.remove("hidden");
+  document.fire("scroll");
+  assert.equal(get("drawPickerPopover").classList.contains("hidden"), false, "导航菜单未打开时滚动不影响其他工具弹窗");
+  context.closeAllPopovers();
+  context.switchView("terminal");
+  const opener = get("mobileDockToggle"), dialog = get("mobileDockDialog"), dock = get("rightDock");
+  const home = {};
+  opener.parentElement = dock.parentElement = home;
+  const sameList = get("dockList");
+  const updateDock = context.updateDockTabsUI;
+  context.updateDockTabsUI = () => {};
+  opener.fire("click");
+  assert.equal(dialog.open, false, "宽屏保留侧栏");
+  narrow.matches = true;
+  opener.fire("click");
+  assert.equal(dialog.open, true);
+  assert.equal(dock.parentElement, dialog, "弹窗复用原列表及事件");
+  assert.equal(opener["aria-expanded"], "true");
+  const backBeforeDialog = backCalls;
+  escape();
+  assert.equal(backCalls, backBeforeDialog, "弹窗的 Esc 由原生 dialog 处理，不触发页面后退");
+  await context.openStock("sh.600519", "测试股票");
+  assert.equal(dialog.open, false, "选股后关闭弹窗返回图表");
+  assert.equal(dock.parentElement, home);
+  assert.equal(get("dockList"), sameList, "开关弹窗不复制或清空列表");
+  opener.fire("click");
+  narrow.matches = false;
+  narrow.fire("change");
+  assert.equal(dialog.open, false, "横屏变宽时自动恢复侧栏");
+  assert.equal(dock.parentElement, home);
+  assert.equal(opener["aria-expanded"], "false");
+  context.updateDockTabsUI = updateDock;
+  context.state.currentCode = null;
   assert.equal(escape().defaultPrevented, false, "没有返回目标时 Esc 不退出当前网站");
   context.switchView("paper");
   window.fire("board-open-stock", {detail:{code:"sh.600519", name:"打板观察股票"}});

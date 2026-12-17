@@ -352,6 +352,146 @@
   .review-dragon-grid .review-row-title, .review-operation .review-row-title { font-size: calc(var(--review-size) * 0.9286); }
   .review-dragon-grid .review-row-meta, .review-stock-net, .review-operation-net, .review-operation .review-row-meta { font-size: calc(var(--review-size) * 0.8571); }
 }
+
+#reviewDialog .review-back-list { display:none; }
+/* Touch toolbox: readable rows, equal tabs and controls that stay in reach. */
+@media (max-width: 600px), (max-width: 1366px) and (any-pointer: coarse) {
+  #reviewDialog { --review-size:15px; width:calc(100vw - 24px); height:calc(100dvh - 24px); border-radius:10px; }
+  #reviewDialog .review-header { padding:10px 14px 8px; gap:8px; }
+  #reviewDialog .review-brand { gap:8px; }
+  #reviewDialog .review-brand-mark { width:32px; height:32px; border-radius:7px; }
+  #reviewDialog .review-brand-mark svg { width:22px; height:22px; }
+  #reviewDialog .review-eyebrow { display:none; }
+  #reviewDialog .review-header h2 { margin:0; font-size:19px; letter-spacing:0; }
+  #reviewDialog #reviewClose { min-width:56px; min-height:44px; padding:6px 10px; }
+  #reviewDialog .review-header-actions kbd { display:none; }
+  #reviewDialog .review-tabs { grid-template-columns:repeat(3, minmax(0, 1fr)); gap:5px; padding:0 14px 10px; }
+  #reviewDialog .review-tabs button { min-width:0; min-height:44px; justify-content:center; gap:6px; padding:7px 4px; border:1px solid var(--border); border-radius:6px; font-size:14px; white-space:nowrap; }
+  #reviewDialog .review-tabs button span { display:none; }
+  #reviewDialog .review-tabs [aria-pressed="true"] { background:var(--bg-elevated); color:var(--text-primary); border-color:var(--border-strong); }
+  #reviewDialog .review-toolbar { display:grid; grid-template-columns:minmax(0, 1fr) auto auto; gap:6px; padding:8px 14px; }
+  #reviewDialog #reviewDateWrap { grid-area:1 / 1; display:block; min-width:0; font-size:0; }
+  #reviewDialog #reviewDate { display:block; width:100%; max-width:100%; min-width:0; min-height:44px; padding:5px 6px; font-size:16px; }
+  #reviewDialog #reviewLatest { grid-area:1 / 2; min-height:44px; padding:6px 9px; font-size:13px; white-space:nowrap; }
+  #reviewDialog #reviewRefresh { grid-area:1 / 3; min-height:44px; margin:0; padding:6px 9px; gap:4px; font-size:13px; }
+  #reviewDialog #reviewRefresh svg { width:15px; height:15px; }
+  #reviewDialog #reviewSourceStatus { grid-area:2 / 1 / 3 / -1; min-width:0; font-size:11px; line-height:1.6; overflow-wrap:anywhere; }
+  #reviewDialog .review-toolbar:has(#reviewDateWrap.hidden) { grid-template-columns:minmax(0, 1fr) auto; }
+  #reviewDialog .review-toolbar:has(#reviewDateWrap.hidden) #reviewSourceStatus { grid-area:1 / 1; }
+  #reviewDialog .review-toolbar:has(#reviewDateWrap.hidden) #reviewRefresh { grid-area:1 / 2; }
+  #reviewDialog .review-content { position:relative; min-width:0; padding:12px; overscroll-behavior:contain; }
+  #reviewDialog .review-footer { padding:6px 14px max(6px, env(safe-area-inset-bottom, 0px)); font-size:10px; line-height:1.6; }
+  #reviewDialog .review-footer-key { display:none; }
+  #reviewDialog .review-layout { grid-template-columns:minmax(220px, .7fr) minmax(0, 1.3fr); gap:12px; }
+  #reviewDialog .review-sidebar-tools { gap:7px; padding:10px; }
+  #reviewDialog .review-sidebar-tools :is(input, select) { min-height:44px; font-size:16px; }
+  #reviewDialog .review-panel-title { min-width:0; gap:6px; font-size:13px; }
+  #reviewDialog .review-panel-title strong { min-width:0; overflow-wrap:anywhere; }
+  #reviewDialog .review-count { font-size:11px; white-space:nowrap; }
+  #reviewDialog #reviewDragonSide { margin-left:auto; padding:4px 6px; font-size:13px; }
+  #reviewDialog .review-dragon-layout { display:flex; flex-direction:column; height:auto; min-height:0; gap:12px; }
+  #reviewDialog .review-dragon-layout > .review-sidebar { flex:none; max-height:none; }
+  #reviewDialog .review-dragon-layout .review-sidebar-list { max-height:360px; overscroll-behavior:contain; }
+  #reviewDialog .review-dragon-grid { grid-template-columns:repeat(2, minmax(0, 1fr)); gap:0 8px; padding:4px 8px; }
+  #reviewDialog .review-dragon-grid .review-list-row { min-height:84px; padding:9px 8px; }
+  #reviewDialog :is(.review-dragon-grid, .review-operation) .review-row-title { font-size:14px; line-height:1.6; }
+  #reviewDialog :is(.review-dragon-grid, .review-operation) .review-row-title strong { min-width:0; white-space:normal; overflow:visible; overflow-wrap:anywhere; }
+  #reviewDialog :is(.review-dragon-grid, .review-operation) .review-row-title > :last-child { white-space:nowrap; }
+  #reviewDialog :is(.review-dragon-grid, .review-operation) .review-row-meta { gap:6px; margin-top:1px; font-size:12px; line-height:1.5; }
+  #reviewDialog :is(.review-stock-net, .review-operation-net) { margin-top:4px; font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
+  #reviewDialog .review-operation-net small { font-size:11px; }
+  #reviewDialog .review-operation-note { font-size:11px; line-height:1.6; }
+  #reviewDialog .review-operation-group { grid-template-columns:90px minmax(0, 1fr); }
+  #reviewDialog .review-operation-group h4 { padding:11px 10px; font-size:13px; }
+  #reviewDialog .review-operation-stocks { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+  #reviewDialog .review-operation { min-height:84px; padding:9px 10px; border-bottom-color:var(--border); }
+  #reviewDialog .review-operation-more summary { min-height:44px; padding:10px; font-size:12px; }
+  #reviewDialog .review-detail { min-width:0; padding:14px; }
+  #reviewDialog .review-back-list { display:inline-flex; min-height:44px; margin-bottom:10px; padding:7px 10px; font-size:13px; }
+  #reviewDialog .review-detail h3 { overflow-wrap:anywhere; }
+  #reviewDialog .review-stock { min-width:0; min-height:66px; padding:9px; }
+  #reviewDialog .review-stock strong { overflow-wrap:anywhere; }
+  #reviewDialog .review-stock small { overflow-wrap:anywhere; }
+  #reviewDialog .review-description { margin:10px 0 14px; font-size:13px; overflow-wrap:anywhere; }
+  #reviewDialog .review-calculator { padding:12px; }
+  #reviewDialog .review-abnormal-search { display:grid; grid-template-columns:minmax(0, 1fr) auto; gap:7px; margin-bottom:12px; }
+  #reviewDialog .review-abnormal-search input { width:100%; min-width:0; font-size:16px; }
+  #reviewDialog .review-abnormal-search button { min-width:0; padding:6px 10px; font-size:13px; }
+  #reviewDialog .review-calc-fields { min-width:0; gap:12px; margin:12px 0; }
+  #reviewDialog .review-calculator label { min-width:0; gap:5px; font-size:13px; overflow-wrap:anywhere; }
+  #reviewDialog .review-calculator :is(input, textarea) { min-height:44px; font-size:16px; }
+  #reviewDialog .review-calculator small { font-size:11px; line-height:1.7; }
+  #reviewDialog .review-calc-calibration { margin-top:12px; padding:8px 10px; }
+  #reviewDialog :is(.review-calc-calibration, .review-calc-daily) summary { min-height:44px; font-size:13px; line-height:1.7; }
+  #reviewDialog .review-access { margin:10px 0; padding:10px; font-size:12px; line-height:1.8; overflow-wrap:anywhere; }
+  #reviewDialog .review-card { min-width:0; padding:12px; }
+  #reviewDialog .review-calc-heading .review-detail-actions { gap:7px; }
+  #reviewDialog .review-calc-heading h3 { font-size:18px; overflow-wrap:anywhere; }
+  #reviewDialog .review-calc-heading .review-stats { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:8px 12px; padding:8px 0; }
+  #reviewDialog .review-calc-heading .review-stats b { font-size:16px; overflow-wrap:anywhere; }
+  #reviewDialog .review-calc-metric .review-stats b { font-size:20px; overflow-wrap:anywhere; }
+  #reviewDialog .review-calc-daily { padding:10px; }
+  #reviewDialog .review-calc-metric .review-table { table-layout:fixed; white-space:normal; }
+  #reviewDialog .review-calc-metric .review-table :is(th, td) { padding:8px 5px; overflow-wrap:anywhere; }
+  #reviewDialog :is(.review-quote-hero > button, .review-seat-header > button, .review-seat-pagination button, .review-seat-chart-actions button) { min-height:44px; }
+}
+
+@media (max-width: 600px) {
+  #reviewDialog { width:calc(100vw - 16px); height:calc(100dvh - 16px); --review-size:14px; }
+  #reviewDialog .review-header { padding:8px 10px 6px; }
+  #reviewDialog .review-brand-mark { display:none; }
+  #reviewDialog .review-header h2 { font-size:18px; }
+  #reviewDialog .review-tabs { padding:0 10px 8px; gap:4px; }
+  #reviewDialog .review-tabs button { font-size:12px; }
+  #reviewDialog .review-tabs button svg { display:none; }
+  #reviewDialog .review-toolbar { padding:7px 10px; }
+  #reviewDialog #reviewLatest, #reviewDialog #reviewRefresh { padding-inline:6px; font-size:12px; }
+  #reviewDialog .review-content { padding:10px; }
+  #reviewDialog .review-footer { padding-inline:10px; }
+  #reviewDialog .review-layout { display:flex; flex-direction:column; height:auto; min-height:0; gap:10px; }
+  #reviewDialog .review-sidebar { max-height:330px; }
+  #reviewDialog .review-dragon-layout .review-sidebar-list { max-height:280px; }
+  #reviewDialog .review-dragon-grid { grid-template-columns:minmax(0, 1fr); padding:3px 6px; }
+  #reviewDialog .review-dragon-grid .review-list-row { min-height:82px; padding:9px 8px; }
+  #reviewDialog .review-operation-group { display:block; }
+  #reviewDialog .review-operation-group h4 { padding:7px 10px; border-bottom:1px solid var(--border); font-size:12px; }
+  #reviewDialog .review-operation-stocks { grid-template-columns:minmax(0, 1fr); }
+  #reviewDialog .review-operation { min-height:82px; padding:8px 10px; }
+  #reviewDialog .review-detail { padding:11px; }
+  #reviewDialog .review-detail h3 { font-size:18px; }
+  #reviewDialog .review-category { display:block; }
+  #reviewDialog .review-category-title { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:5px; padding:8px 10px; font-size:13px; }
+  #reviewDialog .review-category-title br { display:none; }
+  #reviewDialog .review-stock-grid { grid-template-columns:minmax(0, 1fr); gap:0; padding:4px; }
+  #reviewDialog .review-stock { display:grid; grid-template-columns:minmax(0, 1fr) auto; align-items:center; gap:1px 8px; min-height:60px; padding:8px; border-radius:3px; border-bottom-color:var(--border); }
+  #reviewDialog .review-stock strong { font-size:14px; }
+  #reviewDialog .review-stock > span { justify-self:end; font-size:13px; white-space:nowrap; }
+  #reviewDialog .review-stock small { grid-column:1 / -1; font-size:11px; }
+  #reviewDialog .review-calculator, #reviewDialog .review-card { padding:10px; }
+  #reviewDialog .review-calc-fields { grid-template-columns:minmax(0, 1fr); }
+  #reviewDialog .review-columns { grid-template-columns:minmax(0, 1fr); gap:10px; }
+  #reviewDialog .review-quote-hero { flex-wrap:wrap; }
+  #reviewDialog .review-quote-code { gap:4px 10px; }
+  #reviewDialog .review-quote-facts { gap:6px 14px; padding:8px 0 10px; font-size:12px; }
+  #reviewDialog .review-chart-heading { flex-wrap:wrap; gap:6px; }
+  #reviewDialog .review-chart-legend { flex-wrap:wrap; font-size:11px; }
+  #reviewDialog .review-fund-stats { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:6px; }
+  #reviewDialog .review-fund-stats > span { min-width:0; font-size:11px; }
+  #reviewDialog .review-fund-stats b { display:block; margin:2px 0 0; font-size:13px; overflow-wrap:anywhere; }
+  #reviewDialog .review-reason-section .review-table { display:block; width:100%; white-space:normal; }
+  #reviewDialog .review-reason-section .review-table thead { position:absolute; height:1px; overflow:hidden; clip-path:inset(50%); }
+  #reviewDialog .review-reason-section .review-table tbody { display:grid; gap:8px; }
+  #reviewDialog .review-reason-section .review-table tr { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:7px; padding:9px; border:1px solid var(--border); border-radius:5px; }
+  #reviewDialog .review-reason-section .review-table td { min-width:0; padding:0; border:0; text-align:left; overflow-wrap:anywhere; }
+  #reviewDialog .review-reason-section .review-table td:first-child { align-self:start; font-size:12px; }
+  #reviewDialog .review-reason-section .review-table .review-seat-name { grid-column:2 / -1; min-width:0; font-size:12px; }
+  #reviewDialog .review-reason-section .review-seat-link { min-height:36px; justify-content:flex-start; white-space:normal; overflow-wrap:anywhere; }
+  #reviewDialog .review-reason-section .review-table td:nth-child(n+3)::before { display:block; margin-bottom:2px; color:var(--text-muted); font-size:10px; }
+  #reviewDialog .review-reason-section .review-table td:nth-child(3)::before { content:"买入额"; }
+  #reviewDialog .review-reason-section .review-table td:nth-child(4)::before { content:"卖出额"; }
+  #reviewDialog .review-reason-section .review-table td:nth-child(5)::before { content:"净买入"; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .review-dialog *, .review-launcher { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
@@ -368,20 +508,57 @@
 .market-live-status { flex-shrink:0; margin:12px 0 18px; color:var(--text-secondary); font-size:.85em; line-height:1.7; }
 .market-live-content { flex:1; min-height:0; }
 .market-live-content .review-live-layout { height:100%; min-height:0; grid-template-columns:clamp(320px, 34vw, 640px) minmax(0, 1fr); grid-template-rows:minmax(0, 1fr); align-items:stretch; gap:18px; }
-.market-live-content .review-sidebar { max-height:none; }
+.market-live-content .review-sidebar { max-height:none; grid-column:1; grid-row:1; }
 .market-live-content .review-sidebar-tools { flex-shrink:0; }
-.market-live-content .review-detail { overflow:auto; padding:18px; }
+.market-live-content .review-detail { grid-column:2; grid-row:1; overflow:auto; padding:18px; }
 .market-live-content .review-live-item { padding:16px; }
 .market-live-content .review-live-item:focus-visible { outline:2px solid var(--review-accent); outline-offset:-3px; }
 .market-live-content .review-related button { min-height:36px; }
-@media (max-width:760px) {
-  .market-live-wrap { display:block; overflow-y:auto; padding:16px 12px; }
+.market-live-legend { display:flex; flex-wrap:wrap; gap:6px 14px; color:var(--text-secondary); font-size:12px; }
+.market-live-legend span::before { content:""; display:inline-block; width:12px; height:2px; background:var(--text-primary); margin-right:4px; vertical-align:middle; }
+.market-live-legend span:nth-child(2)::before { background:#d99b26; }
+.market-live-legend span:last-child::before { width:6px; height:6px; border-radius:50%; background:#e05263; }
+.market-live-record summary { position:relative; display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding-right:42px; cursor:pointer; list-style:none; }
+.market-live-record summary::-webkit-details-marker { display:none; }
+.market-live-excerpt { flex-basis:100%; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere; }
+.market-live-record[open] .market-live-excerpt { display:none; }
+.market-live-expand { position:absolute; top:0; right:0; color:var(--review-accent); font-size:12px; }
+.market-live-expand::after { content:"展开"; }
+.market-live-record[open] .market-live-expand::after { content:"收起"; }
+.market-live-content .review-related { margin-top:8px; }
+.market-live-content #marketLiveEventDetail[hidden], .market-live-content .review-live-nodes[hidden] { display:none; }
+@media (max-width:980px) {
+  .market-live-wrap { display:block; overflow:visible; padding:12px; }
   .market-live-surface { display:block; }
-  .market-live-header { align-items:flex-start; gap:12px; }
-  .market-live-controls { width:100%; gap:6px; }
-  .market-live-surface .market-live-controls :is(input, button) { min-height:44px; }
-  .market-live-content .review-live-layout { display:flex; height:auto; gap:12px; }
-  .market-live-content .review-sidebar { position:static; max-height:300px; }
+  .market-live-breadcrumb { display:none; }
+  .market-live-header { align-items:center; gap:8px; }
+  .market-live-header h1 { margin:0; font-size:20px; }
+  .market-live-controls { gap:6px; font-size:14px; }
+  .market-live-surface .market-live-controls :is(input, button) { min-height:44px; padding-inline:10px; }
+  .market-live-status { margin:8px 0 12px; font-size:12px; overflow-wrap:anywhere; }
+  .market-live-content .review-live-layout { display:flex; flex-direction:column; height:auto; gap:12px; }
+  .market-live-content .review-sidebar { position:static; max-height:none; }
+  .market-live-content .review-sidebar-list { overflow:visible; padding:0; }
+  .market-live-content .review-sidebar-tools { flex-direction:row; flex-wrap:wrap; align-items:center; justify-content:space-between; padding:10px 12px; gap:4px; }
+  .market-live-content .review-sidebar-tools .review-muted { font-size:12px; }
   .market-live-content .review-detail { overflow:visible; padding:12px; }
+  .market-live-content .review-detail h3 { font-size:16px; margin-bottom:4px; }
+  .market-live-content .review-stats { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:6px; padding:10px 0 2px; font-size:12px; }
+  .market-live-content .review-stats b { display:block; margin:2px 0 0; font-size:16px; }
+  .market-live-content .review-chart { height:clamp(240px, 42svh, 360px); }
+  .market-live-content .review-live-tooltip { position:static; width:100%; max-width:none; max-height:none; margin:8px 0 0; box-shadow:none; font-size:12px; pointer-events:auto; }
+  .market-live-content .review-access { padding:10px; margin:8px 0 0; font-size:13px; line-height:1.7; }
+  .market-live-content .review-access p { margin:0; }
+  .market-live-content .review-live-item { padding:12px; font-size:14px; line-height:1.7; }
+  .market-live-record summary { min-height:44px; padding-bottom:2px; }
+  .market-live-record p { margin:4px 0 0; }
   .market-live-content .review-related button { min-height:44px; }
+}
+@media (min-width:761px) and (max-width:980px) {
+  #view-live { overflow-y:auto; }
+}
+@media (max-width:600px) {
+  .market-live-controls { display:grid; width:100%; grid-template-columns:minmax(0, 1fr) auto auto; }
+  .market-live-controls label { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+  .market-live-surface .market-live-controls input { width:100%; font-size:16px; }
 }

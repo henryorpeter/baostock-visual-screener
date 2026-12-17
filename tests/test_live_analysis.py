@@ -163,6 +163,21 @@ def test_history_never_fetches_today_and_latest_never_falls_back(market, monkeyp
     assert latest["stats"]["newest"] is None and len(calls) == 1
 
 
+@pytest.mark.parametrize("closed", [False, True])
+def test_both_screens_require_completed_closes_for_wedge(market, monkeypatch, closed):
+    now = NOW.replace(hour=16) if closed else NOW
+    stamp = "20261211150000" if closed else "20261211100100"
+    monkeypatch.setattr(pt, "_now_cn", lambda: now)
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda *a, **kw: {CODE: snapshot(quote_ts=stamp)})
+    completed = []
+    monkeypatch.setattr(engine, "_falling_wedge_reason",
+                        lambda *a, **kw: completed.append(kw["last_bar_complete"]))
+    strategies = ["下降楔形策略"]
+    assert web._run_screen_core({"strategies": strategies})[1] is None
+    pt.select_good_stocks(dict(pt.DEFAULT_CONFIG, strategies=strategies, min_amount_yi=0))
+    assert completed == [closed, closed]
+
+
 def test_scan_statistics_count_each_stock_once_and_require_the_limit_price(market, monkeypatch):
     codes = [CODE, "sh.600002", "sh.600003"]
     histories = {code: frame() for code in codes}

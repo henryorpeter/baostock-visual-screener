@@ -135,7 +135,9 @@ const data = {requested_days:5,days:1,trade_date:'2026-12-09',date_range:'2026-1
   for(const label of ['有证据观察','部分证据','待核验','暂停']) assert.match(element('leadersWorkflow').innerHTML,new RegExp(label));
   assert.doesNotMatch(element('leadersWorkflow').innerHTML,/>observing<|>partial<|>unavailable<|>paused<|确认通过/);
   assert.match(element('leadersWorkflow').innerHTML,/阶段事实0&lt;img.*历史|阶段事实0&lt;img.*市场宽度/s);
-  assert.match(element('leadersWorkflow').innerHTML,/涨停 0 · --只连板/,'unknown breadth must not become zero');
+  const breadthText=element('leadersWorkflow').innerHTML.replace(/<[^>]*>/g,'');
+  assert.match(breadthText,/涨停 0 · --只连板/,'unknown breadth must not become zero');
+  assert.match(element('leadersWorkflow').innerHTML,/<time>2026-12-08<\/time>.*<span>0<\/span>.*<span>--<\/span>.*<span>3<span class="leader-breadth-separator">板/s,'aligned cells retain the exact date, valid zero, missing value and board count');
   assert.doesNotMatch(element('leadersWorkflow').innerHTML,/<script>|<img/);
   assert.match(element('leadersTournaments').innerHTML,/逐日涨停.*2026-12-08.*1只.*当前梯队.*3板：1只.*梯队缺口：2.*最早封板观察.*最早换手封板观察/s);
   assert.match(element('leadersTournaments').innerHTML,/前日 2板.*炸板 0次.*未在最新池/s);

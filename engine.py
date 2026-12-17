@@ -283,7 +283,7 @@ STRATEGIES = {
     "趋势加速拐点": "上升趋势放量加速",
     "仙人指路策略": "长上影后收复压力位",
     "W底策略": "双底后颈线突破",
-    "下降楔形策略": "下降收敛后接近上沿，或近 5 根 K 线向上突破；过滤破位和涨离过远的形态",
+    "下降楔形策略": "量能平稳整理并接近上沿，或放量突破后连续两个收盘站稳；过滤破位、过期和涨离过远的形态",
     "趋势起点策略": "短均线向上突破长均线",
     "2560战法": "突破 MA25 + 均量金叉",
     "金三角策略": "均线多头价托初成 + 放量阳线确认",
@@ -526,12 +526,15 @@ def _fast_indicators_np(o, h, l, c, v, amt, pct, trim=True):
     return _trim_indicators(full_feat)
 
 
-def _falling_wedge_reason(high, low, close):
-    """复用图表的楔形识别，仅保留临近上沿和刚突破的阶段。"""
+def _falling_wedge_reason(high, low, close, volume, *, last_bar_complete=True):
+    """复用图表形态，整理时检查量能，突破后检查放量与收盘确认。"""
     if len(close) < MIN_SCREEN_BARS:
         return None
-    high, low, close = high[-360:], low[-360:], close[-360:]
-    if (not all(np.isfinite(a).all() for a in (high, low, close))
+    if not len(high) == len(low) == len(close) == len(volume):
+        return None
+    high, low, close, volume = high[-360:], low[-360:], close[-360:], volume[-360:]
+    if (not all(np.isfinite(a).all() for a in (high, low, close, volume))
+            or np.any(volume <= 0)
             or np.any(low <= 0) or np.any(low > close) or np.any(close > high)):
         return None
     prev = np.r_[close[0], close[:-1]]
@@ -548,18 +551,24 @@ def _falling_wedge_reason(high, low, close):
         return None
     distance = float(close[-1]) - upper
     if shape["status"] == "收敛整理":
-        if -min(upper * 0.03, (upper - lower) * 0.35) <= distance <= 0.25 * atr[-1]:
-            return f"准备突破 · 距上沿 {max(0.0, -distance / upper * 100):.1f}%"
+        completed_volume = volume if last_bar_complete else volume[:-1]
+        if (np.mean(completed_volume[-5:]) <= np.mean(completed_volume[-25:-5])
+                and -min(upper * 0.03, (upper - lower) * 0.35) <= distance <= 0.25 * atr[-1]):
+            return f"准备突破 · 量能平稳 · 距上沿 {max(0.0, -distance / upper * 100):.1f}%"
     elif shape["status"] == "向上突破":
         age = len(close) - 1 - shape["end_idx"]
-        if (0 <= age < 5 and 0 <= distance <= min(upper * 0.08, 2 * atr[-1])
-                and np.all(close[shape["end_idx"]:] >= upper - 0.25 * atr[shape["end_idx"]])):
-            return f"已突破 · 突破第 {age + 1} 根 K 线 · 高于突破位 {distance / upper * 100:.1f}%"
+        breakout = shape["end_idx"]
+        confirmed = age + int(last_bar_complete)
+        if (0 <= age < 5 and confirmed >= 2 and breakout >= 20
+                and volume[breakout] >= np.mean(volume[breakout - 20:breakout]) * 1.2
+                and 0 <= distance <= min(upper * 0.08, 2 * atr[-1])
+                and np.all(close[breakout:] >= upper)):
+            return f"已突破 · 放量站稳 {confirmed} 个收盘 · 高于突破位 {distance / upper * 100:.1f}%"
     return None
 
 
-def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None, recent_limit=None, pattern_bars=None):
-    """按需计算所选策略（排除 RPS）；若指标已裁剪，pattern_bars 传入原始高低收。"""
+def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None, recent_limit=None, pattern_bars=None, last_bar_complete=True):
+    """按需计算所选策略（排除 RPS）；pattern_bars 传入原始高低收与成交量。"""
     o, h, l, c, v, amt, pct, ma5, ma10, ma20, ma25, ma60, rsi, macd, sig, k_arr, d_arr, vol_ma5, vol_ma20 = feat
     matched = []
     cross_ma = None
@@ -637,7 +646,8 @@ def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None
                 )
         elif name == "下降楔形策略":
             # 指标预热/坏值剔除会压缩索引，形态必须使用原始 K 线间距。
-            reason = _falling_wedge_reason(*(pattern_bars if pattern_bars is not None else (h, l, c)))
+            reason = _falling_wedge_reason(*(pattern_bars if pattern_bars is not None else (h, l, c, v)),
+                                           last_bar_complete=last_bar_complete)
             ok = reason is not None
         elif name == "趋势起点策略":
             if ma20[-1] > ma20[-2]:
@@ -695,6 +705,7 @@ def screen(
     codes, frames, strategies, min_change, min_turn, max_turn,
     on_progress=None, window_start=None,
     exclude_st=True, exclude_gem_star=False, min_amount=0.0, st_by_code=None,
+    last_bar_complete=True,
 ):
     rows = []
     sparks = {}
@@ -784,7 +795,8 @@ def screen(
                             else _cached_indicators(code, item))
                     if feat is not None:
                         limits = _strategy_limit_context(code, "ST" if is_st else "", dates, pct)
-                        for strategy, reason in _eval_strategies_np(feat, active_strats, pattern_bars=(h, l, c), **limits):
+                        for strategy, reason in _eval_strategies_np(feat, active_strats, pattern_bars=(h, l, c, v),
+                                                                   last_bar_complete=last_bar_complete, **limits):
                             _record_spark(code, c)
                             _append_row(strategy, code, name, last_close, last_pct, last_turn, last_amt, reason)
 

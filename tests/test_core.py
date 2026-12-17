@@ -193,7 +193,7 @@ def test_untrimmed_indicators_match_every_historical_prefix():
         prefix = engine._fast_indicators_np(*(a[:stop] for a in raw))
         for actual, expected in zip(full, prefix):
             np.testing.assert_allclose(actual[24:stop], expected, rtol=1e-12, atol=1e-12, equal_nan=True)
-        pattern_bars = tuple(a[:stop] for a in (raw[1], raw[2], raw[3]))
+        pattern_bars = tuple(a[:stop] for a in (raw[1], raw[2], raw[3], raw[4]))
         assert engine._eval_strategies_np(tuple(a[:stop] for a in full), list(engine.STRATEGIES), pattern_bars=pattern_bars) == engine._eval_strategies_np(prefix, list(engine.STRATEGIES), pattern_bars=pattern_bars)
 
 
@@ -211,35 +211,56 @@ def test_falling_wedge_strategy_ready_breakout_failures_and_api(isolated_db, mon
         frame["date"] = pd.bdate_range(end="2026-12-16", periods=len(close))
         frame["open"], frame["close"] = close, close
         frame["high"], frame["low"] = close + .08, close - .08
-        frame["volume"], frame["amount"] = 3e6, close * 3e6
+        frame["volume"] = 3e6
+        if 12.8 in tail:
+            frame.loc[len(base) + tail.index(12.8), "volume"] = 4.2e6
+        frame["amount"] = close * frame["volume"]
         frame["pctChg"] = np.r_[0., np.diff(close) / close[:-1] * 100]
         return frame
 
-    def reason(frame):
-        return engine._falling_wedge_reason(*(frame[col].to_numpy() for col in ("high", "low", "close")))
+    def reason(frame, last_bar_complete=True):
+        return engine._falling_wedge_reason(*(frame[col].to_numpy() for col in ("high", "low", "close", "volume")),
+                                           last_bar_complete=last_bar_complete)
 
     ready = bars([11.9, 12.2, 12.1])  # 阴线也可临近上沿。
-    broken = bars([11.9, 12., 12.8])
+    broken = bars([11.9, 12., 12.8, 12.7])
     assert strategy in engine.STRATEGY_GROUPS["形态反转"]["items"]
     assert reason(ready).startswith("准备突破")
-    assert reason(broken).startswith("已突破 · 突破第 1 根")
-    assert "第 5 根" in reason(bars([11.9, 12., 12.8, 12.5, 12.4, 12.4, 12.4]))
-    for tail in ([11.9, 12., 13.6],  # 已涨离上沿。
+    assert reason(broken).startswith("已突破 · 放量站稳 2 个收盘")
+    assert reason(broken, last_bar_complete=False) is None
+    assert "站稳 2 个收盘" in reason(bars([11.9, 12., 12.8, 12.7, 12.6]), last_bar_complete=False)
+    assert "站稳 5 个收盘" in reason(bars([11.9, 12., 12.8, 12.5, 12.4, 12.4, 12.4]))
+    for tail in ([11.9, 12., 12.8],  # 突破当天不抢跑。
+                 [11.9, 12., 13.6],  # 已涨离上沿。
                  [11.7, 11.6, 11.5],  # 向下破位。
                  [11.9, 12., 12.8, 11.7, 12.4],  # 突破后失守。
+                 [11.9, 12., 12.8, 12.1, 12.4],  # 小幅跌回突破位也不能算站稳。
                  [11.9, 12., 12.8, 12.5, 12.4, 12.4, 12.4, 12.4]):  # 信号过期。
         assert reason(bars(tail)) is None
+    no_volume = broken.copy()
+    no_volume["volume"] = 3e6
+    assert reason(no_volume) is None
+    late_volume = no_volume.copy()
+    late_volume.loc[len(late_volume) - 1, "volume"] = 9e6
+    assert reason(late_volume) is None  # 后来放量不能补成突破当天放量。
+    expanding = ready.copy()
+    expanding.loc[len(expanding) - 5:, "volume"] = 6e6
+    assert reason(expanding) is None
+    intraday = expanding.copy()
+    intraday.loc[len(intraday) - 1, "volume"] = 1e4
+    assert reason(intraday, last_bar_complete=False) is None  # 未收盘的小成交量不能伪装成缩量。
     flat = ready.copy()
     flat["high"], flat["low"], flat["close"] = 10.1, 9.9, 10.
     assert reason(flat) is None
     tiny = ready.copy()
     tiny[["high", "low", "close"]] *= .00001
     assert reason(tiny) is None  # 价格精度不足以区分上下沿时，不计算距离百分比。
-    for col, value in (("high", np.nan), ("low", 0.), ("close", 99.)):
+    for col, value in (("high", np.nan), ("low", 0.), ("close", 99.), ("volume", np.nan), ("volume", 0.)):
         invalid = ready.copy()
         invalid.loc[50, col] = value
         assert reason(invalid) is None
     assert reason(ready.iloc[-60:]) is None
+    assert engine._falling_wedge_reason(*(ready[col].to_numpy() for col in ("high", "low", "close")), ready.volume.to_numpy()[:-1]) is None
 
     codes = [("sh.600000", "楔形测试")]
     result, _ = engine.screen(codes, {codes[0][0]: ready}, [strategy], 0, 0, 100)
@@ -251,7 +272,7 @@ def test_falling_wedge_strategy_ready_breakout_failures_and_api(isolated_db, mon
     pd.testing.assert_frame_equal(result, array_result)
 
     # 用未来完整指标的历史前缀，必须和只提供当时数据的结果一致。
-    future = bars([11.9, 12., 12.8, 12.5, 15., 17.])
+    future = bars([11.9, 12., 12.8, 12.7, 15., 17.])
     raw = [future[col].to_numpy() for col in ("open", "high", "low", "close", "volume", "amount", "pctChg")]
     full = engine._fast_indicators_np(*raw, trim=False)
     stop = len(broken)
@@ -1798,6 +1819,30 @@ def test_mini_intraday_overnight_expiry(monkeypatch):
     })
     res = sync.fetch_intraday_mini_batch(["sz.002361"])
     assert res["sz.002361"]["prev_close"] == 8.88 and res["sz.002361"]["prices"][-1] == 9.10
+    assert res["sz.002361"]["slots"] == [0, 1]
+
+
+@pytest.mark.parametrize("minutes,slots", [
+    (["09:30", "10:30", "14:59"], [0, 60, 239]),
+    (["11:30", "13:00", "15:00"], [120, 120, 240]),
+    (["09:31", "09:30"], None), (["09:30", "12:00"], None),
+    (["09:30", "09:60"], None), (["09:30", None], None),
+])
+def test_mini_intraday_session_positions(monkeypatch, minutes, slots):
+    sync._MINI_INTRA_CACHE.clear()
+    calls = []
+    def fetch(code, include_auction=True):
+        calls.append((code, include_auction))
+        return {"code": code, "date": "2026-12-03", "prev_close": 10.,
+                "points": [{"hhmm": minute, "price": 10. + i / 100} for i, minute in enumerate(minutes)]}
+    monkeypatch.setattr(sync, "fetch_intraday_minute", fetch)
+    result = sync.fetch_intraday_mini_batch(["sz.002361", "sz.002361"])
+    assert calls == [("sz.002361", False)]  # One lightweight request, no auction/tick extras.
+    if slots is None:
+        assert result == {}
+    else:
+        assert result["sz.002361"]["slots"] == slots
+        assert len(result["sz.002361"]["prices"]) == len(slots)
 
 
 def test_radar_focus_mode_and_cross_day_seen_reset(isolated_db, monkeypatch):

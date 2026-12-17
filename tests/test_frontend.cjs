@@ -10,6 +10,22 @@ const element = id => {
   return elements.get(id);
 };
 const timers = [];
+{
+  let click;
+  const button = { expanded: 'false', addEventListener(_event, handler) { click = handler; },
+    getAttribute() { return this.expanded; }, setAttribute(_name, value) { this.expanded = value; } };
+  const label = { textContent: '展开 ▾' };
+  const start = source.indexOf('    $("mobileFilterToggle").addEventListener');
+  vm.runInNewContext(source.slice(start, source.indexOf('    // Popover triggers', start)), {
+    $: id => id === 'mobileFilterToggle' ? button : label,
+  });
+  click();
+  assert.equal(button.expanded, 'true');
+  assert.equal(label.textContent, '收起 ▴');
+  click();
+  assert.equal(button.expanded, 'false');
+  assert.equal(label.textContent, '展开 ▾');
+}
 const context = vm.createContext({
   URLSearchParams, AbortController, console,
   document: { hidden: false, getElementById: element },
@@ -52,7 +68,7 @@ assert.equal(context.dataNotice("东方财富"), "东方财富", "不能隐藏�
 load("  async function apiJson(", "  function chartPalette(");
 load("  async function loadKline(", "  function renderTickerStrip(");
 load("  function renderDiagnosisPopover(", "  async function loadDiagnosis(");
-load("  async function flushHotMiniQueue(", "  function observeHotMiniIntraday(");
+load("  function activeMiniIntradayRoot(", "  function observeHotMiniIntraday(");
 load("  let _ptProgTimer =", "  function renderPaperAll(");
 load("  function paperExecutionReady(", "  function bindPaperEvents(");
 load("  function renderPaperPicks(", "  function renderPaperLedger(");
@@ -222,9 +238,13 @@ context.loadDiagnosis = () => {};
   assert.ok(element("diagBody").innerHTML.includes("历史基本面未提供"));
   assert.ok(!element("diagBody").innerHTML.includes("暂未触发显性财务"));
   context.state.view = "hot";
+  const miniHost = {dataset:{miniCode:"sz.002361",miniDate:"2026-12-08"},innerHTML:""};
+  element("hotTableBody").querySelectorAll = () => [miniHost];
+  context.state.miniIntraRoot = element("hotTableBody");
   context.state.miniIntraVisible.add("sz.002361");
   await context.flushHotMiniQueue();
-  assert.equal(timers.at(-1).ms, 10000, "断网时不可 120ms 无限重试");
+  await context.flushHotMiniQueue();
+  assert.ok(timers.at(-1).ms > 9000, "断网后同一股票应退避约10秒，不可无限重试");
   context.state.view = "terminal";
   const before = timers.length;
   await context.flushHotMiniQueue();

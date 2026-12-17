@@ -4,14 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=189" />
-  <link rel="stylesheet" href="/static/review-toolbox.css?v=169" />
+  <link rel="stylesheet" href="/static/app.css?v=211" />
+  <link rel="stylesheet" href="/static/review-toolbox.css?v=171" />
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=199" defer></script>
-  <script src="/static/review-toolbox.js?v=165" defer></script>
-  <script src="/static/market-live.js?v=2" defer></script>
+  <script src="/static/app.js?v=213" defer></script>
+  <script src="/static/review-toolbox.js?v=166" defer></script>
+  <script src="/static/market-live.js?v=3" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -31,7 +31,7 @@
 
       <nav class="nav-tabs" id="navTabs">
         <button class="nav-tab active" data-view="terminal" type="button">行情终端</button>
-        <span class="nav-market-control"><select class="nav-tab" id="navMarketSelect" aria-label="盘面监控"><option value="" hidden>盘面监控</option><option value="market">资金监控</option><option value="live">大盘直播</option></select></span>
+        <span class="nav-market-control popover-anchor"><button class="nav-tab" id="navMarketButton" type="button" aria-expanded="false" aria-controls="navMarketMenu">盘面监控</button></span>
         <button class="nav-tab" data-view="leaders" type="button" title="沪深 A 股涨停池、行业聚类与龙头候选依据">主线龙头</button>
         <button class="nav-tab" data-view="auction" type="button" title="09:25 集合竞价爆量抢筹与弱转强选股">竞价选股</button>
         <button class="nav-tab" data-view="paper" type="button" title="模拟持仓、策略巡检与尾盘战法">模拟交易</button>
@@ -88,11 +88,15 @@
       </button>
     </div>
   </header>
+  <nav class="popover popover-anchor nav-market-menu hidden" id="navMarketMenu" aria-label="盘面监控子导航"><button id="navMarketLive" type="button">大盘直播</button></nav>
 
   <!-- ==================== VIEW 1: TERMINAL ==================== -->
   <main class="view active" id="view-terminal">
     <!-- Slim Screener Control Ribbon -->
-    <section class="screener-bar">
+    <button class="mobile-filter-toggle" id="mobileFilterToggle" type="button" aria-expanded="false" aria-controls="screenFilters">
+      <span>选股筛选</span><span id="mobileFilterLabel">展开 ▾</span>
+    </button>
+    <section class="screener-bar" id="screenFilters">
       <div class="screener-left">
         <div class="group-chips" id="groupChips"></div>
 
@@ -378,7 +382,7 @@
                   <span class="tf-sub mono" id="tfStockLabel">--</span>
                 </div>
                 <div class="tf-pie-wrap">
-                  <canvas id="tfPieCanvas"></canvas>
+                  <canvas id="tfPieCanvas" role="img" aria-label="成交分布示意图，具体金额见明细"></canvas>
                 </div>
                 <div class="tf-dist-cols" id="tfDistCols"></div>
               </div>
@@ -435,7 +439,10 @@
       </section>
 
       <!-- Right: Signal List & Watchlist Dock -->
-      <aside class="right-dock">
+      <button class="mobile-dock-toggle" id="mobileDockToggle" type="button" aria-haspopup="dialog" aria-controls="mobileDockDialog" aria-expanded="false">
+        <strong>股票列表</strong><span>选股 · 自选 · 热榜 · 异动</span><span aria-hidden="true">›</span>
+      </button>
+      <aside class="right-dock" id="rightDock">
         <div class="dock-head">
           <div class="dock-tabs">
             <button class="dock-tab active" id="dockTabSignals" type="button">
@@ -1312,12 +1319,12 @@
       </div>
       <div class="sm-top-controls">
         <span class="sm-ctrl-label">面积</span>
-        <div class="sm-seg" id="smAreaSeg">
+        <div class="sm-seg" id="smAreaSeg" role="group" aria-label="方块面积">
           <button class="sm-seg-btn active" data-area="cap" type="button">流通市值</button>
           <button class="sm-seg-btn" data-area="amt" type="button">成交额</button>
         </div>
         <span class="sm-ctrl-label">色彩</span>
-        <div class="sm-seg" id="smColorSeg">
+        <div class="sm-seg" id="smColorSeg" role="group" aria-label="方块颜色">
           <button class="sm-seg-btn active" data-color="pct" type="button">涨跌幅</button>
           <button class="sm-seg-btn" data-color="net" type="button">主力净流</button>
         </div>
@@ -1336,6 +1343,7 @@
     </div>
     <div class="sm-botbar">
       <span class="sm-summary" id="smSummary">正在加载沪深行业与个股…</span>
+      <span class="sm-help">滚轮缩放 / 拖拽平移 · 双击直达 K 线 · Esc 退出</span>
       <div class="sm-legend" aria-label="涨跌幅色阶">
         <span style="background:#2ba84e">-4%</span>
         <span style="background:#2c8d4c">-3%</span>
@@ -1402,6 +1410,12 @@
       <p class="pt-time-wheel-hint" id="ptTimeWheelHint">滚动或上下滑动选择</p><p class="pt-time-wheel-error" id="ptTimeWheelError" role="status" aria-live="polite"></p>
       <div class="pt-time-wheel-actions"><button class="btn-ghost" id="btnPtTimeCancel" type="button">取消</button><button class="btn-primary" id="btnPtTimeConfirm" type="button">确定时间</button></div>
     </div>
+  </dialog>
+  <dialog class="mobile-dock-dialog" id="mobileDockDialog" aria-labelledby="mobileDockTitle">
+    <header class="mobile-dock-header">
+      <h2 id="mobileDockTitle">股票列表</h2>
+      <button class="btn-ghost" id="mobileDockClose" type="button" autofocus>关闭</button>
+    </header>
   </dialog>
   <div class="toast-host" id="toastHost" role="status" aria-live="polite"></div>
 </body>

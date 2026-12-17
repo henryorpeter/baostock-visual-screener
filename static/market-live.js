@@ -94,11 +94,17 @@
   }
   function renderLive() {
     const d = state.data;
-    const points = d.intraday_points || [], items = d.live_items || [];
-    $("marketLiveContent").innerHTML = `<div class="review-layout review-live-layout"><aside class="review-sidebar"><div class="review-sidebar-tools"><strong>大盘直播记录 · ${items.length} 条</strong></div><div class="review-sidebar-list">${items.map((item, index) => `<article class="review-live-item" id="marketLiveEvent${index}"><time>${esc(clock(item.published_at))}</time><p>${esc(item.comment)}</p><div class="review-related">${(item.related_stocks || []).map(stock => `<button type="button" data-stock-code="${esc(stock.code)}" data-stock-name="${esc(stock.name)}">${esc(stock.name)} <span class="${tone(stock.change_percent)}">${pct(stock.change_percent)}</span></button>`).join("")}</div></article>`).join("") || empty("该交易日暂无直播记录")}</div></aside><section class="review-detail"><h3>上证指数 · 盘中事件</h3><div class="review-muted">${esc(d.trade_date)} · 红色标记可点击定位对应直播 · 金线为领先指数</div><div class="review-stats"><span>昨收<b>${fixed(d.previous_close)}</b></span><span>最新快照<b>${fixed(points.at(-1)?.index_value)}</b></span><span>最后分钟<b>${esc(points.at(-1)?.minute_time || "--")}</b></span></div><div id="marketLiveChart" class="review-chart"></div><div id="marketLiveEventDetail" class="review-access">点击图上事件标记，或从左侧查看盘中记录与关联股票。</div></section></div>`;
-    if (!points.length) return;
+    const mobile = window.matchMedia("(max-width: 980px)");
+    const points = d.intraday_points || [];
+    const items = [...(d.live_items || [])].sort((a, b) => Date.parse(b.published_at) - Date.parse(a.published_at));
+    const expanded = new Set([...document.querySelectorAll(".market-live-record[open]")].map(el => el.dataset.record));
+    const records = items.map((item, index) => {
+      const key = JSON.stringify([item.published_at, item.comment]);
+      return `<article class="review-live-item" id="marketLiveEvent${index}"><details class="market-live-record" data-record="${esc(key)}"${!mobile.matches || expanded.has(key) ? " open" : ""}><summary><time datetime="${esc(item.published_at)}">${esc(clock(item.published_at).split(" ").at(-1))}</time><span class="market-live-excerpt">${esc(item.comment)}</span><span class="market-live-expand" aria-hidden="true"></span></summary><p>${esc(item.comment)}</p></details><div class="review-related">${(item.related_stocks || []).map(stock => `<button type="button" data-stock-code="${esc(stock.code)}" data-stock-name="${esc(stock.name)}">${esc(stock.name)} <span class="${tone(stock.change_percent)}">${pct(stock.change_percent)}</span></button>`).join("")}</div></article>`;
+    }).join("");
+    $("marketLiveContent").innerHTML = `<div class="review-layout review-live-layout"><section class="review-detail review-live-detail"><h3>上证指数 · 盘中事件</h3><div class="market-live-legend"><span>上证指数</span><span>领先指数</span><span>点选圆点查看事件</span></div><div class="review-stats"><span>昨收<b>${fixed(d.previous_close)}</b></span><span>最新快照<b>${fixed(points.at(-1)?.index_value)}</b></span><span>最后分钟<b>${esc(points.at(-1)?.minute_time || "--")}</b></span></div><div id="marketLiveChart" class="review-chart"></div><div id="marketLiveEventDetail" class="review-access" hidden></div></section><aside class="review-sidebar"><div class="review-sidebar-tools"><strong>直播记录 · ${items.length} 条</strong><span class="review-muted">最新在前 · 点开查看全文</span></div><div class="review-sidebar-list">${records || empty("该交易日暂无直播记录")}</div></aside></div>`;
     const host = $("marketLiveChart");
-    host.parentElement.classList.add("review-live-detail");
+    if (!points.length) { host.innerHTML = empty("该交易日暂无分时数据"); return; }
     const chart = createChart("marketLiveChart");
     const stamp = time => Math.floor(Date.parse(`${d.trade_date}T${time}Z`) / 1000);
     chart.applyOptions({ handleScale: false, handleScroll: false, localization: { timeFormatter: time => new Date(Number(time) * 1000).toISOString().slice(11, 16) } });
@@ -118,17 +124,18 @@
       if (!events.has(time)) events.set(time, []);
       events.get(time).push(i);
     });
-    LightweightCharts.createSeriesMarkers(line, Array.from(events.keys()).sort((a, b) => a - b).map(time => ({ time, position: "inBar", shape: "circle", color: "#e05263", size: .7 })));
+    LightweightCharts.createSeriesMarkers(line, Array.from(events.keys()).sort((a, b) => a - b).map(time => ({ time, id: String(time), position: "inBar", shape: "circle", color: "#e05263", size: .7 })));
     const pointMap = new Map(points.map(p => [stamp(p.minute_time), p]));
     const change = p => number(p.index_value) !== null && number(d.previous_close) !== null && d.previous_close > 0 ? (p.index_value / d.previous_close - 1) * 100 : null;
     const eventText = indexes => indexes.map(i => `<p><b>${esc(clock(items[i].published_at).split(" ").at(-1))}</b> ${esc(items[i].comment)}</p>`).join("");
     const focusEvent = (time, scroll = false) => {
       const indexes = events.get(time) || [];
       document.querySelectorAll(".review-event-focus").forEach(el => el.classList.remove("review-event-focus"));
+      $("marketLiveEventDetail").hidden = !indexes.length;
       if (!indexes.length) return;
       $("marketLiveEventDetail").innerHTML = eventText(indexes);
       indexes.forEach(i => $("marketLiveEvent" + i).classList.add("review-event-focus"));
-      if (scroll) $("marketLiveEvent" + indexes[0]).scrollIntoView({ block: "nearest", behavior: "smooth" });
+      if (scroll && !mobile.matches) $("marketLiveEvent" + indexes[0]).scrollIntoView({ block: "nearest", behavior: "smooth" });
     };
     const tooltip = document.createElement("div"), nodes = document.createElement("div");
     tooltip.className = "review-live-tooltip"; tooltip.hidden = true; tooltip.setAttribute("role", "status");
@@ -140,8 +147,12 @@
       const minute = p.minute_time.slice(0, 5);
       const snapshot = liveSnapshot(d.industry_fund_flow_snapshots, minute);
       const ranking = (title, rows) => `<section><strong>${title}</strong>${(rows || []).slice(0, 5).map(r => `<div class="review-flow-row"><span>${esc(r.rank)} ${esc(r.name)}</span><b class="${tone(r.net_amount)}">${fixed(r.net_amount)}</b><span class="${tone(r.change_percent)}">${pct(r.change_percent)}</span></div>`).join("") || '<p>暂无数据</p>'}</section>`;
-      tooltip.innerHTML = `<strong>${esc(minute)}</strong><dl><dt>上证指数</dt><dd>${fixed(p.index_value)}</dd><dt>领先指数</dt><dd>${fixed(p.leading_index_value)}</dd><dt>涨跌幅</dt><dd class="${tone(change(p))}">${pct(change(p))}</dd><dt>成交量</dt><dd>${number(p.minute_volume) === null ? "--" : p.minute_volume.toLocaleString("zh-CN")}</dd></dl>${snapshot ? `<div class="review-muted">行业资金 · ${esc(snapshot.snapshot_time)} 快照</div>${ranking("流入前 5", snapshot.top)}${ranking("流出前 5", snapshot.bottom)}` : '<p class="review-muted">该时刻暂无行业资金快照</p>'}${events.has(time) ? `<section class="review-tooltip-events">${eventText(events.get(time))}</section>` : ""}`;
+      tooltip.innerHTML = `<strong>${esc(minute)}</strong><dl><dt>上证指数</dt><dd>${fixed(p.index_value)}</dd><dt>领先指数</dt><dd>${fixed(p.leading_index_value)}</dd><dt>涨跌幅</dt><dd class="${tone(change(p))}">${pct(change(p))}</dd><dt>成交量</dt><dd>${number(p.minute_volume) === null ? "--" : p.minute_volume.toLocaleString("zh-CN")}</dd></dl>${snapshot ? `<div class="review-muted">行业资金 · ${esc(snapshot.snapshot_time)} 快照</div>${ranking("流入前 5", snapshot.top)}${ranking("流出前 5", snapshot.bottom)}` : '<p class="review-muted">该时刻暂无行业资金快照</p>'}${!mobile.matches && events.has(time) ? `<section class="review-tooltip-events">${eventText(events.get(time))}</section>` : ""}`;
       tooltip.hidden = false;
+      if (mobile.matches) {
+        tooltip.style.maxHeight = ""; tooltip.style.left = ""; tooltip.style.top = "";
+        return;
+      }
       const hostRect = host.getBoundingClientRect(), panelRect = host.parentElement.getBoundingClientRect();
       const visibleTop = Math.max(4, panelRect.top - hostRect.top + 4, 4 - hostRect.top);
       const visibleBottom = Math.min(host.clientHeight - 4, panelRect.bottom - hostRect.top - 4, innerHeight - hostRect.top - 4);
@@ -151,17 +162,22 @@
       tooltip.style.top = `${Math.max(visibleTop, Math.min(visibleBottom - height, point.y - 30))}px`;
     };
     chart.subscribeCrosshairMove(param => {
+      if (mobile.matches) return;
       if (!param.point || param.point.x < 0 || param.point.y < 0 || param.point.x > host.clientWidth || param.point.y > host.clientHeight) { tooltip.hidden = true; return; }
       showPoint(param.time, param.point);
       focusEvent(param.time);
     });
-    chart.subscribeClick(param => { showPoint(param.time, param.point || { x: 10, y: 10 }); focusEvent(param.time, true); });
+    chart.subscribeClick(param => {
+      const markerTime = Number(param.hoveredObjectId);
+      const time = events.has(markerTime) ? markerTime : param.time;
+      showPoint(time, param.point || { x: 10, y: 10 }); focusEvent(time, true);
+    });
     document.querySelectorAll(".review-live-item").forEach((el, i) => {
       const time = Array.from(events.keys()).find(t => events.get(t).includes(i));
       if (time === undefined) return;
-      el.tabIndex = 0;
+      el.tabIndex = mobile.matches ? -1 : 0;
       const select = () => { focusEvent(time); const x = chart.timeScale().timeToCoordinate(time); if (x !== null) { chart.setCrosshairPosition(pointMap.get(time).index_value, time, line); showPoint(time, { x, y: 60 }); } };
-      el.addEventListener("click", e => { if (!e.target.closest("button")) select(); });
+      el.addEventListener("click", e => { if (!mobile.matches && !e.target.closest("button, summary")) select(); });
       el.addEventListener("keydown", e => { if (e.target === el && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); select(); } });
     });
     // One representative live record per time segment, with room for its full text.
@@ -181,19 +197,32 @@
       const path = document.createElementNS("http://www.w3.org/2000/svg", "path"); connectors.append(path);
       annotations.push({ time, button, path, i });
     });
-    const positionNodes = () => annotations.forEach(({ time, button, path, i }) => {
-      const x = chart.timeScale().timeToCoordinate(time), y = line.priceToCoordinate(pointMap.get(time).index_value);
-      const compact = host.clientWidth < 500;
-      const visible = x !== null && y !== null && x >= 0 && x <= host.clientWidth - 55 && (!compact || i === 0 || i === annotations.length - 1);
-      button.hidden = !visible;
-      if (!visible) { path.setAttribute("d", ""); return; }
-      const left = compact || i < 2 ? 4 : (host.clientWidth - 60) / 2 + 4;
-      button.style.left = `${left}px`;
-      const edge = button.offsetTop + (i % 2 === 0 ? button.offsetHeight : 0);
-      path.setAttribute("d", `M${left + button.offsetWidth / 2},${edge} L${x},${edge} L${x},${y}`);
-    });
+    const positionNodes = () => {
+      if (mobile.matches) return;
+      annotations.forEach(({ time, button, path, i }) => {
+        const x = chart.timeScale().timeToCoordinate(time), y = line.priceToCoordinate(pointMap.get(time).index_value);
+        const compact = host.clientWidth < 500;
+        const visible = x !== null && y !== null && x >= 0 && x <= host.clientWidth - 55 && (!compact || i === 0 || i === annotations.length - 1);
+        button.hidden = !visible;
+        if (!visible) { path.setAttribute("d", ""); return; }
+        const left = compact || i < 2 ? 4 : (host.clientWidth - 60) / 2 + 4;
+        button.style.left = `${left}px`;
+        const edge = button.offsetTop + (i % 2 === 0 ? button.offsetHeight : 0);
+        path.setAttribute("d", `M${left + button.offsetWidth / 2},${edge} L${x},${edge} L${x},${y}`);
+      });
+    };
     let nodeFrame;
     const layoutNodes = () => {
+      cancelAnimationFrame(nodeFrame);
+      nodes.hidden = mobile.matches;
+      if (mobile.matches) {
+        host.after(tooltip);
+        host.style.minHeight = "0";
+        chart.panes()[1].setHeight(64);
+        chart.priceScale("right").applyOptions({ autoScale: true, scaleMargins: { top: .08, bottom: .08 } });
+        return;
+      }
+      host.append(tooltip);
       const compact = host.clientWidth < 500;
       annotations.forEach(({button, i}) => {
         button.hidden = compact && i !== 0 && i !== annotations.length - 1;
@@ -217,7 +246,7 @@
       cancelAnimationFrame(layoutFrame);
       layoutFrame = requestAnimationFrame(() => { chart.timeScale().fitContent(); layoutNodes(); });
     }); observer.observe(host);
-    const leave = () => { tooltip.hidden = true; };
+    const leave = () => { if (!mobile.matches) tooltip.hidden = true; };
     host.addEventListener("mouseleave", leave);
     state.chartCleanup = () => { observer.disconnect(); cancelAnimationFrame(layoutFrame); cancelAnimationFrame(nodeFrame); host.removeEventListener("mouseleave", leave); chart.timeScale().unsubscribeVisibleLogicalRangeChange(positionNodes); };
     chart.timeScale().fitContent();

@@ -1284,6 +1284,7 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
         exclude_st=bool(c.get("exclude_st", True)),
         exclude_gem_star=bool(c.get("exclude_gem_star", False)),
         min_amount=float(c.get("min_amount_yi", 1.0)),
+        last_bar_complete=analysis.get("mode") != "intraday",
     )
     if raw_df is None or raw_df.empty:
         _cancel_live_futures()

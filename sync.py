@@ -1072,7 +1072,7 @@ _MINI_INTRA_CACHE = OrderedDict()  # (code, day) -> (mono, finalized, payload)
 
 
 def fetch_intraday_mini_batch(codes):
-    """批量并发拉取多只股票的轻量缩略分时（昨收 + 抽样 ~60 点价格序列），供人气热榜每行画真实迷你分时图。"""
+    """批量拉取轻量分时，保留交易分钟位置，不把缺失时段压成连续数据。"""
     valid = [c for c in dict.fromkeys(codes or []) if isinstance(c, str) and re.fullmatch(r"(?:sh|sz)\.\d{6}", c)][:30]
     if not valid:
         return {}
@@ -1114,13 +1114,30 @@ def fetch_intraday_mini_batch(codes):
         prices = [pt.get("price") if isinstance(pt, dict) else None for pt in pts]
         if any(type(v) not in (float, int) or v <= 0 or not math.isfinite(v) for v in (prev, *prices)):
             return code, None, False
-        # Sample by position so the opening and closing minutes survive even for flat prices.
-        sampled = prices if len(prices) <= 61 else [prices[round(i * (len(prices) - 1) / 60)] for i in range(61)]
+        slots, previous_minute = [], -1
+        for pt in pts:
+            hm = pt.get("hhmm", "")
+            if not isinstance(hm, str) or not re.fullmatch(r"\d{2}:\d{2}", hm):
+                return code, None, False
+            minute = int(hm[:2]) * 60 + int(hm[3:])
+            if int(hm[3:]) > 59 or minute <= previous_minute:
+                return code, None, False
+            if 570 <= minute <= 690:
+                slot = minute - 570
+            elif 780 <= minute <= 900:
+                slot = minute - 660
+            else:
+                return code, None, False
+            slots.append(slot)
+            previous_minute = minute
+        # Keep the first/last observation and share indices between price and time.
+        indices = range(len(prices)) if len(prices) <= 61 else [round(i * (len(prices) - 1) / 60) for i in range(61)]
         final = after_close and day == today_s and pts[-1].get("hhmm") == "15:00"
         return code, {
             "trade_date": day,
             "prev_close": prev,
-            "prices": sampled,
+            "prices": [prices[i] for i in indices],
+            "slots": [slots[i] for i in indices],
             "total_slots": 241,
             "pts_count": len(pts),
         }, final

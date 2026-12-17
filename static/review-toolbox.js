@@ -197,7 +197,40 @@
     $("reviewThemeList").innerHTML = rows.map(item => `<button type="button" class="review-list-row${state.selected === String(item.id) ? " active" : ""}" data-theme-id="${esc(item.id)}"><div class="review-row-title"><strong>${esc(item.name)}</strong><b class="${tone(item.changePercent)}">${pct(item.changePercent)}</b></div><div class="review-row-meta"><span>${esc(item.stockCount ?? "--")} 股 · 涨停 ${esc(item.limitUpCount ?? "--")}</span><span>热度 ${esc(item.hot ?? "--")}</span></div><div class="review-row-meta">上涨 ${esc(item.risingCount ?? "--")} / 下跌 ${esc(item.fallingCount ?? "--")}</div></button>`).join("") || empty("没有匹配的题材");
     return rows;
   }
-  async function selectTheme(id) {
+  function touchReviewLayout() {
+    return window.matchMedia("(max-width: 600px), (max-width: 1366px) and (any-pointer: coarse)").matches;
+  }
+  function scrollReviewTo(target, block = "start") {
+    const content = $("reviewContent"), detail = $("reviewDetail");
+    if (!target || !content.contains(target)) return;
+    const inDetail = detail && detail !== target && detail.contains(target);
+    const detailStyle = inDetail ? getComputedStyle(detail) : null;
+    const container = inDetail && /^(auto|scroll|overlay)$/.test(detailStyle.overflowY) && detail.scrollHeight > detail.clientHeight ? detail : content;
+    const bounds = container.getBoundingClientRect(), rect = target.getBoundingClientRect();
+    const style = getComputedStyle(container);
+    const paddingTop = parseFloat(style.paddingTop) || 0, paddingBottom = parseFloat(style.paddingBottom) || 0;
+    const top = rect.top - bounds.top - container.clientTop, bottom = rect.bottom - bounds.top - container.clientTop;
+    let delta = top - paddingTop;
+    if (block === "nearest") {
+      const end = container.clientHeight - paddingBottom;
+      if (top < paddingTop && bottom > end) return;
+      delta = top < paddingTop ? top - paddingTop : bottom > end ? bottom - end : 0;
+    }
+    container.scrollTop = Math.max(0, container.scrollTop + delta);
+  }
+  function completeListDetail(seq, tab, reveal) {
+    if (seq !== state.detail || state.tab !== tab || !$("reviewDialog").open || state.controller?.signal?.aborted || !touchReviewLayout()) return;
+    const target = tab === "themes" ? "reviewThemeList" : "reviewDragonList";
+    const label = tab === "themes" ? "返回题材列表" : "返回榜单";
+    const detail = $("reviewDetail");
+    detail.insertAdjacentHTML("afterbegin", `<button type="button" class="review-back-list" data-review-list-back="${target}">← ${label}</button>`);
+    if (reveal) {
+      detail.scrollTop = 0;
+      scrollReviewTo(detail);
+      detail.querySelector(".review-back-list")?.focus({ preventScroll: true });
+    }
+  }
+  async function selectTheme(id, reveal = false) {
     state.selected = id;
     document.querySelectorAll("[data-theme-id]").forEach(el => el.classList.toggle("active", el.dataset.themeId === id));
     const seq = ++state.detail;
@@ -214,6 +247,7 @@
       const categories = (items, depth = 0) => items.map(item => `<div class="review-category"><div class="review-category-title">${"› ".repeat(Math.min(depth, 4))}<strong>${esc(item.name)}</strong><br><span class="${tone(item.changePercent)}">${pct(item.changePercent)}</span></div><div class="review-stock-grid">${(item.stocks || []).map(stockButton).join("") || '<span class="review-muted">此分类暂无成分股</span>'}</div></div>${categories(item.children || [], depth + 1)}`).join("");
       $("reviewDetail").innerHTML = `<h3>${esc(d.name)} <span class="${tone(d.changePercent)}">${pct(d.changePercent)}</span></h3><div class="review-muted">题材内容更新 ${clock(d.updatedAt)} · 详情获取 ${clock(result.fetched_at)}</div><p class="review-description">${esc(d.description)}</p>${introduction ? `<details><summary>题材新闻与介绍</summary><p>${esc(introduction)}</p></details>` : ""}${categories(d.categories || [])}${Array.isArray(d.stocks) ? `<div class="review-stock-grid">${d.stocks.map(stockButton).join("")}</div>` : ""}`;
     } catch (error) { if (seq === state.detail && error.name !== "AbortError") $("reviewDetail").innerHTML = empty(error.message, true); }
+    finally { completeListDetail(seq, "themes", reveal); }
   }
 
   function createChart(hostId) {
@@ -270,14 +304,14 @@
     removeChart();
     const header = `<header class="review-seat-header" id="reviewSeatHeader"><button type="button" data-seat-back>← 返回席位明细</button><h3 id="reviewSeatTitle" tabindex="-1">${esc(name)}</h3></header>`;
     $("reviewDetail").innerHTML = header + empty("正在核对席位并加载历史买入记录…");
-    $("reviewSeatHeader").scrollIntoView({ block: "start" });
+    scrollReviewTo($("reviewSeatHeader"));
     try {
       const result = await getData("dragon-seat", { code, date, id, page }, controller.signal);
       if (seq !== state.detail || state.tab !== "dragon" || !state.seat) return;
       const d = result.data;
       $("reviewDetail").innerHTML = `${header}<p class="review-seat-caption">历史买入记录 · 截至 ${esc(d.as_of)}</p><p class="review-seat-fullname">${esc(d.department_name)}</p><p class="review-seat-notice">${esc(dataNotice(d.notice))}</p><div class="review-section-heading"><h4>公开披露 ${esc(d.total)} 条</h4><span>点击股票查看日K买卖标记</span></div><div class="review-table-wrap"><table class="review-table review-seat-history"><thead><tr><th>交易日 / 统计原因</th><th>股票</th><th>买入额</th><th>卖出额</th><th>净买入</th></tr></thead><tbody>${d.items.map(row => `<tr><td>${esc(row.trade_date)}<small>${esc(row.reason)}</small></td><td><button type="button" class="review-seat-link" data-seat-stock-code="${esc(row.stock_code)}" data-stock-name="${esc(row.stock_name)}" title="查看该席位的日K买卖披露">${esc(row.stock_name)}</button><small>${esc(row.stock_code)}</small></td><td class="up">${money(row.buy_amount)}</td><td>${money(row.sell_amount)}</td><td class="${tone(row.net_buy_amount)}">${money(row.net_buy_amount)}</td></tr>`).join("")}</tbody></table></div>${d.items.length ? "" : empty("截至该榜单日暂无公开买入记录")}<footer class="review-seat-pagination"><span>第 ${esc(d.page)} / ${esc(Math.max(1, d.pages))} 页 · 获取 ${esc(clock(result.fetched_at))}</span><div><button type="button" data-seat-page="${d.page - 1}" ${d.page <= 1 ? "disabled" : ""}>上一页</button><button type="button" data-seat-page="${d.page + 1}" ${d.page >= d.pages ? "disabled" : ""}>下一页</button></div></footer>`;
       $("reviewSeatTitle").focus({ preventScroll: true });
-      $("reviewSeatHeader").scrollIntoView({ block: "start" });
+      scrollReviewTo($("reviewSeatHeader"));
     } catch (error) {
       if (seq === state.detail && error.name !== "AbortError") {
         $("reviewDetail").innerHTML = header + empty(error.message, true) + `<button type="button" data-seat-page="${page}">重新加载</button>`;
@@ -294,7 +328,7 @@
     removeChart();
     const header = `<header class="review-seat-header" id="reviewSeatHeader"><button type="button" data-seat-stock-back>← 返回历史记录</button><h3 id="reviewSeatTitle" tabindex="-1">${esc(name)} <small>${esc(code)}</small></h3></header>`;
     $("reviewDetail").innerHTML = header + empty("正在核对全部买卖披露并加载全历史日K…");
-    $("reviewSeatHeader").scrollIntoView({ block: "start" });
+    scrollReviewTo($("reviewSeatHeader"));
     try {
       const result = await getData("dragon-seat-stock", { code: state.selected, date: state.data.trade_date, id: seat.id, stock: code }, controller.signal);
       if (seq !== state.detail || state.tab !== "dragon" || state.seat !== seat) return;
@@ -348,20 +382,20 @@
         const point = byDate.get(day);
         if (point) chart.timeScale().setVisibleLogicalRange({ from: Math.max(-1, point.i - 45), to: Math.min(bars.length + 1, point.i + 30) });
         else $("reviewSeatBarInfo").textContent = `${day} · 未取得对应日K，未在其他日期标记`;
-        $("reviewSeatStockChart").scrollIntoView({ block: "nearest" });
+        scrollReviewTo($("reviewSeatStockChart"), "nearest");
       };
       $("reviewSeatAll").addEventListener("click", () => chart.timeScale().fitContent());
       $("reviewSeatRecent").addEventListener("click", () => chart.timeScale().setVisibleLogicalRange({ from: Math.max(-1, bars.length - 120), to: bars.length + 2 }));
       chart.timeScale().fitContent();
       showDay(items[0].trade_date);
       $("reviewSeatTitle").focus({ preventScroll: true });
-      $("reviewSeatHeader").scrollIntoView({ block: "start" });
+      scrollReviewTo($("reviewSeatHeader"));
     } catch (error) {
       if (seq === state.detail && error.name !== "AbortError") $("reviewDetail").innerHTML = header + empty(error.message, true) + `<button type="button" data-seat-stock-code="${esc(code)}" data-stock-name="${esc(name)}">重新加载</button>`;
     }
   }
 
-  async function selectDragon(code) {
+  async function selectDragon(code, reveal = false) {
     resetSeatHistory();
     state.selected = code;
     document.querySelectorAll("[data-dragon-code]").forEach(el => el.classList.toggle("active", el.dataset.dragonCode === code));
@@ -388,6 +422,7 @@
         chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, bars.length - 85), to: bars.length + 2 });
       } else $("reviewDragonChart").innerHTML = empty("暂无截至榜单日的有效日线");
     } catch (error) { if (seq === state.detail && error.name !== "AbortError") $("reviewDetail").innerHTML = empty(error.message, true); }
+    finally { completeListDetail(seq, "dragon", reveal); }
   }
   function renderAbnormal() {
     const p = state.calc;
@@ -504,7 +539,7 @@
       if (e.key !== "Escape" || e.repeat || e.isComposing) return;
       if (state.seat) {
         if (state.seat.stock) { e.preventDefault(); e.stopPropagation(); selectSeatHistory(state.seat.id, state.seat.name, state.seat.page); return; }
-        e.preventDefault(); e.stopPropagation(); selectDragon(state.selected); return;
+        e.preventDefault(); e.stopPropagation(); selectDragon(state.selected, true); return;
       }
       e.preventDefault(); e.stopPropagation(); close();
     });
@@ -519,9 +554,18 @@
     });
     $("reviewLatest").addEventListener("click", () => { state.date = ""; loadTab(); });
     $("reviewContent").addEventListener("click", e => {
+      const listBack = e.target.closest("[data-review-list-back]");
+      if (listBack) {
+        if (touchReviewLayout()) {
+          const list = $(listBack.dataset.reviewListBack);
+          scrollReviewTo(list?.closest(".review-sidebar") || list);
+          (list?.querySelector(".review-list-row.active") || list?.querySelector("button"))?.focus({ preventScroll: true });
+        }
+        return;
+      }
       const seat = e.target.closest("[data-seat-id]");
       if (seat) { selectSeatHistory(seat.dataset.seatId, seat.dataset.seatName); return; }
-      if (e.target.closest("[data-seat-back]")) { selectDragon(state.selected); return; }
+      if (e.target.closest("[data-seat-back]")) { selectDragon(state.selected, true); return; }
       if (e.target.closest("[data-seat-stock-back]") && state.seat) { selectSeatHistory(state.seat.id, state.seat.name, state.seat.page); return; }
       const seatStock = e.target.closest("[data-seat-stock-code]");
       if (seatStock) { selectSeatStock(seatStock.dataset.seatStockCode, seatStock.dataset.stockName); return; }
@@ -530,9 +574,9 @@
       const page = e.target.closest("[data-seat-page]");
       if (page && !page.disabled && state.seat) { selectSeatHistory(state.seat.id, state.seat.name, Number(page.dataset.seatPage)); return; }
       const theme = e.target.closest("[data-theme-id]");
-      if (theme) selectTheme(theme.dataset.themeId);
+      if (theme) { selectTheme(theme.dataset.themeId, true); return; }
       const dragon = e.target.closest("[data-dragon-code]");
-      if (dragon) selectDragon(dragon.dataset.dragonCode);
+      if (dragon) { selectDragon(dragon.dataset.dragonCode, true); return; }
       const calc = e.target.closest("[data-calc-code]");
       if (calc) selectAbnormal(calc.dataset.calcCode);
       const stock = e.target.closest("[data-stock-code]");

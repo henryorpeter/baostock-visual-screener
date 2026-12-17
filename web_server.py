@@ -540,6 +540,7 @@ def _run_screen_core(body, emit=None):
         on_progress=_on_progress,
         window_start=analysis.get("date") or start_str, st_by_code=st_by_code,
         exclude_st=exclude_st, exclude_gem_star=exclude_gem_star, min_amount=min_amount,
+        last_bar_complete=analysis.get("mode") != "intraday",
     )
     sparks = scan_stats.pop("sparks", {})
     elapsed = round(time.perf_counter() - started, 3)

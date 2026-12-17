@@ -155,6 +155,7 @@
     miniIntraVisible: new Set(),
     miniIntraInflight: new Set(),
     miniIntraTimer: null,
+    miniIntraRoot: null,
     openedFromView: null, // "hot" | "auction" | "leaders" | null
     aucData: null,
     aucStats: null,
@@ -609,6 +610,7 @@
   function stopHotMiniObserver() {
     clearTimeout(state.miniIntraTimer);
     state.miniIntraVisible.clear();
+    state.miniIntraRoot = null;
     if (state.miniIntraObs) {
       state.miniIntraObs.disconnect();
       state.miniIntraObs = null;
@@ -616,9 +618,10 @@
   }
 
   function switchView(view, restoreHistory = false) {
+    if (view !== "terminal" && $("mobileDockDialog")?.open) $("mobileDockDialog").close();
     const changed = state.view !== view;
     if (changed && !restoreHistory) rememberNavigation();
-    if (state.view === "hot" && view !== "hot") {
+    if (changed) {
       stopHotMiniObserver();
     }
     if (state.view === "market" && view !== "market") {
@@ -643,12 +646,11 @@
       rememberNavigation(true);
     }
     document.querySelectorAll(".nav-tab").forEach((b) => {
-      b.classList.toggle("active", b.id === "navMarketSelect" ? ["market", "live"].includes(view) : b.dataset.view === view);
+      b.classList.toggle("active", b.id === "navMarketButton" ? ["market", "live"].includes(view) : b.dataset.view === view);
     });
     document.querySelectorAll(".view").forEach((el) => {
       el.classList.toggle("active", el.id === `view-${view}`);
     });
-    $("navMarketSelect").value = ["market", "live"].includes(view) ? view : "";
     document.dispatchEvent(new CustomEvent("kr-view-change", { detail: { view } }));
     if (view === "cache") refreshSyncStatus();
     if (view === "market") {
@@ -682,6 +684,7 @@
     if (view === "terminal" && state.dockTab === "radar" && state.radar.enabled) {
       renderRadarPanel();
     }
+    if (activeMiniIntradayRoot()) observeHotMiniIntraday(activeMiniIntradayRoot());
     if (view === "terminal") {
       if (state.interval === "分时" && state.currentCode && state.intradayData?.is_live) startIntradayPolling();
       if (state.tfOpen && state.currentCode) startTermFlowPolling();
@@ -713,10 +716,44 @@
     $("globalSearchResults").classList.add("hidden");
     $("drawPickerPopover")?.classList.add("hidden");
     $("diagPickerPopover")?.classList.add("hidden");
+    $("navMarketMenu").classList.add("hidden");
+    $("navMarketButton").setAttribute("aria-expanded", "false");
+    if (document.activeElement === $("navMarketLive")) $("navMarketButton").focus({ preventScroll: true });
+  }
+
+  function bindMobileDock() {
+    const button = $("mobileDockToggle");
+    const dialog = $("mobileDockDialog");
+    const dock = $("rightDock");
+    const narrow = window.matchMedia("(max-width: 960px)");
+    button.addEventListener("click", () => {
+      if (!narrow.matches || dialog.open) return;
+      closeAllPopovers();
+      dialog.append(dock);
+      dialog.showModal();
+      button.setAttribute("aria-expanded", "true");
+      updateDockTabsUI();
+    });
+    $("mobileDockClose").addEventListener("click", () => dialog.close());
+    dialog.addEventListener("close", () => {
+      button.after(dock);
+      button.setAttribute("aria-expanded", "false");
+      $("exportDropdown").classList.add("hidden");
+      stopHotMiniObserver();
+      const root = activeMiniIntradayRoot();
+      if (root) observeHotMiniIntraday(root);
+    });
+    narrow.addEventListener("change", () => {
+      if (!narrow.matches && dialog.open) dialog.close();
+      const root = activeMiniIntradayRoot();
+      if (root) observeHotMiniIntraday(root);
+      else stopHotMiniObserver();
+    });
   }
 
   function bindStaticEvents() {
     bindNavigation();
+    bindMobileDock();
     document.addEventListener("kr-review-stock", (e) => {
       const { code, name } = e.detail || {};
       if (!/^(sh|sz|bj)\.[0-9]{6}$/.test(code || "")) return;
@@ -731,7 +768,37 @@
       applyTheme(state.theme === "dark" ? "light" : "dark");
     });
 
-    $("navMarketSelect").addEventListener("change", e => switchView(e.target.value));
+    $("navMarketButton").addEventListener("click", (e) => {
+      e.stopPropagation();
+      const menu = $("navMarketMenu");
+      const open = menu.classList.contains("hidden");
+      closeAllPopovers();
+      switchView("market");
+      if (open) {
+        const rect = $("navMarketButton").getBoundingClientRect();
+        const width = rect.width;
+        menu.style.width = `${width}px`;
+        menu.style.left = `${Math.max(10, Math.min(rect.left, window.innerWidth - width - 10))}px`;
+        menu.style.top = `${rect.bottom}px`;
+        menu.classList.remove("hidden");
+        $("navMarketButton").setAttribute("aria-expanded", "true");
+        if (e.detail === 0) $("navMarketLive").focus();
+      }
+    });
+    $("navMarketButton").addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowDown") return;
+      e.preventDefault();
+      if ($("navMarketMenu").classList.contains("hidden")) $("navMarketButton").click();
+      $("navMarketLive").focus();
+    });
+    $("navMarketLive").addEventListener("click", () => {
+      closeAllPopovers();
+      switchView("live");
+    });
+    $("navTabs").addEventListener("scroll", () => closeAllPopovers(), {passive:true});
+    document.addEventListener("scroll", () => {
+      if (!$("navMarketMenu").classList.contains("hidden")) closeAllPopovers();
+    }, { capture: true, passive: true });
     $("navTabs").addEventListener("click", (e) => {
       const btn = e.target.closest(".nav-tab");
       if (btn?.dataset.view) switchView(btn.dataset.view);
@@ -743,6 +810,8 @@
     });
 
     document.addEventListener("visibilitychange", () => {
+      if (document.hidden) stopHotMiniObserver();
+      else if (activeMiniIntradayRoot()) observeHotMiniIntraday(activeMiniIntradayRoot());
       if (!document.hidden) refreshShIndex();
       if (document.hidden) {
         stopIntradayPolling();
@@ -799,6 +868,13 @@
       }
     });
 
+    $("mobileFilterToggle").addEventListener("click", () => {
+      const button = $("mobileFilterToggle");
+      const open = button.getAttribute("aria-expanded") !== "true";
+      button.setAttribute("aria-expanded", String(open));
+      $("mobileFilterLabel").textContent = open ? "收起 ▴" : "展开 ▾";
+    });
+
     // Popover triggers
     $("drawPickerBtn")?.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -833,6 +909,8 @@
       $("diagPickerPopover")?.classList.add("hidden");
     });
     window.addEventListener("resize", () => {
+      $("navMarketMenu").classList.add("hidden");
+      $("navMarketButton").setAttribute("aria-expanded", "false");
       positionPopoverInViewport($("drawPickerPopover"), $("drawPickerBtn"), 404);
       positionPopoverInViewport($("stratPickerPopover"), $("stratPickerBtn"), 620);
       positionPopoverInViewport($("moreFilterPopover"), $("moreFilterBtn"), 320);
@@ -927,11 +1005,15 @@
     });
     $("btnHomeEdit").addEventListener("click", (e) => {
       e.stopPropagation();
+      if ($("mobileDockDialog").open) $("mobileDockDialog").close();
+      $("mobileFilterToggle").setAttribute("aria-expanded", "true");
+      $("mobileFilterLabel").textContent = "收起 ▴";
       const picker = $("stratPickerBtn");
       picker.focus();
       picker.click();
     });
     $("btnEmptyWatchlist").addEventListener("click", () => {
+      if ($("mobileDockToggle").offsetParent) $("mobileDockToggle").click();
       const tab = $("dockTabWatchlist");
       tab.click();
       tab.focus({ preventScroll: true });
@@ -1300,7 +1382,7 @@
 
     // Keyboard shortcuts: / search, Esc close popovers or return to source, Up/Down step stock
     document.addEventListener("keydown", (e) => {
-      if ($("reviewDialog")?.open || $("ptTailDialog")?.open) return;
+      if ($("reviewDialog")?.open || $("ptTailDialog")?.open || $("mobileDockDialog")?.open) return;
       const tag = document.activeElement?.tagName;
       const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
       if (e.key === "/" && !inInput && !state.mfFullscreen && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -1827,6 +1909,9 @@
     $("dockList").classList.toggle("hidden", isCustom || showStart);
     $("hotDockPanel").classList.toggle("hidden", !isHot);
     $("radarPanel").classList.toggle("hidden", !isRadar);
+    const miniRoot = activeMiniIntradayRoot();
+    if (miniRoot) observeHotMiniIntraday(miniRoot);
+    else stopHotMiniObserver();
     if (!isSig) {
       $("dockStrategyFilter").classList.add("hidden");
     } else if (state.hitStrategies.length > 1) {
@@ -3130,6 +3215,7 @@
   }
 
   async function openStock(code, name, opts = {}) {
+    if ($("mobileDockDialog")?.open) $("mobileDockDialog").close();
     const fromView = opts.fromView || (opts.fromHot ? "hot" : state.openedFromView);
     if (!opts.restoreHistory && fromView && window.history.state?.krNavigation?.previousView !== fromView) {
       // 从右侧热榜直接看股时，也为可见的「返回热榜」补齐来源历史。
@@ -3827,7 +3913,7 @@
     const canvas = ctx?.aucCanvas;
     if (!canvas || !ctx.aucPts?.length) return;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(120, Math.floor(rect.width));
+    const w = Math.max(60, Math.floor(rect.width));
     const h = Math.max(260, Math.floor(rect.height));
     const dpr = window.devicePixelRatio || 1;
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
@@ -3973,7 +4059,7 @@
     g.font = "10.5px 'JetBrains Mono', Consolas, monospace";
     g.fillStyle = p.text;
     g.textAlign = "left";
-    g.fillText(`竞价量 ${fmtVol(lastC.pt.vol)}${finalAmt}`, 8, volTop + 14);
+    g.fillText(w < 120 ? `竞价${fmtVol(lastC.pt.vol)}` : `竞价量 ${fmtVol(lastC.pt.vol)}${finalAmt}`, w < 120 ? 4 : 8, volTop + 14, w - 8);
 
     // 7. 底部 X 轴时间刻度（09:15 / 09:20 / 09:25）
     g.strokeStyle = p.border;
@@ -3983,12 +4069,12 @@
     g.lineTo(w, Math.round(axisTop) + 0.5);
     g.stroke();
 
-    g.font = "11px 'Inter', -apple-system, 'PingFang SC', sans-serif";
+    g.font = `${w < 120 ? 9 : 11}px 'Inter', -apple-system, 'PingFang SC', sans-serif`;
     g.fillStyle = p.text;
     g.textAlign = "left";
-    g.fillText("09:15", padL, h - 8);
+    g.fillText("09:15", w < 120 ? 4 : padL, h - 8);
     g.textAlign = "center";
-    g.fillText("09:20", xMid, h - 8);
+    if (w >= 120) g.fillText("09:20", xMid, h - 8);
     g.textAlign = "right";
     g.fillText("09:25", w - 6, h - 8);
 
@@ -4332,13 +4418,14 @@
     const plotW = Math.max(220, scrollWrap.clientWidth - aucW - bookW - 68);
 
     const fmtTs = (t) => INTRADAY_SLOTS.byTs.get(Math.round(Number(t))) || "";
+    const compactAxis = window.matchMedia("(max-width: 600px)");
 
     const chart = LightweightCharts.createChart(chartHost, {
       autoSize: true,
       layout: {
         background: { color: p.bg },
         textColor: p.text,
-        fontSize: 11,
+        fontSize: compactAxis.matches ? 9 : 11,
         fontFamily: "'Inter', -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif",
         attributionLogo: false,
         panes: {
@@ -4459,7 +4546,7 @@
     ctx.volSeries = chart.addSeries(
       LightweightCharts.HistogramSeries,
       {
-        priceFormat: { type: "volume" },
+        priceFormat: compactAxis.matches ? { type: "custom", formatter: fmtVol, minMove: 1 } : { type: "volume" },
         priceLineVisible: false,
         lastValueVisible: false,
       },
@@ -4579,6 +4666,11 @@
       cancelAnimationFrame(state.resizeRaf);
       state.resizeRaf = requestAnimationFrame(() => {
         if (!state.chart || state.interval !== "分时") return;
+        const fontSize = compactAxis.matches ? 9 : 11;
+        if (chart.options().layout.fontSize !== fontSize) {
+          chart.applyOptions({ layout: { fontSize } });
+          ctx.volSeries.applyOptions({ priceFormat: compactAxis.matches ? { type: "custom", formatter: fmtVol, minMove: 1 } : { type: "volume" } });
+        }
         mount.style.height = Math.max(280, scrollWrap.clientHeight) + "px";
         fitStandardDay();
       });
@@ -5610,6 +5702,7 @@
     $("btnRadarSort")?.classList.toggle("hidden", state.radarView === "stats");
     if ($("btnRadarSort")) $("btnRadarSort").title = "窗口信号按冲板指数排序；异动事件单独按事件类型优先级排序。两类分组显示，事件优先级不代表冲板强度。";
     if (state.radarView === "stats") {
+      if (state.miniIntraRoot === host) stopHotMiniObserver();
       filterBar.classList.add("hidden");
       const statsSig = `stats|${state.radarStats === null ? "loading" : state.radarStats.length}`;
       if (forceList || statsSig !== state.radarListSig) {
@@ -5645,11 +5738,13 @@
       host.querySelectorAll(".radar-item").forEach((el) => {
         el.classList.toggle("active", el.dataset.code === state.currentCode);
       });
+      if (state.miniIntraRoot !== host) observeHotMiniIntraday(host);
       return;
     }
     state.radarListSig = listSig;
 
     if (!visible.length) {
+      if (state.miniIntraRoot === host) stopHotMiniObserver();
       host.innerHTML = grouped.length
         ? `<div class="dock-empty">当前分类暂无信号，可切回「全部」查看</div>`
         : r.enabled
@@ -5683,9 +5778,9 @@
             <div class="radar-item-top">
               <div class="radar-item-left">
                 <span class="sr-name">${escHtml(a.name)}</span>
-                <span class="radar-tag ${lvlCls}">${escHtml(shortTag)}${cntBadge}</span>
-                ${scoreBadge}
+                <span class="dock-stock-tags"><span class="radar-tag ${lvlCls}">${escHtml(shortTag)}${cntBadge}</span>${scoreBadge}</span>
               </div>
+              ${miniIntradayHost(a.code, a.quote_date)}
               <span class="radar-px mono">
                 <span class="radar-px-price">${fmtNum(a.price, 2)}</span>
                 <span class="${cls}">${fmtPct(a.pctChg)}</span>
@@ -5699,6 +5794,7 @@
       })
       .join("");
 
+    observeHotMiniIntraday(host);
     host.onclick = (e) => {
       const card = e.target.closest(".radar-item");
       if (!card) return;
@@ -6016,11 +6112,13 @@
     if (!host) return;
     syncHotBoardButtons();
     if (!state.hotData) {
+      if (state.miniIntraRoot === host) stopHotMiniObserver();
       host.innerHTML = `<div class="dock-empty">${state.hotLoading ? "正在加载实时热榜…" : "点击右上角 ↻ 加载人气热榜"}</div>`;
       return;
     }
     const rows = visibleHotDockRows();
     if (!rows.length) {
+      if (state.miniIntraRoot === host) stopHotMiniObserver();
       host.innerHTML = `<div class="dock-empty">当前榜单暂无数据，可切换榜单或点 ↻ 刷新</div>`;
       return;
     }
@@ -6054,10 +6152,10 @@
           <div class="hot-dock-item${active}" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}" title="${escHtml(tip)}">
             <div class="hot-dock-top">
               <div class="hot-dock-left">
-                <span class="hot-rk-num mono ${rkCls}">${escHtml(String(r.rank ?? ""))}</span>
-                <span class="sr-name">${escHtml(r.name)}</span>
-                ${limBadge}${popBadge}${dualBadge}
+                <span class="dock-stock-name"><span class="hot-rk-num mono ${rkCls}">${escHtml(String(r.rank ?? ""))}</span><span class="sr-name">${escHtml(r.name)}</span></span>
+                <span class="dock-stock-tags">${limBadge}${popBadge}${dualBadge}</span>
               </div>
+              ${miniIntradayHost(r.code, quoteVerified && r.quote_date === state.hotData.trade_date ? r.quote_date : "")}
               <span class="radar-px mono" title="${escHtml(quoteLabel)}">
                 <span class="radar-px-price">${fmtNum(quoteVerified ? r.price : null, 2)}</span>
                 <span class="${cls}">${fmtPct(quoteVerified ? r.pctChg : null)}</span>
@@ -6072,6 +6170,7 @@
       })
       .join("");
 
+    observeHotMiniIntraday(host);
     host.onclick = (e) => {
       const card = e.target.closest(".hot-dock-item");
       if (!card) return;
@@ -6114,7 +6213,7 @@
       if (!(data.ths?.length || data.em?.length) && (state.hotData?.ths?.length || state.hotData?.em?.length)) {
         throw new Error(dataNotice(data.notice) || "暂未取得榜单，请稍后重试");
       }
-      if (force || state.hotData?.trade_date !== data.trade_date || state.hotData?.updated_at !== data.updated_at) {
+      if (force || state.hotData?.trade_date !== data.trade_date) {
         state.miniIntraGen++;
         state.miniIntraCache.clear();
       }
@@ -6157,12 +6256,49 @@
     }
   }
 
-  function renderMiniIntradaySvg(item, w = 102, h = 30) {
-    if (state.hotData?.stale || !item?.trade_date || item.trade_date !== state.hotData?.trade_date || !(finiteNumber(item.prev_close) > 0) ||
+  function activeMiniIntradayRoot() {
+    if (document.hidden) return null;
+    if (state.view === "hot") return $("hotTableBody");
+    if (state.view !== "terminal") return null;
+    if ($("mobileDockToggle")?.offsetParent && !$("mobileDockDialog")?.open) return null;
+    if (state.dockTab === "hot") return $("hotDockList");
+    if (state.dockTab === "radar" && state.radarView === "alerts") return $("radarAlertList");
+    return null;
+  }
+
+  function cachedMiniIntraday(code, day) {
+    const item = state.miniIntraCache.get(code);
+    return !item?.failed && miniIntradayWait(code, day) > 0 ? item : null;
+  }
+
+  function miniIntradayWait(code, day) {
+    const item = state.miniIntraCache.get(code);
+    return day && item?.trade_date === day ? Math.max(0, (item.failed ? 10000 : 45000) - (Date.now() - item.loadedAt)) : 0;
+  }
+
+  function miniIntradayHost(code, day) {
+    day = /^\d{4}-\d{2}-\d{2}$/.test(day || "") ? day : "";
+    const svg = renderMiniIntradaySvg(cachedMiniIntraday(code, day), day);
+    const label = svg.startsWith("<svg") ? `${day} 当日分时，虚线为昨收` : "分时暂不可用";
+    return `<div class="hot-mini-wrap" data-mini-code="${escHtml(code)}" data-mini-date="${escHtml(day)}" role="img" aria-label="${escHtml(label)}" title="${escHtml(label)}">${svg}</div>`;
+  }
+
+  function paintMiniIntraday(el, data) {
+    el.innerHTML = renderMiniIntradaySvg(data, el.dataset.miniDate);
+    el.ariaLabel = el.innerHTML.startsWith("<svg") ? `${el.dataset.miniDate} 当日分时，虚线为昨收` : "分时暂不可用";
+    el.title = el.ariaLabel;
+  }
+
+  function renderMiniIntradaySvg(item, day, w = 102, h = 30) {
+    if (!day || item?.trade_date !== day || !(finiteNumber(item.prev_close) > 0) ||
         !Array.isArray(item.prices) || item.prices.length < 2 || item.prices.some(v => !(finiteNumber(v) > 0))) {
-      return `<div class="hot-mini-placeholder"></div>`;
+      return `<span class="hot-mini-placeholder" aria-label="分时暂不可用">—</span>`;
     }
     const pts = item.prices;
+    if (!Array.isArray(item.slots) || item.slots.length !== pts.length ||
+        item.slots.some((s, i) => !Number.isInteger(s) || s < 0 || s > 240 || (i && s < item.slots[i - 1]))) {
+      return `<span class="hot-mini-placeholder" aria-label="分时暂不可用">—</span>`;
+    }
     const prev = Number(item.prev_close);
     let lo = prev;
     let hi = prev;
@@ -6174,80 +6310,76 @@
     const padY = 2.5;
     const usableH = h - padY * 2;
     const toY = (v) => padY + ((hi - v) / span) * usableH;
-    const ratioX = Math.min(1, Math.max(0.08, (item.pts_count || pts.length) / (item.total_slots || 241)));
-    const maxX = Math.max(8, (w - 2) * ratioX);
     const coords = pts.map((v, i) => [
-      1 + (i / (pts.length - 1)) * maxX,
+      1 + item.slots[i] / 240 * (w - 2),
       toY(v),
     ]);
     const yPrev = toY(prev);
     const isUp = pts[pts.length - 1] >= prev;
-    const dark = state.theme !== "light";
-    const stroke = isUp ? (dark ? "#e85d70" : "#cf3a52") : (dark ? "#26c281" : "#159967");
-    const fill = isUp ? (dark ? "rgba(232, 93, 112, 0.14)" : "rgba(207, 58, 82, 0.12)") : (dark ? "rgba(38, 194, 129, 0.14)" : "rgba(21, 153, 103, 0.12)");
+    const color = isUp ? "var(--up)" : "var(--down)";
     const linePath = coords.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
     const areaPath = `${linePath} L${coords[coords.length - 1][0].toFixed(1)},${yPrev.toFixed(1)} L${coords[0][0].toFixed(1)},${yPrev.toFixed(1)} Z`;
-    return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true">
-      <line x1="1" y1="${yPrev.toFixed(1)}" x2="${w - 1}" y2="${yPrev.toFixed(1)}" stroke="${dark ? "rgba(148,163,184,0.28)" : "rgba(100,116,139,0.3)"}" stroke-width="0.8" stroke-dasharray="2,2"/>
-      <path d="${areaPath}" fill="${fill}"/>
-      <path d="${linePath}" fill="none" stroke="${stroke}" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">
+      <line x1="1" y1="${yPrev.toFixed(1)}" x2="${w - 1}" y2="${yPrev.toFixed(1)}" stroke="var(--text-muted)" opacity="0.4" stroke-width="0.8" stroke-dasharray="2,2"/>
+      <path d="${areaPath}" fill="${color}" opacity="0.10"/>
+      <path d="${linePath}" fill="none" stroke="${color}" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
     </svg>`;
   }
 
   async function flushHotMiniQueue() {
-    if (document.hidden || state.view !== "hot") return;
+    const root = activeMiniIntradayRoot();
+    if (!root || root !== state.miniIntraRoot || state.miniIntraInflight.size) return;
     const gen = state.miniIntraGen;
-    const batch = [];
-    for (const c of state.miniIntraVisible) {
-      if (!state.miniIntraCache.has(c) && !state.miniIntraInflight.has(c)) {
-        batch.push(c);
-        if (batch.length >= 30) break;
-      }
+    const hosts = Array.from(root.querySelectorAll(".hot-mini-wrap[data-mini-date]"));
+    const wanted = hosts.filter(el => el.dataset.miniDate && state.miniIntraVisible.has(el.dataset.miniCode) && !miniIntradayWait(el.dataset.miniCode, el.dataset.miniDate));
+    const batch = [...new Set(wanted.map(el => el.dataset.miniCode))].slice(0, 12);
+    if (!batch.length) {
+      const remaining = hosts.filter(el => state.miniIntraVisible.has(el.dataset.miniCode))
+        .map(el => miniIntradayWait(el.dataset.miniCode, el.dataset.miniDate));
+      if (remaining.length) state.miniIntraTimer = setTimeout(flushHotMiniQueue, Math.max(180, Math.min(45000, ...remaining)));
+      return;
     }
-    if (!batch.length) return;
+    wanted.filter(el => batch.includes(el.dataset.miniCode)).forEach(el => paintMiniIntraday(el, null));
     batch.forEach((c) => state.miniIntraInflight.add(c));
-    let failed = false;
+    let items = {};
     try {
       const res = await apiJson("/api/intraday/mini", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ codes: batch }),
       });
-      if (gen !== state.miniIntraGen) return;
-      const items = res?.items || {};
-      const tbody = $("hotTableBody");
-      for (const code of batch) {
-        const data = Object.prototype.hasOwnProperty.call(items, code) ? items[code] : null;
-        if (!data?.trade_date || data.trade_date !== state.hotData?.trade_date) {
-          state.miniIntraVisible.delete(code);
-          continue;
-        }
-        state.miniIntraCache.set(code, data);
-        state.miniIntraVisible.delete(code);
-        const host = tbody?.querySelector(`.hot-mini-wrap[data-mini-code="${CSS.escape(code)}"]`);
-        if (host) {
-          if (data) host.innerHTML = renderMiniIntradaySvg(data);
-          state.miniIntraObs?.unobserve(host);
-        }
-      }
+      items = res?.items || {};
     } catch (_) {
-      failed = true;
+      // Retry only missing stocks after a short cooldown; keep draining other visible rows.
     } finally {
+      for (const code of gen === state.miniIntraGen ? batch : []) {
+        const day = hosts.find(el => el.dataset.miniCode === code).dataset.miniDate;
+        const data = Object.prototype.hasOwnProperty.call(items, code) ? items[code] : null;
+        const valid = data?.trade_date === day && renderMiniIntradaySvg(data, day).startsWith("<svg");
+        state.miniIntraCache.delete(code);
+        state.miniIntraCache.set(code, { ...(valid ? data : { trade_date: day, failed: true }), loadedAt: Date.now() });
+        while (state.miniIntraCache.size > 260) state.miniIntraCache.delete(state.miniIntraCache.keys().next().value);
+      }
+      // A request can finish after changing tabs; only touch the currently visible list.
+      activeMiniIntradayRoot()?.querySelectorAll(".hot-mini-wrap[data-mini-date]").forEach(el => {
+        const data = cachedMiniIntraday(el.dataset.miniCode, el.dataset.miniDate);
+        if (data && batch.includes(el.dataset.miniCode)) paintMiniIntraday(el, data);
+      });
       batch.forEach((c) => state.miniIntraInflight.delete(c));
-      const hasMore = Array.from(state.miniIntraVisible).some(
-        (c) => !state.miniIntraCache.has(c) && !state.miniIntraInflight.has(c)
-      );
-      if (hasMore && state.view === "hot") {
+      if (activeMiniIntradayRoot() === state.miniIntraRoot && state.miniIntraVisible.size) {
         clearTimeout(state.miniIntraTimer);
-        state.miniIntraTimer = setTimeout(flushHotMiniQueue, failed ? 10000 : 120);
+        state.miniIntraTimer = setTimeout(flushHotMiniQueue, 180);
       }
     }
   }
 
   function observeHotMiniIntraday(tbody) {
+    if (tbody !== activeMiniIntradayRoot()) return;
     stopHotMiniObserver();
-    const hosts = Array.from(tbody.querySelectorAll(".hot-mini-wrap[data-mini-code]"));
-    if (!hosts.length || !state.hotData?.trade_date || state.hotData.stale) return;
+    state.miniIntraRoot = tbody;
+    const hosts = Array.from(tbody.querySelectorAll(".hot-mini-wrap[data-mini-code]")).filter(el => el.dataset.miniDate);
+    if (!hosts.length) return;
+    hosts.forEach(el => paintMiniIntraday(el, cachedMiniIntraday(el.dataset.miniCode, el.dataset.miniDate)));
     const schedule = () => {
       if (!state.miniIntraVisible.size) return;
       clearTimeout(state.miniIntraTimer);
@@ -6255,36 +6387,29 @@
       state.miniIntraTimer = setTimeout(flushHotMiniQueue, state.miniIntraCache.size ? 180 : 40);
     };
     if (typeof IntersectionObserver === "undefined") {
-      hosts.slice(0, 30).forEach((el) => {
+      hosts.slice(0, 12).forEach((el) => {
         const c = el.dataset.miniCode;
-        if (c && !state.miniIntraCache.has(c)) state.miniIntraVisible.add(c);
+        if (c) state.miniIntraVisible.add(c);
       });
       schedule();
       return;
     }
-    state.miniIntraObs = new IntersectionObserver(
+    const visibleHosts = new Set();
+    const observer = new IntersectionObserver(
       (entries) => {
+        if (state.miniIntraObs !== observer || state.miniIntraRoot !== tbody || tbody !== activeMiniIntradayRoot()) return;
         for (const ent of entries) {
-          const c = ent.target.dataset.miniCode;
-          if (!c) continue;
-          if (ent.isIntersecting) {
-            if (state.miniIntraCache.has(c)) {
-              state.miniIntraObs?.unobserve(ent.target);
-            } else {
-              state.miniIntraVisible.add(c);
-            }
-          } else {
-            state.miniIntraVisible.delete(c);
-          }
+          if (ent.isIntersecting) visibleHosts.add(ent.target);
+          else visibleHosts.delete(ent.target);
         }
+        state.miniIntraVisible = new Set(Array.from(visibleHosts, el => el.dataset.miniCode));
         schedule();
       },
-      { rootMargin: "120px 0px" }
+      { rootMargin: "30px 0px" }
     );
+    state.miniIntraObs = observer;
     hosts.forEach((el) => {
-      if (!state.miniIntraCache.has(el.dataset.miniCode)) {
-        state.miniIntraObs.observe(el);
-      }
+      state.miniIntraObs.observe(el);
     });
   }
 
@@ -6303,7 +6428,7 @@
       );
     }
     if (!rows.length) {
-      stopHotMiniObserver();
+      if (state.miniIntraRoot === tbody) stopHotMiniObserver();
       tbody.innerHTML = `<tr><td colspan="8" class="hot-empty">${
         state.hotQuery ? "未匹配到符合条件的热榜股票" : "暂无热榜数据，请稍后刷新"
       }</td></tr>`;
@@ -6363,7 +6488,7 @@
                 </div>
               </div>
             </td>
-            <td><div class="hot-mini-wrap" data-mini-code="${escHtml(r.code)}">${renderMiniIntradaySvg(state.miniIntraCache.get(r.code))}</div></td>
+            <td>${miniIntradayHost(r.code, quoteVerified && r.quote_date === state.hotData.trade_date ? r.quote_date : "")}</td>
             <td class="num mono ${cls}" title="${escHtml(quoteLabel)}"><strong>${fmtNum(quoteVerified ? r.price : null, 2)}</strong><div class="hot-stock-sub" style="justify-content:flex-end">${escHtml(r.quote_asof || r.quote_date || "时间未核验")}</div></td>
             <td class="num mono ${cls}"><strong>${fmtPct(quoteVerified ? r.pctChg : null)}</strong><div class="hot-stock-sub" style="justify-content:flex-end">${escHtml(quoteLabel.split(" · ")[0])}</div></td>
             <td class="num mono">
@@ -6769,7 +6894,7 @@
     const breadth = Array.isArray(workflow.market_breadth) ? workflow.market_breadth : [];
     const status = verified ? leaderWorkflowStatus(workflow.status) : state.leadersError ? "刷新失败，结论已撤回" : "样本未完整，结论待核验";
     const notice = verified ? workflow.notice || "五阶段按数据顺序核验，状态仅作流程记录。" : "完整行情与题材样本核验通过后显示当前结论。";
-    renderLeaderEvidence(host, `<div class="leaders-workflow-head"><h3>研判流程</h3><span class="leader-role-status">${escHtml(status)}</span></div><details class="leader-evidence-details leaders-method-note hidden" data-leader-key="workflow:notice"><summary data-leader-focus="workflow:notice">五阶段说明</summary><p>${escHtml(leaderDisplayValue(notice))}</p></details><div class="leaders-workflow-stages">${stages.map((stage, index) => `<details class="leader-workflow-stage" data-leader-key="${escHtml(`workflow:${stage.key || index}`)}"><summary data-leader-focus="${escHtml(`workflow:${stage.key || index}`)}"><span class="workflow-stage-index">${String(index + 1).padStart(2, "0")}</span><strong>${escHtml(leaderDisplayValue(stage.title || stage.key || `阶段${index + 1}`))}</strong><span class="workflow-stage-status">${escHtml(verified ? leaderWorkflowStatus(stage.status) : "暂停")}</span><time>${escHtml(leaderDisplayValue(stage.time || "时间未提供"))}</time></summary><p>${escHtml(leaderDisplayValue(verified ? stage.summary || "阶段说明未提供" : "当前样本未完整核验，已撤回本阶段结论。"))}</p></details>`).join("")}</div>${breadth.length ? `<div class="leaders-breadth"><span class="auc-sec-label">${verified ? "市场宽度" : "历史样本宽度"}</span>${breadth.slice(-5).map(item => `<span class="profile-chip">${escHtml(leaderDisplayValue(item.date))} · 涨停 ${escHtml(leaderDisplayValue(item.limit_up_count))} · ${escHtml(leaderDisplayValue(item.multi_board_count))}只连板 · 最高${escHtml(leaderDisplayValue(item.highest_board))}板</span>`).join("")}</div>` : ""}`);
+    renderLeaderEvidence(host, `<div class="leaders-workflow-head"><h3>研判流程</h3><span class="leader-role-status">${escHtml(status)}</span></div><details class="leader-evidence-details leaders-method-note hidden" data-leader-key="workflow:notice"><summary data-leader-focus="workflow:notice">五阶段说明</summary><p>${escHtml(leaderDisplayValue(notice))}</p></details><div class="leaders-workflow-stages">${stages.map((stage, index) => `<details class="leader-workflow-stage" data-leader-key="${escHtml(`workflow:${stage.key || index}`)}"><summary data-leader-focus="${escHtml(`workflow:${stage.key || index}`)}"><span class="workflow-stage-index">${String(index + 1).padStart(2, "0")}</span><strong>${escHtml(leaderDisplayValue(stage.title || stage.key || `阶段${index + 1}`))}</strong><span class="workflow-stage-status">${escHtml(verified ? leaderWorkflowStatus(stage.status) : "暂停")}</span><time>${escHtml(leaderDisplayValue(stage.time || "时间未提供"))}</time></summary><p>${escHtml(leaderDisplayValue(verified ? stage.summary || "阶段说明未提供" : "当前样本未完整核验，已撤回本阶段结论。"))}</p></details>`).join("")}</div>${breadth.length ? `<div class="leaders-breadth"><span class="auc-sec-label">${verified ? "市场宽度" : "历史样本宽度"}</span><span class="leader-breadth-columns"><span>日期</span><span>涨停</span><span>连板</span><span>最高板</span></span>${breadth.slice(-5).map(item => `<span class="profile-chip"><time>${escHtml(leaderDisplayValue(item.date))}</time><span class="leader-breadth-separator"> · 涨停 </span><span>${escHtml(leaderDisplayValue(item.limit_up_count))}</span><span class="leader-breadth-separator"> · </span><span>${escHtml(leaderDisplayValue(item.multi_board_count))}</span><span class="leader-breadth-separator">只连板 · 最高</span><span>${escHtml(leaderDisplayValue(item.highest_board))}<span class="leader-breadth-separator">板</span></span></span>`).join("")}</div>` : ""}`);
   }
 
   function renderLeaderTournamentCandidate(candidate, date, focusKey, cache, poolDate = date) {
@@ -7625,7 +7750,7 @@
           const pctNum = finiteNumber(pct);
           const cls = valNum === null ? "" : valNum >= 0 ? "up" : "down";
           const ratio = pctNum === null ? "--" : `${pctNum.toFixed(2)}%`;
-          return `<div class="tf-sum-item"><span class="tf-sum-k">${label}净流入</span><span class="tf-sum-v ${cls}">${fmtWanAuto(valNum, true)}</span><span class="tf-sum-k">净占比 <span class="${cls}">${ratio}</span></span></div>`;
+          return `<div class="tf-sum-item"><span class="tf-sum-k">${label}净流入</span><span class="tf-sum-v ${cls}">${fmtWanAuto(valNum, true)}</span><span class="tf-sum-k"><span class="tf-sum-ratio-label">净占比 </span><span class="${cls}">${ratio}</span></span></div>`;
         }).join("");
       }
     }
@@ -7636,8 +7761,9 @@
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
     if (rect.width < 10 || rect.height < 10) return;
-    const W = Math.max(180, Math.floor(rect.width));
-    const H = Math.max(110, Math.floor(rect.height));
+    const compact = window.matchMedia("(max-width: 600px)").matches;
+    const W = Math.floor(rect.width);
+    const H = Math.floor(rect.height);
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
       canvas.width = Math.round(W * dpr);
@@ -7654,7 +7780,7 @@
       g.fillStyle = dark ? "#8b98ad" : "#64748b";
       g.font = "11.5px sans-serif";
       g.textAlign = "center";
-      g.fillText(dist ? "成交分布数据不完整" : "暂无分布数据", W / 2, H / 2);
+      g.fillText(dist ? (compact ? "分布不完整" : "成交分布数据不完整") : "暂无分布数据", W / 2, H / 2);
       return;
     }
 
@@ -7674,7 +7800,7 @@
 
     const cx = W / 2;
     const cy = H / 2;
-    const R = Math.max(26, Math.min(W * 0.24, H * 0.34));
+    const R = compact ? Math.min(W, H) * 0.46 : Math.max(26, Math.min(W * 0.24, H * 0.34));
     let ang = -Math.PI / 2;
 
     g.font = "10px 'PingFang SC','Microsoft YaHei',sans-serif";
@@ -7690,7 +7816,7 @@
       g.fillStyle = sl.c;
       g.fill();
 
-      if (sweep >= 0.16) {
+      if (!compact && sweep >= 0.16) {
         const cos = Math.cos(mid), sin = Math.sin(mid);
         const x1 = cx + cos * (R + 2), y1 = cy + sin * (R + 2);
         const x2 = cx + cos * (R + 10);
@@ -8405,7 +8531,7 @@
         }
         if ($("smSummary")) {
           const coverage = c => c && typeof c === "object" ? `${fmtNum(c.known, 0)}/${fmtNum(c.total, 0)}` : "未核验";
-          $("smSummary").textContent = `共 ${data.sector_count} 个行业 · ${data.stock_count} 只个股 · 市值覆盖 ${coverage(data.cap_coverage)} · 净额覆盖 ${coverage(data.net_coverage)} · 缺失面积数据按布局权重显示${dataNotice(data.notice) ? ` · ${dataNotice(data.notice)}` : ""} · 滚轮缩放 / 拖拽平移 · 双击直达 K 线 · Esc 退出`;
+          $("smSummary").textContent = `共 ${data.sector_count} 个行业 · ${data.stock_count} 只个股 · 市值覆盖 ${coverage(data.cap_coverage)} · 净额覆盖 ${coverage(data.net_coverage)} · 缺失面积数据按布局权重显示${dataNotice(data.notice) ? ` · ${dataNotice(data.notice)}` : ""}`;
         }
         renderStarMapCanvas(true);
       } else {

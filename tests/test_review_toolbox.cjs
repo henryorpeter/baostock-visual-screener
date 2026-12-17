@@ -9,22 +9,31 @@ const element = id => {
   if (!elements.has(id)) {
     const listeners = new Map(), classes = new Set(), captures = new Set();
     elements.set(id, {
-      style: {}, dataset: {}, open: false, value: "", innerHTML: "", offsetHeight: 62,
+      id, style: {}, dataset: {}, open: false, value: "", innerHTML: "", offsetHeight: 62,
+      clientTop: 0, clientHeight: id === "reviewContent" ? 600 : 400,
+      scrollHeight: id === "reviewDetail" ? 1000 : 4000, scrollValue: 0,
+      get scrollTop() { return this.scrollValue; },
+      set scrollTop(value) { this.scrollValue = value; this.scrollWrites = (this.scrollWrites || 0) + 1; },
       classList: { add: name => classes.add(name), remove: name => classes.delete(name), toggle() {} },
       setAttribute() {}, removeAttribute() {},
       addEventListener(type, fn) { listeners.set(type, fn); },
       fire(type, data) { listeners.get(type)?.(data); },
-      getBoundingClientRect() { return { left: parseFloat(this.style.left) || 20, top: parseFloat(this.style.top) || 816, width: 158, height: 62 }; },
+      getBoundingClientRect() { const top = id === "reviewContent" ? 200 : id === "reviewDetail" ? 300 : parseFloat(this.style.top) || 816; return { left: parseFloat(this.style.left) || 20, top, bottom: top + 62, width: 158, height: 62 }; },
       setPointerCapture(id) { captures.add(id); }, hasPointerCapture(id) { return captures.has(id); }, releasePointerCapture(id) { captures.delete(id); },
       showModal() { this.open = true; },
-      focus() {},
-      scrollIntoView(options) { this.scrolls = (this.scrolls || 0) + 1; this.scrollBlock = options.block; },
+      focus(options) { this.focuses = (this.focuses || 0) + 1; this.focusOptions = options; },
+      insertAdjacentHTML(position, html) { assert.equal(position, "afterbegin"); this.innerHTML = html + this.innerHTML; },
+      querySelector(selector) { return selector === ".review-back-list" ? element("reviewBackListButton") : null; },
+      contains(target) { return id === "reviewContent" || (id === "reviewDetail" && ["reviewSeatHeader", "reviewSeatStockChart"].includes(target.id)); },
+      closest(selector) { return selector === ".review-sidebar" && ["reviewThemeList", "reviewDragonList"].includes(id) ? element(`${id}Sidebar`) : null; },
+      scrollIntoView() { throw Error("toolbox scrolling must not move an outer ancestor"); },
     });
   }
   return elements.get(id);
 };
 const context = vm.createContext({
   console, URLSearchParams, Intl, Date, AbortController,
+  getComputedStyle: () => ({ paddingTop: "10px", paddingBottom: "10px", overflowY: "auto" }),
   innerWidth: 1200, innerHeight: 900,
   localStorage: { getItem: key => storage.get(key) || null, setItem: (key, value) => storage.set(key, value) },
   document: { getElementById: element, querySelectorAll() { return []; } },
@@ -114,17 +123,18 @@ assert.match(context.clock("2026/12/10 11:30:00"), /11:30:00/);
   assert.match(element("reviewDetail").innerHTML, /三日榜/);
   assert.match(element("reviewDetail").innerHTML, /data-seat-page="2"/);
   assert.doesNotMatch(element("reviewDetail").innerHTML, /<img/);
-  assert.equal(element("reviewSeatHeader").scrolls, 3, "loading and loaded records reveal the header and back button");
-  assert.equal(element("reviewSeatHeader").scrollBlock, "start");
+  assert.equal(element("reviewDetail").scrollWrites, 3, "loading and loaded records scroll only the desktop detail pane");
+  assert.equal(element("reviewContent").scrollTop, 0, "desktop seat navigation must leave the outer content in place");
+  assert.equal(element("reviewDialog").scrollTop, 0, "the dialog header must never scroll away");
   context.seatRequests[0].resolve(seatResult("席位甲"));
   await firstSeat;
   assert.doesNotMatch(element("reviewDetail").innerHTML, /席位甲/, "late response must not replace current seat");
-  assert.equal(element("reviewSeatHeader").scrolls, 3, "a stale response must not move the current view");
+  assert.equal(element("reviewDetail").scrollWrites, 3, "a stale response must not move the current view");
   const nextPage = context.selectSeatHistory("43", "席位乙", 2);
   assert.equal(context.seatRequests[2].params.page, 2);
   context.seatRequests[2].resolve({ ...seatResult("席位乙"), data: { ...seatResult("席位乙").data, page: 2 } });
   await nextPage;
-  assert.equal(element("reviewSeatHeader").scrolls, 5, "pagination returns to the history header");
+  assert.equal(element("reviewDetail").scrollWrites, 5, "pagination returns to the history header");
   const failedSeat = context.selectSeatHistory("44", "席位丙");
   assert.doesNotMatch(element("reviewDetail").innerHTML, /席位乙/, "loading clears previous seat records");
   context.seatRequests[3].reject(Error("身份无法核验"));
@@ -227,5 +237,84 @@ assert.match(context.clock("2026/12/10 11:30:00"), /11:30:00/);
   assert.equal(context.state.seatDay, null);
   context.seatRequests[6].resolve({ ...seatResult("席位乙"), data: { ...seatResult("席位乙").data, page: 2 } });
   await new Promise(resolve => setImmediate(resolve));
+  context.touchLayout = true;
+  context.window.matchMedia = query => {
+    assert.match(query, /max-width: 600px.*max-width: 1366px.*any-pointer: coarse/);
+    return { matches: context.touchLayout };
+  };
+  element("reviewDialog").open = true;
+  context.state.tab = "dragon";
+  context.state.controller = { signal: undefined };
+  vm.runInContext('getData = async () => ({data:{stock_name:"测试股",reason_groups:[],daily_k_lines:[]}});', context);
+  const detail = element("reviewDetail"), content = element("reviewContent"), beforeDetailScroll = content.scrollWrites || 0;
+  await context.selectDragon("000555");
+  assert.equal(content.scrollWrites || 0, beforeDetailScroll, "automatic first selection must keep the list in view");
+  assert.match(detail.innerHTML, /data-review-list-back="reviewDragonList"/);
+  const clickItem = (selector, dataset) => element("reviewContent").fire("click", {
+    target: { closest: value => value === selector ? { dataset } : null },
+  });
+  clickItem("[data-dragon-code]", { dragonCode: "000556" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(content.scrollWrites, beforeDetailScroll + 1, "explicit touch selection scrolls only reviewContent");
+  assert.equal(content.scrollTop, 90, "the container scroll uses target and content bounds plus its padding");
+  assert.equal(detail.scrollTop, 0, "iPad theme details start at the top of their own scroll pane");
+  assert.equal(element("reviewDialog").scrollTop, 0, "touch detail selection must preserve the dialog header");
+  assert.equal(element("reviewBackListButton").focusOptions.preventScroll, true, "focus moves into the visible detail without an extra jump");
+  context.touchLayout = false;
+  clickItem("[data-dragon-code]", { dragonCode: "000557" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(content.scrollWrites, beforeDetailScroll + 1, "desktop selection must keep its current scroll position");
+  assert.doesNotMatch(detail.innerHTML, /data-review-list-back/);
+  context.touchLayout = true;
+  context.detailRequests = [];
+  vm.runInContext('getData = () => new Promise(resolve => detailRequests.push(resolve));', context);
+  const oldDetail = context.selectDragon("000555", true);
+  const latestDetail = context.selectDragon("000556", true);
+  context.detailRequests[1]({data:{stock_name:"新股票",reason_groups:[],daily_k_lines:[]}});
+  await latestDetail;
+  context.detailRequests[0]({data:{stock_name:"旧股票",reason_groups:[],daily_k_lines:[]}});
+  await oldDetail;
+  assert.equal(content.scrollWrites, beforeDetailScroll + 2, "a late response must not scroll or replace the current detail");
+  assert.doesNotMatch(detail.innerHTML, /旧股票/);
+  const switchedDetail = context.selectDragon("000558", true);
+  context.state.tab = "themes";
+  context.detailRequests[2]({data:{stock_name:"过期股票",reason_groups:[],daily_k_lines:[]}});
+  await switchedDetail;
+  assert.equal(content.scrollWrites, beforeDetailScroll + 2, "changing tabs cancels detail scrolling");
+  vm.runInContext('getData = async () => { throw new Error("题材详情暂不可用"); };', context);
+  await context.selectTheme("1");
+  assert.equal(content.scrollWrites, beforeDetailScroll + 2, "automatic theme selection must also remain in place");
+  clickItem("[data-theme-id]", { themeId: "2" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(content.scrollWrites, beforeDetailScroll + 3, "an explicit selection also reveals its error state");
+  assert.match(detail.innerHTML, /题材详情暂不可用/);
+  assert.match(detail.innerHTML, /data-review-list-back="reviewThemeList"/);
+  const themeList = element("reviewThemeList"), sourceRow = element("reviewSourceRow");
+  themeList.querySelector = () => sourceRow;
+  clickItem("[data-review-list-back]", { reviewListBack: "reviewThemeList" });
+  assert.equal(content.scrollWrites, beforeDetailScroll + 4, "back scrolls only reviewContent to the sidebar heading");
+  assert.equal(element("reviewDialog").scrollTop, 0, "back must leave the dialog header in place");
+  assert.equal(sourceRow.focusOptions.preventScroll, true, "back returns keyboard focus to the list");
+  const detailWrites = detail.scrollWrites, contentWrites = content.scrollWrites;
+  context.getComputedStyle = () => ({paddingTop:"10px", paddingBottom:"10px", overflowY:"visible"});
+  context.scrollReviewTo(element("reviewSeatHeader"));
+  assert.equal(detail.scrollWrites, detailWrites, "a visible-overflow mobile detail is not a scroll container");
+  assert.equal(content.scrollWrites, contentWrites + 1, "mobile seat navigation uses reviewContent instead");
+  assert.equal(element("reviewDialog").scrollTop, 0);
+  context.state.tab = "dragon";
+  vm.runInContext('getData = async () => ({data:{stock_name:"测试股",reason_groups:[],daily_k_lines:[]}});', context);
+  const returnWrites = content.scrollWrites;
+  detail.scrollTop = 900;
+  clickItem("[data-seat-back]", {});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(content.scrollWrites, returnWrites + 1, "explicit back from seat history reveals the stock detail");
+  assert.equal(detail.scrollTop, 0, "back must not retain a deep seat-history position");
+  context.state.seat = { id:"43", name:"席位乙", page:2 };
+  detail.scrollTop = 900;
+  element("reviewDialog").fire("keydown", {key:"Escape", preventDefault(){}, stopPropagation(){}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(content.scrollWrites, returnWrites + 2, "Escape from seat history also reveals the stock detail");
+  assert.equal(detail.scrollTop, 0);
+  assert.equal(element("reviewDialog").scrollTop, 0);
   console.log("Review drag, keyboard, viewport, storage, safe rendering and historical-bar cutoff checks passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });

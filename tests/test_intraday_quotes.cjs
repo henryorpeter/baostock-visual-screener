@@ -62,10 +62,35 @@ vm.runInContext("this.state=state; this.slots=INTRADAY_SLOTS;",context);
 load("  function chartPalette(", "  function applyTheme(");
 load("  function drawAuctionCanvas(", "  function fmtBookVal(");
 context.window={devicePixelRatio:1};
+{
+  const compactAxis = {matches:true};
+  let options = {layout:{fontSize:9}}, format, resize;
+  const chart = {
+    addSeries(_type, opts) { format=opts.priceFormat; return {applyOptions(opts){format=opts.priceFormat;}}; },
+    options:()=>options, applyOptions(next){options=next;},
+  };
+  const chartContext = vm.createContext({compactAxis,chart,ctx:{},fmtVol:vm.runInContext('fmtVol',context),
+    LightweightCharts:{HistogramSeries:{}},mount:{style:{}},scrollWrap:{clientHeight:400},
+    state:{chart,interval:'分时'},ResizeObserver:class {constructor(fn){resize=fn;}},
+    cancelAnimationFrame(){},requestAnimationFrame(fn){fn();},fitStandardDay(){},});
+  const start=source.indexOf('    ctx.volSeries = chart.addSeries(');
+  vm.runInContext(source.slice(start,source.indexOf('    ctx.anchorSeries.setData',start)),chartContext);
+  assert.equal(format.type,'custom');
+  assert.equal(format.formatter(400000),'40.0万','手机成交量沿用万/亿单位，保留原始数据');
+  const observer=source.indexOf('    state.chartResizeObs = new ResizeObserver',start);
+  vm.runInContext(source.slice(observer,source.indexOf('    mount.onpointerup',observer)),chartContext);
+  compactAxis.matches=false; resize();
+  assert.equal(options.layout.fontSize,11);
+  assert.equal(format.type,'volume','宽屏恢复原成交量格式');
+  compactAxis.matches=true; resize();
+  assert.equal(options.layout.fontSize,9);
+  assert.equal(format.formatter(400000),'40.0万','缩回手机宽度恢复紧凑刻度');
+}
 for (const [width,height,top,zero,theme,dpr] of [
   [228,360,264,57,"dark",1], [184,480,345,95,"light",2],
   [228,620,420,142,"dark",1.25], [184,360,180,137,"dark",1],
   [228,360,264,null,"dark",1],
+  [64,360,264,57,"dark",2], [80,480,345,95,"light",1],
 ]) {
   const bars=[],ends=[],lines=[],labels=[];
   const graphics=new Proxy({
