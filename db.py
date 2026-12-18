@@ -92,6 +92,8 @@ def _init_cache():
                 conn.execute("ALTER TABLE radar_log ADD COLUMN hit_limit INTEGER DEFAULT 0")
             if "evidence_version" not in radar_cols:
                 conn.execute("ALTER TABLE radar_log ADD COLUMN evidence_version INTEGER NOT NULL DEFAULT 0")
+            if "evidence_json" not in radar_cols:
+                conn.execute("ALTER TABLE radar_log ADD COLUMN evidence_json TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_radar_day ON radar_log(day)")
             conn.execute("""CREATE TABLE IF NOT EXISTS stock_profile (
                 code TEXT PRIMARY KEY, industries_json TEXT, region TEXT,
@@ -423,7 +425,7 @@ def _cache_version():
 
 _RADAR_LOG_FIELDS = ("p5", "p15", "p30", "pclose")
 _RADAR_LOG_UPDATABLE = (*_RADAR_LOG_FIELDS, "hit_limit")
-_RADAR_TAG_ORDER = ("冲板扫货", "急速拉升", "放量点火", "蓄势吸筹")
+_RADAR_TAG_ORDER = ("冲板扫货", "急速拉升", "放量点火")
 
 
 _LAST_RADAR_PRUNE_DAY = ""
@@ -456,14 +458,15 @@ def radar_log_insert(day, alerts):
             a.get("price"), a.get("pctChg"), a.get("d_pct"), a.get("d_amt_wan"),
             a.get("buy_net_wan"), a.get("abr"), a.get("dist_limit"), a.get("rush_score"), a.get("hit_limit", 0),
             int(a.get("evidence_version") or 0),
+            json.dumps(a.get("evidence") or {}, ensure_ascii=False),
         )
         for a in alerts
     ]
     with connect(timeout=30) as conn:
         conn.executemany(
             "INSERT OR IGNORE INTO radar_log "
-            "(uid,day,time,code,name,tag,price,pct,d_pct,d_amt_wan,buy_net_wan,abr,dist_limit,score,hit_limit,evidence_version) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "(uid,day,time,code,name,tag,price,pct,d_pct,d_amt_wan,buy_net_wan,abr,dist_limit,score,hit_limit,evidence_version,evidence_json) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             rows,
         )
 
@@ -488,8 +491,9 @@ def radar_log_stats(days=30):
     cutoff = (datetime.now(_CHINA_TZ).date() - timedelta(days=int(days))).strftime("%Y-%m-%d")
     with connect(timeout=30) as conn:
         rows = conn.execute(
-            "SELECT tag, price, p5, p15, p30, pclose, hit_limit, evidence_version FROM radar_log WHERE day >= ? AND price > 0",
-            (cutoff,),
+            "SELECT tag, price, p5, p15, p30, pclose, hit_limit, evidence_version FROM radar_log "
+            "WHERE day >= ? AND price > 0 AND tag IN (?,?,?)",
+            (cutoff, *_RADAR_TAG_ORDER),
         ).fetchall()
     agg = {}
     for tag, price, p5, p15, p30, pclose, hit_limit, evidence_version in rows:

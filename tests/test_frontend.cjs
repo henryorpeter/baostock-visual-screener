@@ -74,6 +74,7 @@ load("  function paperExecutionReady(", "  function bindPaperEvents(");
 load("  function renderPaperPicks(", "  function renderPaperLedger(");
 load("  function fmtYuan(", "  function renderPaperStrategyChips(");
 load("  function renderPaperKpis(", "  function renderPaperPicks(");
+load("  function getActivePaperSeries(", "  let _ptProgTimer =");
 load("  function renderRadarStats(", "  function groupRadarAlerts(");
 load("  function syncKlineZoomUI(", "  function stopIntradayPolling(");
 load("  function positionSubpaneLegends(", "  // ==================== EXPORT");
@@ -90,6 +91,23 @@ context.showToast = () => {};
 context.renderChart = data => rendered.push(data);
 context.loadDiagnosis = () => {};
 (async () => {
+  context.window = {devicePixelRatio:1};
+  const replayCanvas = element("ptEquityCanvas");
+  replayCanvas.getContext = () => ({setTransform(){},clearRect(){}});
+  element("btnPtQuickBt").addEventListener = () => {};
+  context.state.paperCurveMode = "backtest";
+  context.state.paperBtData = {equity:[], metrics:{days:200, missing_index_days:199, closed_trades:48},
+    data_warnings:["09:45 的盘中买入时段未还原", "<img src=x onerror=alert(1)>不可作为完整自动交易回测"]};
+  for (const width of [390, 820, 1440]) {
+    replayCanvas.getBoundingClientRect = () => ({width, height:240});
+    context.drawPaperEquityChart();
+    assert.match(element("ptBtBanner").innerHTML, /日线近似回放[\s\S]*次日开盘买入[\s\S]*199.*无上证数据/);
+    assert.match(element("ptBtBanner").innerHTML, /卖出 48 笔（含分批）[\s\S]*回放条件与限制[\s\S]*09:45/);
+    assert.match(element("ptBtBanner").innerHTML, /&lt;img/);
+    assert.doesNotMatch(element("ptBtBanner").innerHTML, /<img/);
+  }
+  context.state.paperCurveMode = "live";
+  context.state.paperBtData = null;
   context.setPtLoading(true, "回放中", "正在计算历史结果");
   assert.equal(element("ptProgPct").textContent, "已用 0 秒", "等待状态不能伪造百分比和处理阶段");
   context.setPtLoading(false);
@@ -252,7 +270,7 @@ context.loadDiagnosis = () => {};
   context.renderPaperKpis({position_pct:null,max_drawdown_pct:null},{});
   assert.equal(element("ptKpiPosPct").textContent,"--","missing position percentage must not be shown as zero");
   assert.equal(element("ptKpiDd").textContent,"--");
-  context.state.radarStats=[{tag:"test",n:1,p5:{n:1,avg:null,win:null},limit_rate:0,limit_hits:null}];
+  context.state.radarStats=[{tag:"急速拉升",n:1,p5:{n:1,avg:null,win:null},limit_rate:0,limit_hits:null}];
   context.renderRadarStats(element("radarStatsTest"));
   assert.match(element("radarStatsTest").innerHTML,/--%/);
   assert.doesNotMatch(element("radarStatsTest").innerHTML,/<small>0\/1<\/small>/,"missing hit counts must not become zero");

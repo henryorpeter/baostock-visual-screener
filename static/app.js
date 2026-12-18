@@ -5543,7 +5543,8 @@
     state.radarInFlight = true;
     const seq = state.radarReqSeq;
     try {
-      const url = state.radarInit ? `/api/radar/status?since=${state.radarLastAlertId}` : "/api/radar/status";
+      const revision = state.radar.alerts_revision;
+      const url = state.radarInit ? `/api/radar/status?since=${state.radarLastAlertId}${revision ? `&revision=${encodeURIComponent(revision)}` : ""}` : "/api/radar/status";
       const snap = await apiJson(url);
       if (seq !== state.radarReqSeq) return;
       applyRadarState(snap, silent);
@@ -5570,8 +5571,6 @@
     }
     if (!silent && state.radarInit && snap.enabled && fresh.length) {
       if (state.radarSound) playRadarBeep();
-      const top = fresh[0];
-      showToast(`异动：${top.name} ${top.tag}（${top.detail}）`);
     }
     state.radarLastAlertId = snap.max_id ?? (merged.length ? Math.max(...merged.map((a) => a.id)) : 0);
     state.radarInit = true;
@@ -5601,7 +5600,7 @@
   }
 
   function renderRadarStats(host) {
-    const rows = state.radarStats;
+    const rows = state.radarStats?.filter(r => Object.hasOwn(RADAR_SHORT_TAG, r.tag)) ?? null;
     const unverified = finiteNumber(state.radarStatsUnverified);
     const historicNotice = unverified !== null && unverified > 0 ? `<div class="radar-stats-note">历史未核验${fmtNum(unverified, 0)}条，不计入统计</div>` : "";
     if (rows === null) {
@@ -5644,18 +5643,20 @@
       <div class="radar-stats-note">每格：触发价后的平均涨幅与「上涨占比 · 样本」，统计近 30 日报价后续表现。触板为触发后当日真实触及涨停的占比，小字为命中数/已核验涨停价样本数，不含触发前高点。</div>${historicNotice}`;
   }
 
-  const RADAR_SHORT_TAG = { 冲板扫货: "冲板", 急速拉升: "急拉", 放量点火: "点火", 蓄势吸筹: "蓄势" };
+  const RADAR_SHORT_TAG = { 冲板扫货: "冲板", 急速拉升: "急拉", 放量点火: "点火" };
 
-  function groupRadarAlerts(alerts) {
-    // 同只股票合并为 1 行：保留最新状态置顶，累加触发次数用于识别资金持续接力
+  function groupRadarAlerts(alerts, tag = "ALL") {
+    // 分类先筛选再合并；较晚到达的旧事件不能盖住更新的行情信号。
+    alerts = (alerts || []).filter(a => Object.hasOwn(RADAR_SHORT_TAG, a.tag));
+    const counts = new Map();
+    for (const a of alerts) counts.set(a.code, (counts.get(a.code) || 0) + 1);
+    const ordered = [...alerts].sort((a, b) =>
+      String(b.quote_asof || b.time || "").localeCompare(String(a.quote_asof || a.time || "")) ||
+      (finiteNumber(b.id) ?? 0) - (finiteNumber(a.id) ?? 0));
     const byCode = new Map();
-    for (const a of alerts || []) {
-      const existing = byCode.get(a.code);
-      if (!existing) {
-        byCode.set(a.code, { ...a, count: 1 });
-      } else {
-        existing.count += 1;
-      }
+    for (const a of ordered) {
+      if ((tag === "ALL" || a.tag === tag) && !byCode.has(a.code))
+        byCode.set(a.code, { ...a, count: counts.get(a.code) });
     }
     return Array.from(byCode.values());
   }
@@ -5664,7 +5665,10 @@
     if (a.live_stream || a.d_pct === undefined || a.buy_net_wan === undefined) return a.detail || "";
     const dp = finiteNumber(a.d_pct), net = finiteNumber(a.buy_net_wan), abr = finiteNumber(a.abr), distance = finiteNumber(a.dist_limit);
     if (dp === null || net === null) return a.detail || "测量数据未核验";
-    const parts = [`${dp >= 0 ? "+" : ""}${dp.toFixed(1)}%`];
+    const seconds = Math.round(finiteNumber(a.window_sec ?? a.evidence?.window_sec) || 0);
+    const minutes = Math.floor(seconds / 60), remainder = seconds % 60;
+    const windowLabel = seconds > 0 ? `${minutes ? `${minutes}分` : ""}${remainder || !minutes ? `${remainder}秒` : ""}` : "短时";
+    const parts = [`${windowLabel}${dp >= 0 ? "+" : ""}${dp.toFixed(2)}%`];
     const netTxt = Math.abs(net) >= 10000 ? `${(net / 10000).toFixed(1)}亿` : `${net}万`;
     const abrTxt = abr !== null ? `(${abr}%)` : "";
     parts.push(`估净${netTxt}${abrTxt}`);
@@ -5672,6 +5676,16 @@
       parts.push(`距板${distance.toFixed(1)}%`);
     }
     return parts.join(" · ");
+  }
+
+  function radarDisplayQuote(a) {
+    const q = state.radar?.latest_quotes?.[a.code];
+    if (!q || !q.quote_asof || q.quote_asof < (a.quote_asof || "")) {
+      return { price: a.price, pctChg: a.pctChg, label: `触发价 · ${a.quote_asof || a.time || "时间未核验"}` };
+    }
+    const valid = ["live", "snapshot"].includes(q.quote_status) && finiteNumber(q.price) > 0 && finiteNumber(q.pctChg) !== null;
+    return { price: valid ? q.price : null, pctChg: valid ? q.pctChg : null,
+      label: `${valid ? "最新报价" : "报价待更新"} · ${q.quote_asof}` };
   }
 
   function sortRadarAlerts(alerts) {
@@ -5686,8 +5700,7 @@
   }
 
   function visibleRadarAlerts() {
-    const grouped = groupRadarAlerts(state.radar?.alerts || []);
-    const filtered = state.radarTagFilter === "ALL" ? grouped : grouped.filter((a) => a.tag === state.radarTagFilter);
+    const filtered = groupRadarAlerts(state.radar?.alerts || [], state.radarTagFilter);
     if (state.radarSort === "score") {
       return sortRadarAlerts(filtered);
     }
@@ -5729,10 +5742,9 @@
     filterBar.classList.remove("hidden");
 
     const grouped = groupRadarAlerts(r.alerts || []);
-    const counts = { ALL: grouped.length, 冲板扫货: 0, 急速拉升: 0, 放量点火: 0, 蓄势吸筹: 0 };
-    for (const item of grouped) {
-      if (counts[item.tag] !== undefined) counts[item.tag] += 1;
-    }
+    const counts = { ALL: grouped.length, 冲板扫货: 0, 急速拉升: 0, 放量点火: 0 };
+    for (const tag of Object.keys(counts).filter(t => t !== "ALL"))
+      counts[tag] = new Set((r.alerts || []).filter(a => a.tag === tag).map(a => a.code)).size;
     filterBar.querySelectorAll(".radar-pill").forEach((btn) => {
       const t = btn.dataset.tag || "ALL";
       btn.classList.toggle("active", state.radarTagFilter === t);
@@ -5740,17 +5752,25 @@
       if (cEl) cEl.textContent = String(counts[t] || 0);
     });
 
-    let visible = state.radarTagFilter === "ALL" ? grouped : grouped.filter((a) => a.tag === state.radarTagFilter);
-    if (state.radarSort === "score") {
-      visible = sortRadarAlerts(visible);
-    }
+    const visible = visibleRadarAlerts();
     const listSig = `alerts|${state.radarTagFilter}|${state.radarSort}|${r.enabled ? 1 : 0}|${grouped.length}|${visible
       .map((a) => `${a.id}:${a.count}:${a.rush_score ?? "--"}:${a.event_priority ?? "--"}:${a.quote_asof || ""}`)
       .join(",")}`;
     // 无新增异动且筛选未变时跳过整块 DOM 重建，避免 2 秒心跳打断鼠标悬停与点击
     if (!forceList && listSig === state.radarListSig) {
+      const byCode = new Map(visible.map(a => [a.code, a]));
       host.querySelectorAll(".radar-item").forEach((el) => {
         el.classList.toggle("active", el.dataset.code === state.currentCode);
+        const a = byCode.get(el.dataset.code);
+        if (!a) return;
+        const q = radarDisplayQuote(a), px = el.querySelector(".radar-px");
+        if (px && px.title !== q.label) {
+          px.title = q.label;
+          px.querySelector(".radar-px-price").textContent = fmtNum(q.price, 2);
+          const pct = px.querySelector(".radar-px-pct");
+          pct.textContent = fmtPct(q.pctChg);
+          pct.className = `radar-px-pct ${pctClass(q.pctChg)}`;
+        }
       });
       if (state.miniIntraRoot !== host) observeHotMiniIntraday(host);
       return;
@@ -5770,8 +5790,9 @@
     host.innerHTML = visible
       .map((a) => {
         const active = a.code === state.currentCode ? " active" : "";
-        const cls = pctClass(a.pctChg);
-        const lvlCls = a.level === "high" ? "lvl-high" : a.level === "mid" ? "lvl-mid" : a.level === "pre" ? "lvl-pre" : "lvl-low";
+        const q = radarDisplayQuote(a);
+        const cls = pctClass(q.pctChg);
+        const lvlCls = a.level === "high" ? "lvl-high" : a.level === "mid" ? "lvl-mid" : "lvl-low";
         const shortTag = RADAR_SHORT_TAG[a.tag] || a.tag;
         const cntNum = finiteNumber(a.count);
         const cntBadge = cntNum !== null && cntNum > 1 ? `<span class="radar-cnt">×${fmtNum(cntNum, 0)}</span>` : "";
@@ -5785,8 +5806,9 @@
             : eventPriority !== null
               ? `<span class="radar-score sc-low" title="事件类型优先级 ${fmtNum(eventPriority, 0)}，仅表示异动事件类型的排序，不是冲板强度评分">事件P${fmtNum(eventPriority, 0)}</span>`
               : "";
-        const sourceTime = a.live_stream ? a.quote_asof || "时间未核验" : (a.time || "").slice(0, 5);
-        const tip = `${a.name} ${a.tag}${cntNum !== null && cntNum > 1 ? ` (连发${fmtNum(cntNum, 0)}次)` : ""}${sc !== null ? ` · 冲板指数${scTxt}（${a.score_detail || ""}）` : ""}${a.live_stream ? ` · 异动事件 ${sourceTime}${eventPriority !== null ? ` · 事件类型优先级${fmtNum(eventPriority, 0)}（非冲板强度）` : ""}` : " · 外内盘增量按当前价估算，非逐笔成交净额"} · ${a.detail || ""}`;
+        const sourceTime = a.quote_asof || a.time || "时间未核验";
+        const triggerTime = a.time || a.quote_asof?.slice(11) || "时间未核验";
+        const tip = `${a.name} ${a.tag}${cntNum !== null && cntNum > 1 ? ` (连发${fmtNum(cntNum, 0)}次)` : ""}${sc !== null ? ` · 冲板指数${scTxt}（${a.score_detail || ""}）` : ""}${a.live_stream ? ` · 异动事件 ${sourceTime}${eventPriority !== null ? ` · 事件类型优先级${fmtNum(eventPriority, 0)}（非冲板强度）` : ""}` : " · 外内盘增量按当前价估算，非逐笔成交净额"} · 触发价${fmtNum(a.price, 2)}（${fmtPct(a.pctChg)}） · ${a.detail || ""}`;
         return `
           <div class="radar-item ${lvlCls}${active}" data-code="${escHtml(a.code)}" data-name="${escHtml(a.name)}" title="${escHtml(tip)}">
             <div class="radar-item-top">
@@ -5795,14 +5817,14 @@
                 <span class="dock-stock-tags"><span class="radar-tag ${lvlCls}">${escHtml(shortTag)}${cntBadge}</span>${scoreBadge}</span>
               </div>
               ${miniIntradayHost(a.code, a.quote_date)}
-              <span class="radar-px mono">
-                <span class="radar-px-price">${fmtNum(a.price, 2)}</span>
-                <span class="${cls}">${fmtPct(a.pctChg)}</span>
+              <span class="radar-px mono" title="${escHtml(q.label)}">
+                <span class="radar-px-price">${fmtNum(q.price, 2)}</span>
+                <span class="radar-px-pct ${cls}">${fmtPct(q.pctChg)}</span>
               </span>
             </div>
             <div class="radar-item-bot">
               <span class="radar-detail mono">${escHtml(formatRadarCompact(a))}</span>
-              <span class="radar-time mono" title="${escHtml(a.live_stream ? `事件时间：${sourceTime}` : sourceTime)}">${escHtml(sourceTime)}</span>
+              <span class="radar-time mono" title="${escHtml(a.live_stream ? `事件时间：${sourceTime}` : sourceTime)}">触发 ${escHtml(triggerTime)}</span>
             </div>
           </div>`;
       })
@@ -10121,14 +10143,14 @@
     if (!host) return;
     const rows = metrics?.by_strategy || [];
     if (!rows.length) {
-      host.innerHTML = `<span class="muted" style="font-size:11px">平仓后将在此按策略拆解胜率、盈亏比与贡献盈亏，帮助淘汰低效策略</span>`;
+      host.innerHTML = `<span class="muted" style="font-size:11px">卖出后将在此按策略拆解胜率、盈亏比与贡献盈亏</span>`;
       return;
     }
     host.innerHTML = rows.map((r) => {
       const pfTxt = r.profit_factor != null ? ` · 盈亏比${fmtNum(r.profit_factor, 2)}` : "";
       const avgPct = r.avg_pnl_pct != null ? ` · 均${fmtPct(r.avg_pnl_pct)}` : "";
       return `
-      <span class="pt-strat-pill mono" title="平仓 ${r.trades} 笔，胜率 ${fmtNum(r.win_rate, 1)}%${r.avg_win ? `，均盈 ¥${fmtNum(r.avg_win, 0)}` : ""}${r.avg_loss ? `，均亏 ¥${fmtNum(r.avg_loss, 0)}` : ""}">
+      <span class="pt-strat-pill mono" title="卖出 ${r.trades} 笔（含分批减仓），卖出胜率 ${fmtNum(r.win_rate, 1)}%${r.avg_win ? `，均盈 ¥${fmtNum(r.avg_win, 0)}` : ""}${r.avg_loss ? `，均亏 ¥${fmtNum(r.avg_loss, 0)}` : ""}">
         <strong>${escHtml(r.strategy)}</strong>
         <span>${r.trades}笔 · 胜${fmtNum(r.win_rate, 0)}%${pfTxt}${avgPct}</span>
         <strong class="${pctClass(r.pnl)}">${fmtYuan(r.pnl, true)}</strong>
@@ -10160,6 +10182,7 @@
       if (isBt && metrics) {
         const coverage = state.paperBtData.valuation_summary;
         const turnover = state.paperBtData.turnover_coverage;
+        const notes = (state.paperBtData.data_warnings || []).map(dataNotice).filter(Boolean);
         banner.classList.remove("hidden");
         const benchHtml = metrics.benchmark_return_pct != null
           ? `<span class="mono">${escHtml(benchmarkName)} <strong class="${pctClass(metrics.benchmark_return_pct)}">${fmtPct(metrics.benchmark_return_pct)}</strong></span>
@@ -10175,18 +10198,20 @@
               </span>`).join("")}</div>`
           : "";
         banner.innerHTML = `
-          <span><strong>普通策略回测</strong>（${escHtml(metrics.start_date || "")} ~ ${escHtml(metrics.end_date || "")} · ${metrics.days || 0} 交易日）</span>
+          <span><strong>日线近似回放</strong>（${escHtml(metrics.start_date || "")} ~ ${escHtml(metrics.end_date || "")} · ${metrics.days || 0} 交易日）</span>
+          <span class="pt-bt-coverage">收盘选股 → 次日开盘买入；盘中买入时段、均价保护等条件未还原</span>
           <span class="mono">总收益 <strong class="${pctClass(metrics.total_return_pct)}">${fmtPct(metrics.total_return_pct)}</strong></span>
           ${benchHtml}
           ${metrics.missing_index_days ? `<span class="pt-bt-coverage">${fmtNum(metrics.missing_index_days, 0)} 个信号日无上证数据，未模拟指数熔断</span>` : ""}
           <span class="mono">最大回撤 <strong>-${fmtNum(metrics.max_drawdown_pct, 2)}%</strong></span>
-          <span class="mono">胜率 <strong>${metrics.win_rate !== null ? fmtNum(metrics.win_rate, 1) + "%" : "--"}</strong></span>
-          <span class="mono">盈亏比 <strong>${metrics.profit_factor !== null ? fmtNum(metrics.profit_factor, 2) : "--"}</strong></span>
-          <span class="mono">平仓 ${metrics.closed_trades || 0} 笔</span>
+          <span class="mono">卖出胜率 <strong>${metrics.win_rate != null ? fmtNum(metrics.win_rate, 1) + "%" : "--"}</strong></span>
+          <span class="mono" title="平均盈利金额 ÷ 平均亏损金额，按每笔卖出统计">盈亏比 <strong>${metrics.profit_factor != null ? fmtNum(metrics.profit_factor, 2) : "--"}</strong></span>
+          <span class="mono">卖出 ${metrics.closed_trades || 0} 笔（含分批）</span>
           <span class="mono">含滑点成本 ${fmtYuan(metrics.total_slippage_cost)} 元</span>
           ${turnover?.traded_rows ? `<span class="${turnover.low_days ? "pt-bt-coverage" : "mono"}" title="有成交量的日线中，有效换手率记录：${fmtNum(turnover.verified_rows, 0)} / ${fmtNum(turnover.traded_rows, 0)}">换手率覆盖 ${fmtNum(turnover.percent, 2)}%${turnover.low_days ? ` · ${turnover.low_days} 天覆盖不足一半，仅使用有效数据选股` : ""}</span>` : ""}
           ${coverage?.affected_days ? `<span class="pt-bt-coverage">${coverage.affected_days} 个交易日有持仓缺报，涉及 ${coverage.affected_codes} 只股票。沿用最近可用价格估值，移到曲线查看明细。</span>` : ""}
-          ${regHtml}`;
+          ${regHtml}
+          ${notes.length ? `<details class="pt-bt-notes"><summary>回放条件与限制</summary>${notes.map(note => `<p>${escHtml(note)}</p>`).join("")}</details>` : ""}`;
       } else {
         banner.classList.add("hidden");
       }

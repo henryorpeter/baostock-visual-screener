@@ -31,6 +31,7 @@ _BACKTEST_LOCK = threading.Lock()
 _ORIG_ANALYZE_KLINE = patterns.analyze_kline
 _ORIG_RESAMPLE_KLINE = charts._resample_kline
 PICK_RANKING_RULE = "规则积分降序 → 命中策略数降序 → 分析时点成交额降序 → 股票代码升序（完全同条件时固定顺序）"
+PICK_LOOKBACK_DAYS = 240
 EXECUTION_VERSION = "strategy-score-v1"
 TAIL_EXIT_MODE = "tail-nextday-v1"
 
@@ -1130,7 +1131,7 @@ def _check_account_cooldown(cfg, trades, equity_rows, today_s, *, known_days=Non
         return ""
     if streak_lim > 0:
         sells = [t for t in trades if t.get("action") == "SELL" and t.get("pnl") is not None]
-        sells.sort(key=lambda t: (t.get("trade_date") or "", t.get("trade_time") or "", t.get("id") or 0))
+        sells.sort(key=lambda t: (t.get("trade_date") or "", t.get("trade_time") or "14:59:59", t.get("id") or 0))
         if len(sells) >= streak_lim:
             recent = sells[-streak_lim:]
             if all(float(t["pnl"]) < 0 for t in recent):
@@ -1198,7 +1199,7 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
     if not newest:
         return {"date": "", "items": [], "rejected": [], "summary": "本地暂无日线缓存，请先同步行情"}
 
-    start_dt = (pd.Timestamp(newest) - pd.Timedelta(days=240)).strftime("%Y-%m-%d")
+    start_dt = (pd.Timestamp(newest) - pd.Timedelta(days=PICK_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
     strategies = [s for s in (c.get("strategies") or DEFAULT_STRATEGIES) if s in engine.STRATEGIES]
     if not strategies:
         strategies = list(DEFAULT_STRATEGIES)
@@ -2914,6 +2915,42 @@ def _replay_price_details(trigger, simulated, shares, side, trade_time):
             "slippage_cost": max(0.0, round(impact * shares, 2))}
 
 
+def _replay_exit_signal(p, c, op_px, hi_px, lo_px, cl_px, held_days, *, opening=True):
+    """Opening events precede daily extremes; ambiguous intraday paths use the protective exit first."""
+    confirmed_hw = max(p["high_water"], op_px)
+    trail_px = _pct_price(confirmed_hw, -c["trailing_drop_pct"])
+    trail_active = confirmed_hw >= _pct_price(p["cost_price"], c["trailing_activate_pct"])
+    trail_reason = f"移动止盈（最高 {confirmed_hw:.2f} 回撤 {c['trailing_drop_pct']:.1f}%）"
+    part_px = _pct_price(p["cost_price"], c.get("partial_tp_pct", 6.0))
+    can_partial = c.get("partial_tp_enabled") and not p.get("partial_sold") and p["shares"] >= 200
+    part_reason = f"分批止盈（浮盈达 {c['partial_tp_pct']:g}%，减仓 {c['partial_tp_ratio']:g}% 并上移保本损）"
+    target_px = max(p["take_profit"], _pct_price(p["cost_price"], 5)) if p["take_profit"] else None
+    target_reason = f"触及画线目标阻力位 {p['take_profit']:.2f}" if target_px else ""
+
+    if opening:
+        if op_px <= p["stop_loss"]:
+            return op_px, f"开盘跌破止损位 {p['stop_loss']:.2f}", "09:30:00", False
+        if trail_active and op_px <= trail_px:
+            return op_px, trail_reason, "09:30:00", False
+        if can_partial and op_px >= part_px:
+            return op_px, part_reason, "09:30:00", True
+        if target_px and op_px >= target_px:
+            return op_px, target_reason, "09:30:00", False
+
+    # Both are downward crossings from the opening price: the higher protection is reached first.
+    protective_px = max(p["stop_loss"], trail_px) if trail_active else p["stop_loss"]
+    if lo_px <= protective_px:
+        reason = trail_reason if trail_active and trail_px > p["stop_loss"] else f"触及止损位 {p['stop_loss']:.2f}"
+        return min(op_px, protective_px), reason, None, False
+    if can_partial and hi_px >= part_px and (not target_px or part_px <= target_px):
+        return max(op_px, part_px), part_reason, None, True
+    if target_px and hi_px >= target_px:
+        return max(op_px, target_px), target_reason, None, False
+    if c["max_hold_days"] > 0 and held_days >= c["max_hold_days"]:
+        return cl_px, f"持仓满 {c['max_hold_days']} 个交易日轮动", "15:00:00", False
+    return None
+
+
 def run_backtest(days=60, cfg=None):
     """Causal paper replay: close signals, next-session opening fills and configured exits."""
     c = _normalize_config(cfg) if isinstance(cfg, dict) else get_config()
@@ -2926,6 +2963,8 @@ def run_backtest(days=60, cfg=None):
         result = _run_backtest_cached(days, json.dumps(c, sort_keys=True), str(db.CACHE_DB.resolve()), version, _completed_market_day())
         if db._cache_version() != version:
             raise ValueError("回放期间行情或股票池已更新，请重新运行以使用一致的数据版本")
+        if result.get("metrics", {}).get("missing_index_days"):
+            _run_backtest_cached.cache_clear()  # Allow a failed index request to recover on the next replay.
         return result
 
 
@@ -2965,10 +3004,8 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
     if not newest:
         raise ValueError("本地暂无日线数据，请先同步行情后再运行历史回放")
 
-    # 往前多取 240 个日历日作为指标预热窗口
-    warmup_ts = pd.Timestamp(newest) - pd.Timedelta(days=int(days * 1.7 + 220))
-    warmup_start = warmup_ts.strftime("%Y-%m-%d")
-    warmup_prev = (warmup_ts - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    # Find the actual replay sessions first, then give the first signal the full selection history.
+    probe_start = (pd.Timestamp(newest) - pd.Timedelta(days=int(days * 1.7 + PICK_LOOKBACK_DAYS))).strftime("%Y-%m-%d")
     strategies = [s for s in (c.get("strategies") or DEFAULT_STRATEGIES) if s in engine.STRATEGIES]
     if not strategies:
         strategies = list(DEFAULT_STRATEGIES)
@@ -2982,11 +3019,14 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
 
     with db.connect(timeout=30) as conn:
         name_map = dict(conn.execute("SELECT code, name FROM stock_names").fetchall())
-        trade_days = _known_trade_days(conn, warmup_prev, newest)
+        trade_days = _known_trade_days(conn, probe_start, newest)
         if len(trade_days) < 15:
             raise ValueError("本地交易日数量不足，至少需要 15 个交易日")
         sim_days = trade_days[-days:]
         sim_start = sim_days[0]
+        warmup_ts = pd.Timestamp(sim_start) - pd.Timedelta(days=PICK_LOOKBACK_DAYS)
+        warmup_start = warmup_ts.strftime("%Y-%m-%d")
+        warmup_prev = (warmup_ts - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
         # 读取上证指数基准日线（sh.000001），用于超额收益对比、大盘择时与行情阶段拆解
         bench_rows = conn.execute(
             "SELECT date, close, pctChg FROM daily WHERE code='sh.000001' AND date>=? AND date<=? ORDER BY date",
@@ -2994,6 +3034,22 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
         ).fetchall()
     index_close = {d: float(px) for d, px, _ in bench_rows if _finite(px) and px > 0}
     index_changes = {d: float(pct) for d, _, pct in bench_rows if d in index_close and _finite(pct)}
+    if (any(d not in index_close for d in sim_days)
+            or c.get("market_guard_enabled") and c.get("market_max_idx_drop", 0) > 0
+            and any(d not in index_changes for d in sim_days[:-1])):
+        # Reuse the chart's bounded, cached history request; never add an index to the stock universe.
+        index_frame = sync.fetch_kline_history("sh.000001", end_str=newest)
+        if index_frame is not None and not index_frame.empty:
+            remote_close = {pd.Timestamp(d).strftime("%Y-%m-%d"): float(px)
+                            for d, px in zip(index_frame["date"], index_frame["close"])
+                            if _finite(px) and px > 0 and pd.Timestamp(d) <= pd.Timestamp(newest)}
+            remote_days = sorted(remote_close)
+            previous_day = dict(zip(trade_days[1:], trade_days))
+            remote_changes = {d: (remote_close[d] / remote_close[prev] - 1) * 100
+                              for prev, d in zip(remote_days, remote_days[1:]) if previous_day.get(d) == prev}
+            # Replace only with a complete, coherent series; never splice different index price scales.
+            if all(d in remote_close for d in sim_days) and all(d in remote_changes for d in sim_days[:-1]):
+                index_close, index_changes = remote_close, remote_changes
 
     st_days = _backtest_st_days(warmup_start, newest, db_path, version)
     st_codes = {code for code, _ in st_days}
@@ -3065,7 +3121,6 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
     equity_rows = []
     max_pos = int(c["max_positions"])
     stop_loss_pct = float(c["stop_loss_pct"])
-    max_hold = int(c["max_hold_days"])
     use_draw = bool(c.get("use_drawing_filter", True))
     max_chase_pct = float(c.get("max_chase_pct", 0.0))
     max_5d_gain = float(c.get("max_5d_gain_pct", 0.0))
@@ -3144,8 +3199,7 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
         pending_buys = []
 
         # 2. 持仓日内/收盘检查止盈止损（严格 T+1：buy_day_i < day_i）
-        to_sell = []
-        for code, p in positions.items():
+        for code, p in list(positions.items()):
             idx = day_index_by_code.get(code, {}).get(day_s)
             if idx is None:
                 continue
@@ -3157,44 +3211,14 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
                 p["high_water"] = max(p["high_water"], hi_px)
                 continue
 
-            sell_px = None
-            sell_time = None  # A daily candle cannot establish the time of an intraday crossing.
-            sell_reason = ""
-            is_partial = False
-            # 跳空跌破止损以开盘价成交，盘中触及止损以止损价成交
-            if op_px <= p["stop_loss"]:
-                sell_time = "09:30:00"
-                sell_px, sell_reason = op_px, f"开盘跌破止损位 {p['stop_loss']:.2f}"
-            elif lo_px <= p["stop_loss"]:
-                sell_px, sell_reason = p["stop_loss"], f"触及止损位 {p['stop_loss']:.2f}"
-            else:
-                # 严格因果：仅用截至昨日与今日开盘的已确认最高价判断移动止盈，避免日线高低点先后顺序偷价
-                confirmed_hw = max(p["high_water"], op_px)
-                act_px = _pct_price(p["cost_price"], c["trailing_activate_pct"])
-                trail_px = _pct_price(confirmed_hw, -c["trailing_drop_pct"])
-                part_px = _pct_price(p["cost_price"], c.get("partial_tp_pct", 6.0))
-                if confirmed_hw >= act_px and lo_px <= trail_px:
-                    sell_px = min(op_px, trail_px)
-                    if op_px <= trail_px:
-                        sell_time = "09:30:00"
-                    sell_reason = f"移动止盈（最高 {confirmed_hw:.2f} 回撤 {c['trailing_drop_pct']:.1f}%）"
-                elif (c.get("partial_tp_enabled") and not p.get("partial_sold") and p["shares"] >= 200
-                      and hi_px >= part_px):
-                    is_partial = True
-                    sell_px = max(op_px, part_px) if op_px >= part_px else part_px
-                    if op_px >= part_px:
-                        sell_time = "09:30:00"
-                    sell_reason = f"分批止盈（浮盈达 {c['partial_tp_pct']:g}%，减仓 {c['partial_tp_ratio']:g}% 并上移保本损）"
-                elif p["take_profit"] and hi_px >= p["take_profit"] and p["take_profit"] >= _pct_price(p["cost_price"], 5):
-                    sell_px = p["take_profit"]
-                    sell_reason = f"触及画线目标阻力位 {p['take_profit']:.2f}"
-                elif max_hold > 0 and (day_i - p["buy_day_i"]) >= max_hold:
-                    sell_px = cl_px
-                    sell_time = "15:00:00"
-                    sell_reason = f"持仓满 {max_hold} 个交易日轮动"
-                p["high_water"] = max(p["high_water"], hi_px)
-
-            if sell_px is not None:
+            # At most one reduction and one final exit. Do not expose today's high to the trailing rule early.
+            day_high = hi_px
+            for attempt in range(2):
+                signal = _replay_exit_signal(p, c, op_px, hi_px, lo_px, cl_px,
+                                             day_i - p["buy_day_i"], opening=attempt == 0)
+                if signal is None:
+                    break
+                sell_px, sell_reason, sell_time, is_partial = signal
                 # A later close cannot block an opening fill. Do not clamp an out-of-band
                 # trigger up to a price that never traded on a nonstandard session.
                 raw_px = op_px if sell_time == "09:30:00" else max(lo_px, min(hi_px, sell_px))
@@ -3204,24 +3228,16 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
                 upper, lower = sync._price_limit(previous, ratio), sync._price_limit(previous, -ratio)
                 if _board_entry_error(raw_px, upper, lower):
                     rejections["卖出参考价超出可核验范围"] += 1
-                    continue
+                    break
                 if is_limit_down(code, rule_name, None, price=raw_px, limit_down_px=lower, trade_date=day_s):
-                    continue
-                to_sell.append((code, raw_px, sell_reason, lower, sell_time, is_partial))
-
-        for code, raw_px, s_reason, lower, sell_time, is_partial in to_sell:
-            if is_partial:
-                p = positions[code]
-                sell_sh = max(100, min(p["shares"] - 100, int((p["shares"] * float(c["partial_tp_ratio"]) / 100.0) // 100) * 100))
+                    break
+                sell_sh = (max(100, min(p["shares"] - 100, int((p["shares"] * float(c["partial_tp_ratio"]) / 100.0) // 100) * 100))
+                           if is_partial else p["shares"])
                 exec_px = max(_slippage_price(raw_px, -float(c["slippage_bps"])), lower)
                 amt = round(sell_sh * exec_px, 2)
                 fee = calc_sell_fee(amt, c)
-                part_bf = round(p["buy_fee"] * (sell_sh / p["shares"]), 2)
-                p["buy_fee"] = round(max(0.0, p["buy_fee"] - part_bf), 2)
-                p["shares"] -= sell_sh
-                p["partial_sold"] = True
-                p["stop_loss"] = max(float(p["stop_loss"] or 0.0), round(p["cost_price"] * 1.003, 2))
-                buy_total = round(sell_sh * p["cost_price"] + part_bf, 2)
+                buy_fee = round(p["buy_fee"] * sell_sh / p["shares"], 2)
+                buy_total = round(sell_sh * p["cost_price"] + buy_fee, 2)
                 pnl = round(amt - fee - buy_total, 2)
                 pnl_pct = round((pnl / buy_total) * 100.0, 2) if buy_total > 0 else 0.0
                 cash = round(cash + amt - fee, 2)
@@ -3230,24 +3246,20 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
                     "code": code, "name": p["name"], "price": exec_px, "shares": sell_sh,
                     **_replay_price_details(raw_px, exec_px, sell_sh, "SELL", sell_time),
                     "amount": amt, "fee": fee, "pnl": pnl, "pnl_pct": pnl_pct,
-                    "strategy": p["strategy"], "reason": s_reason,
+                    "strategy": p["strategy"], "reason": sell_reason,
                 })
-                continue
-            p = positions.pop(code)
-            exec_px = max(_slippage_price(raw_px, -float(c["slippage_bps"])), lower)
-            amt = round(p["shares"] * exec_px, 2)
-            fee = calc_sell_fee(amt, c)
-            buy_total = round(p["shares"] * p["cost_price"] + p["buy_fee"], 2)
-            pnl = round(amt - fee - buy_total, 2)
-            pnl_pct = round((pnl / buy_total) * 100.0, 2) if buy_total > 0 else 0.0
-            cash = round(cash + amt - fee, 2)
-            trades.append({
-                "trade_date": day_s, "trade_time": sell_time, "action": "SELL",
-                "code": code, "name": p["name"], "price": exec_px, "shares": p["shares"],
-                **_replay_price_details(raw_px, exec_px, p["shares"], "SELL", sell_time),
-                "amount": amt, "fee": fee, "pnl": pnl, "pnl_pct": pnl_pct,
-                "strategy": p["strategy"], "reason": s_reason,
-            })
+                if not is_partial:
+                    positions.pop(code)
+                    break
+                p["buy_fee"] = round(max(0.0, p["buy_fee"] - buy_fee), 2)
+                p["shares"] -= sell_sh
+                p["partial_sold"] = True
+                p["stop_loss"] = max(p["stop_loss"], round(p["cost_price"] * 1.003, 2))
+                if sell_time != "09:30:00":
+                    # The day's low may precede a reduction. Only the close is certainly subsequent;
+                    # a higher target must also have been crossed after this upward trigger.
+                    op_px, lo_px = raw_px, min(raw_px, cl_px)
+            p["high_water"] = max(p["high_water"], day_high)
 
         # 3. 当日收盘记净值
         carried = [
@@ -3278,6 +3290,7 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
         day_hits = []
         rps_vals = {}
         rps_eligible = set()
+        signal_start = (pd.Timestamp(day_s) - pd.Timedelta(days=PICK_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
         for code, tup in stock_data.items():
             if (exclude_st and (code, day_s) in st_days) or (not need_rps and code in positions):
                 continue
@@ -3298,16 +3311,6 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
                 continue
             if not math.isfinite(pct[idx]) or (pct[idx] < 0 and not pullbacks):
                 continue
-            if max_chase_pct > 0 and pct[idx] > max_chase_pct:
-                continue
-            if max_5d_gain > 0 and idx >= 5 and _finite(cl[idx - 5]) and cl[idx - 5] > 0:
-                if (cl[idx] / cl[idx - 5] - 1.0) * 100.0 > max_5d_gain:
-                    continue
-            if min_vol_ratio > 0 and idx >= 5:
-                v_win = v[idx - 5 : idx]
-                ma5v = float(np.nanmean(v_win)) if np.any(np.isfinite(v_win)) else float("nan")
-                if not (_finite(ma5v) and ma5v > 0 and v[idx] / ma5v >= min_vol_ratio):
-                    continue
             rule_name = "ST" if (code, day_s) in st_days else ""
             if is_limit_up(code, rule_name, pct[idx], price=float(cl[idx]), trade_date=day_s, prev_close=float(cl[idx - 1])):
                 continue
@@ -3325,6 +3328,10 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
                 feat[12][:end_i], feat[13][:end_i], feat[14][:end_i], feat[15][:end_i],
                 feat[16][:end_i], feat[17][:end_i], feat[18][:end_i],
             )
+            pattern_bars = None
+            if "下降楔形策略" in active_strats:
+                lo_i = int(np.searchsorted(dates, signal_start))
+                pattern_bars = (h[lo_i:end_i], l[lo_i:end_i], cl[lo_i:end_i], v[lo_i:end_i])
             if code in st_codes:
                 previous_day = str(dates[idx - 1])
                 previous_limit = engine._limit_pct_threshold(code, "ST" if (code, previous_day) in st_days else "", previous_day)
@@ -3332,9 +3339,10 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
                     pct[j] >= engine._limit_pct_threshold(code, "ST" if (code, str(dates[j])) in st_days else "", str(dates[j]))
                     for j in range(max(0, idx - 10), idx))
                 hits = engine._eval_strategies_np(sliced, active_strats, limit_pct=lim,
-                                                 previous_limit_pct=previous_limit, recent_limit=recent_limit)
+                                                 previous_limit_pct=previous_limit, recent_limit=recent_limit,
+                                                 pattern_bars=pattern_bars)
             else:
-                hits = engine._eval_strategies_np(sliced, active_strats, limit_pct=lim)
+                hits = engine._eval_strategies_np(sliced, active_strats, limit_pct=lim, pattern_bars=pattern_bars)
             if hits:
                 score = _replay_score(len(hits), pct[idx], turn[idx], amt[idx])
                 day_hits.append({
@@ -3371,10 +3379,21 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
         fast_draw = _can_use_fast_drawing()
         filtered = []
         for cand in day_hits[:28]:
+            tup = stock_data[cand["code"]]
+            idx = cand["idx"]
+            _, dates, o, h, l, cl, v, amt, turn, pct, _ = tup
+            # Match select_good_stocks: apply these checks after the initial shortlist.
+            if max_chase_pct > 0 and pct[idx] > max_chase_pct:
+                continue
+            if max_5d_gain > 0 and cl[idx - 5] > 0 and (cl[idx] / cl[idx - 5] - 1.0) * 100 > max_5d_gain:
+                continue
+            if min_vol_ratio > 0:
+                v_win = v[idx - 5:idx]
+                ma5v = float(np.nanmean(v_win)) if np.any(np.isfinite(v_win)) else float("nan")
+                if not (_finite(ma5v) and ma5v > 0 and v[idx] / ma5v >= min_vol_ratio):
+                    continue
             if use_draw:
-                tup = stock_data[cand["code"]]
-                idx = cand["idx"]
-                lo_i = max(0, idx - 219)
+                lo_i = max(0, idx - 219, int(np.searchsorted(dates, signal_start)))
                 if fast_draw:
                     di = _evaluate_drawing_arrays(
                         tup[2][lo_i: idx + 1], tup[3][lo_i: idx + 1],
@@ -3488,8 +3507,11 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
         "fundamental_filter_enabled": False,
         "near_limit_filter_enabled": False,
         "rejections": dict(rejections),
-        "data_warnings": ["回放使用本地历史行情和当前股票名称，未提供完整历史退市股票池及当时公布的财报；前复权日线撮合为模拟结果",
-                          "按所选策略积分排序，使用配置的单股仓位、费用与整手预算；日线回放不含实时人气、资金、强势板块、分时均价、冲高回落和多轮确认，无法还原逐笔盘口",
+        "data_warnings": ["日线近似回放：收盘选股，次日09:30模拟买入；未还原自动交易的盘中买入时段。",
+                          "按当前可用股票范围回放，未包含完整历史退市股票；使用前复权日线模拟成交。",
+                          "按所选策略积分排序，使用配置的单股仓位、费用与整手预算；盘中人气、资金、强势板块、分时均价、冲高回落和多轮确认未参与回放。",
+                          "日线无法确认高低价出现的先后，盘中同时满足止盈止损时优先保护退出；盘中减仓后，仅按可确认的后续价格检查余仓，可能遗漏当日回撤。",
+                          "胜率按每笔卖出统计，包含分批减仓；盈亏比为平均盈利金额除以平均亏损金额，不代表买入赚钱的概率。",
                           "参考价为触发价按分取整；模拟价已计入滑点，可能超出当日价格范围。滑点成本不重复扣款，日线无法确认排队成交或盘中触发时刻。"]
                          + ([f"{missing_index_days} 个信号日缺少上证涨跌幅，未模拟对应日期的指数熔断，等权基准仅供对比。"] if missing_index_days else [])
                          + ([f"{len(affected)} 个交易日部分持仓缺少当日收盘价，按最近可用价格估值，期末涉及 {len(ending)} 只。"] if affected else []),

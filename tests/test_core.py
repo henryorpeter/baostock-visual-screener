@@ -1215,9 +1215,12 @@ def test_intraday_radar_active_flow_limit_filter_dedupe_and_ledger(isolated_db, 
     full = json.loads(raw)
     assert st == 200 and len(full["alerts"]) == 2 and full["incremental"] is False
     first_id = min(a["id"] for a in full["alerts"])
-    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/radar/status", f"since={first_id}")
+    revision = full["alerts_revision"]
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/radar/status", f"since={first_id}&revision={revision}")
     inc = json.loads(raw)
     assert inc["incremental"] is True and len(inc["alerts"]) == 1 and inc["alerts"][0]["id"] > first_id
+    st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/radar/status", f"since={first_id}&revision=old")
+    assert st == 200 and not json.loads(raw)["incremental"] and len(json.loads(raw)["alerts"]) == 2
     st, _, _ = _asgi_call(web_server.web_app, "GET", "/api/radar/status", "since=abc")
     assert st == 400
     st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/radar/stats", "days=30")
@@ -1233,8 +1236,10 @@ def test_intraday_radar_active_flow_limit_filter_dedupe_and_ledger(isolated_db, 
     assert st == 200 and json.loads(raw)["radar"]["alerts"] == []
 
 
-def test_intraday_radar_pre_ignition_accumulation_accuracy(isolated_db):
+@pytest.mark.parametrize("scope", ["focus", "all"])
+def test_intraday_radar_waits_for_ignition_without_accumulation_alerts(isolated_db, scope):
     radar = sync.IntradayRadar()
+    radar.configure(scope=scope, min_delta_wan=500)
     now = datetime.now().replace(hour=10, minute=20, second=0, microsecond=0)
     day = now.strftime("%Y-%m-%d")
 
@@ -1247,37 +1252,21 @@ def test_intraday_radar_pre_ignition_accumulation_accuracy(isolated_db):
             "prev_close": px / (1 + pct / 100), "is_delisted": False,
         }}
 
-    # 1. 盯盘模式：4 帧累计 60 秒，涨幅仅 +0.4%（未到点火），主动买占 80% 净买 420万 + 逼近日高(0.1%) -> 触发「蓄势吸筹」
-    P = ("sz.002401", "蓄势测试")
+    # 买盘强但短时涨幅不足点火条件：盯盘与全市都不再生成蓄势信号。
+    P = ("sz.002401", "观察测试")
     assert radar._process_snapshots(_mk(*P, 10.00, 10.05, 1.0, 5000, 1_000_000, 1_000_000, "p1"), 100.0, now) == []
     assert radar._process_snapshots(_mk(*P, 10.01, 10.05, 1.1, 5200, 1_150_000, 1_030_000, "p2"), 120.0, now) == []
     assert radar._process_snapshots(_mk(*P, 10.02, 10.05, 1.2, 5450, 1_350_000, 1_080_000, "p3"), 140.0, now) == []
     r4 = radar._process_snapshots(_mk(*P, 10.04, 10.05, 1.4, 5700, 1_560_000, 1_140_000, "p4"), 160.0, now)
-    assert len(r4) == 1 and r4[0]["tag"] == "蓄势吸筹" and r4[0]["level"] == "pre"
-    assert r4[0]["abr"] >= 65 and r4[0]["buy_net_wan"] >= 250
+    assert r4 == [] and not radar._alerts and not radar._tracking
+    assert not radar._cooldown and not radar._day_hits
+    assert db.radar_log_stats(30) == []
 
-    # 2. 紧接着真正拉升点火 -> 穿透 3 分钟冷却立即升级为「放量点火」
+    # 真正拉升达到原有点火条件后，仍能正常触发、评分并写入统计。
     r5 = radar._process_snapshots(_mk(*P, 10.12, 10.12, 2.2, 6200, 1_960_000, 1_240_000, "p5"), 175.0, now)
     assert len(r5) == 1 and r5[0]["tag"] == "放量点火"
-
-    # 3. 距日高较远且无连续3帧买盘厚托 -> 不得触发蓄势
-    Q = ("sz.002402", "非蓄势股")
-    assert radar._process_snapshots(_mk(*Q, 10.00, 10.40, 1.0, 5000, 1_000_000, 1_000_000, "q1", bid=500, ask=1000), 100.0, now) == []
-    assert radar._process_snapshots(_mk(*Q, 10.01, 10.40, 1.1, 5200, 1_150_000, 1_030_000, "q2", bid=500, ask=1000), 120.0, now) == []
-    assert radar._process_snapshots(_mk(*Q, 10.02, 10.40, 1.2, 5450, 1_350_000, 1_080_000, "q3", bid=500, ask=1000), 140.0, now) == []
-    assert radar._process_snapshots(_mk(*Q, 10.04, 10.40, 1.4, 5700, 1_560_000, 1_140_000, "q4", bid=500, ask=1000), 160.0, now) == []
-
-    # 4. 全市场模式屏蔽「蓄势吸筹」避免噪点刷屏
-    radar.configure(scope="all")
-    R = ("sz.002403", "全市蓄势不报")
-    assert radar._process_snapshots(_mk(*R, 10.00, 10.05, 1.0, 5000, 1_000_000, 1_000_000, "r1"), 100.0, now) == []
-    assert radar._process_snapshots(_mk(*R, 10.01, 10.05, 1.1, 5200, 1_150_000, 1_030_000, "r2"), 120.0, now) == []
-    assert radar._process_snapshots(_mk(*R, 10.02, 10.05, 1.2, 5450, 1_350_000, 1_080_000, "r3"), 140.0, now) == []
-    assert radar._process_snapshots(_mk(*R, 10.04, 10.05, 1.4, 5700, 1_560_000, 1_140_000, "r4"), 160.0, now) == []
-
-    # 5. 复盘统计表正确记录「蓄势吸筹」
-    tags = {s["tag"] for s in db.radar_log_stats(30)}
-    assert "蓄势吸筹" in tags and "放量点火" in tags
+    assert radar._day_hits[P[0]]["count"] == 1 and r5[0]["rush_score"] > 0
+    assert {s["tag"] for s in db.radar_log_stats(30)} == {"放量点火"}
 
 
 def test_stock_profile_parse_cache_and_api(isolated_db, monkeypatch):

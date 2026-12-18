@@ -32,6 +32,7 @@ def paper_db(monkeypatch):
     db._init_cache()
     monkeypatch.setattr(pt, "_MANAGER", pt.PaperTradingManager())
     monkeypatch.setattr(pt.sync, "fetch_index_quote", lambda *a, **kw: {})
+    monkeypatch.setattr(pt.sync, "fetch_kline_history", lambda *a, **kw: None)
     try:
         yield
     finally:
@@ -556,6 +557,97 @@ def test_replay_exit_requires_an_actual_executable_price(replay_market, price, e
     assert exits == ([price] if expected else [])
     if price < 9.45:
         assert result["rejections"]["卖出参考价超出可核验范围"] == 1
+
+
+@pytest.mark.parametrize("case,opening,low,expected,time", [
+    ("trailing_open", 10.60, 9.90, 10.60, "09:30:00"),
+    ("trailing_intraday", 10.90, 9.90, 10.73, None),
+    ("partial_open", 11.15, 9.90, 11.15, "09:30:00"),
+    ("target_open", 11.40, 10.80, 11.40, "09:30:00"),
+    ("target_below_floor", 10.80, 10.70, 11.03, None),
+    ("target_first", 10.80, 10.70, 11.03, None),
+])
+def test_replay_exits_follow_opening_time_and_first_crossed_price(
+        replay_market, monkeypatch, case, opening, low, expected, time):
+    dates, cfg = replay_market
+    cfg.update(slippage_bps=0, trailing_activate_pct=4 if case.startswith("trailing") else 30,
+               partial_tp_enabled=case in {"partial_open", "target_first"})
+    if case.startswith("target"):
+        cfg["use_drawing_filter"] = True
+        target = 10.80 if case in {"target_below_floor", "target_first"} else 11.20
+        monkeypatch.setattr(pt, "_evaluate_drawing_arrays", lambda *a: {
+            "reject": False, "score_delta": 0, "stop_loss": None, "take_profit": target, "note": ""})
+    with db.connect() as conn:
+        if case.startswith("trailing"):
+            conn.execute("UPDATE daily SET high=11,close=10.9 WHERE code='sh.600001' AND date=?", (dates[1],))
+        conn.execute("UPDATE daily SET open=?,high=?,low=?,close=10.9 WHERE code='sh.600001' AND date=?",
+                     (opening, max(opening, 11.2), low, dates[2]))
+    result = pt.run_backtest(10, cfg)
+    sells = [t for t in reversed(result["trades"]) if t["action"] == "SELL" and t["trade_date"] == dates[2]]
+    assert sells and (sells[0]["price"], sells[0]["trade_time"]) == (expected, time)
+    if case == "partial_open":
+        assert [t["price"] for t in sells] == [11.15, 10.53], "开盘减仓后，剩余仓位当天仍须执行保本止损"
+        buy = next(t for t in result["trades"] if t["action"] == "BUY" and t["trade_date"] == dates[1])
+        assert sum(t["shares"] for t in sells) == buy["shares"]
+        assert result["equity"][2]["cash"] == round(cfg["initial_cash"] + sum(t["pnl"] for t in sells), 2)
+
+
+@pytest.mark.parametrize("close,prices", [(10.90, [11.13]), (10.40, [11.13, 10.53])])
+def test_replay_does_not_reuse_a_low_that_may_precede_partial_exit(replay_market, close, prices):
+    dates, cfg = replay_market
+    cfg.update(slippage_bps=0, partial_tp_enabled=True, trailing_activate_pct=30)
+    with db.connect() as conn:
+        conn.execute("UPDATE daily SET open=10.8,high=11.3,low=10,close=? WHERE code='sh.600001' AND date=?",
+                     (close, dates[2]))
+    result = pt.run_backtest(10, cfg)
+    assert [t["price"] for t in reversed(result["trades"]) if t["action"] == "SELL" and t["trade_date"] == dates[2]] == prices
+
+
+def test_replay_drawing_uses_the_same_history_window_as_historical_picks(paper_db, monkeypatch):
+    dates = _seed_policy_market(days=270, count=1)
+    monkeypatch.setattr(pt, "_now_cn", lambda: pd.Timestamp(dates[-1] + " 16:00", tz=pt._CHINA_TZ).to_pydatetime())
+    seen, pattern_windows = [], []
+    def evaluate(feat, strategies, **kw):
+        if kw.get("pattern_bars") is not None:
+            pattern_windows.append(kw["pattern_bars"][2].copy())
+        return [("2560战法", "信号")]
+    monkeypatch.setattr(pt.engine, "_eval_strategies_np", evaluate)
+    def draw(o, h, l, c, v, *args):
+        seen.append(c.copy())
+        return {"reject": False, "score_delta": 0, "stop_loss": None, "take_profit": None,
+                "support": None, "resistance": None, "tags": [], "note": ""}
+    monkeypatch.setattr(pt, "_evaluate_drawing_arrays", draw)
+    cfg = pt._normalize_config({"min_amount_yi": 0, "min_score": 0, "strategies": ["2560战法", "下降楔形策略"]})
+    assert pt.select_good_stocks(cfg, as_of_date=dates[-10], live=False)["items"]
+    expected, = seen
+    expected_pattern, = pattern_windows
+    seen.clear()
+    pattern_windows.clear()
+    assert pt.run_backtest(10, cfg)["trades"]
+    np.testing.assert_array_equal(seen[0], expected)
+    np.testing.assert_array_equal(pattern_windows[0], expected_pattern)
+
+
+def test_replay_cooldown_orders_unknown_intraday_exits_after_opening_exits():
+    cfg = dict(loss_streak_limit=1, week_drawdown_limit=0, cooldown_days=2)
+    trades = [{"action": "SELL", "trade_date": "2026-12-10", "trade_time": time, "pnl": pnl}
+              for time, pnl in [("09:30:00", 100), (None, -50)]]
+    assert "连续 1 笔亏损" in pt._check_account_cooldown(cfg, trades, [], "2026-12-11",
+                                                       known_days=["2026-12-10", "2026-12-11"])
+
+
+def test_replay_applies_volume_filter_at_the_same_selection_stage(paper_db, monkeypatch):
+    dates = _seed_policy_market(days=110, count=30)
+    with db.connect() as conn:
+        conn.execute("UPDATE daily SET open=10,high=10,low=10,close=10,pctChg=0,amount=400000000,volume=20000000")
+        conn.execute("UPDATE daily SET volume=10000000 WHERE code<='sh.600028' AND date=?", (dates[-10],))
+        conn.execute("UPDATE daily SET volume=30000000 WHERE code>'sh.600028' AND date=?", (dates[-10],))
+    monkeypatch.setattr(pt.engine, "_eval_strategies_np", lambda *a, **kw: [("2560战法", "信号")])
+    cfg = pt._normalize_config({"min_amount_yi": 0, "min_score": 0, "min_vol_ratio": 1.2,
+                                "use_drawing_filter": False, "strategies": ["2560战法"]})
+    assert not pt.select_good_stocks(cfg, as_of_date=dates[-10], live=False)["items"]
+    result = pt.run_backtest(10, cfg)
+    assert not any(t["action"] == "BUY" and t["trade_date"] == dates[-9] for t in result["trades"])
 
 
 def test_replay_carries_last_known_mark_only_until_quote_returns(replay_market):
@@ -1602,6 +1694,33 @@ def test_replay_index_coverage_and_benchmark_identity(replay_market, coverage):
     assert result["turnover_coverage"]["traded_rows"] == 20
     assert any(t["trade_date"] == dates[1] and t["action"] == "BUY" for t in result["trades"])
     assert all(t["code"] != "sh.000001" for t in result["trades"])
+
+
+def test_replay_recovers_missing_index_without_bypassing_its_guard(replay_market, monkeypatch):
+    dates, cfg = replay_market
+    cfg.update(market_guard_enabled=True, market_min_up_ratio=0, market_max_idx_drop=1)
+    incomplete = pt.run_backtest(10, cfg)
+    assert incomplete["metrics"]["missing_index_days"] == 9
+    previous = (pd.Timestamp(dates[0]) - pd.offsets.BDay()).strftime("%Y-%m-%d")
+    prices = [3000] + [2910 + i for i in range(10)]
+    future = (pd.Timestamp(dates[-1]) + pd.offsets.BDay()).strftime("%Y-%m-%d")
+    frame = pd.DataFrame({"date": pd.to_datetime([previous] + dates + [future]), "close": prices + [1]})
+    requests = []
+    def fetch(code, *, end_str):
+        requests.append((code, end_str))
+        return frame
+    monkeypatch.setattr(pt.sync, "fetch_kline_history", fetch)
+    result = pt.run_backtest(10, cfg)
+    assert requests == [("sh.000001", dates[-1])]
+    assert result["metrics"]["benchmark_name"] == "上证指数"
+    assert result["metrics"]["missing_index_days"] == 0
+    assert result["metrics"]["benchmark_return_pct"] == round((prices[-1] / prices[1] - 1) * 100, 2)
+    assert not any(t["trade_date"] == dates[1] for t in result["trades"])
+    assert any(t["trade_date"] == dates[2] and t["action"] == "BUY" for t in result["trades"])
+    assert not any("未模拟对应日期的指数熔断" in w for w in result["data_warnings"])
+    assert pt.run_backtest(10, cfg) is result and len(requests) == 1
+    with db.connect() as conn:
+        assert not conn.execute("SELECT 1 FROM daily WHERE code='sh.000001'").fetchone()
 
 
 def test_replay_negative_day_evaluates_only_pullback_strategies(replay_market, monkeypatch):

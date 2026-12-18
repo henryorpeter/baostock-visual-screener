@@ -382,13 +382,14 @@ textarea {
 }
 
 .search-box input {
-  width: 100%;
+  flex: 1;
+  width: 0;
   min-width: 0;
   border: 0;
   outline: 0;
   background: transparent;
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: clamp(12px, 0.75vw, 14px);
 }
 
 .search-box input::placeholder {
@@ -406,6 +407,7 @@ textarea {
 }
 
 .kbd-hint {
+  flex-shrink: 0;
   font-size: 10px;
   color: var(--text-muted);
   border: 1px solid var(--border);
@@ -3640,22 +3642,12 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   color: #38bdf8;
 }
 
-.radar-pill.lvl-pre.active {
-  border-color: rgba(167, 139, 250, 0.5);
-  background: rgba(167, 139, 250, 0.16);
-  color: #a78bfa;
-}
-
 [data-theme="light"] .radar-pill.lvl-mid.active {
   color: #b45309;
 }
 
 [data-theme="light"] .radar-pill.lvl-low.active {
   color: #0369a1;
-}
-
-[data-theme="light"] .radar-pill.lvl-pre.active {
-  color: #6d28d9;
 }
 
 .radar-status-row {
@@ -3726,10 +3718,6 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   border-left-color: #38bdf8;
 }
 
-.radar-item.lvl-pre {
-  border-left-color: #a78bfa;
-}
-
 .radar-item:hover {
   background: var(--bg-hover);
 }
@@ -3780,21 +3768,12 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   color: #38bdf8;
 }
 
-.radar-tag.lvl-pre {
-  background: rgba(167, 139, 250, 0.16);
-  color: #a78bfa;
-}
-
 [data-theme="light"] .radar-tag.lvl-mid {
   color: #b45309;
 }
 
 [data-theme="light"] .radar-tag.lvl-low {
   color: #0369a1;
-}
-
-[data-theme="light"] .radar-tag.lvl-pre {
-  color: #6d28d9;
 }
 
 .radar-cnt {
@@ -8676,9 +8655,11 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
 
 /* High-Contrast Ledger Table + Risk-Reward Price Gauge */
 .pt-table-wrap {
-  flex: 1;
+  flex: 1 1 auto;
+  /* Let the panel set the scroll area height, rather than the full trade history. */
+  contain: size;
+  height: 440px;
   min-height: 280px;
-  max-height: 440px;
   overflow-x: auto;
   overflow-y: auto;
 }
@@ -9140,6 +9121,9 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
 .pt-curve-panel .pt-panel-head { align-content:flex-start; }
 .pt-curve-readout { line-height:1.6; overflow-wrap:anywhere; }
 .pt-bt-coverage { flex-basis:100%; color:var(--gold); }
+.pt-bt-notes { flex-basis:100%; min-width:0; line-height:1.6; color:var(--text-secondary); overflow-wrap:anywhere; }
+.pt-bt-notes summary { cursor:pointer; }
+.pt-bt-notes p { margin:6px 0 0; }
 .pt-pick-left > div:last-child { min-width:0; }
 .pt-pick-name { overflow-wrap:anywhere; }
 .pt-pick-head > .pt-pick-px { flex-shrink:0; }
@@ -9407,7 +9391,8 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   .nav-market-control::after { top: 17px; }
   .topbar-right { gap: 6px; }
   .topbar-right .search-box { height: 36px; }
-  .topbar-right .search-box input { width: 100%; font-size: 16px; }
+  .topbar-right .search-box input { font-size: 16px; }
+  .topbar-right .search-box input::placeholder { font-size: clamp(12px, 3.6vw, 16px); }
   .topbar-right .kbd-hint { display: none; }
   .topbar-right :is(.btn-ghost, .btn-icon) { height: 36px; padding-inline: 8px; font-size: 12px; flex-shrink: 0; }
 

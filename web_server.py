@@ -1538,7 +1538,7 @@ async def api_radar_status(request):
         if since < 0:
             since = None
     def _snapshot():
-        return sync.get_radar_singleton().snapshot(since=since)
+        return sync.get_radar_singleton().snapshot(since=since, revision=request.query_params.get("revision"))
     return JSONResponse(await asyncio.to_thread(_snapshot))
 
 

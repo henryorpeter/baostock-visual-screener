@@ -1,6 +1,8 @@
 """Radar scheduling, bounded I/O and data integrity; no real service or account writes."""
 from concurrent.futures import Future
 from datetime import datetime, timedelta
+import json
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -243,3 +245,188 @@ def test_em_quote_metadata_allows_small_feeder_lead_but_rejects_future(monkeypat
     assert lead["trade_date"] == lead_dt.date().isoformat()
     far_future = sync._em_quote_metadata({"f124": int((now + timedelta(seconds=30)).timestamp())})
     assert far_future == {"trade_date": "", "quote_asof": "", "quote_status": "unavailable"}
+
+
+@pytest.mark.parametrize("late_event", [False, True])
+def test_event_is_published_before_last_batch_without_extra_fetch(monkeypatch, late_event):
+    radar, clock, ticks, _, submissions = loop_environment(monkeypatch, 1)
+    future = Future()
+    row = {"date": START.date().isoformat(), "tm": 100500, "c": "600001", "m": 1,
+           "n": "测试股", "t": 8201, "i": "0.03,10.3,0.001"}
+
+    def submit(fn):
+        submissions.append(1)
+        if not late_event:
+            future.set_result([row])
+        return future
+
+    def fetch(codes, **kw):
+        ticks[0] += .1
+        packet = dict(quote(clock.now()), close=10.3, pctChg=3.)
+        kw["on_batch"]({CODE: packet})
+        if late_event:
+            assert not radar._alerts
+            future.set_result([row])
+            kw["on_batch"]({"sh.600002": quote(clock.now())})
+        assert len(radar._alerts) == 1, "a later slow batch must not delay a verified event"
+        ticks[0] += 1.5
+        return {CODE: packet}
+
+    monkeypatch.setattr(sync, "_LIVE_POOL", SimpleNamespace(submit=submit))
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", fetch)
+    monkeypatch.setattr(db, "radar_log_insert", lambda *a: None)
+    with pytest.raises(StopLoop):
+        radar._loop()
+    assert len(submissions) == 1 and len(radar._alerts) == 1
+    assert radar._alerts[0]["evidence"]["quote_asof"] == "2026-12-11 10:05:00"
+
+
+def test_all_market_priority_preserves_universe_and_refreshes_from_cache(monkeypatch):
+    radar = sync.IntradayRadar()
+    radar._scope, radar._focus_codes = "all", ["sh.600003", "sh.999999"]
+    radar._alerts.append({"code": "sh.600004"})
+    codes = [f"sh.{600001 + i}" for i in range(8)]
+    watchlist = [(codes[1], "自选")]
+    monkeypatch.setattr(db, "watchlist_load", lambda: watchlist)
+    monkeypatch.setattr(db, "cache_universe_load", lambda: [(c, "测试") for c in codes] + [("invalid", "无效")])
+    assert radar._resolve_targets() == [codes[1], codes[2], codes[3], codes[0], *codes[4:]]
+    watchlist[:] = [(codes[-1], "新自选")]
+    monkeypatch.setattr(db, "cache_universe_load", lambda: pytest.fail("reuse cached universe"))
+    actual = radar._resolve_targets()
+    assert actual[:3] == [codes[-1], codes[2], codes[3]]
+    assert set(actual) == set(codes) and len(actual) == len(codes)
+
+
+def test_buying_without_ignition_creates_no_samples_or_trackers(monkeypatch):
+    radar = sync.IntradayRadar()
+    radar._scope = "all"
+    monkeypatch.setattr(db, "radar_log_insert", lambda *a: pytest.fail("no extra sample writes"))
+    monkeypatch.setattr(db, "radar_log_update", lambda *a: pytest.fail("no extra sample tracking"))
+    for elapsed in range(0, 151, 5):
+        stamp = START + timedelta(seconds=elapsed)
+        price = 10. + max(0, elapsed - 120) / 30 * .01
+        amount = 50e6 + elapsed * 1e5 + max(0, elapsed - 120) * 4e5
+        shares = (amount - 50e6) / price
+        packet = dict(quote(stamp), close=price, high=price, pctChg=(price / 10 - 1) * 100,
+                      amount=amount, volume=amount / 9.99,
+                      outer_vol=3e6 + shares * .8, inner_vol=2e6 + shares * .2,
+                      bid_vol=2000, ask_vol=1000, limit_up=11.)
+        assert radar._process_snapshots({CODE: packet}, 1000. + elapsed, stamp) == []
+    assert not radar._alerts and not radar._tracking and not radar._track_by_code
+    assert not radar._cooldown and not radar._day_hits
+
+
+def test_counter_rollback_rebuilds_window_instead_of_fabricating_flow():
+    radar = sync.IntradayRadar()
+    for i in range(3):
+        stamp = START + timedelta(seconds=i * 10)
+        packet = dict(quote(stamp), amount=1e7 + i * 10000, outer_vol=6e5 + i * 1000,
+                      inner_vol=4e5 + i * 500)
+        radar._process_snapshots({CODE: packet}, 1000. + i * 10, stamp)
+    stamp += timedelta(seconds=5)
+    packet.update(quote_ts=stamp.strftime("%Y%m%d%H%M%S"), outer_vol=1.)
+    assert radar._process_snapshots({CODE: packet}, 1025., stamp) == []
+    assert len(radar._history[CODE]) == 1 and not radar._alerts
+
+
+@pytest.mark.parametrize("prices,expected", [((10.6, 10.65, 10.75), False), ((9.2, 9.25, 9.34), True)])
+def test_rapid_rise_uses_window_price_return_not_day_percentage_points(monkeypatch, prices, expected):
+    monkeypatch.setattr(db, "radar_log_insert", lambda *a: None)
+    radar = sync.IntradayRadar()
+    for i, price in enumerate(prices):
+        stamp = START + timedelta(seconds=i * 20)
+        amount = 5e7 + i * 1e7
+        packet = dict(quote(stamp), close=price, pctChg=round((price / 10 - 1) * 100, 2),
+                      amount=amount, volume=amount / 9., outer_vol=3e6 + i * 8e5, inner_vol=2e6 + i * 2e5)
+        alerts = radar._process_snapshots({CODE: packet}, 1000. + i * 20, stamp)
+    assert bool(alerts) == expected
+    if expected:
+        alert, = alerts
+        assert alert["tag"] == "急速拉升"
+        assert alert["d_pct"] == round((prices[-1] / prices[0] - 1) * 100, 2)
+        assert alert["window_sec"] == 40 and alert["detail"].startswith("40秒+1.52%")
+        assert alert["evidence"]["base_price"] == prices[0]
+        assert alert["evidence"]["base_asof"] == "2026-12-11 10:05:00"
+
+
+@pytest.mark.parametrize("seconds,prices", [((0, 5, 65), (10., 10.2, 10.2)), ((0, 20, 190), (10., 10.3, 10.3))])
+def test_rapid_rise_never_borrows_older_prices_outside_its_window(monkeypatch, seconds, prices):
+    monkeypatch.setattr(db, "radar_log_insert", lambda *a: None)
+    radar = sync.IntradayRadar()
+    for i, (second, price) in enumerate(zip(seconds, prices)):
+        stamp = START + timedelta(seconds=second)
+        amount = 5e7 + i * 1e7
+        packet = dict(quote(stamp), close=price, pctChg=round((price / 10 - 1) * 100, 2),
+                      amount=amount, volume=amount / 9.9, outer_vol=3e6 + i * 8e5, inner_vol=2e6 + i * 2e5)
+        alerts = radar._process_snapshots({CODE: packet}, 1000. + second, stamp)
+    assert all(a["tag"] != "急速拉升" for a in alerts)
+    assert sync._radar_win_label(63) == "1分3秒"
+
+
+def test_radar_delta_keeps_trigger_evidence_and_updates_current_quote_without_io(monkeypatch):
+    monkeypatch.setattr(db, "radar_log_insert", lambda *a: None)
+    monkeypatch.setattr(db, "radar_log_update", lambda *a: None)
+    radar = sync.IntradayRadar()
+    for i, price in enumerate((10., 10.1, 10.2, 10.21)):
+        stamp = START + timedelta(seconds=i * 20)
+        amount = 5e7 + i * 1e7
+        packet = dict(quote(stamp), close=price, pctChg=round((price / 10 - 1) * 100, 2),
+                      amount=amount, volume=amount / 9.9, outer_vol=3e6 + i * 8e5, inner_vol=2e6 + i * 2e5)
+        radar._process_snapshots({CODE: packet}, 1000. + i * 20, stamp)
+    trigger, = radar._alerts
+    monkeypatch.setattr(sync, "_quote_now", lambda: stamp)
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda *a, **kw: pytest.fail("status must reuse memory"))
+    data = radar.snapshot(since=trigger["id"])
+    assert data["alerts"] == [] and data["incremental"]
+    latest = data["latest_quotes"][CODE]
+    assert latest["price"] == 10.21 and latest["pctChg"] == 2.1
+    assert latest["quote_asof"] == "2026-12-11 10:06:00" and latest["quote_status"] == "live"
+    assert trigger["price"] == 10.2 and trigger["time"] == "10:05:40"
+    monkeypatch.setattr(sync, "_quote_now", lambda: stamp + timedelta(seconds=91))
+    assert radar.snapshot(since=trigger["id"])["latest_quotes"][CODE]["quote_status"] == "stale"
+
+
+@pytest.mark.parametrize("reset", ["clear", "day", "restart"])
+def test_radar_reset_replaces_client_signals_instead_of_merging_old_data(reset):
+    radar = sync.IntradayRadar()
+    radar._seq = 7
+    previous = radar.snapshot()
+    if reset == "clear":
+        radar.clear_alerts()
+    elif reset == "day":
+        with radar._lock:
+            radar._reset_day_state_locked("2026-12-14")
+    else:
+        radar = sync.IntradayRadar()
+        radar._seq = 9  # New service IDs can already overlap those of the old service.
+    radar._alerts.append({"id": radar._seq, "code": CODE})
+    data = radar.snapshot(since=7, revision=previous["alerts_revision"])
+    assert not data["incremental"] and data["alerts"] == list(radar._alerts)
+    assert data["alerts_revision"] != previous["alerts_revision"]
+
+
+@pytest.mark.parametrize("has_shadow", [False, True])
+def test_radar_old_database_migrates_and_retired_signals_are_excluded(tmp_path, monkeypatch, has_shadow):
+    target = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(target) as conn:
+        conn.execute("""CREATE TABLE radar_log (
+            uid TEXT PRIMARY KEY, day TEXT NOT NULL, time TEXT, code TEXT NOT NULL, name TEXT, tag TEXT NOT NULL,
+            price REAL, pct REAL, d_pct REAL, d_amt_wan REAL, buy_net_wan REAL, abr REAL, dist_limit REAL,
+            p5 REAL, p15 REAL, p30 REAL, pclose REAL, score REAL, hit_limit INTEGER DEFAULT 0)""")
+        conn.execute("INSERT INTO radar_log(uid,day,code,tag,price) VALUES ('legacy','2026-12-11',?,'急速拉升',10)", (CODE,))
+        if has_shadow:
+            conn.execute("ALTER TABLE radar_log ADD COLUMN shadow INTEGER NOT NULL DEFAULT 0")
+    monkeypatch.setattr(db, "CACHE_DB", target)
+    db._init_cache()
+    day = datetime.now(sync._CHINA_TZ).date().isoformat()
+    sample = {"uid": "candidate", "code": CODE, "tag": "短窗15秒", "price": 10.,
+              "evidence_version": 1, "evidence": {"window_sec": 40, "base_price": 9.9}}
+    db.radar_log_insert(day, [sample, dict(sample, uid="retired", tag="蓄势吸筹"),
+                             dict(sample, uid="formal", tag="放量点火")])
+    db.radar_log_update([("formal", "p5", 10.1)])
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM radar_log").fetchone() == (4,)
+        evidence, price = conn.execute("SELECT evidence_json,p5 FROM radar_log WHERE uid='formal'").fetchone()
+        assert json.loads(evidence) == sample["evidence"] and price == 10.1
+    stats = db.radar_log_stats(36500)
+    assert {r["tag"] for r in stats} == {"急速拉升", "放量点火"}

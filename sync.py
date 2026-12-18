@@ -1,5 +1,6 @@
 """全市场行情同步引擎：交易日预检、批量截面日更、历史并发回补与收盘自动调度。"""
 from collections import OrderedDict, deque
+from bisect import bisect_left
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from datetime import date, datetime, timedelta, timezone
 import email.utils
@@ -2933,7 +2934,7 @@ def get_sync_manager_singleton():
 
 # ==================== 盘中大单与拉升异动雷达（默认关闭 · 双模式） ====================
 
-_RADAR_TAG_PRIORITY = {"蓄势吸筹": 0, "放量点火": 1, "急速拉升": 2, "冲板扫货": 3}
+_RADAR_TAG_PRIORITY = {"放量点火": 1, "急速拉升": 2, "冲板扫货": 3}
 _RADAR_FOCUS_INTERVAL = 1.0
 _RADAR_ALL_INTERVAL = 1.0     # 目标周期；单轮串行调度、最多 6 个在途批次，慢网时不叠加下一轮
 _RADAR_HORIZONS = (("p5", 300.0), ("p15", 900.0), ("p30", 1800.0))
@@ -2959,9 +2960,8 @@ def _is_radar_trading_time(now=None):
 
 
 def _radar_win_label(seconds):
-    if seconds < 50:
-        return f"{int(round(seconds))}秒"
-    return f"{max(1, int(round(seconds / 60.0)))}分"
+    minutes, seconds = divmod(max(0, int(round(seconds))), 60)
+    return (f"{minutes}分" if minutes else "") + (f"{seconds}秒" if seconds or not minutes else "")
 
 
 def _calc_limit_up(code, name, snap):
@@ -3010,7 +3010,7 @@ def _active_flow(outer, inner, base, price):
     return ratio, (d_out - d_in) * price
 
 
-_RUSH_TAG_BASE = {"冲板扫货": 16.0, "急速拉升": 11.0, "放量点火": 6.0, "蓄势吸筹": 3.0}
+_RUSH_TAG_BASE = {"冲板扫货": 16.0, "急速拉升": 11.0, "放量点火": 6.0}
 
 
 def _calc_rush_score(
@@ -3088,11 +3088,12 @@ class IntradayRadar:
         self._seq = 0
         self._active_day = ""
         self._in_session = False
-        self._history = {}       # code -> deque[(quote_seconds, price, pct, amount, outer, inner, quote_ts, bid_strong)]
+        self._history = {}       # code -> deque[(quote_seconds, price, pct, amount, outer, inner, quote_ts)]
         self._cooldown = {}      # code -> (last_alert_mono, priority)
         self._seen_changes = OrderedDict()  # (tm, code, t) -> None，秒级异动流去重
         self._day_hits = {}      # code -> {"count": int, "max_prio": int, "tags": set[str]}
         self._alerts = deque(maxlen=120)
+        self._alerts_revision = str(time.monotonic_ns())
         self._tracking = {}      # uid -> {"code", "t0", "done", "pclose_px", "pclose_at", "pclose_dirty"}
         self._track_by_code = {}  # code -> [uid]
         self._all_universe_cache = (0.0, [])
@@ -3193,6 +3194,7 @@ class IntradayRadar:
         self._cooldown.clear()
         self._day_hits.clear()
         self._alerts.clear()
+        self._alerts_revision = str(time.monotonic_ns())
         self._tracking.clear()
         self._track_by_code.clear()
         self._seen_changes.clear()
@@ -3203,6 +3205,7 @@ class IntradayRadar:
     def clear_alerts(self):
         with self._lock:
             self._alerts.clear()
+            self._alerts_revision = str(time.monotonic_ns())
             self._cooldown.clear()
             self._day_hits.clear()
         return self.snapshot()
@@ -3212,8 +3215,9 @@ class IntradayRadar:
             scope = self._scope
             focus_codes = list(self._focus_codes)
             tracked = list(self._track_by_code.keys())
+            recent = [a["code"] for a in self._alerts]
+        wl_codes = [r[0] for r in db.watchlist_load()]
         if scope == "focus":
-            wl_codes = [r[0] for r in db.watchlist_load()]
             merged = wl_codes + focus_codes + tracked
             valid = [c for c in dict.fromkeys(merged) if re.fullmatch(r"(?:sh|sz)\.\d{6}", c) and c != "sh.000001"]
             return valid[:400]
@@ -3221,12 +3225,15 @@ class IntradayRadar:
         with self._lock:
             u_ts, u_codes = self._all_universe_cache
         if u_codes and (now_m - u_ts) < 60.0:
-            return u_codes
-        universe = db.cache_universe_load()
-        all_codes = [c for c, _ in universe if re.fullmatch(r"(?:sh|sz)\.\d{6}", c)]
-        with self._lock:
-            self._all_universe_cache = (now_m, all_codes)
-        return all_codes
+            all_codes = u_codes
+        else:
+            universe = db.cache_universe_load()
+            all_codes = list(dict.fromkeys(c for c, _ in universe if re.fullmatch(r"(?:sh|sz)\.\d{6}", c)))
+            with self._lock:
+                self._all_universe_cache = (now_m, all_codes)
+        universe_set = set(all_codes)
+        priority = dict.fromkeys(c for c in wl_codes + focus_codes + recent if c in universe_set)
+        return [*priority, *(c for c in all_codes if c not in priority)]
 
     def _process_snapshots(self, snaps, now_mono=None, now_dt=None, *, generation=None, count_round=True, coverage=None):
         """纯内存滑动窗口增量检测（供后台轮询及单元测试直接调用），返回本轮新异动列表。"""
@@ -3250,7 +3257,6 @@ class IntradayRadar:
             self._rounds += int(count_round)
             min_delta_yuan = float(self._min_delta_wan) * 10000.0
             exclude_st = self._exclude_st
-            scope = self._scope
             focus_set = set(self._focus_codes)
 
             for code, snap in snaps.items():
@@ -3318,32 +3324,23 @@ class IntradayRadar:
                 inner = _num_or_none(snap.get("inner_vol"), 4)
                 if outer is None or inner is None or outer < 0 or inner < 0:
                     continue
-                bid_vol = float(snap.get("bid_vol") or 0.0)
-                ask_vol = float(snap.get("ask_vol") or 0.0)
-                bid_strong = bool(bid_vol > 0 and ask_vol > 0 and bid_vol >= ask_vol * 1.5)
-
                 hist = self._history.get(code)
                 if hist is None:
                     hist = deque(maxlen=240)  # 1 秒采样时仍需完整保留 3 分钟窗口
                     self._history[code] = hist
+                if hist and any(value < hist[-1][idx] for value, idx in ((amt, 3), (outer, 4), (inner, 5))):
+                    hist.clear()  # 累计计数回退后重新建基线，不能把两段数据拼成净买入。
                 while hist and tick - hist[0][0] > 200.0:
                     hist.popleft()
                 prev_price = hist[-1][1] if hist else price
-                hist.append((tick, price, pct, amt, outer, inner, qts, bid_strong))
+                hist.append((tick, price, pct, amt, outer, inner, qts))
 
                 # 该股至少累计 3 个不同行情帧才开始做增量判定，避免冷启动误报
                 if len(hist) < 3:
                     continue
 
-                base_1m = base_3m = hist[0]
-                for item in hist:
-                    if tick - item[0] <= 190.0:
-                        base_3m = item
-                        break
-                for item in hist:
-                    if tick - item[0] <= 65.0:
-                        base_1m = item
-                        break
+                base_1m = hist[bisect_left(hist, tick - 60, key=lambda frame: frame[0])]
+                base_3m = hist[bisect_left(hist, tick - 180, key=lambda frame: frame[0])]
                 dt_1m = max(1.0, tick - base_1m[0])
                 dt_3m = max(1.0, tick - base_3m[0])
                 if dt_3m < 15.0:
@@ -3356,7 +3353,7 @@ class IntradayRadar:
                 dist_limit = ((limit_up / price - 1.0) * 100.0) if limit_up > 0 else None
 
                 # 防冲高回落：距近 3 分钟最高价回落不超过 0.4%
-                hi_3m = max(it[1] for it in hist if tick - it[0] <= 190.0)
+                hi_3m = max(it[1] for it in hist if tick - it[0] <= 180.0)
                 if hi_3m > 0 and (hi_3m - price) / hi_3m * 100.0 > _RADAR_MAX_RETRACE_PCT:
                     continue
                 # 须站上当日分时均价（累计成交额 / 累计成交量）
@@ -3367,8 +3364,8 @@ class IntradayRadar:
                 if price < prev_price:
                     continue
 
-                d_pct_1m = pct - base_1m[2]
-                d_pct_3m = pct - base_3m[2]
+                d_pct_1m = (price / base_1m[1] - 1) * 100
+                d_pct_3m = (price / base_3m[1] - 1) * 100
                 d_amt_1m = max(0.0, amt - base_1m[3])
                 d_amt_3m = max(0.0, amt - base_3m[3])
                 abr_1m, net_1m = _active_flow(outer, inner, base_1m, price)
@@ -3397,23 +3394,6 @@ class IntradayRadar:
                     and abr_3m is not None and abr_3m >= 0.60
                 ):
                     tag, level = "放量点火", "low"
-                elif (
-                    scope == "focus"
-                    and len(hist) >= 4
-                    and dt_3m >= 45.0
-                    and -0.5 <= pct <= 4.0
-                    and 0.05 <= d_pct_3m < 0.8
-                    and d_amt_3m >= min_delta_yuan * 0.6
-                    and abr_3m is not None and abr_3m >= 0.65
-                    and net_3m >= min_delta_yuan * 0.25
-                ):
-                    # 蓄势吸筹（仅盯盘模式）：量涨价未涨 + 主动买占绝对优势，且逼近日高或连续3帧买盘厚托
-                    day_high = float(snap.get("high") or 0.0)
-                    near_high = day_high > 0 and (day_high - price) / day_high * 100.0 <= 0.35
-                    sustained_bid = all(it[7] for it in list(hist)[-3:])
-                    if near_high or sustained_bid:
-                        tag, level = "蓄势吸筹", "pre"
-
                 if not tag:
                     continue
 
@@ -3453,6 +3433,7 @@ class IntradayRadar:
                 )
 
                 quote_time = quote_meta["quote_asof"][11:]
+                base_show = base_1m if win_s == dt_1m else base_3m
                 uid = f"{today_str}-{qts[8:]}-{code}-{self._seq}"
                 alert = {
                     "id": self._seq,
@@ -3465,6 +3446,7 @@ class IntradayRadar:
                     "price": round(price, 2),
                     "pctChg": round(pct, 2),
                     "d_pct": round(d_pct_show, 2),
+                    "window_sec": win_s,
                     "d_amt_wan": amt_wan,
                     "buy_net_wan": net_wan,
                     "abr": abr_pct,
@@ -3475,6 +3457,10 @@ class IntradayRadar:
                     "hit_limit": 0 if (_num_or_none(snap.get("limit_up"), 4) or 0) > 0 else None,
                     "quote_date": quote_meta["quote_date"],
                     "quote_asof": quote_meta["quote_asof"],
+                    "evidence": {"window_sec": win_s, "quote_asof": quote_meta["quote_asof"],
+                                 "base_asof": _quote_stamp(base_show[6], now=now_dt).strftime("%Y-%m-%d %H:%M:%S"),
+                                 "base_price": base_show[1], "price": price, "return_kind": "price_return",
+                                 "detected_at": now_dt.isoformat()},
                     "detail": f"{_radar_win_label(win_s)}+{d_pct_show:.2f}% · 估算主动净买{net_wan:,}万 · 外盘占比{abr_pct}% · 距涨停{dist_txt}",
                 }
                 new_alerts.append(alert)
@@ -3500,7 +3486,7 @@ class IntradayRadar:
         return new_alerts
 
     def _fetch_live_changes(self):
-        """拉取服务端已算好的全市场秒级盘口异动流（火箭发射 / 大笔买入 / 封涨停板 / 有大买盘，~200ms/次）。"""
+        """拉取全市场盘口异动事件；实际延迟由网络与事件更新时间决定。"""
         params = {
             "type": "8201,8193,4,64",
             "ut": _CCA_UT,
@@ -3519,7 +3505,7 @@ class IntradayRadar:
         return rows
 
     def _ingest_live_changes(self, rows, now_mono, now_dt, focus_set, *, quotes=None, generation=None):
-        """将秒级盘口异动流过滤去重并写入雷达列表（不等待基线、2秒级出信号）。"""
+        """核验事件日期与报价后入列，不等待滑动窗口基线。"""
         if not rows:
             return 0
         today_str = now_dt.strftime("%Y-%m-%d")
@@ -3651,10 +3637,11 @@ class IntradayRadar:
                 if prev_best is not None and prio <= prev_best[0]:
                     continue
                 batch_best[code] = (prio, tm_int)
-                parsed_batch.append((tm_int, code, name, ev_t, price, pct, amt_wan, source_speed_pct, tag, level, detail, prio, limit_up))
+                parsed_batch.append((tm_int, code, name, ev_t, price, pct, amt_wan, source_speed_pct, tag, level, detail, prio, limit_up,
+                                     quote_stamp.strftime("%Y-%m-%d %H:%M:%S")))
 
             # 反序入队，使最新时间的事件最终排在 _alerts 最顶部
-            for tm_int, code, name, ev_t, price, pct, amt_wan, source_speed_pct, tag, level, detail, prio, limit_up in reversed(parsed_batch):
+            for tm_int, code, name, ev_t, price, pct, amt_wan, source_speed_pct, tag, level, detail, prio, limit_up, quote_asof in reversed(parsed_batch):
                 prev_cd = self._cooldown.get(code)
                 if prev_cd is not None and (now_mono - prev_cd[0]) < 45.0 and prio <= prev_cd[1]:
                     continue
@@ -3695,6 +3682,9 @@ class IntradayRadar:
                     "score_detail": "源事件类型优先级，不是窗口冲板评分",
                     "quote_date": today_str,
                     "quote_asof": today_str + " " + t_str,
+                    "evidence": {"event_asof": today_str + " " + t_str,
+                                 "quote_asof": quote_asof,
+                                 "detected_at": now_dt.isoformat()},
                     "hit_limit": 1 if ev_t == 4 else (0 if limit_up is not None else None),
                     "evidence_version": 1,
                     "detail": detail,
@@ -3730,6 +3720,7 @@ class IntradayRadar:
         stream_future = None
         stream_generation = None
         stream_after = 0.0
+        stream_rows = []
         while True:
             self._wake.clear()
             now_dt = _quote_now()
@@ -3785,39 +3776,48 @@ class IntradayRadar:
                 if stream_future is None and t_start >= stream_after:
                     stream_future = _LIVE_POOL.submit(self._fetch_live_changes)
                     stream_generation = generation
+                    stream_rows = []
 
                 coverage = {"fresh": 0}
-
-                def process_batch(batch):
-                    self._process_snapshots(batch, time.monotonic(), _quote_now(),
-                                            generation=generation, count_round=False, coverage=coverage)
-
-                snaps = _fetch_tencent_snapshots(targets, progress=None, timeout=2, attempts=1,
-                                                 max_pending=6, on_batch=process_batch)
-                received_at = _quote_now()
-                if not snaps:
-                    raise RuntimeError("未获取到有效实时快照")
-                fresh_count = coverage["fresh"]
-                if not fresh_count:
-                    raise RuntimeError("快照时间或价格校验未通过")
-
+                round_quotes = {}
                 if scope == "focus":
                     focus_set = set(targets)
                 else:
                     with self._lock:
                         focus_set = set(self._focus_codes)
-                if stream_future is not None and stream_future.done():
-                    try:
-                        live_rows = stream_future.result()
-                        current_rows = [row for row in live_rows if isinstance(row, dict)
-                                        and str(row.get("date") or "").replace("-", "") == received_at.strftime("%Y%m%d")]
-                        if stream_generation == generation and current_rows:
-                            self._ingest_live_changes(current_rows, time.monotonic(), received_at, focus_set,
-                                                      quotes=snaps, generation=generation)
-                        stream_after = time.monotonic() + (base_interval if current_rows else 30.0)
-                    except Exception:
-                        stream_after = time.monotonic() + 30.0
-                    stream_future = None
+
+                def process_stream():
+                    nonlocal stream_future, stream_after, stream_rows
+                    received_at = _quote_now()
+                    if stream_future is not None and stream_future.done():
+                        try:
+                            live_rows = stream_future.result()
+                            stream_rows = [row for row in live_rows if isinstance(row, dict)
+                                and str(row.get("date") or "").replace("-", "") == received_at.strftime("%Y%m%d")]
+                            stream_after = time.monotonic() + (base_interval if stream_rows else 30.0)
+                        except Exception:
+                            stream_rows = []
+                            stream_after = time.monotonic() + 30.0
+                        stream_future = None
+                    if stream_generation == generation and stream_rows:
+                        self._ingest_live_changes(stream_rows, time.monotonic(), received_at, focus_set,
+                                                  quotes=round_quotes, generation=generation)
+
+                def process_batch(batch):
+                    round_quotes.update(batch)
+                    self._process_snapshots(batch, time.monotonic(), _quote_now(),
+                                            generation=generation, count_round=False, coverage=coverage)
+                    # 核验完成的事件随报价批次立即入列，不等待最慢一批；保留报价供稍后到达的事件复用。
+                    process_stream()
+
+                snaps = _fetch_tencent_snapshots(targets, progress=None, timeout=2, attempts=1,
+                                                 max_pending=6, on_batch=process_batch)
+                process_stream()
+                if not snaps:
+                    raise RuntimeError("未获取到有效实时快照")
+                fresh_count = coverage["fresh"]
+                if not fresh_count:
+                    raise RuntimeError("快照时间或价格校验未通过")
 
                 with self._lock:
                     if generation != self._generation or not self._enabled:
@@ -3850,14 +3850,27 @@ class IntradayRadar:
 
             self._wake.wait(timeout=wait_sec)
 
-    def snapshot(self, since=None):
-        now_dt = datetime.now(_CHINA_TZ)
+    def snapshot(self, since=None, *, revision=None):
+        now_dt = _quote_now()
         trading = _is_radar_trading_time(now_dt)
         with self._lock:
             alerts = list(self._alerts)
+            latest_quotes = {}
+            for code in {a["code"] for a in alerts}:
+                hist = self._history.get(code)
+                if not hist:
+                    continue
+                frame = hist[-1]
+                stamp = _quote_stamp(frame[6], now=now_dt)
+                latest_quotes[code] = {
+                    "price": round(frame[1], 2), "pctChg": round(frame[2], 2),
+                    "quote_asof": stamp.strftime("%Y-%m-%d %H:%M:%S") if stamp else "",
+                    "quote_status": _quote_time_status(stamp, now_dt.date().isoformat(), now=now_dt),
+                }
             max_id = self._seq
             incremental = False
-            if since is not None and 0 <= since <= max_id:
+            if (since is not None and 0 <= since <= max_id
+                    and revision in (None, self._alerts_revision)):
                 alerts = [a for a in alerts if a["id"] > since]
                 incremental = True
             return {
@@ -3878,7 +3891,9 @@ class IntradayRadar:
                 "error": self._error,
                 "max_id": max_id,
                 "incremental": incremental,
+                "alerts_revision": self._alerts_revision,
                 "alerts": alerts,
+                "latest_quotes": latest_quotes,
             }
 
 

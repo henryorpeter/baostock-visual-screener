@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=211" />
+  <link rel="stylesheet" href="/static/app.css?v=215" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=171" />
   <script src="/static/access.js?v=1" defer></script>
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=214" defer></script>
+  <script src="/static/app.js?v=218" defer></script>
   <script src="/static/review-toolbox.js?v=166" defer></script>
   <script src="/static/market-live.js?v=4" defer></script>
 </head>
@@ -56,7 +56,7 @@
           <circle cx="7" cy="7" r="4.8" fill="none" stroke="currentColor" stroke-width="1.5" />
           <line x1="10.6" y1="10.6" x2="14" y2="14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
         </svg>
-        <input id="globalSearchInput" type="text" autocomplete="off" placeholder="搜索股票代码或简称" aria-label="搜索股票代码或中文名称" />
+        <input id="globalSearchInput" type="text" autocomplete="off" placeholder="代码或名称" aria-label="搜索股票代码或中文名称" />
         <kbd class="kbd-hint">/</kbd>
         <div class="search-dropdown hidden" id="globalSearchResults"></div>
       </div>
@@ -580,7 +580,6 @@
             <button class="radar-pill lvl-high" data-tag="冲板扫货" type="button">冲板 <span class="rp-cnt">0</span></button>
             <button class="radar-pill lvl-mid" data-tag="急速拉升" type="button">急拉 <span class="rp-cnt">0</span></button>
             <button class="radar-pill lvl-low" data-tag="放量点火" type="button">点火 <span class="rp-cnt">0</span></button>
-            <button class="radar-pill lvl-pre" data-tag="蓄势吸筹" type="button" title="仅盯盘模式：价未拉但主动买盘持续吸筹">蓄势 <span class="rp-cnt">0</span></button>
           </div>
           <div class="radar-status-row">
             <div class="radar-status-bar" id="radarStatusBar">已关闭 · 默认不占资源</div>

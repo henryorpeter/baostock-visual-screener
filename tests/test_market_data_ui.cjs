@@ -145,7 +145,24 @@ const event={id:10,code:'sz.000001',name:'来源异动',tag:'急速拉升',detai
  quote_asof:'2026-12-11 14:32:17',quote_date:'2026-12-11',time:'14:32:17',rush_score:99,abr:null,buy_net_wan:null,d_pct:null};
 assert.equal(context.formatRadarCompact(event),event.detail);
 assert.equal(context.formatRadarCompact({d_pct:null,buy_net_wan:null}),'测量数据未核验');
-assert.equal(context.formatRadarCompact({d_pct:1.2,buy_net_wan:20,abr:70,dist_limit:2}),'+1.2% · 估净20万(70%) · 距板2.0%');
+assert.equal(context.formatRadarCompact({d_pct:1.2,buy_net_wan:20,abr:70,dist_limit:2}),'短时+1.20% · 估净20万(70%) · 距板2.0%');
+assert.equal(context.formatRadarCompact({d_pct:1.52,window_sec:63,buy_net_wan:20,abr:70,dist_limit:2}),'1分3秒+1.52% · 估净20万(70%) · 距板2.0%');
+const olderRise={id:90,code:'sz.000002',tag:'急速拉升',quote_asof:day+' 10:00:00'};
+const newerIgnition={id:91,code:'sz.000002',tag:'放量点火',quote_asof:day+' 10:04:00'};
+const lateOldEvent={id:92,code:'sz.000002',tag:'冲板扫货',quote_asof:day+' 09:59:00'};
+const removedAlerts=[{id:94,code:'sz.000003',tag:'蓄势吸筹',quote_asof:day+' 10:06:00'},
+ {id:93,code:'sz.000002',tag:'蓄势吸筹',quote_asof:day+' 10:05:00'}];
+const mixed=[...removedAlerts,lateOldEvent,newerIgnition,olderRise];
+assert.equal(context.groupRadarAlerts(mixed)[0].id,91,'a late-arriving old event must not cover a newer signal');
+assert.equal(context.groupRadarAlerts(mixed).length,1,'removed signals must not remain in All or its count');
+assert.equal(context.groupRadarAlerts(mixed,'蓄势吸筹').length,0);
+const riseGroup=context.groupRadarAlerts(mixed,'急速拉升');
+assert.equal(riseGroup.length,1,'a later ignition signal must not hide the earlier rise from the rise filter');
+assert.equal(riseGroup[0].id,90);assert.equal(riseGroup[0].count,3,'count only the three retained signal categories');
+const markup=fs.readFileSync(path.join(__dirname,'../static/index.html'),'utf8');
+assert.deepEqual(Array.from(markup.matchAll(/class="radar-pill[^\"]*" data-tag="([^\"]+)"/g),m=>m[1]),['ALL','冲板扫货','急速拉升','放量点火']);
+context.state.radar={alerts:mixed};context.state.radarTagFilter='急速拉升';context.state.radarSort='time';
+assert.equal(context.visibleRadarAlerts()[0].id,90);
 context.state.radar={enabled:true,alerts:[event]};context.state.radarView='alerts';context.state.radarTagFilter='ALL';context.state.radarSort='score';
 context.renderRadarPanel(true);
 const radar=element('radarAlertList').innerHTML;
@@ -160,8 +177,32 @@ context.state.radar.alerts=[{id:1,code:'sz.000002',name:'窗口信号',tag:'急�
 context.renderRadarPanel(true);
 assert.match(element('radarAlertList').innerHTML,/(?=.*冲板指数 80\/99)(?=.*外内盘增量按当前价估算，非逐笔成交净额)/s,'window radar retains its score and explicitly labels the net amount estimate');
 assert.doesNotMatch(element('radarAlertList').innerHTML,/事件P/);
-context.state.radarStats=[{tag:'急速拉升',n:10,p5:{n:4,avg:1,win:75},limit_rate:33.33,limit_hits:1,limit_samples:3}];
+// A quote-only heartbeat updates two text nodes; trigger evidence and the chart DOM stay intact.
+const measured={id:101,code:'sz.000002',name:'窗口信号',tag:'急速拉升',time:'10:05:40',quote_asof:day+' 10:05:40',quote_date:day,
+ price:10.2,pctChg:2,d_pct:2,window_sec:40,buy_net_wan:20,abr:70,rush_score:80};
+context.state.radar={enabled:true,alerts:[measured],latest_quotes:{[measured.code]:{price:10.21,pctChg:2.1,quote_asof:day+' 10:06:00',quote_status:'live'}}};
+context.state.radarTagFilter='ALL';context.renderRadarPanel(true);
+const quoteHost=element('radarAlertList'), renderedQuoteHtml=quoteHost.innerHTML;
+assert.match(renderedQuoteHtml,/>10\.21</);assert.match(renderedQuoteHtml,/触发 10:05:40/);
+assert.match(renderedQuoteHtml,/触发价10\.20/);assert.match(renderedQuoteHtml,/40秒\+2\.00%/);
+const pxText={},pctText={},pxNode={title:'',querySelector:cls=>cls==='.radar-px-price'?pxText:pctText};
+const quoteCard={...node(),dataset:{code:measured.code},querySelector:()=>pxNode};
+const originalQuery=quoteHost.querySelectorAll;quoteHost.querySelectorAll=()=>[quoteCard];
+context.state.radar.latest_quotes[measured.code]={price:10.22,pctChg:2.2,quote_asof:day+' 10:06:03',quote_status:'live'};
+context.renderRadarPanel();
+assert.equal(pxText.textContent,'10.22');assert.match(pctText.textContent,/2\.20%/);
+assert.equal(quoteHost.innerHTML,renderedQuoteHtml,'quote refresh must not rebuild the list or restart mini charts');
+assert.equal(measured.price,10.2,'the price used by the outcome ledger stays fixed');
+context.state.radar.latest_quotes[measured.code].quote_status='stale';context.renderRadarPanel();
+assert.equal(pxText.textContent,'--');assert.equal(pctText.textContent,'--');assert.match(pxNode.title,/报价待更新/);
+context.state.radar.latest_quotes[measured.code]={price:99,pctChg:99,quote_asof:prior+' 15:00:00',quote_status:'snapshot'};
+assert.equal(context.radarDisplayQuote(measured).price,10.2,'an older quote cannot replace newer trigger evidence');
+assert.match(context.radarDisplayQuote(measured).label,/触发价/);
+quoteHost.querySelectorAll=originalQuery;
+context.state.radarStats=[{tag:'急速拉升',n:10,p5:{n:4,avg:1,win:75},limit_rate:33.33,limit_hits:1,limit_samples:3},
+ {tag:'蓄势吸筹',n:25}];
 context.renderRadarStats(element('radarStatsProof'));
+assert.doesNotMatch(element('radarStatsProof').innerHTML,/蓄势/,'removed signals must not remain in cached outcome statistics');
 assert.match(element('radarStatsProof').innerHTML,/<small>1\/3<\/small>/,'touch rate denominator must include only samples with a verified limit price');
 assert.match(element('radarStatsProof').innerHTML,/上涨占比.*报价后续表现/s);
 assert.doesNotMatch(element('radarStatsProof').innerHTML,/胜率|<small>1\/10<\/small>/,'quote changes are not actual trade win rate');
