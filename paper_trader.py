@@ -263,7 +263,8 @@ def _buy_approval(item, quote, cfg, cash, remaining):
     day = _completed_market_day()
     signal_day = item.get("signal_date")
     if signal_day == quote["date"] and item.get("analysis_mode") in ("intraday", "latest_close"):
-        error = _execution_quote_error({**quote, "quote_ts": item.get("signal_ts")}, _now_cn())
+        # Analysis covers a market scan; fills still require their own 15-second quote.
+        error = _execution_quote_error({**quote, "quote_ts": item.get("signal_ts")}, _now_cn(), max_age_seconds=120)
         if error:
             return denied("候选分析已过期，请按最新行情重新精选")
         if _quote_conflicts(quote, item["signal_ts"], item.get("price")):
@@ -276,6 +277,9 @@ def _buy_approval(item, quote, cfg, cash, remaining):
     if item.get("data_revision", version[2]) != version[2]:
         return denied("精选后行情或股票池已更新，请重新精选")
     with db.connect() as conn:
+        if conn.execute("SELECT 1 FROM paper_trades WHERE code=? AND trade_date=? AND action='SELL' LIMIT 1",
+                        (item["code"], quote["date"])).fetchone():
+            return denied("该股今日已卖出，下一交易日再评估买入")
         row = conn.execute("SELECT close FROM daily WHERE code=? AND date=?", (item["code"], day)).fetchone()
     if not row or not _finite(row[0]) or row[0] <= 0:
         return denied("候选历史日线不完整")
@@ -297,7 +301,7 @@ def _paper_session_error(now):
     return ""
 
 
-def _execution_quote_error(quote, now):
+def _execution_quote_error(quote, now, *, max_age_seconds=15):
     error = _paper_session_error(now)
     if error:
         return error
@@ -314,7 +318,7 @@ def _execution_quote_error(quote, now):
     except (TypeError, ValueError):
         return "实时行情缺少有效时间戳"
     age = (now - stamp).total_seconds()
-    if quote.get("date") != now.date().isoformat() or stamp.date() != now.date() or not 0 <= age <= 120:
+    if quote.get("date") != now.date().isoformat() or stamp.date() != now.date() or not 0 <= age <= max_age_seconds:
         return "实时行情过期或时间不匹配，暂停模拟成交"
     if _paper_session_error(stamp):
         return "报价不在连续竞价时段，暂停模拟成交"
@@ -470,23 +474,13 @@ def _mode_quota(cfg, cash, remaining, *, mode="ordinary", tail_enabled=None):
     }
 
 
-def _tail_quote_error(quote, now):
-    error = _execution_quote_error(quote, now)
-    if error:
-        return error
-    stamp = datetime.strptime(quote["quote_ts"], "%Y%m%d%H%M%S").replace(tzinfo=_CHINA_TZ)
-    if (now - stamp).total_seconds() > 15:
-        return "尾盘隔日策略需连续竞价时段内且不超过15秒的有效报价"
-    return ""
-
-
 def _tail_buy_error(cfg, now, quote=None):
     if not cfg.get("tail_nextday_enabled"):
         return ""
     if _paper_session_error(now) or not cfg["tail_buy_start"] <= now.strftime("%H:%M") < cfg["tail_buy_end"]:
         return f"尾盘策略仅在 {cfg['tail_buy_start']}–{cfg['tail_buy_end']} 前新建仓"
     if quote is not None:
-        error = _tail_quote_error(quote, now)
+        error = _execution_quote_error(quote, now)
         if error:
             return error
         stamp = quote["quote_ts"][8:10] + ":" + quote["quote_ts"][10:12]
@@ -503,7 +497,7 @@ def _new_tail_exit_plan(cfg):
 
 def _tail_exit_signal(pos, quote, now):
     """Only observed, monotonic next-session quotes can form a peak; never use daily high."""
-    error = _tail_quote_error(quote, now)
+    error = _execution_quote_error(quote, now)
     if error:
         raise ValueError(error)
     try:
@@ -1927,7 +1921,7 @@ class PaperTradingManager:
                     now_dt = _now_cn()
                     hm = now_dt.strftime("%H:%M")
                     fast_watch = cfg.get("tail_nextday_enabled")
-                    in_session = not _paper_session_error(now_dt) and (fast_watch or hm >= "09:35")
+                    in_session = not _paper_session_error(now_dt)
                     if in_session:
                         interval = 5. if fast_watch else 60.
                         for mode in ("tail", "ordinary"):
@@ -1939,7 +1933,7 @@ class PaperTradingManager:
                                     # A failed/empty scan also consumes this minute's attempt.
                                     self._last_tail_scan_at = time.monotonic()
                             else:
-                                if not cfg.get("enabled") or hm < "09:35" or time.monotonic() - self._last_ordinary_cycle_at < 60:
+                                if not cfg.get("enabled") or time.monotonic() - self._last_ordinary_cycle_at < 60:
                                     continue
                                 self._last_ordinary_cycle_at = time.monotonic()
                                 allow_buy = hm >= "14:35" or (hm >= "09:40" and self._last_buy_day != now_dt.strftime("%Y-%m-%d"))
@@ -2515,8 +2509,6 @@ class PaperTradingManager:
                 if sell_reason:
                     now_dt = _now_cn()
                     error = _execution_quote_error(q, now_dt)
-                    if not error and p.get("exit_plan"):
-                        error = _tail_quote_error(q, now_dt)
                     if error:
                         remaining.append((p, cur_px))
                         actions.append(f"跳过{p['name']}：{error}")

@@ -806,6 +806,7 @@ def test_noncontinuous_session_never_records_paper_fills(paper_db, monkeypatch, 
 
 
 @pytest.mark.parametrize("patch", [{"source": "本地日线"}, {"quote_ts": "20261210095000"},
+                                   {"quote_ts": "20261210095944"},
                                    {"quote_ts": "20261210100001"}, {"date": "2026-12-09"},
                                    {"quote_ts": None}, {"tradable": False}, {"price": float("nan")}])
 def test_unverified_quotes_cannot_buy_or_liquidate_positions(paper_db, monkeypatch, patch):
@@ -840,6 +841,15 @@ def test_execution_rejects_fresh_tick_from_outside_session(clock, stamp):
     assert not pt._execution_quote_error(dict(q, quote_ts=now.strftime("%Y%m%d%H%M%S")), now)
 
 
+@pytest.mark.parametrize("age, allowed", [(-1, False), (0, True), (15, True), (16, False), (120, False)])
+def test_execution_quote_must_be_within_fifteen_seconds(age, allowed):
+    now = datetime.fromisoformat("2026-12-10T10:00:00+08:00")
+    q = dict(source="腾讯行情", date="2026-12-10",
+             quote_ts=(now - pt.timedelta(seconds=age)).strftime("%Y%m%d%H%M%S"),
+             price=10., pctChg=0., tradable=True)
+    assert (not pt._execution_quote_error(q, now)) is allowed
+
+
 def test_intraday_fill_must_follow_the_signal_quote(paper_db, monkeypatch):
     now = datetime.fromisoformat("2026-12-10T10:00:05+08:00")
     monkeypatch.setattr(pt, "_now_cn", lambda: now)
@@ -854,6 +864,20 @@ def test_intraday_fill_must_follow_the_signal_quote(paper_db, monkeypatch):
     assert allowed() and allowed(quote_ts="20261210100004", price=10.1)
     assert not allowed(quote_ts="20261210100002")
     assert not allowed(price=10.1)
+
+
+@pytest.mark.parametrize("signal_age, allowed", [(120, True), (121, False)])
+def test_analysis_age_is_separate_from_fresh_execution_quote(paper_db, monkeypatch, signal_age, allowed):
+    now = datetime.fromisoformat("2026-12-10T10:00:00+08:00")
+    monkeypatch.setattr(pt, "_now_cn", lambda: now)
+    with db.connect() as conn:
+        conn.execute("INSERT INTO daily(code,date,close) VALUES ('sh.600001','2026-12-09',10)")
+    item = dict(code="sh.600001", name="测试", price=10., analysis_mode="intraday",
+                history_date="2026-12-09", signal_date="2026-12-10",
+                signal_ts=(now - pt.timedelta(seconds=signal_age)).strftime("%Y%m%d%H%M%S"))
+    q = dict(price=10., prev_close=10., pctChg=0., date="2026-12-10", source="腾讯行情",
+             quote_ts=now.strftime("%Y%m%d%H%M%S"), tradable=True, is_st=False, limit_up=11., limit_down=9.)
+    assert pt._buy_approval(item, q, pt.get_config(), 100000., [])["allowed"] is allowed
 
 
 @pytest.mark.parametrize("patch", [{"code": "sz.000002"}, {"pctChg": 8.}, {"close": 10.005}, {"low": 10.1}])
@@ -911,6 +935,16 @@ def test_atomic_ledger_rejects_duplicate_fills_and_stale_balances(paper_db):
         db.paper_execute_sell(held["code"], sell, 101183.87)
     assert not db.paper_positions_load() and len(db.paper_trades_load()) == 2
     assert db.paper_account_get()["cash"] == 100089.43
+
+    pos, trade = buy(held["code"])
+    pos["buy_date"] = trade["trade_date"] = "2026-12-10"
+    with pytest.raises(ValueError, match="今日已卖出"):
+        db.paper_execute_buy(pos, trade, 99084.42)
+    assert not db.paper_positions_load() and len(db.paper_trades_load()) == 2
+    assert db.paper_account_get()["cash"] == 100089.43
+    pos["buy_date"] = trade["trade_date"] = "2026-12-11"
+    db.paper_execute_buy(pos, trade, 99084.42)
+    assert len(db.paper_positions_load()) == 1 and len(db.paper_trades_load()) == 3
 
 
 @pytest.mark.parametrize("order_path", ["manual", "auto"])
@@ -1613,3 +1647,56 @@ def test_confirm_rounds_require_new_valid_signals_and_reset_on_rejection(paper_d
     item["signal_ts"] = now.strftime("%Y%m%d%H%M%S")
     manager.run_cycle()
     assert len(db.paper_trades_load()) == 1
+
+
+def test_stop_exit_cannot_reenter_same_day_even_after_restart(paper_db, monkeypatch):
+    dates = _seed_policy_market(80, count=2)
+    now = (pd.Timestamp(dates[-1]) + pd.offsets.BDay()).to_pydatetime().replace(hour=10, tzinfo=pt._CHINA_TZ)
+    monkeypatch.setattr(pt, "_now_cn", lambda: now)
+    pt.save_config({"enabled": True, "max_positions": 2, "min_score": 50, "slippage_bps": 0.})
+    quotes, items = {}, []
+    for rank, code in enumerate(("sh.600001", "sh.600002")):
+        price = float(db._cache_read(code, dates[-1], dates[-1]).close.iloc[0])
+        quotes[code] = dict(price=price, prev_close=price, pctChg=0., date=now.date().isoformat(),
+                            quote_ts=now.strftime("%Y%m%d%H%M%S"), source="腾讯行情", is_st=False,
+                            tradable=True, limit_up=round(price*1.1, 2), limit_down=round(price*.9, 2))
+        items.append(dict(code=code, name="测试", price=price, score=90-rank, strategies=["2560战法"],
+                          strategy_main="2560战法", amount_yi=3., reason="仍满足候选条件", draw_note="",
+                          stop_loss=round(price*.97, 2), take_profit=None, signal_date=now.date().isoformat(),
+                          signal_ts=now.strftime("%Y%m%d%H%M%S"), history_date=dates[-1], analysis_mode="intraday"))
+    monkeypatch.setattr(pt, "select_good_stocks", lambda **kw: {"items": items})
+    monkeypatch.setattr(pt.PaperTradingManager, "_latest_prices_for",
+                        lambda self, codes, live=True: {code: dict(quotes[code]) for code in codes})
+    pos = dict(code=items[0]["code"], name="测试", shares=100, cost_price=12., buy_fee=5.01,
+               buy_date=dates[-1], high_water=12., stop_loss=11.5, take_profit=13.)
+    trade = dict(code=pos["code"], name=pos["name"], shares=100, price=12., amount=1200., fee=5.01,
+                 trade_date=dates[-1], trade_time="10:00:00")
+    db.paper_account_get()
+    db.paper_execute_buy(pos, trade, 98794.99)
+
+    result = pt.get_manager().run_cycle()
+    assert any("今日已卖出" in action for action in result["actions"])
+    assert [p["code"] for p in db.paper_positions_load()] == [items[1]["code"]]
+    assert [(t["action"], t["code"]) for t in reversed(db.paper_trades_load())] == [
+        ("BUY", items[0]["code"]), ("SELL", items[0]["code"]), ("BUY", items[1]["code"])]
+
+    restarted = pt.PaperTradingManager()
+    result = restarted.run_cycle()
+    assert any("今日已卖出" in action for action in result["actions"])
+    ok, message = restarted.manual_buy(items[0]["code"])
+    assert not ok and "今日已卖出" in message
+    assert len(db.paper_trades_load()) == 3
+
+
+@pytest.mark.parametrize("hm, expected", [("09:29", []), ("09:30", [False]), ("09:34", [False]), ("09:40", [True])])
+def test_ordinary_scheduler_checks_positions_from_market_open(paper_db, monkeypatch, hm, expected):
+    pt.save_config({"enabled": True, "tail_nextday_enabled": False})
+    monkeypatch.setattr(pt, "_now_cn", lambda: datetime.fromisoformat(f"2026-12-10T{hm}:00+08:00"))
+    manager, calls = pt.get_manager(), []
+    def cycle(*, manual, allow_buy, mode):
+        assert not manual and mode == "ordinary"
+        calls.append(allow_buy)
+    monkeypatch.setattr(manager, "run_cycle", cycle)
+    monkeypatch.setattr(manager._wake, "wait", lambda timeout: manager._stop.set())
+    manager._loop()
+    assert calls == expected

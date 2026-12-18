@@ -1000,6 +1000,9 @@ def paper_execute_buy(pos, trade, new_cash):
             raise ValueError("持仓与买入交割信息不一致，取消新开仓")
         if conn.execute("SELECT 1 FROM paper_positions WHERE code=?", (pos["code"],)).fetchone():
             raise ValueError("该股已在持仓中，取消重复买入")
+        if conn.execute("SELECT 1 FROM paper_trades WHERE code=? AND trade_date=? AND action='SELL' LIMIT 1",
+                        (pos["code"], trade["trade_date"])).fetchone():
+            raise ValueError("该股今日已卖出，下一交易日再评估买入")
         _paper_cash_update(conn, trade, new_cash, now_s, buy=True)
         conn.execute(
             "INSERT INTO paper_positions "
