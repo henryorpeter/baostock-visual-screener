@@ -190,11 +190,17 @@ def fetch(kind, **params):
             return abnormal.fetch(kind, **params)
         except abnormal.DataError as exc:
             raise SourceError(str(exc)) from exc
+    now = sync._quote_now()
+    auction = (kind == "live" and now.weekday() < 5 and "09:15" <= now.strftime("%H:%M") < "09:30"
+               and params.get("date", now.date().isoformat()) == now.date().isoformat())
+    phase = sync._market_phase(now) if kind == "live" else None
     query = {}
     if kind in _LISTS:
         path, ttl = _LISTS[kind]
         if kind in ("live", "dragon") and params.get("date"):
             query["trade_date"] = params["date"]
+        if auction:
+            query["trade_date"], ttl = now.date().isoformat(), 5
     elif kind == "theme":
         path, ttl = "/public/theme-library/" + params["id"], 300
     elif kind in ("dragon-seat", "dragon-seat-stock"):
@@ -208,7 +214,7 @@ def fetch(kind, **params):
     if not slot["lock"].acquire(timeout=12):
         raise SourceError("数据源请求繁忙，请稍后重试")
     try:
-        if slot["data"] is not None and time.monotonic() - slot["ts"] < ttl:
+        if slot["data"] is not None and slot.get("phase") == phase and time.monotonic() - slot["ts"] < ttl:
             return {**slot["data"], "cached": True}
         try:
             if kind == "dragon-seat":
@@ -225,15 +231,29 @@ def fetch(kind, **params):
                 response.raise_for_status()
                 data = _validate(kind, response.json(), params)
         except SourceError:
-            raise
+            if not auction:
+                raise
+            data = {"trade_date": now.date().isoformat(), "intraday_points": [], "live_items": []}
         except Exception as exc:
-            raise SourceError("复盘数据暂不可用，请稍后重试") from exc
+            if not auction:
+                raise SourceError("复盘数据暂不可用，请稍后重试") from exc
+            data = {"trade_date": now.date().isoformat(), "intraday_points": [], "live_items": []}
+        if auction:
+            quote = sync.fetch_intraday_minute("sh.000001", include_auction=False)
+            if data.get("trade_date") != now.date().isoformat():
+                data = {"trade_date": now.date().isoformat(), "intraday_points": [], "live_items": []}
+            data = {**data, "phase": "auction",
+                    "intraday_points": [p for p in data["intraday_points"] if p["minute_time"] <= now.strftime("%H:%M:%S")],
+                    "live_items": [item for item in data["live_items"] if datetime.fromisoformat(item["published_at"]) <= now],
+                    "auction_quote": quote if quote and quote.get("data_status") == "available" else None}
+            if data.get("previous_close") is None and data["auction_quote"]:
+                data["previous_close"] = quote["prev_close"]
         result = {
             "source": SOURCE,
             "fetched_at": datetime.now(sync._CHINA_TZ).isoformat(timespec="seconds"),
             "cached": False, "data": data,
         }
-        slot["data"], slot["ts"] = result, time.monotonic()
+        slot["data"], slot["ts"], slot["phase"] = result, time.monotonic(), phase
         return result
     finally:
         slot["lock"].release()

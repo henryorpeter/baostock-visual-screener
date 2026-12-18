@@ -172,6 +172,13 @@ def _quote_time_status(stamp, expected_date=None, now=None):
     return "stale"
 
 
+def _is_auction_quote(stamp, now):
+    return bool(stamp and now.weekday() < 5 and stamp.date() == now.date() and stamp <= now
+                and "09:15" <= now.strftime("%H:%M") < "09:30"
+                and "09:15" <= stamp.strftime("%H:%M") < "09:30"
+                and ((now - stamp).total_seconds() <= 90 or stamp.strftime("%H:%M") >= "09:25"))
+
+
 def _snapshot_quote_metadata(snap, expected_date, now=None):
     if not snap:
         return {"quote_date": "", "quote_asof": "", "quote_ts": "", "quote_status": "unavailable"}
@@ -828,6 +835,7 @@ def fetch_intraday_auction_curve(code, trade_date=None):
             "hhmm": t_str[:5],
             "sec": sec_offset,
             "price": round(px, 3),
+            "prev_close": round(prev_close, 3),
             "pct": round(pct, 2),
             "vol": vol_shares,
             "amt": round(px * vol_shares, 2),
@@ -1048,6 +1056,7 @@ def fetch_live_orderbook(code):
     res = {
         "code": code,
         "date": stamp.date().isoformat(),
+        "name": str(qt[1]).strip(),
         "quote_ts": raw_ts,
         "quote_time": q_time,
         "price": round(price, 2),
@@ -1154,7 +1163,57 @@ def fetch_intraday_mini_batch(codes):
     return result
 
 
+def _auction_intraday(code, include_auction, now_dt):
+    # There is no continuous-session minute series yet. Use dated quotes,
+    # never yesterday's minutes or an invented 09:30 opening trade.
+    today = now_dt.date().isoformat()
+    snapshot = fetch_index_quote(code) if code == "sh.000001" else fetch_live_orderbook(code)
+    stamp = _quote_stamp((snapshot or {}).get("quote_ts"), now=now_dt)
+    cutoff = min(now_dt, now_dt.replace(hour=9, minute=29, second=59))
+    if not _is_auction_quote(stamp, cutoff) or (snapshot or {}).get("code") != code:
+        snapshot = None
+    auction = fetch_intraday_auction_curve(code, today) if include_auction else []
+    price = (snapshot or {}).get("price")
+    previous = (snapshot or {}).get("prev_close") or (auction[-1].get("prev_close") if auction else None)
+    quote_time = (snapshot or {}).get("quote_time", "")
+    if snapshot and not auction and include_auction:
+        auction = [{"time": quote_time, "hhmm": quote_time[:5],
+                    "sec": stamp.hour * 3600 + stamp.minute * 60 + stamp.second - 33300,
+                    "price": price, "pct": snapshot.get("pctChg"), "vol": None, "amt": None,
+                    "observed_quote": True}]
+    return {
+        "code": code, "name": (snapshot or {}).get("name", ""), "date": today,
+        "phase": "auction", "data_status": "available" if snapshot or auction else "waiting",
+        "quote_time": quote_time, "quote_ts": (snapshot or {}).get("quote_ts"),
+        "is_live": True, "prev_close": previous,
+        "no_price_limit": (snapshot or {}).get("no_price_limit") is True,
+        "limit_up": (snapshot or {}).get("limit_up"), "limit_down": (snapshot or {}).get("limit_down"),
+        "quote": {"date": today if snapshot else None, "quote_time": quote_time,
+                  "quote_ts": (snapshot or {}).get("quote_ts"), "close": price,
+                  "pctChg": (snapshot or {}).get("pctChg"), "open": None, "high": None, "low": None,
+                  "no_price_limit": (snapshot or {}).get("no_price_limit") is True,
+                  "limit_up": (snapshot or {}).get("limit_up"), "limit_down": (snapshot or {}).get("limit_down"),
+                  "amp": None, "turn": None, "amount": None, "volume": None, "is_live": bool(snapshot)},
+        "points": [], "auction_points": auction,
+        "orderbook": (snapshot or {}).get("orderbook"), "ticks": [],
+    }
+
+
 def fetch_intraday_minute(code, include_auction=True):
+    """Show dated auction quotes until the first continuous-session minute arrives."""
+    if not isinstance(code, str) or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
+        return None
+    now = _quote_now()
+    hm = now.strftime("%H:%M")
+    if now.weekday() < 5 and "09:15" <= hm < "09:30":
+        return _auction_intraday(code, include_auction, now)
+    result = _fetch_continuous_intraday(code, include_auction)
+    if now.weekday() < 5 and "09:30" <= hm < "09:31" and (result is None or result.get("date") != now.date().isoformat() or not result["points"]):
+        return _auction_intraday(code, include_auction, now)
+    return result
+
+
+def _fetch_continuous_intraday(code, include_auction=True):
     """按需拉取单只 A 股当日实时分时（价格/均价VWAP/分时量）与盘口快照（含可选 09:15~09:25 竞价曲线）。"""
     global _INTRADAY_OFFLINE_UNTIL, _INTRADAY_FAIL_STREAK
     if not isinstance(code, str) or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
@@ -1445,7 +1504,8 @@ def fetch_index_quote(code="sh.000001"):
         return None
     trade_date = stamp.date().isoformat()
     quote_time = stamp.strftime("%H:%M:%S")
-    is_live = now_dt.weekday() < 5 and _quote_time_status(stamp, now=now_dt) == "live"
+    auction = _is_auction_quote(stamp, now_dt)
+    is_live = now_dt.weekday() < 5 and (_quote_time_status(stamp, now=now_dt) == "live" or auction)
 
     res = {
         "available": True,
@@ -1459,6 +1519,7 @@ def fetch_index_quote(code="sh.000001"):
         "change": round(change, 2),
         "pctChg": round(pct_chg, 2),
         "amount_yi": round(amt_wan / 10000.0, 2) if amt_wan > 0 else None,
+        "phase": "auction" if auction else None,
         "date": trade_date,
         "quote_time": quote_time,
         "quote_ts": parts[30].strip(),
@@ -5266,11 +5327,14 @@ def fetch_hot_ranks(force=False):
     with _HOT_LOCK:
         observed = _HOT_CACHE["data"]
     with _HOT_FETCH_LOCK:
-        today = datetime.now(_CHINA_TZ).date().isoformat()
+        now = _quote_now()
+        today = now.date().isoformat()
+        phase = _market_phase(now)
         with _HOT_LOCK:
             cached = _HOT_CACHE["data"]
             ttl = 5 if cached and cached.get("stale") else _HOT_TTL
             if (cached is not None and _HOT_CACHE.get("day") == today
+                    and _HOT_CACHE.get("phase", phase) == phase
                     and (cached is not observed or (not force and requested_at - _HOT_CACHE["ts"] < ttl))):
                 return cached
         result = _refresh_hot_ranks()
@@ -5296,7 +5360,7 @@ def fetch_hot_ranks(force=False):
             except (ValueError, sqlite3.Error):
                 pass
         with _HOT_LOCK:
-            _HOT_CACHE.update(ts=time.monotonic(), day=today, data=result)
+            _HOT_CACHE.update(ts=time.monotonic(), day=today, phase=phase, data=result)
         return result
 
 
@@ -5351,7 +5415,9 @@ def _refresh_hot_ranks():
         snap = snaps.get(code) or {}
         peer = peer_map.get(code)
         quote_meta = _snapshot_quote_metadata(snap, trade_date)
-        valid = quote_meta["quote_status"] in ("live", "snapshot")
+        if quote_meta["quote_status"] == "stale" and _is_auction_quote(_quote_stamp(snap.get("quote_ts")), _quote_now()):
+            quote_meta["quote_status"] = "auction"
+        valid = quote_meta["quote_status"] in ("live", "snapshot", "auction")
         price = _num_or_none(snap.get("close"), 2) if valid else None
         pct = _num_or_none(snap.get("pctChg"), 2) if valid else None
         turn = _num_or_none(snap.get("turn"), 2) if valid else None
@@ -5409,7 +5475,7 @@ def _refresh_hot_ranks():
     for i, item in enumerate(dual_out, 1):
         item["rank"] = i
 
-    quote_count = sum(row["quote_status"] in ("live", "snapshot") for row in ths_out + em_out)
+    quote_count = sum(row["quote_status"] in ("live", "snapshot", "auction") for row in ths_out + em_out)
     available = bool((ths_ok or em_ok) and trade_date and quote_count)
     res = {
         "updated_at": datetime.now(_CHINA_TZ).strftime("%H:%M:%S"),

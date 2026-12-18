@@ -55,7 +55,7 @@
       renderLive();
       $("marketLiveDate").value = d.trade_date;
       const last = d.intraday_points.at(-1)?.minute_time;
-      $("marketLiveStatus").textContent = [d.trade_date < today() ? `历史 · ${d.trade_date}` : `交易日 ${d.trade_date}`, last ? `分时截至 ${last}` : "暂无分时", `更新 ${clock(result.fetched_at)}`].join(" · ");
+      $("marketLiveStatus").textContent = [d.trade_date < today() ? `历史 · ${d.trade_date}` : `交易日 ${d.trade_date}`, d.phase === "auction" ? `集合竞价${d.auction_quote?.quote_time ? " · " + d.auction_quote.quote_time : " · 等待报价"}` : last ? `分时截至 ${last}` : "暂无分时", `更新 ${clock(result.fetched_at)}`].join(" · ");
     } catch (error) {
       if (request !== state.request || error.name === "AbortError") return;
       removeChart(); state.data = null;
@@ -65,7 +65,7 @@
       if (request === state.request) {
         $("marketLiveRefresh").disabled = false;
         $("marketLiveContent").removeAttribute("aria-busy");
-        if (state.active && !state.date && !document.hidden) state.timer = setTimeout(loadLive, 30000);
+        if (state.active && (!state.date || state.date === today()) && !document.hidden) state.timer = setTimeout(loadLive, state.data?.phase === "auction" ? 5000 : 30000);
       }
     }
   }
@@ -96,15 +96,17 @@
     const d = state.data;
     const mobile = window.matchMedia("(max-width: 980px)");
     const points = d.intraday_points || [];
+    const quote = d.auction_quote;
+    const auction = d.phase === "auction";
     const items = [...(d.live_items || [])].sort((a, b) => Date.parse(b.published_at) - Date.parse(a.published_at));
     const expanded = new Set([...document.querySelectorAll(".market-live-record[open]")].map(el => el.dataset.record));
     const records = items.map((item, index) => {
       const key = JSON.stringify([item.published_at, item.comment]);
       return `<article class="review-live-item" id="marketLiveEvent${index}"><details class="market-live-record" data-record="${esc(key)}"${!mobile.matches || expanded.has(key) ? " open" : ""}><summary><time datetime="${esc(item.published_at)}">${esc(clock(item.published_at).split(" ").at(-1))}</time><span class="market-live-excerpt">${esc(item.comment)}</span><span class="market-live-expand" aria-hidden="true"></span></summary><p>${esc(item.comment)}</p></details><div class="review-related">${(item.related_stocks || []).map(stock => `<button type="button" data-stock-code="${esc(stock.code)}" data-stock-name="${esc(stock.name)}">${esc(stock.name)} <span class="${tone(stock.change_percent)}">${pct(stock.change_percent)}</span></button>`).join("")}</div></article>`;
     }).join("");
-    $("marketLiveContent").innerHTML = `<div class="review-layout review-live-layout"><section class="review-detail review-live-detail"><h3>上证指数 · 盘中事件</h3><div class="market-live-legend"><span>上证指数</span><span>领先指数</span><span>点选圆点查看事件</span></div><div class="review-stats"><span>昨收<b>${fixed(d.previous_close)}</b></span><span>最新快照<b>${fixed(points.at(-1)?.index_value)}</b></span><span>最后分钟<b>${esc(points.at(-1)?.minute_time || "--")}</b></span></div><div id="marketLiveChart" class="review-chart"></div><div id="marketLiveEventDetail" class="review-access" hidden></div></section><aside class="review-sidebar"><div class="review-sidebar-tools"><strong>直播记录 · ${items.length} 条</strong><span class="review-muted">最新在前 · 点开查看全文</span></div><div class="review-sidebar-list">${records || empty("该交易日暂无直播记录")}</div></aside></div>`;
+    $("marketLiveContent").innerHTML = `<div class="review-layout review-live-layout"><section class="review-detail review-live-detail"><h3>上证指数 · ${auction ? "集合竞价" : "盘中事件"}</h3><div class="market-live-legend"><span>上证指数</span><span>领先指数</span><span>点选圆点查看事件</span></div><div class="review-stats"><span>昨收<b>${fixed(d.previous_close)}</b></span><span>最新快照<b>${fixed(quote?.quote?.close ?? points.at(-1)?.index_value)}</b></span><span>${auction ? "报价时间" : "最后分钟"}<b>${esc(quote?.quote_time || points.at(-1)?.minute_time || "--")}</b></span></div><div id="marketLiveChart" class="review-chart"></div><div id="marketLiveEventDetail" class="review-access" hidden></div></section><aside class="review-sidebar"><div class="review-sidebar-tools"><strong>直播记录 · ${items.length} 条</strong><span class="review-muted">最新在前 · 点开查看全文</span></div><div class="review-sidebar-list">${records || empty(auction ? "正在等待今日直播记录" : "该交易日暂无直播记录")}</div></aside></div>`;
     const host = $("marketLiveChart");
-    if (!points.length) { host.innerHTML = empty("该交易日暂无分时数据"); return; }
+    if (!points.length) { host.innerHTML = empty(auction ? "集合竞价中，开盘后自动显示分时；直播记录持续更新" : "该交易日暂无分时数据"); return; }
     const chart = createChart("marketLiveChart");
     const stamp = time => Math.floor(Date.parse(`${d.trade_date}T${time}Z`) / 1000);
     chart.applyOptions({ handleScale: false, handleScroll: false, localization: { timeFormatter: time => new Date(Number(time) * 1000).toISOString().slice(11, 16) } });

@@ -111,6 +111,12 @@ for(const id of ['hotDockList','hotTableBody']){
 }
 context.state.hotData.ths[0].quote_status='snapshot';context.renderHotDock();
 assert.match(element('hotDockList').innerHTML,/>99\.00</);
+context.state.hotData.ths[0].quote_status='auction';context.renderHotDock();context.renderHotTable();
+for (const id of ['hotDockList','hotTableBody']) {
+ assert.match(element(id).innerHTML,/>99\.00</);
+ assert.match(element(id).innerHTML,/竞价报价/);
+}
+context.state.hotData.ths[0].quote_status='snapshot';
 Object.assign(context.state.hotData.ths[0], {industries:['计算机','IT服务'],concepts:['华为概念','人工智能','信创','云计算','算力','数据中心','网络安全']});
 context.renderHotDock();context.renderHotTable();
 for(const id of ['hotDockList','hotTableBody']) {

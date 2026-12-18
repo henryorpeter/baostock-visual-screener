@@ -43,6 +43,15 @@ const data = day => ({ data: {trade_date:day, intraday_points:[{minute_time:'15:
   assert(html.includes('3622.14') && html.includes('示例') && html.includes('--'));
   assert.equal(records[0].comment,'早盘记录','sorting cannot mutate the payload');
   assert.match(element('marketLiveChart').innerHTML,/暂无分时/);
+  context.state.data = {...context.state.data,phase:'auction',auction_quote:{quote_time:'09:25:01',quote:{close:3650.123456}}};
+  context.renderPage();
+  assert.match(element('marketLiveContent').innerHTML,/集合竞价/);
+  assert.match(element('marketLiveContent').innerHTML,/3650\.12/);
+  assert.match(element('marketLiveContent').innerHTML,/09:25:01/);
+  assert.match(element('marketLiveContent').innerHTML,/早盘记录/,'分时未开始时也要保留直播记录');
+  assert.match(element('marketLiveChart').innerHTML,/集合竞价中.*自动显示分时/);
+  assert.doesNotMatch(element('marketLiveChart').innerHTML,/review-error/);
+  delete context.state.data.phase;
   openRecords = [{dataset:{record:JSON.stringify([records[1].published_at,records[1].comment])}}];
   context.renderPage();
   assert.equal((element('marketLiveContent').innerHTML.match(/<details[^>]* open/g)||[]).length,1,'refresh preserves an expanded record');

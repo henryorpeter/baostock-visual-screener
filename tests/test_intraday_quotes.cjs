@@ -136,6 +136,26 @@ const withAuction=data();
 withAuction.auction_points=[{time:"09:25:00",hhmm:"09:25",sec:600,price:10,vol:50,amt:500}];
 const auctionBuilt=context.buildIntradaySeriesData(withAuction,{upAlpha:"red",downAlpha:"green"});
 assert.equal(auctionBuilt.volData[0].value,100,"真实首分钟成交量不能因为存在竞价子图而被整根丢弃");
+{
+  const only = {...data(), phase:'auction', points:[], quote_time:'09:25:00', auction_points:[
+    {time:'09:15:00',sec:0,price:9.9,vol:100}, {time:'09:25:00',sec:600,price:10.1,vol:300},
+  ]};
+  context.state.showAuction=false;
+  const built=context.buildIntradaySeriesData(only,{upAlpha:'red',downAlpha:'green'});
+  assert.equal(built.auctionOnly,true);
+  assert.equal(built.hasAuc,false,'竞价期间使用主图，不能只留一个窄边栏');
+  assert.deepEqual(Array.from(built.priceData,p=>p.time),[33300,33900]);
+  assert.deepEqual(Array.from(built.priceData,p=>p.value),[9.9,10.1]);
+  assert.equal(built.ptByTs.get(33900).isAuction,true);
+  assert.equal(built.latestPt.time,'09:25:00');
+  assert.equal(built.anchorData.at(-1).time,33900,'竞价图不能占着整天分时轴');
+  const noVolume=context.buildIntradaySeriesData({...only,auction_points:[{time:'09:25:00',sec:600,price:10.1,vol:null,amt:null,observed_quote:true}]},{});
+  assert.equal(noVolume.volData.length,0,'报价不能补造竞价成交量');
+  context.state.showAuction=true;
+  const opened=context.buildIntradaySeriesData({...only,...data()},{});
+  assert.equal(opened.auctionOnly,false,'有真实分时后自动切回连续交易图');
+  assert.equal(opened.hasAuc,true);
+}
 context.state.lastLiveOb = quote();
 let built = build();
 assert.equal(built.priceData.length,3,"新一分钟的盘口价格应追加到对应分钟");

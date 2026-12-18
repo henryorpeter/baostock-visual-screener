@@ -1227,6 +1227,8 @@ async def api_intraday(request):
         "quote_time": live["quote_time"],
         "quote_ts": live.get("quote_ts"),
         "is_live": bool(live["is_live"]),
+        "phase": live.get("phase"),
+        "data_status": live.get("data_status", "available"),
         "prev_close": _clean_num(live["prev_close"], 2),
         "no_price_limit": live.get("no_price_limit") is True,
         "limit_up": _clean_num(live.get("limit_up"), 2),
@@ -1943,11 +1945,14 @@ class _SecurityMiddleware:
             return
 
         method = scope.get("method", "GET").upper()
-        # Health/build metadata must remain readable by the local launcher.
+        # Bundled assets must keep their MIME types after a session expires.
+        # Pages and data APIs still require login; launcher probes remain public.
         path = scope.get("path", "")
-        public_probe = method in ("GET", "HEAD") and path in ("/api/health", "/api/capabilities", "/login", "/static/login.js")
+        public_read = method in ("GET", "HEAD") and (
+            path.startswith("/static/") and path.endswith((".css", ".js"))
+            or path in ("/api/health", "/api/capabilities", "/login"))
         login_request = method == "POST" and path == "/api/access/login"
-        if _REMOTE_AUTH_DIGEST is not None and not (public_probe or login_request):
+        if _REMOTE_AUTH_DIGEST is not None and not (public_read or login_request):
             token = Request(scope).cookies.get("kline_access", "")
             session_ok = False
             if re.fullmatch(r"[0-9]{10,12}\.[0-9a-f]{64}", token):

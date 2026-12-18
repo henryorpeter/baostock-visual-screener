@@ -132,11 +132,25 @@ def test_remote_login_protects_pages_apis_and_preserves_launcher_probes(monkeypa
     monkeypatch.setattr(web, "_REMOTE_AUTH_DIGEST", web._saved_remote_access()[0])
     status, headers, _ = _call()
     assert status == 303 and headers[b"location"] == b"/login" and b"www-authenticate" not in headers
-    for target in ("/static/app.js", "/api/search", "/api/paper/state", "/api/access/session"):
+    for target in ("/api/search", "/api/paper/state", "/api/access/session", "/api/radar/status", "/static/index.html"):
         status, headers, _ = _call(path=target)
         assert status == 401 and b"www-authenticate" not in headers and headers[b"cache-control"] == b"no-store"
     for target in ("/api/health", "/api/capabilities", "/login", "/static/login.js"):
         assert _call(path=target)[0] == 200
+    # An expired page can still load its assets; account data stays protected.
+    expired_cookie = [("host", "localhost:8506"), ("cookie", "kline_access=1700000000." + "0" * 64)]
+    for method in ("GET", "HEAD"):
+        for asset in ("app.css", "review-toolbox.css", "app.js", "access.js", "review-toolbox.js", "market-live.js"):
+            status, asset_headers, body = _call(method, "/static/" + asset, headers=expired_cookie)
+            assert status == 200 and b"application/json" not in asset_headers[b"content-type"]
+            assert asset_headers[b"x-content-type-options"] == b"nosniff"
+            if asset.endswith(".css"):
+                assert asset_headers[b"content-type"].startswith(b"text/css")
+            assert body == ((web.STATIC_DIR / asset).read_bytes() if method == "GET" else b"")
+    assert _call(path="/api/access/session", headers=expired_cookie)[0] == 401
+    for target in ("/static/../web_server.py", "/static/.runtime/remote-auth.json"):
+        assert _call(path=target, headers=expired_cookie)[0] in (401, 404)
+    assert _call("POST", "/static/app.js", headers=expired_cookie)[0] == 401
     headers = [("host", "localhost:8506"), ("authorization", "Basic " + base64.b64encode(credentials).decode())]
     assert _call(headers=headers)[0] == 200
     assert _call("POST", "/api/export", {"signals": []}, headers=headers)[0] == 200
