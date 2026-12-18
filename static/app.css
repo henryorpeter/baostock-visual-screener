@@ -9158,7 +9158,7 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   .pt-bt-group { height:44px; }
   .pt-act-row > button { padding:0 12px; }
   .pt-tail-card { padding:16px; }
-  .pt-picks-grid { grid-template-columns:1fr; padding:12px; gap:12px; }
+  .pt-picks-grid { grid-template-columns:minmax(0,1fr); padding:12px; gap:12px; }
   .pt-pick-card { padding:18px; }
   .pt-panel-head { padding:16px; }
   .pt-context-strip { padding:12px 16px; }
@@ -9567,4 +9567,406 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
 
 @media (min-width: 768px) and (max-width: 1366px) and (any-pointer: coarse) {
   #hotTableBody { grid-template-columns:repeat(2, minmax(0, 1fr)); align-items:start; }
+}
+
+/* Touch paper trading (phone & iPad): stack ledger rows as full-info cards and prevent pick card clipping. Desktop untouched. */
+@media (max-width: 760px), (max-width: 1366px) and (any-pointer: coarse) {
+  #ptPositionsWrap,
+  #ptTradesWrap {
+    contain: none;
+    height: auto;
+    min-height: 0;
+    overflow: visible;
+    padding: 10px 12px 12px;
+  }
+  #ptTradesWrap {
+    max-height: min(68vh, 560px);
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+  :is(#ptPositionsWrap, #ptTradesWrap) .pt-table {
+    display: block;
+    width: 100%;
+    min-width: 0;
+  }
+  :is(#ptPositionsWrap, #ptTradesWrap) .pt-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  #ptPositionsBody,
+  #ptTradesBody {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    width: 100%;
+    min-width: 0;
+  }
+  #ptPositionsBody > tr:not(.hot-row),
+  #ptTradesBody > tr:not(.hot-row) {
+    display: block;
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
+  :is(#ptPositionsBody, #ptTradesBody) .pt-empty {
+    display: block;
+    width: 100%;
+    padding: 28px 12px;
+  }
+
+  /* Current positions cards */
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    grid-template-areas:
+      "stock pnl"
+      "hold quote"
+      "rr rr"
+      "status status"
+      "actions actions";
+    gap: 10px 12px;
+    align-items: start;
+    min-width: 0;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg-elevated);
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td {
+    display: block;
+    width: auto;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(1) {
+    grid-area: stock;
+    text-align: left;
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(1) .pt-stock-main {
+    flex-wrap: wrap;
+    white-space: normal;
+    gap: 4px 6px;
+    font-size: 15px;
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(-n+2) .pt-cell-sub {
+    width: auto;
+    max-width: none;
+    white-space: normal;
+    word-break: normal;
+    margin-top: 4px;
+    line-height: 1.5;
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(4) {
+    grid-area: pnl;
+    text-align: right;
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(4)::before {
+    content: "浮动盈亏";
+    display: block;
+    margin-bottom: 2px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(4) strong {
+    font-size: 16px;
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(4) .pt-cell-sub {
+    margin-top: 2px;
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(2) {
+    grid-area: hold;
+    text-align: left;
+    padding-top: 9px;
+    border-top: 1px solid var(--border);
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(2)::before {
+    content: "持仓 / 买入价";
+    display: block;
+    margin-bottom: 3px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(3) {
+    grid-area: quote;
+    text-align: right;
+    padding-top: 9px;
+    border-top: 1px solid var(--border);
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(3)::before {
+    content: "估值价 / 涨跌";
+    display: block;
+    margin-bottom: 3px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(3) .pt-cell-sub {
+    margin-top: 2px;
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(3) .pt-quote-meta {
+    white-space: normal;
+    margin-top: 3px;
+    font-size: 11px;
+    line-height: 1.4;
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(5) {
+    grid-area: rr;
+    padding-top: 9px;
+    border-top: 1px solid var(--border);
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(5) .pt-rr-wrap {
+    min-width: 0;
+    width: 100%;
+    gap: 5px;
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(6) {
+    grid-area: status;
+    text-align: left;
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(6) .pt-draw-line {
+    margin-top: 5px;
+    line-height: 1.45;
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(7) {
+    grid-area: actions;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    text-align: center;
+  }
+  #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(7) button {
+    width: 100%;
+    min-width: 0;
+    min-height: 40px;
+    height: 40px;
+    margin-left: 0;
+    padding: 0 8px;
+    font-size: 12.5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Historical trades cards */
+  #ptTradesWrap .pt-table #ptTradesBody .hot-row {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-areas:
+      "stock stock side"
+      "time time time"
+      "price amount pnl"
+      "reason reason reason";
+    gap: 8px 10px;
+    align-items: start;
+    min-width: 0;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg-elevated);
+  }
+  #ptTradesWrap .pt-table #ptTradesBody .hot-row > td {
+    display: block;
+    width: auto;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  #ptTradesWrap .pt-table #ptTradesBody .hot-row > td:nth-child(3) {
+    grid-area: stock;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 6px;
+  }
+  #ptTradesWrap .pt-table #ptTradesBody .hot-row > td:nth-child(2) {
+    grid-area: side;
+    text-align: right;
+  }
+  #ptTradesWrap .pt-table #ptTradesBody .hot-row > td:nth-child(1) {
+    grid-area: time;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    margin-top: -2px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+  #ptTradesWrap .pt-table #ptTradesBody .hot-row > td:nth-child(4) {
+    grid-area: price;
+    text-align: left;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+  #ptTradesWrap .pt-table #ptTradesBody .hot-row > td:nth-child(5) {
+    grid-area: amount;
+    text-align: left;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+  #ptTradesWrap .pt-table #ptTradesBody .hot-row > td:nth-child(6) {
+    grid-area: pnl;
+    text-align: right;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+  #ptTradesWrap .pt-table #ptTradesBody .hot-row > td:nth-child(n+4):nth-child(-n+6)::before {
+    display: block;
+    margin-bottom: 3px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+  #ptTradesWrap .pt-table #ptTradesBody .hot-row > td:nth-child(4)::before { content: "成交价 / 数量"; }
+  #ptTradesWrap .pt-table #ptTradesBody .hot-row > td:nth-child(5)::before { content: "金额 / 费用"; }
+  #ptTradesWrap .pt-table #ptTradesBody .hot-row > td:nth-child(6)::before { content: "净盈亏"; }
+  #ptTradesWrap .pt-table #ptTradesBody .hot-row > td:nth-child(n+4):nth-child(-n+5) .hot-stock-sub {
+    display: block;
+    text-align: left;
+  }
+  #ptTradesWrap .pt-table #ptTradesBody .hot-row > td:nth-child(7) {
+    grid-area: reason;
+    min-width: 0;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    line-height: 1.45;
+  }
+
+  /* Strategy pick cards: eliminate horizontal clipping on phone & iPad */
+  #view-paper .pt-picks-grid {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 12px;
+    gap: 12px;
+  }
+  #view-paper .pt-pick-card {
+    min-width: 0;
+    max-width: 100%;
+    padding: 14px;
+    gap: 12px;
+    overflow: hidden;
+  }
+  #view-paper .pt-pick-head {
+    min-width: 0;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  #view-paper .pt-pick-left {
+    min-width: 0;
+    flex: 1 1 0;
+    gap: 8px;
+  }
+  #view-paper .pt-pick-id {
+    min-width: 0;
+    flex: 1 1 0;
+  }
+  #view-paper .pt-pick-name {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  #view-paper .pt-pick-sub-row {
+    min-width: 0;
+  }
+  #view-paper .pt-pick-concepts {
+    min-width: 0;
+    flex: 1 1 0;
+  }
+  #view-paper .pt-pick-px {
+    flex-shrink: 0;
+    font-size: 18px;
+    line-height: 1.3;
+  }
+  #view-paper .pt-pick-foot {
+    min-width: 0;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding-top: 12px;
+  }
+  #view-paper .pt-pick-levels {
+    min-width: 0;
+    width: 100%;
+    overflow-wrap: anywhere;
+    line-height: 1.5;
+  }
+  #view-paper .pt-pick-btns {
+    width: 100%;
+    min-width: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr);
+    gap: 8px;
+  }
+  #view-paper .pt-pick-btns button {
+    width: 100%;
+    min-width: 0;
+    min-height: 42px;
+    height: auto;
+    padding: 8px 10px;
+    white-space: nowrap;
+  }
+  #view-paper .pt-strat-pill {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 600px) {
+  #view-paper .pt-score-badge { width: 46px; height: 46px; font-size: 19px; }
+  #view-paper .pt-pick-name { font-size: 16px; }
+  #view-paper .pt-adv-head,
+  #view-paper .pt-adv-head-right { flex-wrap: wrap; }
+  #view-paper .pt-adv-row3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #view-paper .pt-strat-breakdown { padding: 10px 12px; }
+}
+
+@media (min-width: 768px) and (max-width: 1366px) and (any-pointer: coarse) {
+  #ptPositionsWrap,
+  #ptTradesWrap {
+    padding: 14px;
+  }
+  #ptPositionsBody,
+  #ptTradesBody {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    align-items: start;
+  }
+  #ptPositionsBody > .hot-row:only-child {
+    grid-column: 1 / -1;
+  }
+  #view-paper .pt-picks-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding: 14px;
+    gap: 12px;
+  }
+  #view-paper .pt-pick-card {
+    padding: 16px;
+  }
+}
+
+@media (min-width: 1024px) and (max-width: 1366px) and (any-pointer: coarse) {
+  #view-paper .pt-pick-foot {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  #view-paper .pt-pick-levels {
+    width: auto;
+    flex: 1 1 auto;
+  }
+  #view-paper .pt-pick-btns {
+    width: auto;
+    display: flex;
+    flex-shrink: 0;
+  }
+  #view-paper .pt-pick-btns button {
+    width: auto;
+    padding: 8px 14px;
+  }
 }
