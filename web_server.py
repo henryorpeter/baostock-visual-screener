@@ -1673,6 +1673,8 @@ async def api_radar_feishu_test(request):
         "【KLineRadar】飞书推送连通测试",
         f"**连接正常**\n时间：`{now_s}`\n触发规则：先出现「急速拉升」，再转「冲板扫货」且冲板指数 ≥ `{cfg['min_score']}` 分（单股 10 分钟冷却）。",
         cfg,
+        action_url=sync._stock_10jqka_url("sz.002361"),
+        action_text="示例：打开同花顺个股页 →",
     )
     if not ok:
         return JSONResponse({"error": msg}, status_code=400)

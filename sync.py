@@ -3065,13 +3065,55 @@ def _feishu_sign(secret, timestamp):
     return base64.b64encode(hmac.new(string_to_sign, digestmod=hashlib.sha256).digest()).decode("utf-8")
 
 
-def send_feishu_webhook(title, content_md, cfg=None):
-    """发送飞书群自定义机器人卡片消息；返回 (ok: bool, message: str)。"""
+_THS_MARKET_ID = {"sh": "17", "sz": "33", "bj": "151"}
+
+
+def _stock_10jqka_url(code):
+    raw = str(code or "").strip().lower()
+    mkt, digits = "", ""
+    if "." in raw:
+        mkt, sym = raw.split(".", 1)
+        digits = "".join(ch for ch in sym if ch.isdigit())[-6:]
+    else:
+        digits = "".join(ch for ch in raw if ch.isdigit())[-6:]
+        mkt = "sh" if digits.startswith(("5", "6", "9")) else "bj" if digits.startswith(("4", "8")) else "sz"
+    if len(digits) != 6:
+        return ""
+    mkt_id = _THS_MARKET_ID.get(mkt)
+    if mkt_id:
+        return f"https://m.10jqka.com.cn/stockpage/{mkt_id}_{digits}/?back_source=hyperlink&share_hxapp=isc"
+    return f"https://m.10jqka.com.cn/stockpage/hs_{digits}/"
+
+
+def send_feishu_webhook(title, content_md, cfg=None, *, action_url="", action_text="打开同花顺个股页 →", app_url="amihexin://"):
+    """发送飞书群自定义机器人卡片消息；主按钮直达同花顺官方个股链接，次按钮支持移动端唤起 App。"""
     c = cfg if cfg is not None else db.get_radar_feishu_config()
     webhook = str(c.get("webhook") or "").strip()
     secret = str(c.get("secret") or "").strip()
     if not _validate_feishu_webhook(webhook):
         return False, "飞书 Webhook 地址无效（仅允许 https://open.feishu.cn/open-apis/bot/v2/hook/...）"
+    elements = [{"tag": "markdown", "content": str(content_md)[:3500]}]
+    if isinstance(action_url, str) and action_url.startswith("https://"):
+        actions = [{
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": str(action_text)[:40]},
+            "type": "primary",
+            "url": action_url,
+        }]
+        if isinstance(app_url, str) and app_url.startswith("amihexin://"):
+            actions.append({
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "唤起同花顺 App"},
+                "type": "default",
+                "multi_url": {
+                    "url": action_url,
+                    "pc_url": action_url,
+                    "android_url": app_url,
+                    "ios_url": app_url,
+                },
+            })
+        elements.append({"tag": "action", "actions": actions})
+    elements.append({"tag": "note", "elements": [{"tag": "plain_text", "content": "KLineRadar 盘中雷达 · 仅供研究参考，不构成投资建议"}]})
     payload = {
         "msg_type": "interactive",
         "card": {
@@ -3079,10 +3121,7 @@ def send_feishu_webhook(title, content_md, cfg=None):
                 "title": {"tag": "plain_text", "content": str(title)[:100]},
                 "template": "red",
             },
-            "elements": [
-                {"tag": "markdown", "content": str(content_md)[:3500]},
-                {"tag": "note", "elements": [{"tag": "plain_text", "content": "KLineRadar 盘中雷达 · 仅供研究参考，不构成投资建议"}]},
-            ],
+            "elements": elements,
         },
     }
     if secret:
@@ -3108,10 +3147,11 @@ def send_feishu_webhook(title, content_md, cfg=None):
 
 
 def _dispatch_radar_feishu(alert, cfg):
-    """异步推送「急拉后冲板」飞书卡片，不阻塞雷达扫描线程。"""
+    """异步推送「急拉/冲板」飞书卡片，不阻塞雷达扫描线程。"""
     def _send():
         dist_txt = f"{alert['dist_limit']:.2f}%" if alert.get("dist_limit") is not None else "--"
-        title = f"⚡ 急拉转冲板 · {alert['name']} ({alert['code']}) · {alert['rush_score']}分"
+        tag_txt = alert.get("tag") or "急速拉升"
+        title = f"⚡ {tag_txt} · {alert['name']} ({alert['code']}) · {alert['rush_score']}分"
         body = (
             f"**触发时间**：{alert.get('time', '--')}\n"
             f"**现价 / 涨幅**：`{alert['price']:.2f}`（`{alert['pctChg']:+.2f}%`）\n"
@@ -3120,7 +3160,7 @@ def _dispatch_radar_feishu(alert, cfg):
             f"**估算主动净买**：`{alert['buy_net_wan']:,} 万`（外盘占比 `{alert['abr']}%`）\n"
             f"**冲板指数**：**{alert['rush_score']}/99**"
         )
-        send_feishu_webhook(title, body, cfg)
+        send_feishu_webhook(title, body, cfg, action_url=_stock_10jqka_url(alert.get("code")))
     threading.Thread(target=_send, name="radar-feishu-notify", daemon=True).start()
 _RADAR_FOCUS_INTERVAL = 1.0
 _RADAR_ALL_INTERVAL = 1.0     # 目标周期；单轮串行调度、最多 6 个在途批次，慢网时不叠加下一轮
@@ -3603,7 +3643,6 @@ class IntradayRadar:
                 dist_txt = f"{dist_limit:.1f}%" if dist_limit is not None else "--"
 
                 hit_rec = self._day_hits.setdefault(code, {"count": 0, "max_prio": -1, "tags": set()})
-                had_rapid_rise = "急速拉升" in hit_rec["tags"]
                 escalated = (hit_rec["count"] > 0 and prio > hit_rec["max_prio"]) or (len(hit_rec["tags"] | {tag}) >= 2)
                 hit_rec["count"] += 1
                 hit_rec["max_prio"] = max(hit_rec["max_prio"], prio)
@@ -3658,7 +3697,7 @@ class IntradayRadar:
                     "detail": f"{_radar_win_label(win_s)}+{d_pct_show:.2f}% · 估算主动净买{net_wan:,}万 · 外盘占比{abr_pct}% · 距涨停{dist_txt}",
                 }
                 new_alerts.append(alert)
-                if tag == "冲板扫货" and had_rapid_rise:
+                if tag in ("急速拉升", "冲板扫货"):
                     try:
                         fs_cfg = db.get_radar_feishu_config()
                     except Exception:

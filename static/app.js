@@ -652,7 +652,11 @@
       el.classList.toggle("active", el.id === `view-${view}`);
     });
     document.dispatchEvent(new CustomEvent("kr-view-change", { detail: { view } }));
-    if (view === "cache") refreshSyncStatus();
+    if (view === "cache") {
+      refreshSyncStatus();
+      if (typeof renderRadarFeishuSettings === "function") renderRadarFeishuSettings(state.radar?.feishu);
+      if (typeof refreshRadarStatus === "function") refreshRadarStatus(true);
+    }
     if (view === "market") {
       if (state.mfData) {
         requestAnimationFrame(() => {
@@ -5641,6 +5645,10 @@
     if (snap.enabled) startRadarPolling();
     else stopRadarPolling();
 
+    if (snap.feishu && typeof renderRadarFeishuSettings === "function") {
+      renderRadarFeishuSettings(snap.feishu);
+    }
+
     if (state.view === "terminal" && state.dockTab === "radar") {
       renderRadarPanel();
     }
@@ -5767,6 +5775,21 @@
     return filtered;
   }
 
+  function renderRadarFeishuSettings(feishu) {
+    if (!feishu) return;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const fsEn = $("radarFeishuEnabled");
+    const fsScore = $("radarFeishuMinScore");
+    const fsWh = $("radarFeishuWebhook");
+    const fsSec = $("radarFeishuSecret");
+    const fsState = $("radarFeishuState");
+    if (fsEn && active !== fsEn) fsEn.checked = Boolean(feishu.enabled);
+    if (fsScore && active !== fsScore && feishu.min_score != null) fsScore.value = String(feishu.min_score);
+    if (fsWh) fsWh.placeholder = feishu.has_webhook ? "已配置 Webhook（留空保持不变）" : "飞书自定义群机器人 Webhook URL";
+    if (fsSec) fsSec.placeholder = feishu.has_secret ? "已配置签名 Secret（留空保持不变）" : "签名校验 Secret（未开启可留空）";
+    if (fsState) fsState.textContent = feishu.has_webhook ? (feishu.enabled ? "已配置 · 已启用" : "已配置 · 未启用") : "未配置 Webhook";
+  }
+
   function renderRadarPanel(forceList = false) {
     const r = state.radar;
     const toggleBtn = $("btnRadarToggle");
@@ -5777,18 +5800,7 @@
     if (r.min_delta_wan) $("radarMinDelta").value = String(r.min_delta_wan);
     const autoEl = $("radarAutoAll");
     if (autoEl) autoEl.checked = Boolean(r.auto_all);
-    if (r.feishu) {
-      const fsEn = $("radarFeishuEnabled");
-      const fsScore = $("radarFeishuMinScore");
-      const fsWh = $("radarFeishuWebhook");
-      const fsSec = $("radarFeishuSecret");
-      const fsState = $("radarFeishuState");
-      if (fsEn && document.activeElement !== fsEn) fsEn.checked = Boolean(r.feishu.enabled);
-      if (fsScore && document.activeElement !== fsScore && r.feishu.min_score != null) fsScore.value = String(r.feishu.min_score);
-      if (fsWh) fsWh.placeholder = r.feishu.has_webhook ? "已保存 Webhook（留空保持不变）" : "飞书自定义群机器人 Webhook URL";
-      if (fsSec) fsSec.placeholder = r.feishu.has_secret ? "已保存签名 Secret（留空保持不变）" : "签名校验 Secret（未开启可留空）";
-      if (fsState) fsState.textContent = r.feishu.has_webhook ? (r.feishu.enabled ? "已启用 · 急拉转冲板" : "已配置 · 未启用") : "未配置 Webhook";
-    }
+    renderRadarFeishuSettings(r.feishu);
 
     const statusBar = $("radarStatusBar");
     statusBar.classList.toggle("live", Boolean(r.enabled));
