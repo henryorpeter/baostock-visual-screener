@@ -6026,9 +6026,14 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   margin-top: 6px;
   display: flex;
   justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
   font-size: 11.5px;
   color: var(--text-secondary);
 }
+#syncPhaseText { min-width: 0; overflow-wrap: anywhere; }
+#syncProgressText { flex-shrink: 0; margin-left: auto; }
 
 .sync-form-row {
   display: flex;
@@ -7811,6 +7816,94 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   }
 }
 
+@media (max-width: 760px) {
+  #view-market .mf-table-wrap {
+    overflow: visible;
+  }
+  #view-market .mf-table,
+  #view-market #mfRankBody {
+    display: block;
+    width: 100%;
+    min-width: 0;
+  }
+  #view-market .mf-table thead {
+    position: absolute;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  #view-market .mf-rank-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px 10px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  #view-market .mf-rank-row.is-selected td:first-child {
+    box-shadow: none;
+  }
+  #view-market .mf-rank-row.is-selected {
+    box-shadow: inset 3px 0 0 var(--up);
+  }
+  #view-market .mf-rank-row > td {
+    display: block;
+    padding: 0;
+    border: 0;
+    min-width: 0;
+  }
+  #view-market .mf-rank-row > td:nth-child(2) {
+    text-align: right;
+    white-space: nowrap;
+    font-size: 13px;
+  }
+  #view-market .mf-rank-row > td:nth-child(3) {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px dashed var(--border);
+    text-align: left;
+    white-space: nowrap;
+  }
+  #view-market .mf-rank-row > td:nth-child(3)::before {
+    content: "主力净额";
+    font-size: 11px;
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+  #view-market .mf-rank-row > td:nth-child(3) .mf-net-bar {
+    left: 0;
+    right: auto;
+    top: 4px;
+    bottom: 0;
+  }
+  #view-market .mf-rank-row > td:nth-child(3) .mf-sec-br {
+    margin-top: 0;
+  }
+  #view-market .mf-rank-row > td:nth-child(4) {
+    padding-top: 6px;
+    border-top: 1px dashed var(--border);
+    text-align: right;
+  }
+  #view-market .mf-rank-row > td:nth-child(4) .mf-action-cell {
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  #view-market .mf-rank-row > td:nth-child(4) .mf-leader-cell,
+  #view-market .mf-rank-row > td:nth-child(4) .mf-leader-pct {
+    display: inline;
+  }
+  #view-market .mf-rank-row > td:nth-child(4) .mf-leader-pct {
+    margin-left: 4px;
+  }
+  #view-market #mfRankBody > tr:not(.mf-rank-row),
+  #view-market #mfRankBody > tr:not(.mf-rank-row) > td {
+    display: block;
+    width: 100%;
+  }
+}
+
 /* ==================== PAPER TRADING & SMART SELECTOR ==================== */
 #view-paper {
   position: relative;
@@ -8106,7 +8199,9 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   -webkit-appearance: none;
   height: auto;
   min-height: 0;
-  min-width: 70px;
+  min-width: 78px;
+  flex-shrink: 0;
+  white-space: nowrap;
   align-self: stretch;
   margin: 0;
   border: 0;
@@ -10015,15 +10110,126 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   font-size: 12.5px;
 }
 .radar-feishu-box input[type="number"] {
-  width: 56px;
-  height: 28px;
-  padding: 0 6px;
-  border-radius: 5px;
-  border: 1px solid var(--border);
-  background: var(--bg-base);
+  width: 44px;
+  height: 26px;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
   color: var(--text-primary);
   font-size: 12.5px;
   text-align: center;
+  outline: none;
+}
+
+/* Mobile polish: auction review stats cards, intraday vertical stack, bottom safe clearance & horizontal scroll cues. Desktop untouched. */
+@media (max-width: 760px) {
+  .page-wrap {
+    padding-bottom: 84px;
+  }
+  .nav-tabs,
+  #view-terminal #klineIndWrap .tb-chips {
+    -webkit-mask-image: linear-gradient(to right, #000 88%, transparent 100%);
+    mask-image: linear-gradient(to right, #000 88%, transparent 100%);
+    padding-right: 18px;
+  }
+  #view-terminal .chart-canvas-host.intraday-split {
+    flex-direction: column;
+    height: auto !important;
+    overflow: visible;
+  }
+  #view-terminal .chart-canvas-host.intraday-split > :not(.auction-pane):not(.orderbook-pane) {
+    width: 100%;
+    min-height: 280px;
+  }
+  #view-terminal .chart-canvas-host.intraday-split .auction-pane {
+    flex: none;
+    width: 100%;
+    height: 150px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  #view-terminal .chart-canvas-host.intraday-split .orderbook-pane {
+    flex: none;
+    width: 100%;
+    height: auto;
+    max-height: 360px;
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
+  #aucStatsWrap {
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    overflow: visible;
+  }
+  #aucStatsWrap .hot-table,
+  #aucStatsWrap .hot-table tbody {
+    display: block;
+    width: 100%;
+    min-width: 0;
+  }
+  #aucStatsWrap .hot-table thead {
+    position: absolute;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  #aucStatsWrap .hot-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 12px;
+    margin-bottom: 10px;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-panel);
+  }
+  #aucStatsWrap .hot-table tbody td {
+    display: block;
+    padding: 0;
+    border: 0;
+    text-align: left;
+    white-space: normal;
+  }
+  #aucStatsWrap .hot-table tbody td:first-child {
+    grid-column: 1 / -1;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+    font-size: 14px;
+  }
+  #aucStatsWrap .hot-table tbody td:not(:first-child)::before {
+    display: block;
+    margin-bottom: 2px;
+    font-size: 11px;
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+  #aucStatsWrap .hot-table tbody td:nth-child(2)::before { content: "已核收盘 / 总数"; }
+  #aucStatsWrap .hot-table tbody td:nth-child(3)::before { content: "开盘至收盘均收益"; }
+  #aucStatsWrap .hot-table tbody td:nth-child(4)::before { content: "较开盘胜率"; }
+  #aucStatsWrap .hot-table tbody td:nth-child(5)::before { content: "全日平均涨幅"; }
+  #aucStatsWrap .hot-table tbody td:nth-child(6)::before { content: "收盘封板率"; }
+}
+
+/* Prevent scroll chaining and event bleed-through on all modals, overlays, drawers and popovers. */
+dialog,
+.review-content,
+.sm-overlay,
+.screen-overlay,
+.popover,
+.popover :is(.strat-popover-body, .diag-body, .draw-body, .more-body),
+.search-dropdown,
+.sm-popover {
+  overscroll-behavior: contain;
+}
+html:has(dialog[open], .sm-overlay:not(.hidden), .screen-overlay:not(.hidden)),
+body:has(dialog[open], .sm-overlay:not(.hidden), .screen-overlay:not(.hidden)),
+body:has(dialog[open], .sm-overlay:not(.hidden), .screen-overlay:not(.hidden)) :is(.page-wrap, .chart-scroll-wrap, .dock-list, .mf-table-wrap) {
+  overflow: hidden !important;
+  overscroll-behavior: none;
+}
+body:has(dialog[open], .sm-overlay:not(.hidden)) :is(.topbar, .view, .hot-back-top, .review-launcher) {
+  pointer-events: none !important;
 }
 .radar-feishu-actions {
   display: flex;

@@ -1411,20 +1411,77 @@
     });
     $("btnHotRefresh").addEventListener("click", () => loadHotRanks(true));
     const hotBackTop = $("btnHotBackTop");
-    const hotWrap = document.querySelector("#view-hot .page-wrap");
-    if (hotBackTop && hotWrap) {
-      const syncHotBackTop = () => {
-        const y = Math.max(hotWrap.scrollTop || 0, window.scrollY || document.documentElement.scrollTop || 0);
-        hotBackTop.classList.toggle("is-visible", state.view === "hot" && y > 300);
+    const backTopWraps = {
+      hot: document.querySelector("#view-hot .page-wrap"),
+      market: document.querySelector("#view-market .page-wrap"),
+      leaders: document.querySelector("#view-leaders .page-wrap"),
+      auction: document.querySelector("#view-auction .page-wrap"),
+      paper: document.querySelector("#view-paper .page-wrap"),
+      strategies: document.querySelector("#view-strategies .page-wrap"),
+    };
+    if (hotBackTop) {
+      const syncBackTop = () => {
+        const wrap = backTopWraps[state.view];
+        const y = wrap ? Math.max(wrap.scrollTop || 0, window.scrollY || document.documentElement.scrollTop || 0) : 0;
+        hotBackTop.classList.toggle("is-visible", Boolean(wrap) && y > 300);
       };
-      hotWrap.addEventListener("scroll", syncHotBackTop, { passive: true });
-      window.addEventListener("scroll", syncHotBackTop, { passive: true });
-      document.addEventListener("kr-view-change", syncHotBackTop);
+      Object.values(backTopWraps).forEach((w) => w?.addEventListener("scroll", syncBackTop, { passive: true }));
+      window.addEventListener("scroll", syncBackTop, { passive: true });
+      document.addEventListener("kr-view-change", syncBackTop);
       hotBackTop.addEventListener("click", () => {
-        hotWrap.scrollTo({ top: 0, behavior: "smooth" });
+        const wrap = backTopWraps[state.view];
+        wrap?.scrollTo({ top: 0, behavior: "smooth" });
         window.scrollTo({ top: 0, behavior: "smooth" });
       });
     }
+
+    // Isolate wheel/touch/click events inside open dialogs, overlays, and popovers so background pages never scroll or react.
+    const OVERLAY_SEL = "dialog[open], .sm-overlay:not(.hidden), .screen-overlay:not(.hidden), .popover:not(.hidden), .search-dropdown:not(.hidden), .pt-time-wheel:popover-open";
+    let overlayTouchY = 0;
+    const findScrollableInOverlay = (el, root) => {
+      for (let cur = el; cur && cur !== root.parentElement; cur = cur.parentElement) {
+        if (cur.scrollHeight > cur.clientHeight + 1) {
+          const ov = getComputedStyle(cur).overflowY;
+          if (ov === "auto" || ov === "scroll") return cur;
+        }
+        if (cur === root) break;
+      }
+      return null;
+    };
+    document.addEventListener("touchstart", (e) => {
+      if (e.touches && e.touches.length === 1) overlayTouchY = e.touches[0].clientY;
+    }, { passive: true });
+    document.addEventListener("touchmove", (e) => {
+      if (e.defaultPrevented || !e.cancelable || !e.touches || e.touches.length !== 1) return;
+      const ov = e.target?.closest?.(OVERLAY_SEL);
+      if (!ov || ov.classList.contains("sm-overlay")) return;
+      const scroller = findScrollableInOverlay(e.target, ov);
+      if (!scroller) {
+        e.preventDefault();
+        return;
+      }
+      const dy = e.touches[0].clientY - overlayTouchY;
+      const atTop = scroller.scrollTop <= 0 && dy > 0;
+      const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1 && dy < 0;
+      if (atTop || atBottom) e.preventDefault();
+    }, { passive: false });
+    document.addEventListener("wheel", (e) => {
+      if (e.defaultPrevented || !e.cancelable) return;
+      const ov = e.target?.closest?.(OVERLAY_SEL);
+      if (!ov || ov.classList.contains("sm-overlay")) return;
+      const scroller = findScrollableInOverlay(e.target, ov);
+      if (!scroller) {
+        e.preventDefault();
+        return;
+      }
+      const atTop = scroller.scrollTop <= 0 && e.deltaY < 0;
+      const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1 && e.deltaY > 0;
+      if (atTop || atBottom) e.preventDefault();
+    }, { passive: false });
+    [$("starMapOverlay"), $("screenOverlay")].forEach((el) => {
+      el?.addEventListener("pointerdown", (e) => e.stopPropagation());
+      el?.addEventListener("click", (e) => e.stopPropagation());
+    });
 
     // Call auction screener view events
     $("btnAucScan").addEventListener("click", () => loadCallAuction(true));
@@ -7544,7 +7601,7 @@
                   </div>
                   <div class="hot-stock-sub">
                     <span>${escHtml(shortCode(r.code))}</span>
-                    ${rolesVerified && r.leader_reason ? `<span>· ${escHtml(r.leader_reason)}</span>` : ""}
+                    ${rolesVerified && r.leader_reason ? `<span>${escHtml(r.leader_reason)}</span>` : ""}
                   </div>
                   ${themeReasonHtml}
                 </div>
@@ -10445,13 +10502,13 @@
 
     // X 轴日期刻度
     g.fillStyle = textCol;
-    g.textAlign = "center";
     g.textBaseline = "top";
     const idxs = [0, Math.floor(rows.length * 0.33), Math.floor(rows.length * 0.66), rows.length - 1];
     const seen = new Set();
     idxs.forEach((i) => {
       if (i < 0 || i >= rows.length || seen.has(i)) return;
       seen.add(i);
+      g.textAlign = i === 0 ? "left" : i === rows.length - 1 ? "right" : "center";
       g.fillText(String(rows[i].day || "").slice(5), xOf(i), H - padB + 5);
     });
 
