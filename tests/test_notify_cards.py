@@ -23,11 +23,14 @@ class CardParser(HTMLParser):
             self.links.append(attrs.get("href"))
 
 
-@pytest.mark.parametrize("channel", ["pushplus", "serverchan", "wecom"])
+@pytest.mark.parametrize("channel", ["pushplus", "serverchan", "wecom", "feishu"])
 def test_notification_cards_and_provider_payloads(monkeypatch, channel):
     cfg = dict(pt.DEFAULT_CONFIG, notify_channel=channel, notify_token="unit-test")
     if channel == "wecom":
         cfg["notify_token"] = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=unit-test"
+    elif channel == "feishu":
+        cfg["notify_token"] = "https://open.feishu.cn/open-apis/bot/v2/hook/unit-test-1234"
+        cfg["notify_secret"] = "sec-unit"
     buys = [dict(name="平安银行", code="sz.000001", price=10.25, shares=100, amount=1025,
                  fee=5.01, pos_pct=10.25, strategy="突破", sl=9.74, tp=11.28, reason="测试依据", score=95),
             dict(name="贵州茅台", code="sh.600519", price=1500.0, shares=100, amount=150000,
@@ -68,7 +71,13 @@ def test_notification_cards_and_provider_payloads(monkeypatch, channel):
         sent.append(kwargs)
         return Response()
 
+    class FakeSess:
+        def post(self, url, **kwargs):
+            sent.append(kwargs)
+            return Response()
+
     monkeypatch.setattr(pt.requests, "post", post)
+    monkeypatch.setattr(pt.sync, "_http_session", lambda: FakeSess())
     assert pt.send_wechat_notify("【KLineRadar】买卖参考", body, cfg)[0]
     payload = sent[0]
     if channel == "pushplus":
@@ -77,6 +86,11 @@ def test_notification_cards_and_provider_payloads(monkeypatch, channel):
         assert sent[-1]["json"]["template"] == "markdown"
     elif channel == "serverchan":
         assert payload["data"]["desp"] == body
+    elif channel == "feishu":
+        assert payload["json"]["msg_type"] == "interactive"
+        assert payload["json"]["sign"] == pt.sync._feishu_sign("sec-unit", payload["json"]["timestamp"])
+        assert payload["json"]["card"]["elements"][0]["content"] == body
+        assert payload["json"]["card"]["elements"][1]["actions"][0]["multi_url"]["android_url"] == "amihexin://"
     else:
         assert payload["json"]["msgtype"] == "markdown" and body in payload["json"]["markdown"]["content"]
 

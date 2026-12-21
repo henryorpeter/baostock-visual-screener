@@ -143,6 +143,7 @@ def test_launcher_replace_stale_restarts_only_verified_own_server(monkeypatch, c
 def test_is_own_server_info_rejects_sibling_prefix_and_unrelated_script():
     root = str(launcher.ROOT.resolve())
     assert launcher._is_own_server_info({"name": "python.exe", "cmd": f'"{root}\\.venv\\Scripts\\python.exe" launcher.py', "exe": f"{root}\\.venv\\Scripts\\python.exe"})
+    assert launcher._is_own_server_info({"name": "pythonw.exe", "cmd": f'"{root}\\.venv\\Scripts\\pythonw.exe" "{root}\\launcher.py" --port 8506', "exe": r"C:\Python313\pythonw.exe"})
     assert not launcher._is_own_server_info({"name": "python.exe", "cmd": f'"{root}-backup\\.venv\\Scripts\\python.exe" launcher.py', "exe": f"{root}-backup\\.venv\\Scripts\\python.exe"})
     assert not launcher._is_own_server_info({"name": "python.exe", "cmd": f'"{root}\\.venv\\Scripts\\python.exe" other_web_server.py', "exe": f"{root}\\.venv\\Scripts\\python.exe"})
 
@@ -152,3 +153,21 @@ def test_listening_pids_handles_timeout(monkeypatch):
     monkeypatch.setattr(launcher.sys, "platform", "win32")
     monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("netstat", 5)))
     assert launcher._listening_pids(8506) == []
+
+
+def test_launcher_headless_passes_null_log_config_and_dialogs_on_error(monkeypatch):
+    calls, dialogs = [], []
+    monkeypatch.setattr(launcher.sys, "stdout", None)
+    monkeypatch.setattr(launcher.sys, "stderr", None)
+    monkeypatch.setattr(launcher, "_setup_headless_logging", lambda: calls.append("headless_log"))
+    monkeypatch.setattr(launcher, "_show_error_dialog", dialogs.append)
+    monkeypatch.setattr(launcher, "running_instance", lambda port: "none")
+    monkeypatch.setitem(sys.modules, "web_server", SimpleNamespace(run_server=lambda **kw: calls.append(kw)))
+    assert launcher.main(["--no-browser"]) == 0
+    assert calls == ["headless_log", {"port": 8506, "open_browser": False, "log_config": None}]
+    assert dialogs == []
+
+    monkeypatch.setattr(launcher, "running_instance", lambda port: "other")
+    monkeypatch.setattr(launcher, "wait_for_instance", lambda port: "other")
+    assert launcher.main(["--no-browser"]) == 1
+    assert len(dialogs) == 1 and "已被其他程序占用" in dialogs[0]

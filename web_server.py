@@ -1671,10 +1671,10 @@ async def api_radar_feishu_test(request):
     ok, msg = await asyncio.to_thread(
         sync.send_feishu_webhook,
         "【KLineRadar】飞书推送连通测试",
-        f"**连接正常**\n时间：`{now_s}`\n触发规则：先出现「急速拉升」，再转「冲板扫货」且冲板指数 ≥ `{cfg['min_score']}` 分（单股 10 分钟冷却）。",
+        f"**神剑股份**  `002361`\n**连接正常** · `{now_s}`\n触发规则：出现「急速拉升」或「冲板扫货」且冲板指数 ≥ `{cfg['min_score']}` 分（单股 10 分钟冷却）。",
         cfg,
         action_url=sync._stock_10jqka_url("sz.002361"),
-        action_text="示例：打开同花顺个股页 →",
+        action_text="示例：网页个股页 →",
     )
     if not ok:
         return JSONResponse({"error": msg}, status_code=400)
@@ -1913,6 +1913,8 @@ async def api_paper_notify_test(request):
         cfg["notify_channel"] = channel
     if isinstance(body.get("notify_token"), str) and body["notify_token"].strip() and not body["notify_token"].strip().startswith("••••"):
         cfg["notify_token"] = body["notify_token"].strip()
+    if isinstance(body.get("notify_secret"), str) and body["notify_secret"].strip() and not body["notify_secret"].strip().startswith("••••"):
+        cfg["notify_secret"] = body["notify_secret"].strip()[:128]
     if cfg.get("notify_channel") == "serverchan":
         tok = str(cfg.get("notify_token") or "").strip()
         if tok and not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", tok):
@@ -1920,7 +1922,7 @@ async def api_paper_notify_test(request):
     now_s = datetime.now(sync._CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
     ok, msg = await asyncio.to_thread(
         paper_trader.send_wechat_notify,
-        "【KLineRadar】微信推送连通测试",
+        "【KLineRadar】模拟买卖推送连通测试",
         paper_trader.format_notify_test(cfg, now_s),
         cfg,
     )

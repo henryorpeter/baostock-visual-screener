@@ -30,7 +30,7 @@ _CHINA_TZ = timezone(timedelta(hours=8))
 _PICK_IO_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="paper-io")
 _PROFILE_IO_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="paper-profile")
 _BACKTEST_LOCK = threading.Lock()
-VALID_NOTIFY_CHANNELS = ("pushplus", "serverchan", "wecom")
+VALID_NOTIFY_CHANNELS = ("pushplus", "serverchan", "wecom", "feishu")
 _ORIG_ANALYZE_KLINE = patterns.analyze_kline
 _ORIG_RESAMPLE_KLINE = charts._resample_kline
 PICK_RANKING_RULE = "规则积分降序 → 命中策略数降序 → 分析时点成交额降序 → 股票代码升序（完全同条件时固定顺序）"
@@ -79,6 +79,7 @@ DEFAULT_CONFIG = {
     "notify_enabled": False,
     "notify_channel": "pushplus",
     "notify_token": "",
+    "notify_secret": "",
     # 进阶风控与实战增强（默认关闭/不限，兼容既有回测，前端支持一键开启推荐风控）
     "market_guard_enabled": False,
     "market_min_up_ratio": 30.0,
@@ -104,7 +105,7 @@ DEFAULT_CONFIG = {
     "max_5d_gain_pct": 0.0,
 }
 
-_VALID_CHANNELS = {"pushplus", "serverchan", "wecom"}
+_VALID_CHANNELS = set(VALID_NOTIFY_CHANNELS)
 
 
 def _now_cn():
@@ -633,6 +634,8 @@ def _normalize_config(raw):
     cfg["notify_channel"] = ch if ch in _VALID_CHANNELS else "pushplus"
     if "notify_token" in raw and isinstance(raw["notify_token"], str):
         cfg["notify_token"] = raw["notify_token"].strip()[:512]
+    if "notify_secret" in raw and isinstance(raw["notify_secret"], str):
+        cfg["notify_secret"] = raw["notify_secret"].strip()[:128]
     return cfg
 
 
@@ -652,12 +655,14 @@ def save_config(patch):
     if isinstance(patch, dict):
         merged = dict(cur)
         for k, v in patch.items():
-            # 前端提交脱敏占位或空串时不覆盖已存 Token，显式传 clear_token=True 才清空
-            if k == "notify_token" and isinstance(v, str) and (v == "" or v.startswith("••••")):
+            # 前端提交脱敏占位或空串时不覆盖已存 Token/Secret，显式传 clear_token/clear_secret=True 才清空
+            if k in ("notify_token", "notify_secret") and isinstance(v, str) and (v == "" or v.startswith("••••")):
                 continue
             merged[k] = v
         if patch.get("clear_token") is True:
             merged["notify_token"] = ""
+        if patch.get("clear_secret") is True:
+            merged["notify_secret"] = ""
         if ("max_positions" in patch and "tail_reserve_slots" not in patch
                 and isinstance(merged.get("tail_reserve_slots"), int)
                 and not isinstance(merged.get("tail_reserve_slots"), bool)):
@@ -686,6 +691,9 @@ def public_config(cfg=None):
     c["has_notify_token"] = bool(tok)
     c["notify_token_masked"] = ("••••" + tok[-4:]) if len(tok) >= 6 else ("••••" if tok else "")
     c.pop("notify_token", None)
+    sec = c.get("notify_secret") or ""
+    c["has_notify_secret"] = bool(sec)
+    c.pop("notify_secret", None)
     return c
 
 
@@ -884,6 +892,15 @@ def send_wechat_notify(title, content, cfg=None):
             if data.get("errcode") == 0:
                 return True, "企业微信推送成功"
             return False, str(data.get("errmsg") or "企业微信返回失败")
+        if channel == "feishu":
+            m = re.search(r"`([0-9]{6})`", str(content or ""))
+            action_url = sync._stock_10jqka_url(m.group(1)) if m else ""
+            return sync.send_feishu_webhook(
+                title,
+                content,
+                {"webhook": token, "secret": str(c.get("notify_secret") or "").strip()},
+                action_url=action_url,
+            )
         return False, f"不支持的推送通道: {channel}"
     except Exception as exc:
         # Never echo exception strings that may contain the webhook URL or secret token.

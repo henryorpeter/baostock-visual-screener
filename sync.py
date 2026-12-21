@@ -3068,14 +3068,18 @@ def _feishu_sign(secret, timestamp):
 _THS_MARKET_ID = {"sh": "17", "sz": "33", "bj": "151"}
 
 
+def _stock_digits(code):
+    return "".join(ch for ch in str(code or "") if ch.isdigit())[-6:]
+
+
 def _stock_10jqka_url(code):
     raw = str(code or "").strip().lower()
     mkt, digits = "", ""
     if "." in raw:
         mkt, sym = raw.split(".", 1)
-        digits = "".join(ch for ch in sym if ch.isdigit())[-6:]
+        digits = _stock_digits(sym)
     else:
-        digits = "".join(ch for ch in raw if ch.isdigit())[-6:]
+        digits = _stock_digits(raw)
         mkt = "sh" if digits.startswith(("5", "6", "9")) else "bj" if digits.startswith(("4", "8")) else "sz"
     if len(digits) != 6:
         return ""
@@ -3085,8 +3089,8 @@ def _stock_10jqka_url(code):
     return f"https://m.10jqka.com.cn/stockpage/hs_{digits}/"
 
 
-def send_feishu_webhook(title, content_md, cfg=None, *, action_url="", action_text="打开同花顺个股页 →", app_url="amihexin://"):
-    """发送飞书群自定义机器人卡片消息；主按钮直达同花顺官方个股链接，次按钮支持移动端唤起 App。"""
+def send_feishu_webhook(title, content_md, cfg=None, *, action_url="", action_text="网页个股页 →", app_url="amihexin://"):
+    """发送飞书群自定义机器人卡片消息；主按钮移动端唤起同花顺 App，次按钮备用网页个股页。"""
     c = cfg if cfg is not None else db.get_radar_feishu_config()
     webhook = str(c.get("webhook") or "").strip()
     secret = str(c.get("secret") or "").strip()
@@ -3094,17 +3098,12 @@ def send_feishu_webhook(title, content_md, cfg=None, *, action_url="", action_te
         return False, "飞书 Webhook 地址无效（仅允许 https://open.feishu.cn/open-apis/bot/v2/hook/...）"
     elements = [{"tag": "markdown", "content": str(content_md)[:3500]}]
     if isinstance(action_url, str) and action_url.startswith("https://"):
-        actions = [{
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": str(action_text)[:40]},
-            "type": "primary",
-            "url": action_url,
-        }]
+        actions = []
         if isinstance(app_url, str) and app_url.startswith("amihexin://"):
             actions.append({
                 "tag": "button",
                 "text": {"tag": "plain_text", "content": "唤起同花顺 App"},
-                "type": "default",
+                "type": "primary",
                 "multi_url": {
                     "url": action_url,
                     "pc_url": action_url,
@@ -3112,6 +3111,12 @@ def send_feishu_webhook(title, content_md, cfg=None, *, action_url="", action_te
                     "ios_url": app_url,
                 },
             })
+        actions.append({
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": str(action_text)[:40]},
+            "type": "default" if actions else "primary",
+            "url": action_url,
+        })
         elements.append({"tag": "action", "actions": actions})
     elements.append({"tag": "note", "elements": [{"tag": "plain_text", "content": "KLineRadar 盘中雷达 · 仅供研究参考，不构成投资建议"}]})
     payload = {
@@ -3151,8 +3156,10 @@ def _dispatch_radar_feishu(alert, cfg):
     def _send():
         dist_txt = f"{alert['dist_limit']:.2f}%" if alert.get("dist_limit") is not None else "--"
         tag_txt = alert.get("tag") or "急速拉升"
-        title = f"⚡ {tag_txt} · {alert['name']} ({alert['code']}) · {alert['rush_score']}分"
+        digits = _stock_digits(alert.get("code")) or str(alert.get("code") or "")
+        title = f"⚡ {tag_txt} · {alert['name']} {digits} · {alert['rush_score']}分"
         body = (
+            f"**{alert['name']}**  `{digits}`\n"
             f"**触发时间**：{alert.get('time', '--')}\n"
             f"**现价 / 涨幅**：`{alert['price']:.2f}`（`{alert['pctChg']:+.2f}%`）\n"
             f"**距涨停空间**：`{dist_txt}`\n"

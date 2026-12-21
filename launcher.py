@@ -41,6 +41,38 @@ def _ensure_utf8_stdio():
                 pass
 
 
+def _setup_headless_logging():
+    """Configure file logging and safe stdio when launched via pythonw.exe without a console."""
+    import logging.config
+    runtime = ROOT / ".runtime"
+    runtime.mkdir(parents=True, exist_ok=True)
+    logging.config.dictConfig({
+        "version": 1, "disable_existing_loggers": False,
+        "formatters": {"service": {"format": "%(asctime)s %(levelname)s %(name)s: %(message)s"}},
+        "handlers": {"service": {
+            "class": "logging.handlers.RotatingFileHandler", "formatter": "service",
+            "filename": str(runtime / "launcher.log"), "maxBytes": 2_000_000, "backupCount": 2, "encoding": "utf-8",
+        }},
+        "loggers": {"uvicorn": {"handlers": ["service"], "level": "WARNING", "propagate": False},
+                    "uvicorn.error": {"level": "WARNING"}, "uvicorn.access": {"level": "WARNING"}},
+        "root": {"handlers": ["service"], "level": "WARNING"},
+    })
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
+def _show_error_dialog(message):
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, str(message), "KLineRadar 启动失败", 0x10)
+    except Exception:
+        pass
+
+
 def prepare_environment():
     if sys.version_info < (3, 12):
         raise RuntimeError("请安装 Python 3.12 或 3.13，再重新创建 .venv。")
@@ -49,8 +81,9 @@ def prepare_environment():
     marker = Path(sys.prefix) / ".klineradar-requirements"
     if marker.is_file() and marker.read_text(encoding="utf-8") == signature:
         return
-    subprocess.run([sys.executable, "-m", "pip", "install", "-r", str(requirements)], cwd=ROOT, check=True)
-    subprocess.run([sys.executable, "-m", "pip", "check"], cwd=ROOT, check=True)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.run([sys.executable, "-m", "pip", "install", "-r", str(requirements)], cwd=ROOT, check=True, creationflags=flags)
+    subprocess.run([sys.executable, "-m", "pip", "check"], cwd=ROOT, check=True, creationflags=flags)
     marker.write_text(signature, encoding="utf-8")
 
 
@@ -218,7 +251,11 @@ def _stop_stale_own_server(port, timeout=6.0):
 
 
 def main(argv=None):
-    _ensure_utf8_stdio()
+    headless = sys.stdout is None or sys.stderr is None
+    if headless:
+        _setup_headless_logging()
+    else:
+        _ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="KLineRadar 安全启动器")
     parser.add_argument("--port", type=int, default=8506)
     parser.add_argument("--prepare", action="store_true", help="首次或依赖变更时自动安装已锁定依赖")
@@ -250,10 +287,19 @@ def main(argv=None):
         if args.prepare:
             prepare_environment()
         from web_server import run_server
-        run_server(port=args.port, open_browser=not args.no_browser)
+        run_kwargs = {"port": args.port, "open_browser": not args.no_browser}
+        if headless:
+            run_kwargs["log_config"] = None
+        run_server(**run_kwargs)
         return 0
     except (RuntimeError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        print(f"启动失败：{exc}", file=sys.stderr)
+        msg = f"启动失败：{exc}"
+        if headless:
+            import logging
+            logging.error(msg)
+            _show_error_dialog(msg)
+        else:
+            print(msg, file=sys.stderr)
         return 1
 
 

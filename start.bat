@@ -4,7 +4,8 @@ title KLineRadar A股选股与看盘终端 (Port 8506)
 cd /d "%~dp0"
 set "PYTHONUTF8=1"
 set "PORT=8506"
-set "PY_EXE=.venv\Scripts\python.exe"
+set "PY_EXE=%~dp0.venv\Scripts\python.exe"
+set "PYW_EXE=%~dp0.venv\Scripts\pythonw.exe"
 
 rem 1. 自动准备本地 .venv（优先选用 Python 3.13 / 3.12，免手动建环境）
 if not exist "%PY_EXE%" (
@@ -38,12 +39,16 @@ if not exist "%PY_EXE%" (
     )
 )
 
+rem 校验依赖版本；已有最新版直接打开；若为本目录旧版 KLineRadar 则自动替换；其他程序占用时明确报错，绝不强杀。
+if exist "%PYW_EXE%" (
+    start "" "%PYW_EXE%" "%~dp0launcher.py" --port %PORT% --prepare --replace-stale
+    exit /b 0
+)
 echo ====================================================
 echo  正在启动 KLineRadar A股选股与看盘终端...
 echo  本机访问: http://127.0.0.1:%PORT%
 echo ====================================================
-rem 校验依赖版本；已有最新版直接打开；若为本目录旧版 KLineRadar 则自动替换；其他程序占用时明确报错，绝不强杀。
-"%PY_EXE%" launcher.py --port %PORT% --prepare --replace-stale
+"%PY_EXE%" "%~dp0launcher.py" --port %PORT% --prepare --replace-stale
 set "KR_EXIT=%ERRORLEVEL%"
-pause
+if not "%KR_EXIT%"=="0" pause
 exit /b %KR_EXIT%

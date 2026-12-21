@@ -10,7 +10,7 @@
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=223" defer></script>
+  <script src="/static/app.js?v=224" defer></script>
   <script src="/static/review-toolbox.js?v=167" defer></script>
   <script src="/static/market-live.js?v=4" defer></script>
 </head>
@@ -1052,10 +1052,10 @@
           </div>
 
           <div class="pt-set-card">
-            <div class="pt-set-title">买卖微信实时推送</div>
+            <div class="pt-set-title">买卖实时推送</div>
             <label class="switch-row" style="margin-bottom:6px">
               <input type="checkbox" id="ptNotifyEnabled" />
-              <span>实时模拟买卖触发时自动推送微信</span>
+              <span>实时模拟买卖触发时自动推送</span>
             </label>
             <div class="pt-form-stack">
               <label class="pt-field">
@@ -1064,13 +1064,18 @@
                   <option value="pushplus">PushPlus 推送加（微信服务号）</option>
                   <option value="serverchan">Server酱 Turbo（SendKey）</option>
                   <option value="wecom">企业微信群机器人（Webhook）</option>
+                  <option value="feishu">飞书群机器人（Webhook）</option>
                 </select>
               </label>
               <label class="pt-field">
                 <span>Token / SendKey / Webhook URL</span>
                 <input type="password" id="ptNotifyToken" autocomplete="off" placeholder="留空表示保持已保存密钥不变" />
               </label>
-              <div class="pt-notify-hint" id="ptNotifyHint">PushPlus 使用大字价格卡片，可点击名称/代码复制并查看个股行情；若客户端不支持一键复制，可长按。其他通道支持长按复制。密钥仅存本机，历史回放不推送。</div>
+              <label class="pt-field hidden" id="ptNotifySecretWrap">
+                <span>飞书签名 Secret（未开启可留空）</span>
+                <input type="password" id="ptNotifySecret" autocomplete="off" placeholder="未开启签名校验可留空" />
+              </label>
+              <div class="pt-notify-hint" id="ptNotifyHint">PushPlus 使用大字价格卡片；飞书支持卡片长按复制与一键唤起同花顺 App。密钥仅存本机，历史回放不推送。</div>
             </div>
             <div class="pt-set-btns">
               <button class="btn-ghost" id="btnPtTestNotify" type="button">发送测试消息</button>

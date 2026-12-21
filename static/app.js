@@ -9706,8 +9706,14 @@
     const tokEl = $("ptNotifyToken");
     if (tokEl) {
       tokEl.value = "";
-      tokEl.placeholder = cfg.has_notify_token ? `已保存 (${cfg.notify_token_masked})，留空保持不变` : "填写 PushPlus Token / Server酱 SendKey / 企微 Webhook";
+      tokEl.placeholder = cfg.has_notify_token ? `已保存 (${cfg.notify_token_masked})，留空保持不变` : "填写 Token / SendKey / 企微或飞书 Webhook";
     }
+    const secEl = $("ptNotifySecret");
+    if (secEl) {
+      secEl.value = "";
+      secEl.placeholder = cfg.has_notify_secret ? "已保存签名 Secret，留空保持不变" : "未开启签名校验可留空";
+    }
+    $("ptNotifySecretWrap")?.classList.toggle("hidden", ($("ptNotifyChannel")?.value || "pushplus") !== "feishu");
     renderPaperStrategyChips(cfg.strategies || []);
     renderPaperExecutionStatus(cfg);
   }
@@ -10788,6 +10794,7 @@
         notify_enabled: Boolean($("ptNotifyEnabled")?.checked),
         notify_channel: $("ptNotifyChannel")?.value || "pushplus",
         notify_token: ($("ptNotifyToken")?.value || "").trim(),
+        notify_secret: ($("ptNotifySecret")?.value || "").trim(),
       };
       setPtLoading(true, "正在保存风控与微信配置…", "正在校验参数并写入本地数据库");
       try {
@@ -10824,11 +10831,15 @@
       }
     });
 
+    $("ptNotifyChannel")?.addEventListener("change", () => {
+      $("ptNotifySecretWrap")?.classList.toggle("hidden", $("ptNotifyChannel")?.value !== "feishu");
+    });
+
     $("btnPtTestNotify")?.addEventListener("click", async () => {
       if (state.paperActionBusy) return;
       const btn = $("btnPtTestNotify");
       if (btn) btn.disabled = true;
-      setPtLoading(true, "正在发送微信测试消息…", "请检查手机微信/企业微信是否收到推送");
+      setPtLoading(true, "正在发送测试消息…", "请检查微信 / 企业微信 / 飞书是否收到推送");
       try {
         const res = await apiJson("/api/paper/notify/test", {
           method: "POST",
@@ -10836,9 +10847,10 @@
           body: JSON.stringify({
             notify_channel: $("ptNotifyChannel")?.value || "pushplus",
             notify_token: ($("ptNotifyToken")?.value || "").trim(),
+            notify_secret: ($("ptNotifySecret")?.value || "").trim(),
           }),
         });
-        showToast(res.message || "微信测试消息已发送");
+        showToast(res.message || "测试消息已发送");
       } catch (err) {
         showToast("推送测试失败：" + err.message, true);
       } finally {

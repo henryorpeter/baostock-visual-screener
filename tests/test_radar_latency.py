@@ -420,8 +420,8 @@ def test_feishu_webhook_validation_signing_and_rapid_rise_to_rush_trigger(tmp_pa
     assert ok and len(sent) == 1 and sent[0][2] is False
     assert sent[0][1]["sign"] == sync._feishu_sign("sec123", sent[0][1]["timestamp"])
     actions = sent[0][1]["card"]["elements"][1]["actions"]
-    assert actions[0]["url"] == "https://m.10jqka.com.cn/stockpage/33_002361/?back_source=hyperlink&share_hxapp=isc"
-    assert actions[1]["multi_url"]["android_url"] == "amihexin://" and actions[1]["multi_url"]["ios_url"] == "amihexin://"
+    assert actions[0]["type"] == "primary" and actions[0]["multi_url"]["android_url"] == "amihexin://" and actions[0]["multi_url"]["ios_url"] == "amihexin://"
+    assert actions[1]["url"] == "https://m.10jqka.com.cn/stockpage/33_002361/?back_source=hyperlink&share_hxapp=isc"
 
     # Radar snapshot must never expose raw webhook/secret.
     db.save_radar_feishu_config(enabled=True, webhook=valid_hook, secret="sec123", min_score=60)
