@@ -1255,15 +1255,8 @@ button.watch-preview > span:last-child { color: var(--text-secondary); font-size
   .empty-stage { padding: 14px 16px 20px; }
   .right-dock:has(.home-strategies:not(.hidden)) { height: auto; }
   .home-strategies { padding: 16px; }
-  body:has(#view-terminal.active .empty-stage:not(.hidden)) { height: 100dvh; min-height: 0; overflow: hidden; }
   #view-terminal:has(.empty-stage:not(.hidden)) {
-    overflow-y: auto;
-    margin-bottom: calc(53px + max(8px, env(safe-area-inset-bottom)));
     .workspace { flex: none; }
-    .screener-right { position: fixed; z-index: 30; bottom: 0; left: 0; right: 0; padding: 8px 12px max(8px, env(safe-area-inset-bottom)) 64px; background: var(--bg-panel); border-top: 1px solid var(--border-strong); }
-    .screener-right > * { height: 44px; }
-    #btnRunScreen { flex: 1; max-width: 220px; margin-left: auto; padding-inline: 6px; }
-    #btnEmptyRunScreen { display: none; }
     .screener-bar { padding: 6px 10px; }
     .screener-left { flex: 1; gap: 5px; }
   }
@@ -6195,14 +6188,19 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
     flex: none;
   }
 
+  #view-terminal:has(.empty-stage:not(.hidden)) .mobile-dock-toggle {
+    display: none;
+  }
   #view-terminal .right-dock { display: none; }
   .mobile-dock-toggle {
+    order: -1;
     display: flex; align-items: center; gap: 10px; flex-shrink: 0;
-    width: calc(100% - 24px); min-height: 52px; margin: 12px; padding: 10px 12px;
-    border: 1px solid var(--border-strong); border-radius: 6px;
-    background: var(--bg-panel); color: var(--text-primary); font: inherit; cursor: pointer;
+    width: calc(100% - 20px); min-height: 40px; margin: 8px 10px 4px; padding: 6px 12px;
+    border: 1px solid var(--border-strong); border-radius: 8px;
+    background: var(--bg-panel);
+    color: var(--text-primary); font: inherit; cursor: pointer;
   }
-  .mobile-dock-toggle strong { font-size: 14px; }
+  .mobile-dock-toggle strong { font-size: 13.5px; }
   .mobile-dock-toggle > span:nth-child(2) { flex: 1; text-align: right; font-size: 12px; color: var(--text-secondary); }
   .mobile-dock-toggle > span:last-child { font-size: 22px; line-height: 1; }
   .mobile-dock-dialog .dock-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding-inline: 8px; height: auto; min-height: 48px; }
@@ -10123,8 +10121,38 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
 
 /* Mobile polish: auction review stats cards, intraday vertical stack, bottom safe clearance & horizontal scroll cues. Desktop untouched. */
 @media (max-width: 760px) {
+  html,
+  body {
+    touch-action: manipulation;
+  }
   .page-wrap {
     padding-bottom: 84px;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-y: contain;
+  }
+  #view-terminal {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-y: contain;
+  }
+  #view-terminal .chart-scroll-wrap {
+    height: auto;
+    min-height: 300px;
+    overflow: visible;
+    scrollbar-gutter: auto;
+  }
+  .chart-scroll-wrap,
+  .page-wrap,
+  .nav-tabs,
+  .orderbook-pane,
+  .ob-list,
+  .ob-ticks {
+    scrollbar-width: none;
+    scrollbar-gutter: auto;
+  }
+  :is(.chart-scroll-wrap, .page-wrap, .nav-tabs, .orderbook-pane, .ob-list, .ob-ticks)::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
   }
   .nav-tabs,
   #view-terminal #klineIndWrap .tb-chips {
@@ -10133,28 +10161,49 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
     padding-right: 18px;
   }
   #view-terminal .chart-canvas-host.intraday-split {
-    flex-direction: column;
-    height: auto !important;
-    overflow: visible;
+    flex-direction: row;
+    align-items: stretch;
   }
   #view-terminal .chart-canvas-host.intraday-split > :not(.auction-pane):not(.orderbook-pane) {
-    width: 100%;
-    min-height: 280px;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  #view-terminal .intraday-main-pane,
+  #view-terminal .intraday-main-pane canvas {
+    touch-action: pan-y !important;
   }
   #view-terminal .chart-canvas-host.intraday-split .auction-pane {
-    flex: none;
-    width: 100%;
-    height: 150px;
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
+    flex: 0 0 clamp(54px, 15vw, 90px);
+    width: clamp(54px, 15vw, 90px);
   }
   #view-terminal .chart-canvas-host.intraday-split .orderbook-pane {
-    flex: none;
-    width: 100%;
-    height: auto;
-    max-height: 360px;
-    border-left: 0;
-    border-top: 1px solid var(--border);
+    flex: 0 0 clamp(114px, 31vw, 152px);
+    width: clamp(114px, 31vw, 152px);
+    font-size: 10px;
+  }
+  #view-terminal .orderbook-pane .ob-head {
+    padding: 4px 4px;
+    gap: 2px;
+  }
+  #view-terminal .orderbook-pane .ob-title {
+    font-size: 9.5px;
+    white-space: nowrap;
+  }
+  #view-terminal .orderbook-pane .ob-row {
+    grid-template-columns: 18px minmax(0, 1fr) auto;
+    gap: 2px;
+    padding-inline: 4px;
+    font-size: 9.5px;
+  }
+  #view-terminal .orderbook-pane .ob-tick-row {
+    grid-template-columns: 40px minmax(0, 1fr) auto;
+    gap: 2px;
+    padding-inline: 4px;
+    font-size: 9.5px;
+  }
+  #view-terminal .orderbook-pane .ob-tick-time,
+  #view-terminal .orderbook-pane .ob-lbl {
+    font-size: 9.5px;
   }
   #aucStatsWrap {
     border: 0;
@@ -10209,6 +10258,27 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   #aucStatsWrap .hot-table tbody td:nth-child(4)::before { content: "较开盘胜率"; }
   #aucStatsWrap .hot-table tbody td:nth-child(5)::before { content: "全日平均涨幅"; }
   #aucStatsWrap .hot-table tbody td:nth-child(6)::before { content: "收盘封板率"; }
+}
+
+/* iPad / tablet adaptive 3-column intraday layout (left auction, center intraday, right orderbook). Desktop untouched. */
+@media (min-width: 761px) and (max-width: 1180px), (min-width: 761px) and (max-width: 1366px) and (any-pointer: coarse) {
+  #view-terminal .chart-canvas-host.intraday-split {
+    flex-direction: row;
+    align-items: stretch;
+  }
+  #view-terminal .chart-canvas-host.intraday-split > :not(.auction-pane):not(.orderbook-pane) {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  #view-terminal .chart-canvas-host.intraday-split .auction-pane {
+    flex: 0 0 clamp(110px, 16vw, 185px);
+    width: clamp(110px, 16vw, 185px);
+  }
+  #view-terminal .chart-canvas-host.intraday-split .orderbook-pane {
+    flex: 0 0 clamp(148px, 21vw, 184px);
+    width: clamp(148px, 21vw, 184px);
+    font-size: 11.5px;
+  }
 }
 
 /* Prevent scroll chaining and event bleed-through on all modals, overlays, drawers and popovers. */

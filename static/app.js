@@ -696,7 +696,7 @@
         if (state.chart) {
           if (state.interval === "分时" && state.intradayCtx) {
             const scrollWrap = $("chartScrollWrap");
-            $("chartMount").style.height = Math.max(280, scrollWrap.clientHeight) + "px";
+            $("chartMount").style.height = chartViewportHeight(scrollWrap) + "px";
             state.intradayCtx.fit?.();
           } else if (state.klineData) {
             resizeChart();
@@ -1171,7 +1171,7 @@
       requestAnimationFrame(() => {
         if (state.interval === "分时" && state.intradayCtx) {
           const scrollWrap = $("chartScrollWrap");
-          $("chartMount").style.height = Math.max(280, scrollWrap.clientHeight) + "px";
+          $("chartMount").style.height = chartViewportHeight(scrollWrap) + "px";
           state.intradayCtx.fit?.();
         } else {
           resizeChart();
@@ -1482,6 +1482,10 @@
       el?.addEventListener("pointerdown", (e) => e.stopPropagation());
       el?.addEventListener("click", (e) => e.stopPropagation());
     });
+    // Prevent iOS Safari page pinch-zoom (Safari ignores user-scalable=no).
+    const preventPageZoom = (e) => { if (e.cancelable) e.preventDefault(); };
+    document.addEventListener("gesturestart", preventPageZoom, { passive: false });
+    document.addEventListener("gesturechange", preventPageZoom, { passive: false });
 
     // Call auction screener view events
     $("btnAucScan").addEventListener("click", () => loadCallAuction(true));
@@ -4535,7 +4539,7 @@
 
     const dark = state.theme !== "light";
     const totalSlots = INTRADAY_SLOTS.list.length;
-    const wrapH = Math.max(280, scrollWrap.clientHeight);
+    const wrapH = chartViewportHeight(scrollWrap);
     mount.style.height = wrapH + "px";
 
     const hasBook = Boolean(state.showBook && (data.orderbook || (data.ticks && data.ticks.length)));
@@ -4567,18 +4571,27 @@
     const plotW = Math.max(220, scrollWrap.clientWidth - aucW - bookW - 68);
 
     const fmtTs = (t) => INTRADAY_SLOTS.byTs.get(Math.round(Number(t))) || (built.auctionOnly ? `${String(Math.floor(Number(t) / 3600)).padStart(2, "0")}:${String(Math.floor(Number(t) / 60) % 60).padStart(2, "0")}` : "");
-    const compactAxis = window.matchMedia("(max-width: 600px)");
+    const compactAxis = window.matchMedia("(max-width: 760px)");
+    const fmtVolCompact = (v) => {
+      if (finiteNumber(v) === null) return "";
+      const a = Math.abs(v);
+      if (a >= 1e8) return (v / 1e8).toFixed(1).replace(/\.0$/, "") + "亿";
+      if (a >= 1e4) return Math.round(v / 1e4) + "万";
+      return String(Math.round(v));
+    };
 
     const chart = LightweightCharts.createChart(chartHost, {
       autoSize: true,
+      handleScroll: false,
+      handleScale: false,
       layout: {
         background: { color: p.bg },
         textColor: p.text,
-        fontSize: compactAxis.matches ? 9 : 11,
+        fontSize: compactAxis.matches ? 8.5 : 11,
         fontFamily: "'Inter', -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif",
         attributionLogo: false,
         panes: {
-          enableResize: true,
+          enableResize: !compactAxis.matches,
           separatorColor: p.sep,
           separatorHoverColor: p.sepHover,
         },
@@ -4594,6 +4607,8 @@
       },
       rightPriceScale: {
         borderColor: p.border,
+        ticksVisible: !compactAxis.matches,
+        minimumWidth: compactAxis.matches ? 32 : 0,
         scaleMargins: { top: 0.04, bottom: 0.04 },
       },
       timeScale: {
@@ -4696,7 +4711,7 @@
     ctx.volSeries = chart.addSeries(
       LightweightCharts.HistogramSeries,
       {
-        priceFormat: compactAxis.matches ? { type: "custom", formatter: fmtVol, minMove: 1 } : { type: "volume" },
+        priceFormat: compactAxis.matches ? { type: "custom", formatter: fmtVolCompact, minMove: 1 } : { type: "volume" },
         priceLineVisible: false,
         lastValueVisible: false,
       },
@@ -4749,7 +4764,7 @@
     const fitStandardDay = () => {
       if (ctx !== state.intradayCtx || !state.chart || state.interval !== "分时") return;
       const ps = state.chart.panes();
-      const h = Math.max(280, scrollWrap.clientHeight);
+      const h = chartViewportHeight(scrollWrap);
       if (ps.length > 1) ps[0].setHeight(Math.floor(h * 0.72));
       state.chart.timeScale().fitContent();
       if (ctx.aucPaneEl) {
@@ -4816,12 +4831,15 @@
       cancelAnimationFrame(state.resizeRaf);
       state.resizeRaf = requestAnimationFrame(() => {
         if (!state.chart || state.interval !== "分时") return;
-        const fontSize = compactAxis.matches ? 9 : 11;
+        const fontSize = compactAxis.matches ? 8.5 : 11;
         if (chart.options().layout.fontSize !== fontSize) {
-          chart.applyOptions({ layout: { fontSize } });
-          ctx.volSeries.applyOptions({ priceFormat: compactAxis.matches ? { type: "custom", formatter: fmtVol, minMove: 1 } : { type: "volume" } });
+          chart.applyOptions({
+            layout: { fontSize },
+            rightPriceScale: { ticksVisible: !compactAxis.matches, minimumWidth: compactAxis.matches ? 32 : 0 },
+          });
+          ctx.volSeries.applyOptions({ priceFormat: compactAxis.matches ? { type: "custom", formatter: fmtVolCompact, minMove: 1 } : { type: "volume" } });
         }
-        mount.style.height = Math.max(280, scrollWrap.clientHeight) + "px";
+        mount.style.height = chartViewportHeight(scrollWrap) + "px";
         fitStandardDay();
       });
     });
@@ -5016,7 +5034,7 @@
     const activeSubs = (state.bootstrap?.sub_indicators || []).filter((k) => state.subs.has(k));
     const subCount = activeSubs.length;
 
-    const wrapH = Math.max(280, scrollWrap.clientHeight);
+    const wrapH = chartViewportHeight(scrollWrap);
     const totalH = calcChartTotalHeight(wrapH, subCount);
     mount.style.height = totalH + "px";
     updateSubLayoutUI(wrapH, totalH, subCount);
@@ -5254,6 +5272,10 @@
   }
 
   function calcChartTotalHeight(wrapH, subCount) {
+    const isMobile = typeof window !== "undefined" && window.matchMedia?.("(max-width: 760px)").matches;
+    if (isMobile && subCount >= 1 && !state.compactSubs) {
+      return Math.max(wrapH, 260 + subCount * 116);
+    }
     if (state.compactSubs || subCount <= 2) {
       return wrapH;
     }
@@ -5283,15 +5305,31 @@
 
     // LightweightCharts v5 的 setHeight 会把差值等比分配给其余所有 pane；
     // 只需对主图 panes[0] 调用一次 setHeight(mainH)，即可让 1..N 全部副图获得 100% 均匀一致的高度！
+    const isMobile = typeof window !== "undefined" && window.matchMedia?.("(max-width: 760px)").matches;
     let mainH;
     if (state.compactSubs && subCount >= 3) {
       mainH = Math.max(175, Math.floor(totalH * 0.36));
+    } else if (isMobile && subCount >= 1 && !state.compactSubs) {
+      mainH = 260;
     } else if (subCount >= 3) {
       mainH = 340;
     } else {
       mainH = Math.floor(totalH * (subCount === 1 ? 0.74 : 0.58));
     }
     panes[0].setHeight(mainH);
+    for (let i = 1; i < panes.length; i++) {
+      state.chart.priceScale("right", i).applyOptions({
+        scaleMargins: { top: 0.24, bottom: 0.14 },
+        entireTextOnly: true,
+      });
+    }
+  }
+
+  function chartViewportHeight(scrollWrap) {
+    if (typeof window !== "undefined" && window.matchMedia?.("(max-width: 760px)").matches) {
+      return Math.max(300, Math.min(480, Math.round(window.innerHeight * 0.52)));
+    }
+    return Math.max(280, scrollWrap?.clientHeight || 0);
   }
 
   function resizeChart() {
@@ -5299,7 +5337,7 @@
     const scrollWrap = $("chartScrollWrap");
     const mount = $("chartMount");
     const activeSubs = (state.bootstrap?.sub_indicators || []).filter((k) => state.subs.has(k));
-    const wrapH = Math.max(280, scrollWrap.clientHeight);
+    const wrapH = chartViewportHeight(scrollWrap);
     const h = calcChartTotalHeight(wrapH, activeSubs.length);
     if (mount.style.height !== h + "px") {
       mount.style.height = h + "px";
