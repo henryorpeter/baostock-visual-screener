@@ -17,6 +17,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 import requests
 from requests.adapters import HTTPAdapter
 
@@ -3153,7 +3154,7 @@ class IntradayRadar:
         self._seen_changes = OrderedDict()  # (tm, code, t) -> None，秒级异动流去重
         self._day_hits = {}      # code -> {"count": int, "max_prio": int, "tags": set[str]}
         self._alerts = deque(maxlen=120)
-        self._alerts_revision = str(time.monotonic_ns())
+        self._alerts_revision = uuid.uuid4().hex
         self._tracking = {}      # uid -> {"code", "t0", "done", "pclose_px", "pclose_at", "pclose_dirty"}
         self._track_by_code = {}  # code -> [uid]
         self._all_universe_cache = (0.0, [])
@@ -3258,7 +3259,7 @@ class IntradayRadar:
         self._cooldown.clear()
         self._day_hits.clear()
         self._alerts.clear()
-        self._alerts_revision = str(time.monotonic_ns())
+        self._alerts_revision = uuid.uuid4().hex
         self._tracking.clear()
         self._track_by_code.clear()
         self._seen_changes.clear()
@@ -3269,7 +3270,7 @@ class IntradayRadar:
     def clear_alerts(self):
         with self._lock:
             self._alerts.clear()
-            self._alerts_revision = str(time.monotonic_ns())
+            self._alerts_revision = uuid.uuid4().hex
             self._cooldown.clear()
             self._day_hits.clear()
         return self.snapshot()
