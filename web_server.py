@@ -1309,10 +1309,18 @@ async def api_orderbook(request):
 
 
 async def api_profile(request):
-    """获取个股所属行业板块、地域与核心概念题材（本地缓存 7 天）。"""
+    """获取个股所属行业板块、地域与核心概念题材（本地缓存 7 天）；detail=1 附带各概念入选理由。"""
     code = request.path_params["code"].strip()
     if not _valid_code(code):
         return JSONResponse({"error": "股票代码格式无效（需如 sh.600519 / sz.000001）"}, status_code=400)
+    if request.query_params.get("detail") in ("1", "true"):
+        data, reasons = await asyncio.gather(
+            asyncio.to_thread(sync.fetch_stock_profile, code),
+            asyncio.to_thread(sync.fetch_stock_concept_reasons, code),
+        )
+        if isinstance(data, dict) and data.get("available"):
+            data = {**data, "concept_reasons": reasons}
+        return JSONResponse(data)
     data = await asyncio.to_thread(sync.fetch_stock_profile, code)
     return JSONResponse(data)
 

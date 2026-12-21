@@ -1457,6 +1457,23 @@
       <button class="btn-ghost" id="mobileDockClose" type="button" autofocus>关闭</button>
     </header>
   </dialog>
+  <dialog class="profile-dialog" id="profileDialog" aria-labelledby="profileDialogTitle">
+    <div class="profile-dialog-grip" aria-hidden="true"></div>
+    <header class="profile-dialog-head">
+      <div class="profile-dialog-heading">
+        <div class="profile-dialog-title-row">
+          <h2 id="profileDialogTitle">概念与主营</h2>
+          <span class="profile-dialog-sub mono" id="profileDialogSub"></span>
+        </div>
+        <div class="profile-dialog-meta" id="profileDialogMeta"></div>
+      </div>
+      <button class="profile-dialog-close" id="profileDialogClose" type="button" aria-label="关闭概念弹窗">
+        <span>关闭</span>
+        <kbd>Esc</kbd>
+      </button>
+    </header>
+    <div class="profile-dialog-body" id="profileDialogBody"></div>
+  </dialog>
   <div class="toast-host" id="toastHost" role="status" aria-live="polite"></div>
 </body>
 </html>

@@ -73,8 +73,8 @@
     klineReqSeq: 0,
     profileReqSeq: 0,
     profileCache: new Map(),
+    profileReasonCache: new Map(),
     profileData: null,
-    profileExpanded: false,
     diagReqSeq: 0,
     diagData: null,
     diagEnd: null,
@@ -755,9 +755,19 @@
     });
   }
 
+  function bindProfileDialog() {
+    const dialog = $("profileDialog");
+    if (!dialog) return;
+    $("profileDialogClose")?.addEventListener("click", () => dialog.close());
+    dialog.addEventListener("click", (e) => {
+      if (e.target === dialog) dialog.close();
+    });
+  }
+
   function bindStaticEvents() {
     bindNavigation();
     bindMobileDock();
+    bindProfileDialog();
     document.addEventListener("kr-review-stock", (e) => {
       const { code, name } = e.detail || {};
       if (!/^(sh|sz|bj)\.[0-9]{6}$/.test(code || "")) return;
@@ -1503,7 +1513,7 @@
 
     // Keyboard shortcuts: / search, Esc close popovers or return to source, Up/Down step stock
     document.addEventListener("keydown", (e) => {
-      if ($("reviewDialog")?.open || $("ptTailDialog")?.open || $("mobileDockDialog")?.open) return;
+      if ($("reviewDialog")?.open || $("ptTailDialog")?.open || $("mobileDockDialog")?.open || $("profileDialog")?.open) return;
       const tag = document.activeElement?.tagName;
       const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
       if (e.key === "/" && !inInput && !state.mfFullscreen && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -3627,6 +3637,137 @@
     }
   }
 
+  function closeProfileDialog() {
+    const dialog = $("profileDialog");
+    if (dialog?.open) dialog.close();
+  }
+
+  function openProfileDialog(profile) {
+    const dialog = $("profileDialog");
+    const body = $("profileDialogBody");
+    if (!dialog || !body || !profile || !profile.available) return;
+    const code = profile.code || state.currentCode || "";
+    const industries = profile.industries || [];
+    const concepts = profile.concepts || [];
+    const themes = profile.themes || [];
+    const titleEl = $("profileDialogTitle");
+    const subEl = $("profileDialogSub");
+    const metaEl = $("profileDialogMeta");
+    if (titleEl) titleEl.textContent = state.currentName || code || "概念与主营";
+    if (subEl) subEl.textContent = code;
+
+    if (metaEl) {
+      const metaParts = [];
+      if (industries.length) metaParts.push(`<span class="profile-ind" title="所属行业板块">${escHtml(industries.join(" / "))}</span>`);
+      if (profile.region) metaParts.push(`<span class="profile-region" title="所属地域">${escHtml(profile.region)}</span>`);
+      metaEl.innerHTML = metaParts.join("");
+      metaEl.classList.toggle("hidden", !metaParts.length);
+    }
+
+    const isSplit = Boolean(concepts.length && themes.length);
+    const spotlightHtml = `<div class="profile-concept-spotlight hidden" id="profileConceptSpotlight" role="region" aria-live="polite"></div>`;
+    const conceptsHtml = concepts.length
+      ? `<aside class="profile-dialog-rail" aria-label="所属概念">
+          <div class="profile-dialog-sec-head"><span>所属概念 · 点击查看解析</span><span class="profile-dialog-count mono">${concepts.length}</span></div>
+          <div class="profile-all-chips">${concepts
+            .map((c) => `<button type="button" class="profile-dialog-tag" data-concept="${escHtml(c)}" aria-pressed="false">${escHtml(c)}</button>`)
+            .join("")}</div>
+          ${isSplit ? "" : spotlightHtml}
+        </aside>`
+      : "";
+
+    const themesHtml = themes.length
+      ? `<section class="profile-dialog-main" aria-label="核心题材与主营亮点">
+          ${isSplit ? spotlightHtml : ""}
+          <div class="profile-dialog-sec-head"><span>核心题材与主营亮点</span><span class="profile-dialog-count mono">${themes.length}</span></div>
+          <div class="profile-themes">${themes
+            .map(
+              (t) =>
+                `<article class="profile-theme-item"><h3 class="profile-theme-title">${escHtml(t.title)}</h3><p class="profile-theme-text">${escHtml(t.text)}</p></article>`
+            )
+            .join("")}</div>
+        </section>`
+      : "";
+
+    body.className = `profile-dialog-body${isSplit ? " is-split" : ""}`;
+    body.innerHTML = `${conceptsHtml}${themesHtml}` || `<div class="profile-dialog-empty">暂无更多概念与主营资料</div>`;
+    body.scrollTop = 0;
+    body.querySelector(".profile-dialog-rail")?.scrollTo(0, 0);
+    body.querySelector(".profile-dialog-main")?.scrollTo(0, 0);
+
+    let selectedConcept = null;
+    let reasonsLoading = Boolean(code && concepts.length && !state.profileReasonCache.has(code));
+
+    const renderSpotlight = () => {
+      const box = $("profileConceptSpotlight");
+      if (!box) return;
+      body.querySelectorAll(".profile-dialog-tag").forEach((btn) => {
+        btn.setAttribute("aria-pressed", btn.dataset.concept === selectedConcept ? "true" : "false");
+      });
+      if (!selectedConcept) {
+        box.classList.add("hidden");
+        box.innerHTML = "";
+        return;
+      }
+      const reasons = state.profileReasonCache.get(code) || {};
+      const reason = reasons[selectedConcept];
+      const textHtml = reason
+        ? `<p class="profile-spotlight-text">${escHtml(reason)}</p>`
+        : reasonsLoading
+          ? `<p class="profile-spotlight-muted">正在加载「${escHtml(selectedConcept)}」入选理由…</p>`
+          : `<p class="profile-spotlight-muted">暂未获取到「${escHtml(selectedConcept)}」的专项概念解析，可结合下方核心题材参考。</p>`;
+      box.innerHTML = `
+        <div class="profile-spotlight-head">
+          <div class="profile-spotlight-title"><span>${escHtml(selectedConcept)}</span><span class="profile-spotlight-badge">概念解析</span></div>
+          <button type="button" class="profile-spotlight-close" id="profileSpotlightClose" aria-label="收起概念解析">收起</button>
+        </div>
+        ${textHtml}`;
+      box.classList.remove("hidden");
+      const closeBtn = $("profileSpotlightClose");
+      if (closeBtn) {
+        closeBtn.onclick = () => {
+          selectedConcept = null;
+          renderSpotlight();
+        };
+      }
+    };
+
+    const chipsWrap = body.querySelector(".profile-all-chips");
+    if (chipsWrap) {
+      chipsWrap.onclick = (e) => {
+        const btn = e.target.closest(".profile-dialog-tag");
+        if (!btn) return;
+        const name = btn.dataset.concept || "";
+        selectedConcept = selectedConcept === name ? null : name;
+        renderSpotlight();
+        if (selectedConcept) {
+          const mainPane = body.querySelector(".profile-dialog-main");
+          if (mainPane && window.innerWidth > 760) mainPane.scrollTo({ top: 0, behavior: "smooth" });
+          else $("profileConceptSpotlight")?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        }
+      };
+    }
+
+    closeAllPopovers();
+    if (!dialog.open) dialog.showModal();
+
+    if (reasonsLoading) {
+      apiJson(`/api/profile/${encodeURIComponent(code)}?detail=1`, { signal: state.stockAbortCtrl?.signal }, 10000)
+        .then((detail) => {
+          reasonsLoading = false;
+          if (detail && typeof detail.concept_reasons === "object" && detail.concept_reasons) {
+            if (state.profileReasonCache.size > 200) state.profileReasonCache.clear();
+            state.profileReasonCache.set(code, detail.concept_reasons);
+          }
+          if (dialog.open && state.currentCode === code) renderSpotlight();
+        })
+        .catch(() => {
+          reasonsLoading = false;
+          if (dialog.open && state.currentCode === code) renderSpotlight();
+        });
+    }
+  }
+
   function renderProfileStrip(profile) {
     const host = $("profileStrip");
     if (!host) return;
@@ -3642,55 +3783,32 @@
     const themes = profile.themes || [];
     const inlineList = concepts.slice(0, 5);
     const extraCount = Math.max(0, concepts.length - inlineList.length);
-    const hasDetails = extraCount > 0 || themes.length > 0;
+    const hasDetails = concepts.length > 0 || themes.length > 0;
     const sepHtml = indHtml && inlineList.length ? `<span class="profile-sep"></span>` : "";
     const chipsHtml = inlineList.map((c) => `<span class="profile-chip">${escHtml(c)}</span>`).join("");
-    const moreLabel = state.profileExpanded
-      ? "收起"
-      : extraCount > 0
-        ? `+${extraCount} 概念`
-        : "主营亮点";
+    const moreLabel = extraCount > 0 ? `+${extraCount} 概念` : themes.length > 0 ? "概念详情" : "全部概念";
     const moreBtn = hasDetails
-      ? `<button class="profile-more-btn${state.profileExpanded ? " active" : ""}" id="btnProfileMore" type="button">${escHtml(moreLabel)}</button>`
+      ? `<button class="profile-more-btn" id="btnProfileMore" type="button" aria-haspopup="dialog" aria-controls="profileDialog">${escHtml(moreLabel)}</button>`
       : "";
-
-    let drawerHtml = "";
-    if (state.profileExpanded && hasDetails) {
-      const allChips = concepts.length
-        ? `<div class="profile-all-chips">${concepts.map((c) => `<span class="profile-chip">${escHtml(c)}</span>`).join("")}</div>`
-        : "";
-      const themeCards = themes.length
-        ? `<div class="profile-themes">${themes
-            .map(
-              (t) =>
-                `<div class="profile-theme-card"><span class="profile-theme-title">${escHtml(t.title)}</span>${escHtml(t.text)}</div>`
-            )
-            .join("")}</div>`
-        : "";
-      drawerHtml = `<div class="profile-drawer">${allChips}${themeCards}</div>`;
-    }
 
     host.innerHTML = `
       <div class="profile-row">
         ${indHtml}${regHtml}${sepHtml}
-        <div class="profile-concepts" title="${escHtml(concepts.join(" / "))}">${chipsHtml}</div>
+        <div class="profile-concepts${hasDetails ? " clickable" : ""}" id="profileConceptsTap" title="${escHtml(concepts.join(" / "))}">${chipsHtml}</div>
         ${moreBtn}
-      </div>
-      ${drawerHtml}`;
+      </div>`;
     host.classList.remove("hidden");
 
+    const open = () => openProfileDialog(state.profileData);
     const btn = $("btnProfileMore");
-    if (btn) {
-      btn.onclick = () => {
-        state.profileExpanded = !state.profileExpanded;
-        renderProfileStrip(state.profileData);
-      };
-    }
+    if (btn) btn.onclick = open;
+    const tap = $("profileConceptsTap");
+    if (tap && hasDetails) tap.onclick = open;
   }
 
   async function loadStockProfile(code) {
     const seq = ++state.profileReqSeq;
-    state.profileExpanded = false;
+    closeProfileDialog();
     if (!code || code === "sh.000001") {
       state.profileData = null;
       renderProfileStrip(null);

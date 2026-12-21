@@ -4225,9 +4225,7 @@ def _parse_stock_profile(code, payload):
         content = re.sub(r"\s+", " ", str(row.get("MAINPOINT_CONTENT") or "")).strip()
         if not kw or kw == "经营范围" or cls == "经营范围" or not content:
             continue
-        themes.append({"title": kw, "text": content[:140] + ("…" if len(content) > 140 else "")})
-        if len(themes) >= 4:
-            break
+        themes.append({"title": kw, "text": content})
 
     if not industries and not concepts:
         return None
@@ -4241,6 +4239,68 @@ def _parse_stock_profile(code, payload):
     }
 
 
+_CONCEPT_REASON_CACHE = OrderedDict()
+
+
+def _is_truncated_profile(profile):
+    themes = (profile or {}).get("themes") or []
+    return any(
+        isinstance(t, dict) and len(str(t.get("text") or "")) == 141 and str(t.get("text") or "").endswith("…")
+        for t in themes
+    )
+
+
+def fetch_stock_concept_reasons(code, force=False):
+    """按需获取个股各概念的东财 F10 入选理由（内存缓存，不改 SQLite 档案表结构）。"""
+    if not code or code == "sh.000001" or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
+        return {}
+    now = time.monotonic()
+    if not force:
+        with _PROFILE_LOCK:
+            cached = _CONCEPT_REASON_CACHE.get(code)
+            if cached is not None and (now - cached[0]) < _PROFILE_TTL:
+                _CONCEPT_REASON_CACHE.move_to_end(code)
+                return dict(cached[1])
+            if now < _PROFILE_OFFLINE_UNTIL:
+                return {}
+
+    market, num = code.split(".", 1)
+    secucode = f"{num}.{market.upper()}"
+    reasons = {}
+    try:
+        payload = _https_json(
+            "https://datacenter.eastmoney.com/securities/api/data/v1/get",
+            {
+                "reportName": "RPT_F10_CORETHEME_BOARDTYPE",
+                "columns": "BOARD_NAME,IS_PRECISE,SELECTED_BOARD_REASON",
+                "filter": f'(SECUCODE="{secucode}")',
+                "pageNumber": 1,
+                "pageSize": 80,
+            },
+            "https://emweb.securities.eastmoney.com/",
+            timeout=4,
+            retries=1,
+        )
+        rows = ((payload or {}).get("result") or {}).get("data") or []
+        for row in rows:
+            name = str(row.get("BOARD_NAME") or "").strip()
+            reason = re.sub(r"\s+", " ", str(row.get("SELECTED_BOARD_REASON") or "")).strip()
+            if name and reason and name not in reasons:
+                reasons[name] = reason
+    except (requests.RequestException, RuntimeError, OSError):
+        return {}
+    except Exception as exc:
+        logging.warning("解析个股概念理由失败（%s）：%s", code, exc)
+        return {}
+
+    with _PROFILE_LOCK:
+        _CONCEPT_REASON_CACHE[code] = (time.monotonic(), dict(reasons))
+        _CONCEPT_REASON_CACHE.move_to_end(code)
+        while len(_CONCEPT_REASON_CACHE) > 512:
+            _CONCEPT_REASON_CACHE.popitem(last=False)
+    return reasons
+
+
 def fetch_stock_profile(code, force=False):
     """获取个股所属行业、地域与核心概念（内存 + SQLite 7 天缓存，断网冷却 30 秒防阻塞）。"""
     global _PROFILE_OFFLINE_UNTIL
@@ -4248,23 +4308,26 @@ def fetch_stock_profile(code, force=False):
     if not code or code == "sh.000001" or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
         return empty
     now = time.monotonic()
+    fallback = None
     if not force:
         with _PROFILE_LOCK:
             cached = _PROFILE_CACHE.get(code)
-            if cached is not None and (now - cached[0]) < _PROFILE_TTL:
+            if cached is not None and (now - cached[0]) < _PROFILE_TTL and not _is_truncated_profile(cached[1]):
                 _PROFILE_CACHE.move_to_end(code)
                 return cached[1]
         stored = db.stock_profile_get(code, max_age_days=7)
         if stored is not None:
-            with _PROFILE_LOCK:
-                _PROFILE_CACHE[code] = (now, stored)
-                _PROFILE_CACHE.move_to_end(code)
-                while len(_PROFILE_CACHE) > 512:
-                    _PROFILE_CACHE.popitem(last=False)
-            return stored
+            if not _is_truncated_profile(stored):
+                with _PROFILE_LOCK:
+                    _PROFILE_CACHE[code] = (now, stored)
+                    _PROFILE_CACHE.move_to_end(code)
+                    while len(_PROFILE_CACHE) > 512:
+                        _PROFILE_CACHE.popitem(last=False)
+                return stored
+            fallback = stored
         with _PROFILE_LOCK:
             if now < _PROFILE_OFFLINE_UNTIL:
-                return empty
+                return fallback or empty
 
     market, num = code.split(".", 1)
     sec_code = f"{market.upper()}{num}"
@@ -4286,7 +4349,7 @@ def fetch_stock_profile(code, force=False):
         profile = None
 
     if not profile:
-        return empty
+        return fallback or empty
 
     try:
         db.stock_profile_save(code, profile)

@@ -1288,7 +1288,11 @@ def test_stock_profile_parse_cache_and_api(isolated_db, monkeypatch):
         ],
         "hxtc": [
             {"KEYWORD": "经营范围", "KEY_CLASSIF": "经营范围", "MAINPOINT_CONTENT": "跳过"},
-            {"KEYWORD": "高端白酒", "KEY_CLASSIF": "主营业务", "MAINPOINT_CONTENT": "酱香型白酒核心产区龙头。"},
+            {"KEYWORD": "高端白酒", "KEY_CLASSIF": "主营业务", "MAINPOINT_CONTENT": "酱香型白酒核心产区龙头。" + "产能与渠道优势显著。" * 20},
+            {"KEYWORD": "品牌护城河", "KEY_CLASSIF": "核心优势", "MAINPOINT_CONTENT": "要点二"},
+            {"KEYWORD": "直营渠道", "KEY_CLASSIF": "核心优势", "MAINPOINT_CONTENT": "要点三"},
+            {"KEYWORD": "系列酒", "KEY_CLASSIF": "主营业务", "MAINPOINT_CONTENT": "要点四"},
+            {"KEYWORD": "海外拓展", "KEY_CLASSIF": "主营业务", "MAINPOINT_CONTENT": "要点五"},
         ],
     }
 
@@ -1307,7 +1311,8 @@ def test_stock_profile_parse_cache_and_api(isolated_db, monkeypatch):
     assert prof["industries"] == ["食品饮料", "白酒"]
     assert prof["region"] == "贵州"
     assert prof["concepts"] == ["超级品牌", "央国企改革"]
-    assert len(prof["themes"]) == 1 and prof["themes"][0]["title"] == "高端白酒"
+    assert len(prof["themes"]) == 5 and prof["themes"][0]["title"] == "高端白酒"
+    assert len(prof["themes"][0]["text"]) > 140 and not prof["themes"][0]["text"].endswith("…")
     assert calls["n"] == 1
 
     # 2. 清空内存缓存后依然命中 SQLite 7 天缓存，不重复发网络请求
@@ -1315,6 +1320,37 @@ def test_stock_profile_parse_cache_and_api(isolated_db, monkeypatch):
     st, _, raw2 = _asgi_call(web_server.web_app, "GET", "/api/profile/sh.600519")
     assert st == 200 and json.loads(raw2)["industries"] == ["食品饮料", "白酒"]
     assert calls["n"] == 1
+
+    # 2b. detail=1 按需返回各概念入选理由
+    sync._CONCEPT_REASON_CACHE.clear()
+    reason_payload = {
+        "result": {
+            "data": [
+                {"BOARD_NAME": "超级品牌", "IS_PRECISE": "1", "SELECTED_BOARD_REASON": "高端白酒核心品牌。"},
+                {"BOARD_NAME": "央国企改革", "IS_PRECISE": "1", "SELECTED_BOARD_REASON": "贵州省国资委控股。"},
+            ]
+        }
+    }
+    monkeypatch.setattr(
+        sync,
+        "_https_json",
+        lambda url, params, referer, timeout=5, retries=2: reason_payload if "datacenter.eastmoney.com" in url else sample,
+    )
+    st, _, raw_detail = _asgi_call(web_server.web_app, "GET", "/api/profile/sh.600519", query_string="detail=1")
+    assert st == 200
+    assert json.loads(raw_detail)["concept_reasons"] == {
+        "超级品牌": "高端白酒核心品牌。",
+        "央国企改革": "贵州省国资委控股。",
+    }
+
+    # 2c. 旧版 140 字截断缓存自动重拉完整题材
+    sync._PROFILE_CACHE.clear()
+    db.stock_profile_save(
+        "sh.600519",
+        {"industries": ["食品饮料"], "region": "贵州", "concepts": ["超级品牌"], "themes": [{"title": "旧", "text": "a" * 140 + "…"}]},
+    )
+    prof_refreshed = sync.fetch_stock_profile("sh.600519")
+    assert len(prof_refreshed["themes"]) == 5 and not prof_refreshed["themes"][0]["text"].endswith("…")
 
     # 3. 指数与非法代码安全处理
     st, _, raw_idx = _asgi_call(web_server.web_app, "GET", "/api/profile/sh.000001")
