@@ -138,3 +138,17 @@ def test_launcher_replace_stale_restarts_only_verified_own_server(monkeypatch, c
     monkeypatch.setattr(launcher, "wait_for_instance", lambda port: "other")
     monkeypatch.setattr(launcher, "_stop_stale_own_server", lambda port: (_ for _ in ()).throw(AssertionError("must not touch other")))
     assert launcher.main(["--prepare", "--replace-stale", "--no-browser"]) == 1
+
+
+def test_is_own_server_info_rejects_sibling_prefix_and_unrelated_script():
+    root = str(launcher.ROOT.resolve())
+    assert launcher._is_own_server_info({"name": "python.exe", "cmd": f'"{root}\\.venv\\Scripts\\python.exe" launcher.py', "exe": f"{root}\\.venv\\Scripts\\python.exe"})
+    assert not launcher._is_own_server_info({"name": "python.exe", "cmd": f'"{root}-backup\\.venv\\Scripts\\python.exe" launcher.py', "exe": f"{root}-backup\\.venv\\Scripts\\python.exe"})
+    assert not launcher._is_own_server_info({"name": "python.exe", "cmd": f'"{root}\\.venv\\Scripts\\python.exe" other_web_server.py', "exe": f"{root}\\.venv\\Scripts\\python.exe"})
+
+
+def test_listening_pids_handles_timeout(monkeypatch):
+    import subprocess
+    monkeypatch.setattr(launcher.sys, "platform", "win32")
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("netstat", 5)))
+    assert launcher._listening_pids(8506) == []

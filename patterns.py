@@ -16,12 +16,6 @@ DRAW_LAYERS = [
 ]
 
 
-def _r2(val):
-    if val is None or not math.isfinite(float(val)):
-        return None
-    return round(float(val), 2)
-
-
 def _swing_points(high, low, left_right):
     """严格局部高低点检测，返回 (swing_highs, swing_lows)，元素为 (idx, price)。"""
     n = len(high)
@@ -609,10 +603,11 @@ def _detect_triangle_wedge_flag(high, low, close, atr_arr, atr_now, offset, inte
                 brk_xs = np.arange(pat_e, eval_e + 1, dtype=np.float64)
                 brk_hi = hp1 + kh * (brk_xs - hi1)
                 brk_hits = np.flatnonzero(close[pat_e : eval_e + 1] > brk_hi + 0.25 * atr_arr[pat_e : eval_e + 1])
-                if brk_hits.size:
-                    eval_e = int(pat_e + int(brk_hits[0]))
-                    hi_now = hp1 + kh * (eval_e - hi1)
-                    lo_now = lp1 + kl * (eval_e - li1)
+                if not brk_hits.size:
+                    continue
+                eval_e = int(pat_e + int(brk_hits[0]))
+                hi_now = hp1 + kh * (eval_e - hi1)
+                lo_now = lp1 + kl * (eval_e - li1)
                 if eval_e - 1 > pat_e:
                     pre_xs = np.arange(pat_e + 1, eval_e, dtype=np.float64)
                     pre_lo = lp1 + kl * (pre_xs - li1)
@@ -634,10 +629,11 @@ def _detect_triangle_wedge_flag(high, low, close, atr_arr, atr_now, offset, inte
                 brk_xs = np.arange(pat_e, eval_e + 1, dtype=np.float64)
                 brk_lo = lp1 + kl * (brk_xs - li1)
                 brk_hits = np.flatnonzero(close[pat_e : eval_e + 1] < brk_lo - 0.25 * atr_arr[pat_e : eval_e + 1])
-                if brk_hits.size:
-                    eval_e = int(pat_e + int(brk_hits[0]))
-                    hi_now = hp1 + kh * (eval_e - hi1)
-                    lo_now = lp1 + kl * (eval_e - li1)
+                if not brk_hits.size:
+                    continue
+                eval_e = int(pat_e + int(brk_hits[0]))
+                hi_now = hp1 + kh * (eval_e - hi1)
+                lo_now = lp1 + kl * (eval_e - li1)
                 if eval_e - 1 > pat_e:
                     pre_xs = np.arange(pat_e + 1, eval_e, dtype=np.float64)
                     pre_hi = hp1 + kh * (pre_xs - hi1)
@@ -2103,9 +2099,6 @@ def diagnose_stock(analysis, fundamentals=None, profile=None, ticker=None, name=
     ana = analysis or {}
     tkr = ticker or {}
     close_px = tkr.get("close")
-    if close_px is None and ana.get("sr"):
-        # 反推参考价（兜底）
-        close_px = None
 
     tech_score = 50.0
     vol_score = 50.0
@@ -2167,6 +2160,10 @@ def diagnose_stock(analysis, fundamentals=None, profile=None, ticker=None, name=
                 vol_score -= 14
                 vol_pts.append(f"{label_name}放量破位（量比 {vr:.2f}×），抛压较重")
                 risks.append({"level": "high", "text": f"{label_name}放量破位（{vr:.2f}×），短线注意防守"})
+        elif "破位达标" in st or ("已达目标" in st and item.get("direction") == "down"):
+            tech_score -= 8
+            tech_pts.append(f"{label_name}已跌破并达成量度跌幅目标（{item.get('target')}），注意下跌惯性与弱反压制")
+            risks.append({"level": "warn", "text": f"{label_name}已破位达标（{item.get('target')}），趋势仍偏弱"})
         elif "整理" in st or "蓄势" in st or "震荡" in st:
             tech_pts.append(f"{label_name}·{st}，关注方向选择")
 

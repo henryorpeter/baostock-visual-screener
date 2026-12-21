@@ -269,9 +269,18 @@ def start():
 
 def _auto_enabled():
     # Scheduler probes must not import trading code or create a new database.
-    with closing(sqlite3.connect((ROOT / "stock_cache.sqlite3").as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
-        row = conn.execute("SELECT value FROM app_settings WHERE key='paper_config'").fetchone()
-    value = json.loads(row[0]) if row else {}
+    db_file = ROOT / "stock_cache.sqlite3"
+    if not db_file.exists():
+        return False
+    try:
+        with closing(sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
+            row = conn.execute("SELECT value FROM app_settings WHERE key='paper_config'").fetchone()
+    except sqlite3.OperationalError:
+        return False
+    try:
+        value = json.loads(row[0]) if row else {}
+    except (ValueError, TypeError):
+        return False
     return isinstance(value, dict) and any(value.get(key) is True for key in ("enabled", "tail_nextday_enabled"))
 
 
@@ -303,7 +312,8 @@ def main():
         if instance == "other":
             raise RuntimeError("8506 端口被其他程序占用，未启动交易任务")
         from web_server import run_server
-        run_server(port=PORT, open_browser=False, log_config=_logging_config())
+        # Already configured dictConfig above; avoid opening a duplicate RotatingFileHandler on Windows.
+        run_server(port=PORT, open_browser=False, log_config=None)
         return 0
     except Exception:
         logging.exception("后台常驻启动失败；系统将自动重试")

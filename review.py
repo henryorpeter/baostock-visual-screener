@@ -122,7 +122,7 @@ def _validate(kind, data, params):
         raise SourceError("题材身份不匹配，本次结果已拒绝")
     if kind == "dragon-detail" and data.get("stock_code") != params["code"]:
         raise SourceError("龙虎榜股票代码不匹配，本次结果已拒绝")
-    if kind in ("live", "dragon", "dragon-detail", "abnormal"):
+    if kind in ("live", "dragon", "dragon-detail"):
         try:
             actual_date = datetime.strptime(data["trade_date"], "%Y-%m-%d").date()
             if actual_date.isoformat() != data["trade_date"]:
@@ -169,16 +169,6 @@ def _validate(kind, data, params):
                 numeric(seat, "buy_amount", "sell_amount", "net_buy_amount")
                 if any(seat.get(key) is not None and seat[key] < 0 for key in ("buy_amount", "sell_amount")):
                     raise SourceError("上游龙虎榜买卖金额不能为负")
-    if kind == "abnormal":
-        for key in ("today_predictions", "next_day_predictions", "monitors", "many", "general_abnormal", "near_threshold"):
-            if not isinstance(data.get(key), dict) or not isinstance(data[key].get("items"), list):
-                raise SourceError("上游异动名单格式异常")
-            for row in data[key]["items"]:
-                stock(row, "stock_code", "stock_name", "current_change_percent", "latest_price", "deviation_percent", "reference_price", "trigger_change_percent")
-    if kind == "abnormal-detail":
-        stock = data.get("stock")
-        if not isinstance(stock, dict) or str(stock.get("stock_id")) != params["id"]:
-            raise SourceError("异动计算股票身份不匹配，本次结果已拒绝")
     return data
 
 

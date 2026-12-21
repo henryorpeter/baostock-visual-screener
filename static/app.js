@@ -1814,7 +1814,8 @@
         showToast(missing ? `未命中信号 · ${missing}` : "本次扫描未命中信号，可调整过滤条件或切换策略");
       }
     } catch (err) {
-      showToast(err.message, true);
+      const msg = err?.name === "AbortError" ? "选股超时（超过 180 秒），请缩小范围后重试" : err.message;
+      showToast(msg, true);
     } finally {
       state.screenInFlight = false;
       clearInterval(elapsedTimer);
@@ -3065,6 +3066,10 @@
       clearInterval(state.intradayTimer);
       state.intradayTimer = null;
     }
+    if (state.intradayRetryTimer) {
+      clearTimeout(state.intradayRetryTimer);
+      state.intradayRetryTimer = null;
+    }
     if (state.bookTimer) {
       clearInterval(state.bookTimer);
       state.bookTimer = null;
@@ -3434,8 +3439,8 @@
     body.innerHTML = `
       <div class="diag-grid">
         <div class="diag-col">
-          <div class="diag-hero${v.tone !== "neutral" ? ` tone-${v.tone}` : ""}">
-            <div class="diag-overall-num">${sc.overall ?? "--"}</div>
+          <div class="diag-hero${["bull", "warn", "bear"].includes(v.tone) ? ` tone-${v.tone}` : ""}">
+            <div class="diag-overall-num">${fmtNum(sc.overall, 0)}</div>
             <div class="diag-hero-text">
               <div class="diag-verdict">${escHtml(v.label)}</div>
               <div class="diag-summary">${escHtml(v.summary)}</div>
@@ -3690,9 +3695,11 @@
       if (seq === state.klineReqSeq && state.interval === "分时" && code === state.currentCode) {
         if (!silent) clearPriceChart(`分时行情暂不可用，正在重试：${err.message}`);
         if (!state.intradayTimer) startIntradayPolling();
-        if (!silent && typeof setTimeout === "function") {
-          setTimeout(() => {
-            if (seq === state.klineReqSeq && state.interval === "分时" && code === state.currentCode && !state.intradayInFlight) {
+        if (!silent && !document.hidden && state.view === "terminal" && typeof setTimeout === "function") {
+          if (state.intradayRetryTimer) clearTimeout(state.intradayRetryTimer);
+          state.intradayRetryTimer = setTimeout(() => {
+            state.intradayRetryTimer = null;
+            if (seq === state.klineReqSeq && state.interval === "分时" && code === state.currentCode && !document.hidden && state.view === "terminal" && !state.intradayInFlight) {
               loadIntraday(code, name, true);
             }
           }, 1500);
@@ -9884,8 +9891,8 @@
         ctxEl.innerHTML = `
           <span class="pt-ctx-item">盘面情绪 <span class="pt-ctx-pill ${escHtml(mc.regime_tone || "")}">${escHtml(mc.regime || "震荡")}</span> <span class="mono">涨${fmtNum(mc.up_cnt, 0)}/跌${fmtNum(mc.down_cnt, 0)}${escHtml(flowTxt)}</span></span>
           ${inSec}${ldrSec}
-          <span class="pt-ctx-item mono">竞价强票 <strong>${mc.auction_cnt || 0}</strong> 只</span>
-          <span class="pt-ctx-item mono">双榜人气 <strong>${mc.hot_dual_cnt || 0}</strong> 只</span>`;
+          <span class="pt-ctx-item mono">竞价强票 <strong>${finiteNumber(mc.auction_cnt) === null ? "--" : fmtNum(mc.auction_cnt, 0)}</strong> 只</span>
+          <span class="pt-ctx-item mono">双榜人气 <strong>${finiteNumber(mc.hot_dual_cnt) === null ? "--" : fmtNum(mc.hot_dual_cnt, 0)}</strong> 只</span>`;
       } else {
         ctxEl.classList.add("hidden");
       }
@@ -9914,7 +9921,8 @@
       listEl.innerHTML = `<div class="pt-empty">${escHtml(rawItems.length ? "当前筛选条件下无匹配好票，可切换「全部」查看" : (picks.summary || "当前暂无符合精选门槛的标的"))}</div>`;
     } else {
       listEl.innerHTML = filtered.map(({ it, origIdx }) => {
-        const sc = finiteNumber(it.score) ?? 0;
+        const scNum = finiteNumber(it.score);
+        const sc = scNum ?? 0;
         const scCls = sc >= 85 ? "sc-high" : sc >= 65 ? "sc-mid" : "";
         const held = heldSet.has(it.code);
         const serviceReady = paperExecutionReady(state.paperState?.risk);
@@ -9939,7 +9947,7 @@
           <div class="pt-pick-card" data-pick-idx="${origIdx}">
             <div class="pt-pick-head">
               <div class="pt-pick-left">
-                <div class="pt-score-badge mono ${scCls}">${fmtNum(sc, 0)}<small>${picks.score_version === "paper-rules-v2" ? "积分" : "旧分"}</small></div>
+                <div class="pt-score-badge mono ${scCls}">${scNum === null ? "--" : fmtNum(scNum, 0)}<small>${picks.score_version === "paper-rules-v2" ? "积分" : "旧分"}</small></div>
                 <div class="pt-pick-id">
                   <div class="pt-pick-title-row">
                     <span class="pt-pick-name">${escHtml(it.name)}</span>
@@ -10198,15 +10206,15 @@
               </span>`).join("")}</div>`
           : "";
         banner.innerHTML = `
-          <span><strong>日线近似回放</strong>（${escHtml(metrics.start_date || "")} ~ ${escHtml(metrics.end_date || "")} · ${metrics.days || 0} 交易日）</span>
+          <span><strong>日线近似回放</strong>（${escHtml(metrics.start_date || "")} ~ ${escHtml(metrics.end_date || "")} · ${finiteNumber(metrics.days) === null ? "--" : fmtNum(metrics.days, 0)} 交易日）</span>
           <span class="pt-bt-coverage">收盘选股 → 次日开盘买入；盘中买入时段、均价保护等条件未还原</span>
           <span class="mono">总收益 <strong class="${pctClass(metrics.total_return_pct)}">${fmtPct(metrics.total_return_pct)}</strong></span>
           ${benchHtml}
           ${metrics.missing_index_days ? `<span class="pt-bt-coverage">${fmtNum(metrics.missing_index_days, 0)} 个信号日无上证数据，未模拟指数熔断</span>` : ""}
-          <span class="mono">最大回撤 <strong>-${fmtNum(metrics.max_drawdown_pct, 2)}%</strong></span>
-          <span class="mono">卖出胜率 <strong>${metrics.win_rate != null ? fmtNum(metrics.win_rate, 1) + "%" : "--"}</strong></span>
-          <span class="mono" title="平均盈利金额 ÷ 平均亏损金额，按每笔卖出统计">盈亏比 <strong>${metrics.profit_factor != null ? fmtNum(metrics.profit_factor, 2) : "--"}</strong></span>
-          <span class="mono">卖出 ${metrics.closed_trades || 0} 笔（含分批）</span>
+          <span class="mono">最大回撤 <strong>${finiteNumber(metrics.max_drawdown_pct) === null ? "--" : `-${fmtNum(metrics.max_drawdown_pct, 2)}%`}</strong></span>
+          <span class="mono">卖出胜率 <strong>${finiteNumber(metrics.win_rate) !== null ? fmtNum(metrics.win_rate, 1) + "%" : "--"}</strong></span>
+          <span class="mono" title="平均盈利金额 ÷ 平均亏损金额，按每笔卖出统计">盈亏比 <strong>${finiteNumber(metrics.profit_factor) !== null ? fmtNum(metrics.profit_factor, 2) : "--"}</strong></span>
+          <span class="mono">卖出 ${finiteNumber(metrics.closed_trades) === null ? "--" : fmtNum(metrics.closed_trades, 0)} 笔（含分批）</span>
           <span class="mono">含滑点成本 ${fmtYuan(metrics.total_slippage_cost)} 元</span>
           ${turnover?.traded_rows ? `<span class="${turnover.low_days ? "pt-bt-coverage" : "mono"}" title="有成交量的日线中，有效换手率记录：${fmtNum(turnover.verified_rows, 0)} / ${fmtNum(turnover.traded_rows, 0)}">换手率覆盖 ${fmtNum(turnover.percent, 2)}%${turnover.low_days ? ` · ${turnover.low_days} 天覆盖不足一半，仅使用有效数据选股` : ""}</span>` : ""}
           ${coverage?.affected_days ? `<span class="pt-bt-coverage">${coverage.affected_days} 个交易日有持仓缺报，涉及 ${coverage.affected_codes} 只股票。沿用最近可用价格估值，移到曲线查看明细。</span>` : ""}
@@ -10379,7 +10387,13 @@
 
   function setPtLoading(show, title = "正在处理…", sub = "请稍候，完成后自动刷新数据") {
     state.paperActionBusy = show;
-    if (show) stopPaperPolling();
+    if (show) {
+      stopPaperPolling();
+      state.paperPicksSeq = (state.paperPicksSeq || 0) + 1;
+      state.paperPicksController?.abort();
+      state.paperPicksController = null;
+      state.paperPicksLoading = false;
+    }
     else if (state.view === "paper" && !document.hidden) loadPaperState(true);
     const mask = $("ptLoadingMask");
     const fill = $("ptProgFill");
@@ -10425,6 +10439,10 @@
   async function refreshPaperPicks(force = false) {
     if (state.view !== "paper" || document.hidden || state.paperActionBusy || state.paperPicksLoading
       || (!force && Date.now() - state.paperPicksAt < 60000)) return;
+    const seq = (state.paperPicksSeq = (state.paperPicksSeq || 0) + 1);
+    state.paperPicksController?.abort();
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    state.paperPicksController = ctrl;
     state.paperPicksLoading = true;
     state.paperPicksAt = Date.now();
     const btn = $("btnPtPicks");
@@ -10434,7 +10452,9 @@
       const res = await apiJson("/api/paper/picks", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ live: true, force }),
+        ...(ctrl ? { signal: ctrl.signal } : {}),
       }, 90000);
+      if (seq !== state.paperPicksSeq || state.paperActionBusy || state.view !== "paper") return;
       const failed = res.stale || res.analysis?.available !== true;
       state.paperPicksError = failed ? (res.summary || "未取得有效行情，稍后自动重试") : "";
       if (state.paperState) {
@@ -10444,13 +10464,17 @@
       }
       if (force) showToast(res.summary || "候选已更新", Boolean(failed));
     } catch (err) {
+      if (seq !== state.paperPicksSeq || err?.name === "AbortError") return;
       state.paperPicksError = err.message;
       if (force) showToast("精选失败：" + err.message, true);
     } finally {
-      state.paperPicksLoading = false;
-      state.paperPicksAt = Date.now();
-      if (btn) { btn.disabled = false; btn.textContent = "按最新行情精选"; }
-      renderPaperPicks(state.paperState?.picks);
+      if (seq === state.paperPicksSeq) {
+        state.paperPicksController = null;
+        state.paperPicksLoading = false;
+        state.paperPicksAt = Date.now();
+        if (btn) { btn.disabled = false; btn.textContent = "按最新行情精选"; }
+        renderPaperPicks(state.paperState?.picks);
+      }
     }
   }
 
@@ -10941,6 +10965,10 @@
         const shares = parts.length > 1 ? Number(parts[1]) : undefined;
         if (!Number.isFinite(price) || price <= 0) {
           showToast("请输入大于 0 的实盘成交价", true);
+          return;
+        }
+        if (shares !== undefined && (!Number.isInteger(shares) || shares <= 0)) {
+          showToast("请输入正整数股数", true);
           return;
         }
         setPtLoading(true, "正在校准实盘成本…", "正在同步更新持仓成本、可用现金与止盈止损位");

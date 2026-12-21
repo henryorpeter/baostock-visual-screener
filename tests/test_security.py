@@ -369,3 +369,38 @@ def test_web_only_page_has_no_desktop_assets_or_installer_routes():
     assert "设置".encode() in content and b"autoSyncTime" in content
     for path in ("/api/update/status", "/api/update/install", "/static/desktop.js", "/static/desktop.css"):
         assert _call("GET", path)[0] == 404, path
+
+
+def test_audit_security_and_validation_regressions(monkeypatch):
+    # Logout revokes existing cookie via epoch bump.
+    digest = hashlib.sha256(b"trader:generated-192-bit-token-for-test").digest()
+    monkeypatch.setattr(web, "_REMOTE_AUTH_DIGEST", digest)
+    st, hdrs, _ = _call("POST", "/api/access/login", {"username": "trader", "password": "generated-192-bit-token-for-test"})
+    assert st == 200
+    cookie = hdrs[b"set-cookie"].decode().split(";", 1)[0]
+    auth_hdrs = [("host", "localhost:8506"), ("cookie", cookie), ("content-type", "application/json")]
+    assert _call("GET", "/api/access/session", headers=auth_hdrs)[0] == 200
+    assert _call("POST", "/api/access/logout", headers=auth_hdrs)[0] == 200
+    assert _call("GET", "/api/access/session", headers=auth_hdrs)[0] == 401
+
+    # Duplicate Content-Type rejected; forwarded /api/capabilities requires auth.
+    assert _call("POST", "/api/radar/clear", headers=[("host", "localhost:8506"), ("content-type", "text/plain"), ("content-type", "application/json")])[0] == 400
+    assert _call("GET", "/api/capabilities", headers=[("host", "localhost:8506"), ("x-forwarded-for", "1.2.3.4")])[0] == 401
+
+    # Rate limiter prunes expired entries before eviction and keeps active blocked IP.
+    monkeypatch.setattr(web, "_LOGIN_FAILS", {})
+    for i in range(260):
+        web._record_login_failure(f"10.0.0.{i}")
+    assert len(web._LOGIN_FAILS) == 256 and "10.0.0.259" in web._LOGIN_FAILS
+
+    # Position adjust rejects 1e400 (inf), bool price and fractional shares with 400 (not 500).
+    monkeypatch.setattr(web, "_REMOTE_AUTH_DIGEST", None)
+    assert _call("POST", "/api/paper/position/adjust", {"code": "sh.600519", "price": True, "shares": 100})[0] == 400
+    assert _call("POST", "/api/paper/position/adjust", {"code": "sh.600519", "price": 10.0, "shares": 100.9})[0] == 400
+    req, _ = _request("POST", "/api/paper/position/adjust", b'{"code":"sh.600519","price":10,"shares":1e400}')
+    res = asyncio.run(web.api_paper_adjust_position(req))
+    assert res.status_code == 400
+
+    # Notify test rejects invalid serverchan token and unknown channel.
+    assert _call("POST", "/api/paper/notify/test", {"notify_channel": "bad"})[0] == 400
+    assert _call("POST", "/api/paper/notify/test", {"notify_channel": "serverchan", "notify_token": "bad/path?x=1"})[0] == 400

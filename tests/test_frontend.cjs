@@ -278,5 +278,7 @@ context.loadDiagnosis = () => {};
   assert.doesNotMatch(appCss, /\.pt-picks-grid\s*\{\s*grid-template-columns\s*:\s*1fr\b/, "narrow picks grid must use minmax(0,1fr) to prevent right-edge clipping");
   assert.match(appCss, /@media \(max-width: 760px\), \(max-width: 1366px\) and \(any-pointer: coarse\)[\s\S]*#ptPositionsWrap[\s\S]*#ptTradesWrap[\s\S]*#view-paper \.pt-pick-card/);
   assert.match(appCss, /@media \(min-width: 768px\) and \(max-width: 1366px\) and \(any-pointer: coarse\)[\s\S]*#ptPositionsBody[\s\S]*#view-paper \.pt-picks-grid/);
+  assert.match(appCss, /#ptTradesBody > \.hot-row:only-child/);
+  assert.doesNotMatch(appCss, /body \* \{ scrollbar-width:none !important; \}/);
   console.log("Frontend storage, numeric validity, request race, historical disclosure and retry checks passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });

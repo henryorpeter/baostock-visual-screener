@@ -235,9 +235,12 @@ def _trim_indicators(feat):
             return None
         sl = slice(24, None)
         return tuple(arr[sl] for arr in feat)
-    if int(valid.sum()) < 3:
+    first_valid = int(np.flatnonzero(valid)[0])
+    # Slice continuously instead of boolean-masking interior NaNs so lookback offsets stay aligned.
+    if n - first_valid < 3:
         return None
-    return tuple(arr[valid] for arr in feat)
+    sl = slice(first_valid, None)
+    return tuple(arr[sl] for arr in feat)
 
 
 _UNSET = object()
@@ -663,7 +666,8 @@ def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None
                 ok = cross_ma
         elif name == "海龟突破策略":
             ok = (
-                amt[-1] > 100_000_000
+                math.isfinite(amt[-1])
+                and amt[-1] > 100_000_000
                 and c[-1] > o[-1]
                 and c[-1] > c[-2]
                 and h[-21:-1].size > 0
@@ -759,8 +763,11 @@ def screen(
             if frame:
                 dates = item["date"].to_numpy()
                 o, h, l, c, v, amt, t, pct = (
-                    item[k].to_numpy(dtype=np.float64) for k in
-                    ("open", "high", "low", "close", "volume", "amount", "turn", "pctChg")
+                    np.where(np.isfinite(a), a, np.nan)
+                    for a in (
+                        item[k].to_numpy(dtype=np.float64) for k in
+                        ("open", "high", "low", "close", "volume", "amount", "turn", "pctChg")
+                    )
                 )
                 source = item["turn_source"].iloc[-1] if "turn_source" in item else None
                 last_turn = float(t[-1]) if isinstance(source, str) and source.strip() else math.nan
@@ -900,12 +907,14 @@ def compute_forward_returns(result_df, signal_end_str):
 
 
 def _format_tdx_ebk(codes):
-    """导出通达信自定义板块 .ebk 格式：沪市 1+6位，深市 0+6位。"""
+    """导出通达信自定义板块 .ebk 格式：沪市 1+6位，深市 0+6位，北交所 2+6位。"""
     lines = []
     for code in dict.fromkeys(codes):
         if "." in code:
             mkt, sym = code.split(".", 1)
-            prefix = "1" if mkt == "sh" else "0"
+            prefix = {"sh": "1", "sz": "0", "bj": "2"}.get(mkt)
+            if prefix is None:
+                continue
             lines.append(f"{prefix}{sym}")
     return ("\r\n".join(lines) + "\r\n").encode("ascii", errors="ignore")
 

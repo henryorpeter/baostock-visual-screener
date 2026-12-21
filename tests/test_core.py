@@ -1967,7 +1967,6 @@ def test_multi_day_leaders_and_orderbook_live_resilience(monkeypatch):
     # 1. 多日主线（days=5）聚合验证
     sync._LEADERS_CACHE.clear()
     sync._ZT_DAY_CACHE.clear()
-    sync._ZT_QDATE_CACHE.clear()
     pool_rows = [
         {"c": "000158", "m": 0, "n": "常山北明", "p": 24190, "zdp": 10.0, "amount": 40e8, "ltsz": 350e8, "hs": 15.0, "lbc": 4, "fbt": 93500, "lbt": 94000, "fund": 8e8, "zbc": 0, "hybk": "IT服务Ⅱ"},
         {"c": "600410", "m": 1, "n": "华胜天成", "p": 27500, "zdp": 10.0, "amount": 32e8, "ltsz": 280e8, "hs": 18.0, "lbc": 3, "fbt": 94500, "lbt": 95000, "fund": 4e8, "zbc": 0, "hybk": "IT服务Ⅱ"},
@@ -1993,7 +1992,6 @@ def test_multi_day_leaders_and_orderbook_live_resilience(monkeypatch):
     # 相同 qdate 是数据集日期，不能将五个不同的已核验交易日合并成一天。
     sync._LEADERS_CACHE.clear()
     sync._ZT_DAY_CACHE.clear()
-    sync._ZT_QDATE_CACHE.clear()
     monkeypatch.setattr(
         sync, "_urllib_json",
         lambda url, params, referer, timeout=5.0: {"rc": 0, "data": {

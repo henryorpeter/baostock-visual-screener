@@ -9278,9 +9278,6 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   .pt-quote-toolbar { display: contents; }
   .pt-quote-status, .pt-ledger-hint { order: 1; width: 100%; line-height: 1.55; }
   #view-paper #ptLedgerSeg .seg-btn, .pt-quote-toolbar .btn-ghost, #ptPositionsWrap .pt-table button { min-height: 44px; min-width: 44px; }
-  #ptPositionsWrap .pt-table :is(th, td) { padding-inline: 7px; }
-  #ptPositionsWrap td:nth-child(-n+2) .pt-cell-sub { max-width: 10em; white-space: normal; line-height: 1.65; }
-  #ptPositionsWrap td:nth-child(2) .pt-cell-sub { width: 7.25em; word-break: keep-all; }
   #ptPositionsWrap .pt-tag { white-space: nowrap; padding: 2px 4px; }
 }
 @media (max-width: 340px) {
@@ -9458,15 +9455,6 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   .tf-sum-item > .tf-sum-k:last-child { white-space: nowrap; font-size: 10px; }
   .tf-sum-ratio-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-  .chart-toolbar { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); padding: 8px 10px; gap: 8px; }
-  #intervalGroup { width: 100%; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
-  #intervalGroup .tb-btn { height: 36px; font-size: 13px; }
-  .tb-kline-inds { width: 100%; }
-  .chart-toolbar .toolbar-actions { width: 100%; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
-  .chart-toolbar .toolbar-actions:has(#drawPickerWrap.hidden) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .chart-toolbar:has(#drawPickerWrap:not(.hidden)) :is(#intervalGroup, .toolbar-actions) { grid-column: 1 / -1; }
-  .chart-toolbar:has(#drawPickerWrap.hidden) #intervalGroup .tb-btn { padding-inline: 0; font-size: 12px; }
-  .chart-toolbar .toolbar-action { width: 100%; min-width: 0; height: 36px; padding-inline: 6px; }
   .tb-intraday-meta { width: 100%; margin-left: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
   .tb-intraday-meta .tb-range-meta { grid-column: 1 / -1; font-size: 11px; line-height: 1.6; }
   .chart-toolbar .tb-reset { min-height: 32px; }
@@ -9509,8 +9497,14 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
 }
 
 @media (max-width: 600px), (max-width: 1366px) and (any-pointer: coarse) {
-  :root, body, body * { scrollbar-width:none !important; }
-  :root::-webkit-scrollbar, body::-webkit-scrollbar, body *::-webkit-scrollbar { display:none !important; width:0; height:0; }
+  #view-terminal #klineIndWrap .tb-chips,
+  #view-terminal .group-chips,
+  #view-terminal .profile-row,
+  #view-terminal .ticker-tags { scrollbar-width:none; }
+  #view-terminal #klineIndWrap .tb-chips::-webkit-scrollbar,
+  #view-terminal .group-chips::-webkit-scrollbar,
+  #view-terminal .profile-row::-webkit-scrollbar,
+  #view-terminal .ticker-tags::-webkit-scrollbar { display:none; width:0; height:0; }
 }
 
 /* Touch hot rankings: keep quotes and the full reason inside each card. */
@@ -9744,8 +9738,8 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   #ptPositionsWrap .pt-table #ptPositionsBody .hot-row > td:nth-child(7) button {
     width: 100%;
     min-width: 0;
-    min-height: 40px;
-    height: 40px;
+    min-height: 44px;
+    height: 44px;
     margin-left: 0;
     padding: 0 8px;
     font-size: 12.5px;
@@ -9937,7 +9931,8 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
     gap: 12px;
     align-items: start;
   }
-  #ptPositionsBody > .hot-row:only-child {
+  #ptPositionsBody > .hot-row:only-child,
+  #ptTradesBody > .hot-row:only-child {
     grid-column: 1 / -1;
   }
   #view-paper .pt-picks-grid {

@@ -67,6 +67,7 @@ _REMOTE_AUTH_FILE = DATA_DIR / ".runtime" / "remote-auth.json"
 _REMOTE_AUTH_DIGEST = None
 _REMOTE_HTTPS_AUTHORITY = None
 _REMOTE_SESSION_SECONDS = 12 * 60 * 60
+_SESSION_EPOCH = 0
 _LOGIN_LOCK = threading.Lock()
 _LOGIN_FAILS = {}  # ip -> list[monotonic timestamps]
 _LOGIN_WINDOW_SECONDS = 60.0
@@ -247,8 +248,16 @@ async def api_index(_request):
 
 
 def _remote_session_signature(expires, hostname, port):
-    message = f"kline-login-v1:{hostname}:{port}:{expires}".encode("utf-8")
-    return hmac.new(_REMOTE_AUTH_DIGEST, message, hashlib.sha256).hexdigest()
+    # Domain-separate session signing from the raw credential digest and bind to logout epoch.
+    signing_key = hmac.new(_REMOTE_AUTH_DIGEST, b"kline-session-key-v1", hashlib.sha256).digest()
+    message = f"kline-login-v2:{_SESSION_EPOCH}:{hostname}:{port}:{expires}".encode("utf-8")
+    return hmac.new(signing_key, message, hashlib.sha256).hexdigest()
+
+
+def _prune_login_fails_locked(now):
+    expired = [ip for ip, stamps in _LOGIN_FAILS.items() if not any(now - t < _LOGIN_WINDOW_SECONDS for t in stamps)]
+    for ip in expired:
+        _LOGIN_FAILS.pop(ip, None)
 
 
 def _login_rate_limited(client_ip):
@@ -256,6 +265,7 @@ def _login_rate_limited(client_ip):
     with _LOGIN_LOCK:
         stamps = [t for t in _LOGIN_FAILS.get(client_ip, ()) if now - t < _LOGIN_WINDOW_SECONDS]
         if stamps:
+            _LOGIN_FAILS.pop(client_ip, None)
             _LOGIN_FAILS[client_ip] = stamps
         else:
             _LOGIN_FAILS.pop(client_ip, None)
@@ -265,10 +275,12 @@ def _login_rate_limited(client_ip):
 def _record_login_failure(client_ip):
     now = time.monotonic()
     with _LOGIN_LOCK:
+        _prune_login_fails_locked(now)
         stamps = [t for t in _LOGIN_FAILS.get(client_ip, ()) if now - t < _LOGIN_WINDOW_SECONDS]
         stamps.append(now)
+        _LOGIN_FAILS.pop(client_ip, None)
         _LOGIN_FAILS[client_ip] = stamps
-        if len(_LOGIN_FAILS) > 256:
+        while len(_LOGIN_FAILS) > 256:
             _LOGIN_FAILS.pop(next(iter(_LOGIN_FAILS)))
 
 
@@ -312,6 +324,15 @@ async def api_access_login(request):
 
 async def api_access_session(_request):
     return JSONResponse({"ok": True})
+
+
+async def api_access_logout(request):
+    global _SESSION_EPOCH
+    _SESSION_EPOCH += 1
+    secure = request.url.scheme == "https"
+    response = JSONResponse({"ok": True})
+    response.delete_cookie("kline_access", path="/", secure=secure, httponly=True, samesite="strict")
+    return response
 
 
 async def api_health(_request):
@@ -1465,7 +1486,7 @@ async def api_watchlist_add(request):
     code = str(body.get("code") or "").strip()
     if not _valid_code(code):
         return JSONResponse({"error": "股票代码格式无效（需如 sh.600519）"}, status_code=400)
-    raw_name = _CTRL_RE.sub("", str(body.get("name") or "")).strip()[:40]
+    raw_name = _clean_text(body.get("name"), 40)
 
     def _add():
         name = raw_name or dict(_get_universe_cached()).get(code, code)
@@ -1675,7 +1696,7 @@ async def api_paper_config(request):
         return JSONResponse({"error": str(exc)}, status_code=400)
     except RuntimeError as exc:
         return JSONResponse({"error": str(exc)}, status_code=503)
-    paper_trader.get_manager().wake()
+    await asyncio.to_thread(paper_trader.get_manager().wake)
     state = await asyncio.to_thread(paper_trader.get_manager().get_state, False)
     return JSONResponse({"ok": True, "config": paper_trader.public_config(cfg), "state": state})
 
@@ -1697,7 +1718,11 @@ async def api_paper_picks(request):
             return paper_trader.get_manager().refresh_picks(live, force=force)
         finally:
             _SCREEN_SEM.release()
-    task = asyncio.create_task(asyncio.to_thread(_run))
+    try:
+        task = asyncio.create_task(asyncio.to_thread(_run))
+    except BaseException:
+        _SCREEN_SEM.release()
+        raise
     task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
     res = await asyncio.shield(task)
     return JSONResponse(res)
@@ -1755,8 +1780,15 @@ async def api_paper_adjust_position(request):
     code = str(body.get("code") or "").strip()
     if not _valid_code(code):
         return JSONResponse({"error": "股票代码无效"}, status_code=400)
-    real_price = body.get("price")
-    real_shares = body.get("shares")
+    real_price, p_err = _parse_finite_float(body.get("price"), None, 0.0001, 100000.0, "price")
+    if p_err or real_price is None:
+        return JSONResponse({"error": p_err or "请输入有效的实际成交价"}, status_code=400)
+    raw_shares = body.get("shares")
+    real_shares = None
+    if raw_shares is not None and raw_shares != "":
+        real_shares, s_err = _parse_bounded_int(raw_shares, None, 1, 100_000_000, "shares", clamp=False)
+        if s_err:
+            return JSONResponse({"error": s_err}, status_code=400)
     ok, msg = await asyncio.to_thread(paper_trader.get_manager().adjust_position_price, code, real_price, real_shares)
     if not ok:
         return JSONResponse({"error": msg}, status_code=400)
@@ -1794,7 +1826,11 @@ async def api_paper_backtest(request):
         finally:
             _SCREEN_SEM.release()
     try:
-        task = asyncio.create_task(asyncio.to_thread(_run))
+        try:
+            task = asyncio.create_task(asyncio.to_thread(_run))
+        except BaseException:
+            _SCREEN_SEM.release()
+            raise
         task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
         res = await asyncio.shield(task)
     except ValueError as exc:
@@ -1806,11 +1842,18 @@ async def api_paper_notify_test(request):
     body, err = await _read_json_dict(request, max_bytes=8_192)
     if err:
         return JSONResponse({"error": err[0]}, status_code=err[1])
-    cfg = paper_trader.get_config()
-    if body.get("notify_channel"):
-        cfg["notify_channel"] = str(body["notify_channel"]).strip().lower()
+    cfg = await asyncio.to_thread(paper_trader.get_config)
+    if body.get("notify_channel") not in (None, ""):
+        channel = str(body["notify_channel"]).strip().lower()
+        if channel not in paper_trader.VALID_NOTIFY_CHANNELS:
+            return JSONResponse({"error": "不支持的推送通道"}, status_code=400)
+        cfg["notify_channel"] = channel
     if isinstance(body.get("notify_token"), str) and body["notify_token"].strip() and not body["notify_token"].strip().startswith("••••"):
         cfg["notify_token"] = body["notify_token"].strip()
+    if cfg.get("notify_channel") == "serverchan":
+        tok = str(cfg.get("notify_token") or "").strip()
+        if tok and not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", tok):
+            return JSONResponse({"error": "Server酱 SendKey 格式无效"}, status_code=400)
     now_s = datetime.now(sync._CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
     ok, msg = await asyncio.to_thread(
         paper_trader.send_wechat_notify,
@@ -1832,6 +1875,7 @@ routes = [
     Route("/", api_index, middleware=[Middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)]),
     Route("/login", api_access_page),
     Route("/api/access/login", api_access_login, methods=["POST"]),
+    Route("/api/access/logout", api_access_logout, methods=["POST"]),
     Route("/api/access/session", api_access_session),
     Route("/api/health", api_health),
     Route("/api/capabilities", api_capabilities),
@@ -1919,7 +1963,7 @@ class _SecurityMiddleware:
             await _reject("无效的 Host 请求头", 400)
             return
         if any(sum(k.lower() == key for k, _ in headers) > 1
-               for key in (b"origin", b"sec-fetch-site", b"authorization")):
+               for key in (b"origin", b"sec-fetch-site", b"authorization", b"content-type")):
             await _reject("检测到重复的安全请求头", 400)
             return
         try:
@@ -1948,9 +1992,12 @@ class _SecurityMiddleware:
         # Bundled assets must keep their MIME types after a session expires.
         # Pages and data APIs still require login; launcher probes remain public.
         path = scope.get("path", "")
+        client_ip = ((scope.get("client") or ("", 0))[0] or "unknown")
+        is_loopback_probe = client_ip in ("127.0.0.1", "::1") and not hdrs.get(b"x-forwarded-for")
         public_read = method in ("GET", "HEAD") and (
             path.startswith("/static/") and path.endswith((".css", ".js"))
-            or path in ("/api/health", "/api/capabilities", "/login"))
+            or path in ("/api/health", "/login")
+            or (path == "/api/capabilities" and is_loopback_probe))
         login_request = method == "POST" and path == "/api/access/login"
         if _REMOTE_AUTH_DIGEST is not None and not (public_read or login_request):
             token = Request(scope).cookies.get("kline_access", "")
@@ -1962,16 +2009,18 @@ class _SecurityMiddleware:
                     signature, _remote_session_signature(expires, hostname, host_port)))
             scheme, _, token = hdrs.get(b"authorization", "").partition(" ")
             credential_digest = b""
-            client_ip = ((scope.get("client") or ("", 0))[0] or "unknown")
-            if scheme.lower() == "basic" and token and len(token) <= 512:
+            if not session_ok and scheme.lower() == "basic" and token and len(token) <= 512:
                 if _login_rate_limited(client_ip):
                     response = JSONResponse({"error": "登录尝试过于频繁，请 1 分钟后再试"}, status_code=429,
                                             headers={"Cache-Control": "no-store"})
                     await response(scope, receive, _send_with_headers)
                     return
                 try:
-                    credential_digest = hashlib.sha256(base64.b64decode(token, validate=True)).digest()
-                except (ValueError, binascii.Error):
+                    decoded = base64.b64decode(token, validate=True).decode("utf-8")
+                    if ":" in decoded:
+                        u, pw = decoded.split(":", 1)
+                        credential_digest = hashlib.sha256(f"{u.strip()}:{pw.strip()}".encode("utf-8")).digest()
+                except (ValueError, UnicodeDecodeError, binascii.Error):
                     pass
             if not session_ok and not hmac.compare_digest(credential_digest, _REMOTE_AUTH_DIGEST):
                 if scheme.lower() == "basic":
@@ -2111,7 +2160,9 @@ def run_server(host="127.0.0.1", port=8506, open_browser=False, allowed_hosts=No
         warm_timer.daemon = True
         warm_timer.start()
         if open_browser:
-            threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
+            open_timer = threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{port}"))
+            open_timer.daemon = True
+            open_timer.start()
         config = uvicorn.Config(web_app, host=host, port=port, log_level="warning", limit_concurrency=64,
             forwarded_allow_ips="127.0.0.1,::1", h11_max_incomplete_event_size=16384, log_config=log_config)
         uvicorn.Server(config).run(sockets=[listener])

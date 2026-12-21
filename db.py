@@ -238,6 +238,7 @@ def save_radar_auto_config(auto_all=None, min_delta_wan=None):
 
 def daily_st_flags(day):
     """只返回信号当日明确记录的 ST 状态；缺失时由调用方回退到名称。"""
+    _init_cache()
     with connect() as conn:
         return {code: flag == "1" for code, flag in conn.execute(
             "SELECT code,isST FROM daily WHERE date=? AND isST IN ('0','1')", (day,))}
@@ -381,7 +382,10 @@ def cache_universe_save(stocks):
         conn.executemany("INSERT OR REPLACE INTO stock_names(code,name) VALUES (?,?)",
                          stocks[["code", "code_name"]].itertuples(index=False, name=None))
         conn.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES ('cache_rev', ?)", (str(time.time_ns()),))
-    _setting_set("stock_list_updated_date", datetime.now(_CHINA_TZ).date().strftime("%Y-%m-%d"))
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings(key,value) VALUES ('stock_list_updated_date', ?)",
+            (datetime.now(_CHINA_TZ).date().strftime("%Y-%m-%d"),),
+        )
     _invalidate_status_cache()
 
 
@@ -447,9 +451,9 @@ def radar_log_insert(day, alerts):
         return
     _init_cache()
     if day and _LAST_RADAR_PRUNE_DAY != day:
-        _LAST_RADAR_PRUNE_DAY = day
         try:
             radar_log_prune(180)
+            _LAST_RADAR_PRUNE_DAY = day
         except Exception:
             pass
     rows = [
@@ -940,6 +944,8 @@ def paper_account_reset(initial_cash=100000.0):
     """重置模拟盘：清空持仓、交割单、净值曲线并重新注资。"""
     _init_cache()
     init_c = float(initial_cash)
+    if not math.isfinite(init_c) or init_c <= 0:
+        raise ValueError("初始资金必须是大于 0 的有限数值")
     now_s = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
     with connect(timeout=30) as conn:
         conn.execute("DELETE FROM paper_positions")
@@ -1116,13 +1122,24 @@ def paper_adjust_position(code, new_cost_price, new_shares, new_stop_loss, new_t
         reason = row[0] or ""
         if note:
             reason = f"{reason} · {note}" if reason else note
+        sl_val = None
+        if new_stop_loss is not None:
+            sl_val = float(new_stop_loss)
+            if not math.isfinite(sl_val) or sl_val < 0:
+                raise ValueError("止损价必须是有效的非负数")
+            sl_val = round(sl_val, 2)
+        tp_val = None
+        if new_take_profit is not None:
+            tp_val = float(new_take_profit)
+            if not math.isfinite(tp_val) or tp_val < 0:
+                raise ValueError("止盈价必须是有效的非负数")
+            tp_val = round(tp_val, 2)
         hw = max(float(row[1] or cost_f), cost_f)
         conn.execute(
             "UPDATE paper_positions SET cost_price=?, shares=?, stop_loss=?, take_profit=?, high_water=?, buy_reason=? WHERE code=?",
             (
                 round(cost_f, 3), int(new_shares),
-                round(float(new_stop_loss), 2) if new_stop_loss is not None else None,
-                round(float(new_take_profit), 2) if new_take_profit is not None else None,
+                sl_val, tp_val,
                 round(hw, 3), reason[:1200], code,
             ),
         )
@@ -1132,11 +1149,18 @@ def paper_update_high_waters(updates):
     """批量更新持仓最高价（用于移动止盈追踪）：updates = [(high_water, code), ...]。"""
     if not updates:
         return
+    clean = []
+    for hw, c in updates:
+        v = float(hw)
+        if math.isfinite(v) and v > 0:
+            clean.append((v, c))
+    if not clean:
+        return
     _init_cache()
     with connect(timeout=30) as conn:
         conn.executemany(
             "UPDATE paper_positions SET high_water = MAX(high_water, ?) WHERE code = ?",
-            [(float(hw), c) for hw, c in updates],
+            clean,
         )
 
 

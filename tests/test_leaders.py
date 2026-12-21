@@ -35,7 +35,6 @@ def isolated_leaders(monkeypatch):
     monkeypatch.setattr(sync, "datetime", Clock)
     monkeypatch.setattr(sync, "_LEADERS_CACHE", {})
     monkeypatch.setattr(sync, "_ZT_DAY_CACHE", {})
-    monkeypatch.setattr(sync, "_ZT_QDATE_CACHE", {})
     monkeypatch.setattr(sync, "_LEADER_SESSION_CACHE", None)
     monkeypatch.setattr(sync, "_LEADER_THEME_CACHE", {})
     monkeypatch.setattr(sync, "_SENTIMENT_POOL_CACHE", {})

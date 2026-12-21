@@ -488,7 +488,9 @@ def test_backtest_signal_price_is_previous_close_and_cache_invalidates(paper_db,
             previous = conn.execute("SELECT close FROM daily WHERE code=? AND date<? ORDER BY date DESC LIMIT 1",
                                     (trade["code"], trade["trade_date"])).fetchone()[0]
             assert float(trade["reason"].split("signal_close=")[1]) == previous
-    assert pt.run_backtest(30, cfg) is result
+    hits_before = pt._run_backtest_cached.cache_info().hits
+    cached = pt.run_backtest(30, cfg)
+    assert cached == result and cached is not result and pt._run_backtest_cached.cache_info().hits == hits_before + 1
     cutoff = dates[-15]
     with db.connect() as conn:
         # Future candles, future ST flags and today's name cannot change earlier signals or fills.
@@ -1545,7 +1547,11 @@ def test_advanced_guards_atr_sizing_partial_tp_calibration_and_regimes(paper_db,
         {"id": 3, "action": "SELL", "trade_date": "2026-12-10", "trade_time": "10:00:00", "pnl": -50.0},
     ]
     assert "连续 3 笔亏损" in pt._check_account_cooldown(cfg_cd, trades_loss, [], "2026-12-11", known_days=["2026-12-10", "2026-12-11"])
-    assert pt._check_account_cooldown(cfg_cd, trades_loss, [], "2026-12-14", known_days=["2026-12-10", "2026-12-11", "2026-12-14"]) == ""
+    assert "连续 3 笔亏损" in pt._check_account_cooldown(cfg_cd, trades_loss, [], "2026-12-14", known_days=["2026-12-10", "2026-12-11", "2026-12-14"])
+    assert pt._check_account_cooldown(cfg_cd, trades_loss, [], "2026-12-15", known_days=["2026-12-10", "2026-12-11", "2026-12-14", "2026-12-15"]) == ""
+    cfg_cd1 = {**cfg_cd, "cooldown_days": 1}
+    assert "连续 3 笔亏损" in pt._check_account_cooldown(cfg_cd1, trades_loss, [], "2026-12-11", known_days=["2026-12-10", "2026-12-11"])
+    assert pt._check_account_cooldown(cfg_cd1, trades_loss, [], "2026-12-14", known_days=["2026-12-10", "2026-12-11", "2026-12-14"]) == ""
     eq_dd = [{"total_equity": 100000.0}, {"total_equity": 94000.0}]
     assert "近5日回撤" in pt._check_account_cooldown(cfg_cd, [], eq_dd, "2026-12-14")
 
@@ -1718,7 +1724,9 @@ def test_replay_recovers_missing_index_without_bypassing_its_guard(replay_market
     assert not any(t["trade_date"] == dates[1] for t in result["trades"])
     assert any(t["trade_date"] == dates[2] and t["action"] == "BUY" for t in result["trades"])
     assert not any("未模拟对应日期的指数熔断" in w for w in result["data_warnings"])
-    assert pt.run_backtest(10, cfg) is result and len(requests) == 1
+    hits_before = pt._run_backtest_cached.cache_info().hits
+    cached = pt.run_backtest(10, cfg)
+    assert cached == result and cached is not result and pt._run_backtest_cached.cache_info().hits == hits_before + 1 and len(requests) == 1
     with db.connect() as conn:
         assert not conn.execute("SELECT 1 FROM daily WHERE code='sh.000001'").fetchone()
 
@@ -1819,3 +1827,70 @@ def test_ordinary_scheduler_checks_positions_from_market_open(paper_db, monkeypa
     monkeypatch.setattr(manager._wake, "wait", lambda timeout: manager._stop.set())
     manager._loop()
     assert calls == expected
+
+
+def test_audit_regressions_chan_box_atr_notify_and_adjust(paper_db, monkeypatch):
+    def _new_out():
+        return {"score_delta": 0.0, "tags": [], "reject": False, "reject_reason": "", "support": None, "stop_loss": None, "take_profit": None, "draw_note": ""}
+    # 1. Chanlun sell signal newer than buy signal must reject, not reward.
+    ana_chan = {"chan": {"signals": [{"idx": 95, "label": "2买"}, {"idx": 99, "label": "1卖"}]}}
+    res_chan = pt._score_drawing_analysis(ana_chan, 100, 10.0, 5.0, _new_out())
+    assert res_chan["reject"] is True and "1卖" in res_chan["reject_reason"]
+
+    # 2. Box target reached should not receive full breakout bonus; breakdown penalizes.
+    res_hit = pt._score_drawing_analysis({"box": {"status": "突破达标", "bot": 8.0, "target": 10.0}}, 100, 10.0, 5.0, _new_out())
+    res_brk = pt._score_drawing_analysis({"box": {"status": "向上突破", "bot": 8.0, "target": 12.0}}, 100, 10.0, 5.0, _new_out())
+    res_dn = pt._score_drawing_analysis({"box": {"status": "向下破位", "bot": 10.5}}, 100, 10.0, 5.0, _new_out())
+    assert res_hit["score_delta"] < res_brk["score_delta"] and res_dn["score_delta"] < 0
+
+    # 3. ATR stop must never widen past stop_loss_pct.
+    cfg_atr = {**pt.DEFAULT_CONFIG, "stop_loss_pct": 5.0, "max_pos_pct": 50.0, "atr_sizing_enabled": True,
+               "atr_stop_mult": 5.0, "risk_per_trade_pct": 2.0, "slippage_bps": 0.0}
+    sized = pt._size_buy(10.0, cfg_atr, 100000.0, [], limit_up=11.0, limit_down=9.0, code="sh.600001", atr14=1.0)
+    assert sized["allowed"] and sized["stop_loss"] >= 9.5
+
+    # 4. serverchan rejects path injection and redacts token on transport error.
+    ok_bad, msg_bad = pt.send_wechat_notify("t", "c", {"notify_channel": "serverchan", "notify_token": "abc/../../evil?x=1"})
+    assert not ok_bad and "格式无效" in msg_bad
+    def boom(*a, **kw):
+        raise RuntimeError("failed url https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=SECRET123")
+    monkeypatch.setattr(pt.requests, "post", boom)
+    ok_err, msg_err = pt.send_wechat_notify("t", "c", {"notify_channel": "wecom", "notify_token": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=SECRET123"})
+    assert not ok_err and "SECRET123" not in msg_err
+
+    # 5. WeCom URL validation rejects userinfo, non-443 ports and fragments.
+    assert not pt._validate_wecom_url("https://user@qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abcdef")
+    assert not pt._validate_wecom_url("https://qyapi.weixin.qq.com:8443/cgi-bin/webhook/send?key=abcdef")
+    assert not pt._validate_wecom_url("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abcdef#frag")
+
+    # 6. adjust_position_price rejects bool/float shares and lowers partial_sold stop when cost drops.
+    db.paper_account_reset(100000.0)
+    db.paper_execute_buy(
+        {"code": "sh.600001", "name": "测试股", "shares": 200, "cost_price": 10.0, "buy_fee": 5.0,
+         "buy_date": "2026-12-01", "buy_strategy": "测试", "buy_reason": "测试", "stop_loss": 10.03,
+         "take_profit": 12.0, "high_water": 11.0, "score": 80.0, "draw_note": "", "exit_plan": ""},
+        {"trade_date": "2026-12-01", "trade_time": "10:00:00", "code": "sh.600001", "name": "测试股",
+         "price": 10.0, "shares": 200, "amount": 2000.0, "fee": 5.0, "strategy": "测试", "reason": "测试"},
+        97995.0,
+    )
+    with db.connect(timeout=10) as conn:
+        conn.execute("UPDATE paper_positions SET partial_sold=1 WHERE code='sh.600001'")
+    mgr = pt.get_manager()
+    assert not mgr.adjust_position_price("sh.600001", True, 200)[0]
+    assert not mgr.adjust_position_price("sh.600001", 8.0, 100.9)[0]
+    ok_adj, _ = mgr.adjust_position_price("sh.600001", 8.0, 200)
+    assert ok_adj
+    updated = db.paper_positions_load()[0]
+    assert updated["stop_loss"] == round(8.0 * 1.003, 2)
+
+    # 7. reset_account uses clamped initial_cash.
+    mgr.reset_account(100.0)
+    assert db.paper_account_get()["initial_cash"] == 10000.0
+
+    # 8. Engine BSE .ebk export + _trim_indicators preserves interior NaN gaps.
+    assert pt.engine._format_tdx_ebk(["sh.600519", "sz.000001", "bj.830799"]) == b"1600519\r\n0000001\r\n2830799\r\n"
+    import numpy as np
+    arr = np.arange(40, dtype=np.float64)
+    ma25 = arr.copy(); ma25[:24] = np.nan; ma25[30] = np.nan
+    trimmed = pt.engine._trim_indicators((arr,) * 10 + (ma25,) + (arr,) * 8)
+    assert trimmed is not None and len(trimmed[0]) == 16 and np.isnan(trimmed[10][6])

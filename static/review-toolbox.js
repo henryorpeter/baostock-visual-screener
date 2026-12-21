@@ -274,15 +274,15 @@
     };
     $("reviewContent").innerHTML = `<div class="review-layout review-dragon-layout"><aside class="review-sidebar review-stock-sidebar"><div class="review-sidebar-tools"><div class="review-panel-title"><strong>当日龙虎榜个股</strong><span class="review-count" id="reviewDragonCount">${rows.length}</span><label class="review-sr-only" for="reviewDragonSide">龙虎榜资金方向</label><select id="reviewDragonSide" aria-label="龙虎榜资金方向"><option value="all">全部</option><option value="buy">净买入</option><option value="sell">净卖出</option></select></div><label class="review-sr-only" for="reviewDragonSearch">搜索龙虎榜股票</label><input id="reviewDragonSearch" placeholder="搜索股票名称 / 代码" aria-label="搜索龙虎榜股票"></div><div class="review-sidebar-list review-dragon-grid" id="reviewDragonList"></div></aside><aside class="review-sidebar review-money-sidebar" id="reviewMoneyPanel"><div class="review-sidebar-tools"><div class="review-panel-title"><strong>游资操作</strong><span class="review-count">${hotGroups.length}</span></div><div class="review-operation-note">席位标签 · 金额为席位净额 · 各项统计区间独立</div></div><div class="review-sidebar-list review-operation-list">${hotGroups.map(group => `<section class="review-operation-group"><h4>${esc(group.name)}</h4><div class="review-operation-stocks">${(group.rows || []).slice(0, 3).map(operation).join("")}${(group.rows || []).length > 3 ? `<details class="review-operation-more"><summary>其余 ${group.rows.length - 3} 只</summary><div class="review-operation-stocks">${group.rows.slice(3).map(operation).join("")}</div></details>` : ""}</div></section>`).join("") || empty("暂无游资标签")}</div></aside><section class="review-detail review-dragon-detail" id="reviewDetail">${empty("选择个股查看上榜原因与席位")}</section></div>`;
     const renderList = () => {
-      const query = $("reviewDragonSearch").value.trim(), side = $("reviewDragonSide").value;
-      const filtered = rows.filter(s => `${s.stock_name} ${s.stock_code}`.includes(query) && (side === "all" || (number(s.net_buy_amount) !== null && (side === "buy" ? s.net_buy_amount > 0 : s.net_buy_amount < 0))));
+      const query = $("reviewDragonSearch").value.trim().toLowerCase(), side = $("reviewDragonSide").value;
+      const filtered = rows.filter(s => `${s.stock_name} ${s.stock_code}`.toLowerCase().includes(query) && (side === "all" || (number(s.net_buy_amount) !== null && (side === "buy" ? s.net_buy_amount > 0 : s.net_buy_amount < 0))));
       $("reviewDragonCount").textContent = `${filtered.length} / ${rows.length}`;
       $("reviewDragonList").innerHTML = filtered.map(stock => `<button type="button" class="review-list-row${state.selected === stock.stock_code ? " active" : ""}" data-dragon-code="${esc(stock.stock_code)}"><div class="review-row-title"><strong>${esc(stock.stock_name)}</strong><span class="${tone(stock.change_percent)}">${pct(stock.change_percent)}</span></div><div class="review-row-meta"><span>${esc(stock.stock_code)}</span><span>${fixed(stock.latest_price)}</span></div><div class="review-stock-net ${tone(stock.net_buy_amount)}">${number(stock.net_buy_amount) === null ? "净额" : stock.net_buy_amount > 0 ? "净买入" : stock.net_buy_amount < 0 ? "净卖出" : "净额"} ${money(stock.net_buy_amount)}</div></button>`).join("") || empty("暂无匹配的龙虎榜个股");
     };
     $("reviewDragonSearch").addEventListener("input", renderList);
     $("reviewDragonSide").addEventListener("change", renderList);
     renderList();
-    if (rows.length) selectDragon(rows[0].stock_code);
+    if (rows.length && !state.pendingDragonCode) selectDragon(rows[0].stock_code);
   }
   function seatHistoryButton(seat) {
     if (!/^[0-9]{1,16}$/.test(seat.seat_id || "")) return esc(seat.seat_name);
@@ -387,7 +387,7 @@
       $("reviewSeatAll").addEventListener("click", () => chart.timeScale().fitContent());
       $("reviewSeatRecent").addEventListener("click", () => chart.timeScale().setVisibleLogicalRange({ from: Math.max(-1, bars.length - 120), to: bars.length + 2 }));
       chart.timeScale().fitContent();
-      showDay(items[0].trade_date);
+      if (items.length) showDay(items[0].trade_date);
       $("reviewSeatTitle").focus({ preventScroll: true });
       scrollReviewTo($("reviewSeatHeader"));
     } catch (error) {
@@ -488,7 +488,7 @@
     };
     const turnover = d.turnover;
     const repeat = d.repeated_events;
-    $("reviewAbnormalDetail").innerHTML = `<section class="review-card review-calc-heading"><div class="review-detail-actions"><h3>${esc(d.name)} <small>${esc(d.code)}</small></h3><button type="button" data-stock-code="${esc(d.code.split(".")[1])}" data-stock-name="${esc(d.name)}">打开个股行情 ↗</button></div><div class="review-stats"><span>收盘价<b>${fixed(d.price)}</b></span><span>收盘交易日<b>${esc(d.trade_date)}</b></span><span>交易板块<b>${esc(d.rules.board)}</b></span><span>对应基准<b>${esc(d.rules.benchmark_name)}</b></span></div><p class="review-muted">规则版本 ${esc(d.rule_version)} · ${esc(d.formula)}<br>下一交易日基准指数涨跌幅假设 ${pct(d.index_assumption)}。临界价按 0.01 元最小变动单位，上行向上取整、下行向下取整。</p></section><div class="review-columns review-calc-metrics">${d.metrics.map(metric).join("")}</div><div class="review-calc-fields review-calc-extra"><section class="review-card"><h4>主板换手率条件</h4>${turnover.available ? `<p>近 3 日日均换手 / 前 5 日日均换手：<b>${fixed(turnover.ratio, 4)} 倍</b></p><p>近 3 日累计换手：<b>${fixed(turnover.total, 4)}%</b></p><p>${turnover.hit === null ? "接近阈值，公开换手率精度不足以判定" : turnover.hit ? "达到 30 倍且累计 20% 的数值条件" : "当前未同时达到 30 倍与累计 20% 的数值条件"}</p>` : '<p class="review-muted">当前板块不适用，或重置后数据不足，无法核验本条件。</p>'}</section><section class="review-card"><h4>10 日内多次同向异动</h4><p>本板块要求 ${repeat.required} 次同向价格异动。</p><p>录入的上涨事件 ${repeat.up} 次 / 下跌事件 ${repeat.down} 次。</p><p class="review-muted">仅统计已录入公告事件，不推定事件清单完整。事件认定和重置日期须按公告核对，未录入不代表未发生。</p></section></div><div class="review-access">${d.warnings.map(dataNotice).filter(Boolean).map(message => `<div>${esc(message)}</div>`).join("")}</div><details class="review-calc-daily"><summary>逐日核对明细 · 最近 ${d.daily.length} 个交易日</summary><div class="review-table-wrap"><table class="review-table"><thead><tr><th>交易日</th><th>收盘价</th><th>参考前收盘</th><th>股票涨跌</th><th>指数收盘</th><th>指数前收盘</th><th>指数涨跌</th><th>当日偏离</th></tr></thead><tbody>${d.daily.map(row => `<tr><td>${esc(row.date)}${row.excluded ? "（不参与）" : ""}</td><td>${fixed(row.close)}</td><td>${fixed(row.preclose)}</td><td class="${tone(row.stock_change)}">${row.stock_change === null ? "--" : fixed(row.stock_change, 4) + "%"}</td><td>${fixed(row.index_close, 3)}</td><td>${fixed(row.index_preclose, 3)}</td><td>${row.index_change === null ? "--" : fixed(row.index_change, 4) + "%"}</td><td class="${tone(row.deviation)}">${fixed(row.deviation, 4)}</td></tr>`).join("")}</tbody></table></div></details>`;
+    $("reviewAbnormalDetail").innerHTML = `<section class="review-card review-calc-heading"><div class="review-detail-actions"><h3>${esc(d.name)} <small>${esc(d.code)}</small></h3><button type="button" data-stock-code="${esc(d.code.split(".")[1])}" data-stock-name="${esc(d.name)}">打开个股行情 ↗</button></div><div class="review-stats"><span>收盘价<b>${fixed(d.price)}</b></span><span>收盘交易日<b>${esc(d.trade_date)}</b></span><span>交易板块<b>${esc(d.rules.board)}</b></span><span>对应基准<b>${esc(d.rules.benchmark_name)}</b></span></div><p class="review-muted">规则版本 ${esc(d.rule_version)} · ${esc(d.formula)}<br>下一交易日基准指数涨跌幅假设 ${pct(d.index_assumption)}。临界价按 0.01 元最小变动单位，上行向上取整、下行向下取整。</p></section><div class="review-columns review-calc-metrics">${d.metrics.map(metric).join("")}</div><div class="review-calc-fields review-calc-extra"><section class="review-card"><h4>主板换手率条件</h4>${turnover.available ? `<p>近 3 日日均换手 / 前 5 日日均换手：<b>${fixed(turnover.ratio, 4)} 倍</b></p><p>近 3 日累计换手：<b>${fixed(turnover.total, 4)}%</b></p><p>${turnover.hit === null ? "接近阈值，公开换手率精度不足以判定" : turnover.hit ? "达到 30 倍且累计 20% 的数值条件" : "当前未同时达到 30 倍与累计 20% 的数值条件"}</p>` : '<p class="review-muted">当前板块不适用，或重置后数据不足，无法核验本条件。</p>'}</section><section class="review-card"><h4>10 日内多次同向异动</h4><p>本板块要求 ${repeat.required} 次同向价格异动。</p><p>录入的上涨事件 ${repeat.up} 次 / 下跌事件 ${repeat.down} 次。</p><p class="review-muted">仅统计已录入公告事件，不推定事件清单完整。事件认定和重置日期须按公告核对，未录入不代表未发生。</p></section></div><div class="review-access">${d.warnings.map(dataNotice).filter(Boolean).map(message => `<div>${esc(message)}</div>`).join("")}</div><details class="review-calc-daily"><summary>逐日核对明细 · 最近 ${d.daily.length} 个交易日</summary><div class="review-table-wrap"><table class="review-table"><thead><tr><th>交易日</th><th>收盘价</th><th>参考前收盘</th><th>股票涨跌</th><th>指数收盘</th><th>指数前收盘</th><th>指数涨跌</th><th>当日偏离</th></tr></thead><tbody>${d.daily.map(row => `<tr><td>${esc(row.date)}${row.excluded ? "（不参与）" : ""}</td><td>${fixed(row.close)}</td><td>${fixed(row.preclose)}</td><td class="${tone(row.stock_change)}">${number(row.stock_change) === null ? "--" : fixed(row.stock_change, 4) + "%"}</td><td>${fixed(row.index_close, 3)}</td><td>${fixed(row.index_preclose, 3)}</td><td>${number(row.index_change) === null ? "--" : fixed(row.index_change, 4) + "%"}</td><td class="${tone(row.deviation)}">${fixed(row.deviation, 4)}</td></tr>`).join("")}</tbody></table></div></details>`;
   }
 
 
@@ -511,9 +511,12 @@
         state.calc.code = target.code;
         state.calc.date = target.date;
       }
+      if (target.tab === "dragon") state.pendingDragonCode = target.code.split(".")[1];
       if (!dialog.open) dialog.showModal();
       await loadTab();
-      if (request !== state.openRequest || state.tab !== target.tab || state.date !== target.date || !dialog.open || !state.data) return;
+      const pendingCode = state.pendingDragonCode;
+      state.pendingDragonCode = "";
+      if (request !== state.openRequest || state.tab !== target.tab || !dialog.open || !state.data) return;
       if (target.tab === "dragon") {
         if (state.data.trade_date !== target.date) {
           state.detail++;
@@ -521,7 +524,7 @@
           $("reviewContent").innerHTML = empty("指定日期的龙虎榜未核验，请重新选择日期。", true);
           return;
         }
-        selectDragon(target.code.split(".")[1]);
+        selectDragon(pendingCode || target.code.split(".")[1]);
       }
     });
     $("reviewClose").addEventListener("click", close);

@@ -92,72 +92,123 @@ def capabilities(port):
         return {}
 
 
-def _listening_pid(port):
-    """Return the PID currently listening on loopback/wildcard `port`, or None."""
+def _listening_pids(port):
+    """Return PIDs currently listening on loopback/wildcard `port`."""
     if sys.platform != "win32":
-        return None
+        return []
     try:
         res = subprocess.run(
             ["netstat", "-ano", "-p", "TCP"],
             capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except OSError:
-        return None
+    except (OSError, subprocess.TimeoutExpired):
+        return []
     pat = re.compile(rf"^\s*TCP\s+(?:127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]):{port}\s+\S+\s+LISTENING\s+(\d+)\s*$", re.I)
+    pids = []
     for line in (res.stdout or "").splitlines():
         m = pat.match(line)
         if m:
             pid = int(m.group(1))
-            if pid > 0 and pid != os.getpid():
-                return pid
-    return None
+            if pid > 0 and pid != os.getpid() and pid not in pids:
+                pids.append(pid)
+    return pids
 
 
-def _is_own_server_pid(pid):
-    """Verify `pid` is a Python process belonging to this exact KLineRadar workspace."""
+def _listening_pid(port):
+    pids = _listening_pids(port)
+    return pids[0] if pids else None
+
+
+def _process_info(pid):
+    """Fetch basic Win32 process identity including CreationDate for TOCTOU guard."""
     if sys.platform != "win32" or not pid or pid == os.getpid():
-        return False
+        return None
     try:
         ps = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe")
         res = subprocess.run(
             [ps, "-NoProfile", "-NonInteractive", "-Command",
              f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}' -ErrorAction SilentlyContinue; "
-             "if ($p) { @{name=$p.Name; cmd=$p.CommandLine; exe=$p.ExecutablePath} | ConvertTo-Json -Compress }"],
+             "if ($p) { @{name=$p.Name; cmd=$p.CommandLine; exe=$p.ExecutablePath; created=[string]$p.CreationDate} | ConvertTo-Json -Compress }"],
             capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=8,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         raw = (res.stdout or "").strip().lstrip("\ufeff")
         if not raw:
-            return False
+            return None
         info = json.loads(raw)
-    except (OSError, ValueError, TypeError):
+        return info if isinstance(info, dict) else None
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
+        return None
+
+
+def _is_own_server_info(info):
+    """Verify process metadata belongs to this exact KLineRadar workspace."""
+    if not isinstance(info, dict):
         return False
     name = str(info.get("name") or "").lower()
     if name not in ("python.exe", "pythonw.exe"):
         return False
-    cmd = os.path.normcase(str(info.get("cmd") or ""))
+    cmd_raw = str(info.get("cmd") or "")
     exe = os.path.normcase(str(info.get("exe") or ""))
-    root_norm = os.path.normcase(str(ROOT))
-    if root_norm not in cmd and root_norm not in exe:
+    cmd = os.path.normcase(cmd_raw)
+    root_norm = os.path.normcase(str(ROOT.resolve())).rstrip("\\/")
+    root_prefix = root_norm + os.sep
+    # Require a path separator/quote/end boundary so C:\KLineRadar does not match C:\KLineRadar-backup.
+    def _matches_root(text):
+        return bool(re.search(rf'(?:^|["\'\s]){re.escape(root_norm)}(?:[\\/]|["\'\s]|$)', text))
+    in_root = _matches_root(cmd) or exe.startswith(root_prefix)
+    if not in_root:
         return False
-    return any(script in cmd for script in ("launcher.py", "resident.py", "web_server.py"))
+    return bool(re.search(r'(?:^|["\'\s\\/])(?:launcher|resident|web_server)\.py(?:["\'\s]|$)', cmd))
+
+
+def _is_own_server_pid(pid):
+    """Verify `pid` is a Python process belonging to this exact KLineRadar workspace."""
+    return _is_own_server_info(_process_info(pid))
 
 
 def _stop_stale_own_server(port, timeout=6.0):
     """Stop ONLY a verified stale KLineRadar server from this workspace on `port`."""
     if running_instance(port) != "ours":
         return False
-    pid = _listening_pid(port)
-    if not pid or not _is_own_server_pid(pid):
+    targets = []
+    for pid in _listening_pids(port):
+        info = _process_info(pid)
+        if _is_own_server_info(info):
+            targets.append((pid, info.get("created")))
+    if not targets:
         return False
-    try:
-        subprocess.run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=8,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except OSError:
-        return False
+    for pid, created in targets:
+        # Re-check CreationDate right before killing to prevent PID-reuse termination.
+        latest = _process_info(pid)
+        if not latest or latest.get("created") != created or not _is_own_server_info(latest):
+            continue
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T"],
+                capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    soft_deadline = time.monotonic() + min(2.0, timeout * 0.4)
+    while time.monotonic() < soft_deadline:
+        if running_instance(port) == "none":
+            return True
+        time.sleep(0.15)
+    for pid, created in targets:
+        latest = _process_info(pid)
+        if not latest or latest.get("created") != created or not _is_own_server_info(latest):
+            continue
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if running_instance(port) == "none":
@@ -201,7 +252,7 @@ def main(argv=None):
         from web_server import run_server
         run_server(port=args.port, open_browser=not args.no_browser)
         return 0
-    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+    except (RuntimeError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         print(f"启动失败：{exc}", file=sys.stderr)
         return 1
 

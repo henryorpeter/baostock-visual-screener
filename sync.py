@@ -7,6 +7,7 @@ import email.utils
 from decimal import Decimal, ROUND_HALF_UP
 from functools import lru_cache
 import json
+import logging
 import math
 import re
 import socket
@@ -65,10 +66,6 @@ def _http_session():
         session.headers.update({"User-Agent": "Mozilla/5.0"})
         _THREAD_LOCAL.http_session = session
     return session
-
-
-def _direct_http_session():
-    return _http_session()
 
 
 _PROXY_DEAD_UNTIL = 0.0
@@ -755,6 +752,9 @@ def fetch_intraday_auction_curve(code, trade_date=None):
     today_s = now_dt.strftime("%Y-%m-%d")
     hm = now_dt.strftime("%H:%M")
     cache_day = trade_date or today_s
+    # Eastmoney getStockFenShi omits dates; never cache Friday's curve under a weekend date.
+    if trade_date is None and now_dt.weekday() >= 5:
+        return []
     if cache_day == today_s and hm < "09:15":
         return []
     cache_key = (code, cache_day)
@@ -844,7 +844,9 @@ def fetch_intraday_auction_curve(code, trade_date=None):
         }
 
     pts = [by_sec[k] for k in sorted(by_sec.keys())]
-    finalized = bool(pts and pts[-1]["sec"] >= 600 and (cache_day < today_s or hm >= "09:26"))
+    finalized = bool(pts and pts[-1]["sec"] >= 600 and (
+        cache_day < today_s or (now_dt.weekday() < 5 and hm >= "09:26")
+    ))
     with _CCA_LOCK:
         _CCA_CACHE[cache_key] = (time.monotonic(), finalized, pts)
         _CCA_CACHE.move_to_end(cache_key)
@@ -1236,7 +1238,7 @@ def _fetch_continuous_intraday(code, include_auction=True):
     need_extra = bool(include_auction and code != "sh.000001")
     guess_day = datetime.now(_CHINA_TZ).date().strftime("%Y-%m-%d")
     ticks_future = _QUOTE_POOL.submit(fetch_intraday_ticks, code, 18) if need_extra else None
-    auc_future = _QUOTE_POOL.submit(fetch_intraday_auction_curve, code, guess_day) if need_extra else None
+    auc_future = _QUOTE_POOL.submit(fetch_intraday_auction_curve, code, guess_day) if (need_extra and datetime.now(_CHINA_TZ).weekday() < 5) else None
 
     try:
         payload = _ifzq_json(
@@ -1608,9 +1610,18 @@ def _history_eastmoney(code, start, end, name="", timeout=12, retries=3):
     return frame
 
 
-@lru_cache(maxsize=256)
+_THS_TURNOVER_LOCK = threading.Lock()
+_THS_TURNOVER_CACHE = {}  # (code, bucket, period) -> (expires_mono, result)
+
+
 def _ths_turnover(code, cache_bucket, period="last"):
-    """读取同花顺日线成交量、成交额与换手率。"""
+    """读取同花顺日线成交量、成交额与换手率（成功结果缓存，空/失败仅短缓存 20s）。"""
+    key = (code, cache_bucket, period)
+    now = time.monotonic()
+    with _THS_TURNOVER_LOCK:
+        hit = _THS_TURNOVER_CACHE.get(key)
+        if hit is not None and now < hit[0]:
+            return hit[1]
     symbol = code.split(".")[1]
     try:
         response = _http_session().get(
@@ -1631,40 +1642,79 @@ def _ths_turnover(code, cache_bucket, period="last"):
                 val = _num_or_none(fields[7], 3)
                 if val is not None and val >= 0:
                     day = fields[0]
-                    key = f"{day[:4]}-{day[4:6]}-{day[6:]}"
-                    if key in result or (period != "last" and day[:4] != period):
+                    dkey = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+                    if dkey in result or (period != "last" and day[:4] != period):
                         return {}
-                    result[key] = (val, "同花顺", _num_or_none(fields[5], 0), _num_or_none(fields[6], 2))
+                    result[dkey] = (val, "同花顺", _num_or_none(fields[5], 0), _num_or_none(fields[6], 2))
+        ttl = 86400.0 if (period != "last" and result) else (120.0 if result else 20.0)
+        with _THS_TURNOVER_LOCK:
+            _THS_TURNOVER_CACHE[key] = (time.monotonic() + ttl, result)
+            while len(_THS_TURNOVER_CACHE) > 256:
+                _THS_TURNOVER_CACHE.pop(next(iter(_THS_TURNOVER_CACHE)))
         return result
     except (requests.RequestException, ValueError, TypeError, KeyError):
+        with _THS_TURNOVER_LOCK:
+            _THS_TURNOVER_CACHE[key] = (time.monotonic() + 20.0, {})
         return {}
 
 
+def _clear_ths_turnover_cache():
+    with _THS_TURNOVER_LOCK:
+        _THS_TURNOVER_CACHE.clear()
+
+
+_ths_turnover.cache_clear = _clear_ths_turnover_cache
+
+
 _EM_TURNOVER_OFFLINE_UNTIL = 0.0
+_EM_TURNOVER_FAIL_STREAK = 0
 _EM_TURNOVER_LOCK = threading.Lock()
+_EM_TURNOVER_CACHE = {}  # (code, start, end, bucket) -> (expires_mono, result)
 
 
-@lru_cache(maxsize=128)
 def _em_turnover(code, start, end, cache_bucket):
-    global _EM_TURNOVER_OFFLINE_UNTIL
+    global _EM_TURNOVER_OFFLINE_UNTIL, _EM_TURNOVER_FAIL_STREAK
+    key = (code, start, end, cache_bucket)
     now = time.monotonic()
     with _EM_TURNOVER_LOCK:
+        hit = _EM_TURNOVER_CACHE.get(key)
+        if hit is not None and now < hit[0]:
+            return hit[1]
         if now < _EM_TURNOVER_OFFLINE_UNTIL:
             return {}
     try:
         frame = _history_eastmoney(code, start, end, timeout=3, retries=1)
-        return {
+        result = {
             row.date.strftime("%Y-%m-%d"): (float(row.turn), "东方财富", row.volume, _num_or_none(row.amount, 2))
             for row in frame.itertuples(index=False) if np.isfinite(row.turn) and row.turn >= 0
         }
-    except (RuntimeError, ValueError, TypeError, KeyError):
         with _EM_TURNOVER_LOCK:
-            _EM_TURNOVER_OFFLINE_UNTIL = time.monotonic() + 60.0
+            _EM_TURNOVER_FAIL_STREAK = 0
+            if result:
+                _EM_TURNOVER_CACHE[key] = (time.monotonic() + 120.0, result)
+                while len(_EM_TURNOVER_CACHE) > 128:
+                    _EM_TURNOVER_CACHE.pop(next(iter(_EM_TURNOVER_CACHE)))
+        return result
+    except RuntimeError:
+        with _EM_TURNOVER_LOCK:
+            _EM_TURNOVER_FAIL_STREAK += 1
+            if _EM_TURNOVER_FAIL_STREAK >= 3:
+                _EM_TURNOVER_OFFLINE_UNTIL = time.monotonic() + 60.0
+        return {}
+    except (ValueError, TypeError, KeyError):
         return {}
 
 
-@lru_cache(maxsize=128)
+_EM_TURNOVER_QUOTE_CACHE = {}  # (code, bucket) -> (expires_mono, result)
+
+
 def _em_turnover_quote(code, cache_bucket):
+    key = (code, cache_bucket)
+    now = time.monotonic()
+    with _EM_TURNOVER_LOCK:
+        hit = _EM_TURNOVER_QUOTE_CACHE.get(key)
+        if hit is not None and now < hit[0]:
+            return hit[1]
     market, symbol = code.split(".")
     secid = f"{'1' if market == 'sh' else '0'}.{symbol}"
     for host in ("push2", "push2test"):
@@ -1681,8 +1731,13 @@ def _em_turnover_quote(code, cache_bucket):
             volume_lots = _num_or_none(quote.get("f47"), 2)
             ts = _num_or_none(quote.get("f86"), 0)
             if ts and ts > 0 and turn is not None and turn >= 0 and volume_lots is not None and volume_lots > 0:
-                return (datetime.fromtimestamp(ts, _CHINA_TZ).date().isoformat(),
-                        turn, volume_lots * 100, _num_or_none(quote.get("f48"), 2))
+                res = (datetime.fromtimestamp(ts, _CHINA_TZ).date().isoformat(),
+                       turn, volume_lots * 100, _num_or_none(quote.get("f48"), 2))
+                with _EM_TURNOVER_LOCK:
+                    _EM_TURNOVER_QUOTE_CACHE[key] = (time.monotonic() + 120.0, res)
+                    while len(_EM_TURNOVER_QUOTE_CACHE) > 128:
+                        _EM_TURNOVER_QUOTE_CACHE.pop(next(iter(_EM_TURNOVER_QUOTE_CACHE)))
+                return res
         except (RuntimeError, ValueError, TypeError, AttributeError, OSError, OverflowError):
             continue
     return None
@@ -2541,36 +2596,41 @@ def update_cache(codes, start, end, progress):
                 skip_sn = sn_fail_streak[0] >= 12
             if not skip_em:
                 try:
-                    frame = _checked_history(code, fetch_start,
-                                             _history_eastmoney(code, fetch_start, effective_end, name=name, timeout=4, retries=1))
-                    with em_lock:
-                        em_fail_streak[0] = 0
-                    return frame
+                    raw_em = _history_eastmoney(code, fetch_start, effective_end, name=name, timeout=4, retries=1)
                 except Exception:
                     with em_lock:
                         em_fail_streak[0] += 1
+                else:
+                    with em_lock:
+                        em_fail_streak[0] = 0
+                    try:
+                        return _checked_history(code, fetch_start, raw_em)
+                    except Exception:
+                        pass
             if not skip_tx:
                 try:
-                    frame = _checked_history(code, fetch_start,
-                                             _history_http(code, fetch_start, effective_end, name=name))
-                    with em_lock:
-                        tx_fail_streak[0] = 0
-                    return frame
+                    raw_tx = _history_http(code, fetch_start, effective_end, name=name)
                 except Exception:
                     with em_lock:
                         tx_fail_streak[0] += 1
+                else:
+                    with em_lock:
+                        tx_fail_streak[0] = 0
+                    try:
+                        return _checked_history(code, fetch_start, raw_tx)
+                    except Exception:
+                        pass
             if skip_sn:
                 raise RuntimeError("历史行情回补接口均已触发熔断")
             try:
-                frame = _checked_history(code, fetch_start,
-                                         _history_sina(code, fetch_start, effective_end, name=name))
-                with em_lock:
-                    sn_fail_streak[0] = 0
-                return frame
+                raw_sn = _history_sina(code, fetch_start, effective_end, name=name)
             except Exception:
                 with em_lock:
                     sn_fail_streak[0] += 1
                 raise
+            with em_lock:
+                sn_fail_streak[0] = 0
+            return _checked_history(code, fetch_start, raw_sn)
 
         def _check_adjustment(task, checked, fetch_history):
             nonlocal ex_div_count
@@ -3101,19 +3161,23 @@ class IntradayRadar:
 
     def _flush_pending_pclose(self):
         """将内存中尚未落盘的最新尾盘价批量刷入复盘表，供休市/停用雷达前调用。"""
-        updates = []
+        pending = []
         with self._lock:
             for uid, info in self._tracking.items():
                 dirty = info.get("pclose_dirty")
                 if dirty is not None and dirty != info.get("pclose_px"):
-                    updates.append((uid, "pclose", dirty))
-                    info["pclose_px"] = dirty
-                    info["pclose_dirty"] = None
-        if updates:
+                    pending.append((info, uid, dirty))
+        if pending:
             try:
-                db.radar_log_update(updates)
-            except Exception:
-                pass
+                db.radar_log_update([(uid, "pclose", dirty) for _, uid, dirty in pending])
+            except Exception as exc:
+                logging.warning("雷达尾盘价落盘失败，保留待下轮重试：%s", exc)
+                return
+            with self._lock:
+                for info, _, dirty in pending:
+                    info["pclose_px"] = dirty
+                    if info.get("pclose_dirty") == dirty:
+                        info["pclose_dirty"] = None
 
     def _ensure_thread(self):
         if self._thread is None or not self._thread.is_alive():
@@ -4016,9 +4080,12 @@ def fetch_stock_profile(code, force=False):
             retries=1,
         )
         profile = _parse_stock_profile(code, payload)
-    except Exception:
+    except (requests.RequestException, RuntimeError, OSError):
         with _PROFILE_LOCK:
             _PROFILE_OFFLINE_UNTIL = time.monotonic() + 30.0
+        profile = None
+    except Exception as exc:
+        logging.warning("解析个股档案失败（%s）：%s", code, exc)
         profile = None
 
     if not profile:
@@ -4220,9 +4287,12 @@ def fetch_stock_fundamentals(code, force=False, include_valuation=True):
                 retries=1,
             )
             financial = _parse_stock_financials(code, payload)
-        except Exception:
+        except (requests.RequestException, RuntimeError, OSError):
             with _FUND_LOCK:
                 _FUND_OFFLINE_UNTIL = time.monotonic() + 30.0
+            financial = None
+        except Exception as exc:
+            logging.warning("解析个股财报失败（%s）：%s", code, exc)
             financial = None
         if financial:
             try:
@@ -4567,7 +4637,12 @@ def fetch_stock_intraday_flow(code, force=False, detail=False):
     dist = None
     if detail or not parsed["points"]:
         dist = _fetch_em_stock_dist(secid, "push2") or _fetch_em_stock_dist(secid, "push2test")
-    em_day = (f_day.result() or {}) if f_day else {}
+    try:
+        em_day = (f_day.result(timeout=4.0) or {}) if f_day else {}
+    except Exception:
+        if f_day is not None:
+            f_day.cancel()
+        em_day = {}
     daily_points = [point for point in (em_day.get("points") or [])
                     if point["date"] < today or (point["date"] == today and china_now.hour >= 15)]
     if dist and ((dist.get("date") or "") > today or (trading and dist.get("date") != today)):
@@ -6140,7 +6215,6 @@ def scan_call_auction(min_amt_wan=1500, min_ratio_pct=5.0, exclude_st=True, excl
 _LEADERS_LOCK = threading.Lock()
 _LEADERS_CACHE = {}  # days -> (mono, payload, market phase)
 _ZT_DAY_CACHE = {}   # requested yyyymmdd -> (monotonic, complete historical pool)
-_ZT_QDATE_CACHE = {} # requested yyyymmdd -> provider dataset date; never the pool date
 _LEADERS_TTL = 20.0
 _ZT_POOL_URL = "https://push2ex.eastmoney.com/getTopicZTPool"
 _ZB_POOL_URL = "https://push2ex.eastmoney.com/getTopicZBPool"
@@ -6522,13 +6596,10 @@ def _fetch_zt_pool_day(day_s, today_s, force=False):
                     break
                 if len(rows) == total:
                     with _LEADERS_LOCK:
-                        _ZT_QDATE_CACHE[day_s] = str(node.get("qdate") or "")
                         if day_s < today_s and rows:
                             _ZT_DAY_CACHE[day_s] = (time.monotonic(), rows)
                             while len(_ZT_DAY_CACHE) > 25:
                                 _ZT_DAY_CACHE.pop(next(iter(_ZT_DAY_CACHE)))
-                        while len(_ZT_QDATE_CACHE) > 25:
-                            _ZT_QDATE_CACHE.pop(next(iter(_ZT_QDATE_CACHE)))
                     return rows
             except (OSError, ValueError, TypeError, requests.RequestException):
                 break
@@ -7083,17 +7154,24 @@ def _build_market_leaders(days, force):
     f_sentiment = _IO_POOL.submit(_fetch_sentiment_pools, latest, today_s, force)
     futures = {_IO_POOL.submit(fetch, ds, today_s, force): (target, ds)
                for ds in sessions for fetch, target in ((_fetch_zt_pool_day, pools), (_fetch_leader_themes, reasons))}
-    for future in as_completed(futures):
-        target, ds = futures[future]
-        try:
-            rows = future.result()
-        except Exception:
-            continue
-        if rows is not None:
-            target[ds] = rows
+    leaders_deadline = time.monotonic() + 8.0
     try:
-        sentiment_counts = f_sentiment.result(timeout=3.5)
+        for future in as_completed(futures, timeout=max(0.1, leaders_deadline - time.monotonic())):
+            target, ds = futures[future]
+            try:
+                rows = future.result(timeout=0)
+            except Exception:
+                continue
+            if rows is not None:
+                target[ds] = rows
+    except TimeoutError:
+        for future in futures:
+            if not future.done():
+                future.cancel()
+    try:
+        sentiment_counts = f_sentiment.result(timeout=max(0.1, min(3.5, leaders_deadline - time.monotonic())))
     except Exception:
+        f_sentiment.cancel()
         sentiment_counts = {"zb_count": None, "dt_count": None}
     received = set(pools)
     restored = _restore_leader_history(sessions, pools, reasons)

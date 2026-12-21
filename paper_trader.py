@@ -1,6 +1,7 @@
 """精选好票 + 全自动模拟测试盘 + 历史零未来函数回放 + 画线风控 + 微信买卖推送引擎。"""
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
+import copy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from functools import lru_cache
@@ -27,7 +28,9 @@ import sync
 
 _CHINA_TZ = timezone(timedelta(hours=8))
 _PICK_IO_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="paper-io")
+_PROFILE_IO_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="paper-profile")
 _BACKTEST_LOCK = threading.Lock()
+VALID_NOTIFY_CHANNELS = ("pushplus", "serverchan", "wecom")
 _ORIG_ANALYZE_KLINE = patterns.analyze_kline
 _ORIG_RESAMPLE_KLINE = charts._resample_kline
 PICK_RANKING_RULE = "规则积分降序 → 命中策略数降序 → 分析时点成交额降序 → 股票代码升序（完全同条件时固定顺序）"
@@ -171,7 +174,8 @@ def _size_buy(price, cfg, cash, remaining, stop_loss=None, take_profit=None, lim
     hard_stop = entry * (1 - float(cfg["stop_loss_pct"]) / 100)
     if cfg.get("atr_sizing_enabled") and _finite(atr14) and float(atr14) > 0:
         atr_stop = entry - float(cfg.get("atr_stop_mult", 1.8)) * float(atr14)
-        base_stop = max(hard_stop * 0.85, min(entry * 0.985, atr_stop))
+        # Never widen the ATR stop past the user's hard stop_loss_pct line.
+        base_stop = max(hard_stop, min(entry * 0.985, atr_stop))
         stop = max(stop_loss, base_stop) if (_finite(stop_loss) and 0 < stop_loss < entry * 0.99) else base_stop
     else:
         stop = stop_loss if _finite(stop_loss) and 0 < stop_loss < entry * .99 else hard_stop
@@ -818,6 +822,10 @@ def _validate_wecom_url(url):
     return (
         parsed.scheme == "https"
         and (parsed.hostname or "").lower() == "qyapi.weixin.qq.com"
+        and parsed.port in (None, 443)
+        and parsed.username is None
+        and parsed.password is None
+        and not parsed.fragment
         and parsed.path == "/cgi-bin/webhook/send"
         and "key=" in (parsed.query or "")
     )
@@ -839,6 +847,7 @@ def send_wechat_notify(title, content, cfg=None):
                       "template": "html" if content.startswith('<section data-klr-notice="1"') else "markdown"},
                 proxies=direct_proxies,
                 timeout=10,
+                allow_redirects=False,
             )
             resp.raise_for_status()
             data = resp.json()
@@ -846,11 +855,14 @@ def send_wechat_notify(title, content, cfg=None):
                 return True, "PushPlus 推送成功"
             return False, str(data.get("msg") or "PushPlus 返回失败")
         if channel == "serverchan":
+            if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", token):
+                return False, "Server酱 SendKey 格式无效"
             resp = requests.post(
                 f"https://sctapi.ftqq.com/{token}.send",
                 data={"title": title[:80], "desp": content},
                 proxies=direct_proxies,
                 timeout=10,
+                allow_redirects=False,
             )
             resp.raise_for_status()
             data = resp.json()
@@ -865,6 +877,7 @@ def send_wechat_notify(title, content, cfg=None):
                 json={"msgtype": "markdown", "markdown": {"content": f"### {title}\n{content}"}},
                 proxies=direct_proxies,
                 timeout=10,
+                allow_redirects=False,
             )
             resp.raise_for_status()
             data = resp.json()
@@ -873,7 +886,9 @@ def send_wechat_notify(title, content, cfg=None):
             return False, str(data.get("errmsg") or "企业微信返回失败")
         return False, f"不支持的推送通道: {channel}"
     except Exception as exc:
-        return False, f"微信推送异常: {exc}"
+        # Never echo exception strings that may contain the webhook URL or secret token.
+        logging.warning("微信推送失败（channel=%s, error=%s）", channel, type(exc).__name__)
+        return False, f"微信推送异常（{type(exc).__name__}），请检查网络与密钥配置"
 
 
 # ==================== 画线结构评估（严格截断至 as_of_date，零未来函数） ====================
@@ -945,9 +960,15 @@ def _score_drawing_analysis(ana, n_bars, price, stop_loss_pct, out):
     bx = ana.get("box")
     if isinstance(bx, dict):
         st = str(bx.get("status") or "")
-        if "突破" in st:
+        if st == "向上突破":
             out["score_delta"] += 12.0
             out["tags"].append("箱体突破")
+        elif st == "突破达标":
+            out["score_delta"] += 3.0
+            out["tags"].append("箱体达标")
+        elif "破位" in st:
+            out["score_delta"] -= 8.0
+            out["tags"].append("箱体破位")
         bx_lo = bx.get("bot")
         if bx_lo and float(bx_lo) < price:
             nearest_sup = max(nearest_sup or 0.0, float(bx_lo))
@@ -968,10 +989,10 @@ def _score_drawing_analysis(ana, n_bars, price, stop_loss_pct, out):
         if hard_stop <= dyn_stop <= price * 0.98:
             out["stop_loss"] = round(dyn_stop, 2)
 
-    # 6. 缠论买卖点
+    # 6. 缠论买卖点（signals 按 idx 升序，必须倒序优先评估最新信号）
     chan = ana.get("chan") or {}
     sigs = chan.get("signals") or []
-    for sig in sigs[-3:]:
+    for sig in reversed(sigs[-3:]):
         s_idx = sig.get("idx")
         if s_idx is not None and s_idx < n_bars - 6:
             continue
@@ -1138,7 +1159,8 @@ def _check_account_cooldown(cfg, trades, equity_rows, today_s, *, known_days=Non
                 last_loss_day = str(recent[-1].get("trade_date") or "")
                 if last_loss_day:
                     elapsed = _count_trade_days_between(last_loss_day, today_s, known_days=known_days, current_session=True)
-                    if elapsed < cd_days:
+                    # Pause full subsequent trading days (cd_days=1 pauses the next trading day).
+                    if elapsed <= cd_days:
                         return f"账户冷静期：连续 {streak_lim} 笔亏损（最近 {last_loss_day}），暂停开新仓 {cd_days} 个交易日"
     if dd_lim > 0 and equity_rows:
         recent_eq = [float(r["total_equity"]) for r in equity_rows[-5:] if _finite(r.get("total_equity")) and float(r["total_equity"]) > 0]
@@ -1358,7 +1380,7 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
                         result.get("trade_date") and result["trade_date"] != newest):
                     data_warnings.append(f"{label}不是本次分析日的有效数据，未计入积分")
                     return {}
-                return result or {}
+                return copy.deepcopy(result) or {}
             except Exception:
                 future.cancel()
                 data_warnings.append(f"{label}数据缺失或超时")
@@ -1468,7 +1490,9 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
                 "auction_cnt": 0,
                 "hot_dual_cnt": len(hot_dual),
             }
-        except Exception:
+        except Exception as exc:
+            logging.warning("获取大盘环境上下文失败：%s", exc)
+            data_warnings.append("大盘环境上下文读取失败，相关择时判断暂不可用")
             market_context = None
         try:
             mf_stk = _result(f_mflow_stk, "个股资金", require_current=True)
@@ -1514,7 +1538,7 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
             if not (p_c.get("industries") or []):
                 miss_ind_codes.append(ent_p["code"])
         if miss_ind_codes:
-            profile_futures = {mc: _PICK_IO_POOL.submit(sync.fetch_stock_profile, mc) for mc in miss_ind_codes[:28]}
+            profile_futures = {mc: _PROFILE_IO_POOL.submit(sync.fetch_stock_profile, mc) for mc in miss_ind_codes[:28]}
             p_dead = time.monotonic() + 2.0
             for code, pf in profile_futures.items():
                 try:
@@ -1522,7 +1546,7 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
                     if profile and profile.get("available") and profile.get("code") == code:
                         profiles[code] = profile
                 except Exception:
-                    pass
+                    pf.cancel()
 
     now_sel = _now_cn()
     sel_today = now_sel.date().isoformat()
@@ -1703,16 +1727,17 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
         if live and not inds and not cons:
             missing_prof.append(item)
     if missing_prof:
-        futs = {profile_futures.get(it["code"]) or _PICK_IO_POOL.submit(sync.fetch_stock_profile, it["code"]): it
+        futs = {profile_futures.get(it["code"]) or _PROFILE_IO_POOL.submit(sync.fetch_stock_profile, it["code"]): it
                 for it in missing_prof}
         deadline = time.monotonic() + 2.0
         for fut, it in futs.items():
             try:
                 prof = fut.result(timeout=max(0., deadline - time.monotonic())) or {}
-                it["industries"] = [str(x).strip() for x in prof.get("industries") or [] if str(x).strip()][:2]
-                it["concepts"] = [str(x).strip() for x in prof.get("concepts") or [] if str(x).strip()][:4]
+                if prof.get("available") and prof.get("code") == it["code"]:
+                    it["industries"] = [str(x).strip() for x in prof.get("industries") or [] if str(x).strip()][:2]
+                    it["concepts"] = [str(x).strip() for x in prof.get("concepts") or [] if str(x).strip()][:4]
             except Exception:
-                pass
+                fut.cancel()
     analysis["generated_at"] = _now_cn().strftime("%Y-%m-%d %H:%M:%S")
     return {
         "date": newest,
@@ -1903,7 +1928,7 @@ class PaperTradingManager:
     def reset_account(self, initial_cash=None):
         with self._lock:
             capital = get_config()["initial_cash"] if initial_cash is None else initial_cash
-            save_config({"initial_cash": capital})
+            capital = save_config({"initial_cash": capital})["initial_cash"]
             db.paper_account_reset(capital)
             db._setting_set("paper_picks_display", "")
             self._last_picks = self._picks_key = None
@@ -1929,7 +1954,15 @@ class PaperTradingManager:
                             if mode == "tail":
                                 if not cfg.get("tail_nextday_enabled"):
                                     continue
-                                allow_buy = not _tail_config_error(cfg) and not _tail_buy_error(cfg, now_dt) and time.monotonic() - self._last_tail_scan_at >= 60
+                                tail_cfg_err = _tail_config_error(cfg)
+                                if tail_cfg_err:
+                                    with self._lock:
+                                        self._tail_runtime = {
+                                            "last_run_at": now_dt.strftime("%H:%M:%S"),
+                                            "last_run_msg": f"爱坤配置无效：{tail_cfg_err}",
+                                        }
+                                    continue
+                                allow_buy = not _tail_buy_error(cfg, now_dt) and time.monotonic() - self._last_tail_scan_at >= 60
                                 if allow_buy:
                                     # A failed/empty scan also consumes this minute's attempt.
                                     self._last_tail_scan_at = time.monotonic()
@@ -1985,8 +2018,8 @@ class PaperTradingManager:
                             "name": sp.get("name"),
                             "is_st": sp.get("isST") != "0",
                         }
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.warning("批量获取模拟盘实时行情失败，回退本地日线：%s", exc)
         missing = [c for c in codes if c not in out]
         if missing:
             with db.connect(timeout=15) as conn:
@@ -2341,7 +2374,8 @@ class PaperTradingManager:
             self._dispatch_notify_async(
                 f"【卖出参考】{pos['name']} ({code}) {sign}{pnl_pct:.2f}%",
                 self._format_sell_wechat_md({"name": pos["name"], "code": code, "price": exec_px,
-                                            "cost": pos["cost_price"], "pnl": pnl, "pnl_pct": pnl_pct,
+                                            "cost": pos["cost_price"], "shares": pos["shares"],
+                                            "pnl": pnl, "pnl_pct": pnl_pct,
                                             "fee": fee, "reason": reason, "strategy": pos["buy_strategy"]}, cfg),
                 cfg,
             )
@@ -2350,9 +2384,11 @@ class PaperTradingManager:
     def adjust_position_price(self, code, real_price, real_shares=None):
         """实盘成交价校准：按券商真实成交价/股数修正持仓成本、可用现金与止盈止损线。"""
         with self._lock:
+            if isinstance(real_price, bool):
+                return False, "请输入有效的实盘成交价"
             try:
                 rp = float(real_price)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return False, "请输入有效的实盘成交价"
             if not _finite(rp) or rp <= 0 or rp > 100000:
                 return False, "实盘成交价超出有效范围"
@@ -2366,9 +2402,11 @@ class PaperTradingManager:
             if real_shares is None or real_shares == "":
                 new_shares = old_shares
             else:
+                if isinstance(real_shares, bool) or (isinstance(real_shares, float) and not real_shares.is_integer()):
+                    return False, "实盘股数必须为整数"
                 try:
                     new_shares = int(real_shares)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     return False, "实盘股数必须为整数"
             if new_shares < 100 or new_shares % 100 != 0:
                 return False, "实盘股数需为 100 股整数倍"
@@ -2378,7 +2416,8 @@ class PaperTradingManager:
             if new_cash < 0:
                 return False, f"校准后所需资金增加 ¥{delta:,.2f}，超过当前可用现金 ¥{acct['cash']:,.2f}"
             if pos.get("partial_sold"):
-                new_sl = max(float(pos["stop_loss"] or 0.0), round(rp * 1.003, 2))
+                be_sl = round(rp * 1.003, 2)
+                new_sl = be_sl if rp < old_cost else max(float(pos["stop_loss"] or 0.0), be_sl)
             elif pos.get("stop_loss") and old_cost > 0:
                 sl_ratio = float(pos["stop_loss"]) / old_cost
                 new_sl = round(rp * min(0.99, max(0.7, sl_ratio)), 2)
@@ -2394,7 +2433,8 @@ class PaperTradingManager:
                 db.paper_adjust_position(code, rp, new_shares, new_sl, new_tp, new_cash, note=note, expected_cash=float(acct["cash"]))
             except ValueError as exc:
                 return False, str(exc)
-            self._valuation_cache = ((), 0.0, {})
+            with self._valuation_lock:
+                self._valuation_cache = ((), 0.0, {})
             try:
                 updated_pos = db.paper_positions_load()
                 if updated_pos:
@@ -2426,10 +2466,12 @@ class PaperTradingManager:
             now_dt = _now_cn()
             error = _paper_session_error(now_dt)
             if error:
-                runtime.update(last_run_at=now_dt.strftime("%H:%M:%S"), last_run_msg=error)
-                if not tail:
-                    self._last_run_at, self._last_run_msg = runtime["last_run_at"], error
-                return {"actions": [], "message": error, "updated_at": runtime["last_run_at"]}
+                now_ts = now_dt.strftime("%H:%M:%S")
+                if tail:
+                    self._tail_runtime = {"last_run_at": now_ts, "last_run_msg": error}
+                else:
+                    self._last_run_at, self._last_run_msg = now_ts, error
+                return {"actions": [], "message": error, "updated_at": now_ts}
             acct = db.paper_account_get(cfg["initial_cash"])
             positions = db.paper_positions_load()
             now_dt = _now_cn()
@@ -2656,6 +2698,7 @@ class PaperTradingManager:
                         continue
                     if item["score"] < float(cfg["min_score"]):
                         continue
+                    cand_ind = ""
                     if max_per_ind > 0:
                         cand_ind = _resolve_ind(item["code"], item.get("industries"))
                         if cand_ind and ind_counts[cand_ind] >= max_per_ind:
@@ -2735,10 +2778,8 @@ class PaperTradingManager:
                     cash = new_cash
                     remaining.append((pos, q["price"]))
                     held_codes.add(item["code"])
-                    if max_per_ind > 0:
-                        cand_ind = (item.get("industries") or [""])[0] or _primary_industry(item["code"])
-                        if cand_ind:
-                            ind_counts[cand_ind] += 1
+                    if max_per_ind > 0 and cand_ind:
+                        ind_counts[cand_ind] += 1
                     slots_free -= 1
                     actions.append(f"模拟买入 {item['name']} {shares}股 @ {exec_px:.2f}")
                     pos_pct = (amt / total_eq * 100.0) if total_eq > 0 else 0.0
@@ -2779,11 +2820,13 @@ class PaperTradingManager:
                 )
                 self._dispatch_notify_async(title, body, cfg)
 
-            runtime.update(last_run_at=_now_cn().strftime("%H:%M:%S"),
-                           last_run_msg="；".join(actions) if actions else "已完成巡检，当前无新触发买卖信号")
-            if not tail:
-                self._last_run_at, self._last_run_msg = runtime["last_run_at"], runtime["last_run_msg"]
-            return {"actions": actions, "message": runtime["last_run_msg"], "updated_at": runtime["last_run_at"]}
+            done_at = _now_cn().strftime("%H:%M:%S")
+            done_msg = "；".join(actions) if actions else "已完成巡检，当前无新触发买卖信号"
+            if tail:
+                self._tail_runtime = {"last_run_at": done_at, "last_run_msg": done_msg}
+            else:
+                self._last_run_at, self._last_run_msg = done_at, done_msg
+            return {"actions": actions, "message": done_msg, "updated_at": done_at}
 
     def get_state(self, with_live_quotes=True):
         cfg = get_config()
@@ -2965,7 +3008,7 @@ def run_backtest(days=60, cfg=None):
             raise ValueError("回放期间行情或股票池已更新，请重新运行以使用一致的数据版本")
         if result.get("metrics", {}).get("missing_index_days"):
             _run_backtest_cached.cache_clear()  # Allow a failed index request to recover on the next replay.
-        return result
+        return copy.deepcopy(result)
 
 
 def _replay_turnover_coverage(frames, sim_days):
@@ -3365,6 +3408,8 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
                     if code in hit_map:
                         hit_map[code]["hit_cnt"] += 1
                         hit_map[code]["score"] = _replay_score(hit_map[code]["hit_cnt"], pct[idx], turn[idx], amt[idx])
+                        if "RPS强势突破" not in hit_map[code]["reason"]:
+                            hit_map[code]["reason"] += f" · RPS强势突破（{rk:.1f}）"
                     else:
                         day_hits.append({
                             "code": code, "name": name, "price": float(cl[idx]), "idx": idx,
