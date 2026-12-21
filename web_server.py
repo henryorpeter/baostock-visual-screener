@@ -1592,6 +1592,38 @@ async def api_radar_config(request):
             return JSONResponse({"error": err_msg}, status_code=400)
     exclude_st = body.get("exclude_st")
     auto_all = body.get("auto_all")
+    if "feishu" in body and body.get("feishu") is not None:
+        fs = body.get("feishu")
+        if not isinstance(fs, dict):
+            return JSONResponse({"error": "feishu 参数必须为对象"}, status_code=400)
+        if fs.get("enabled") is not None and not isinstance(fs["enabled"], bool):
+            return JSONResponse({"error": "feishu.enabled 必须是布尔值"}, status_code=400)
+        fs_min = None
+        if fs.get("min_score") not in (None, ""):
+            fs_min, fs_err = _parse_bounded_int(fs.get("min_score"), 60, 1, 99, "feishu.min_score", clamp=False)
+            if fs_err:
+                return JSONResponse({"error": fs_err}, status_code=400)
+        fs_webhook = None
+        if isinstance(fs.get("webhook"), str):
+            raw_wh = fs["webhook"].strip()
+            if raw_wh and not raw_wh.startswith("••••"):
+                if not sync._validate_feishu_webhook(raw_wh):
+                    return JSONResponse({"error": "飞书 Webhook 地址无效（仅允许 https://open.feishu.cn/open-apis/bot/v2/hook/...）"}, status_code=400)
+                fs_webhook = raw_wh
+        fs_secret = None
+        if fs.get("clear_secret") is True:
+            fs_secret = ""
+        elif isinstance(fs.get("secret"), str):
+            raw_sec = fs["secret"].strip()
+            if raw_sec and not raw_sec.startswith("••••"):
+                fs_secret = raw_sec[:128]
+        await asyncio.to_thread(
+            db.save_radar_feishu_config,
+            enabled=fs.get("enabled"),
+            webhook=fs_webhook,
+            secret=fs_secret,
+            min_score=fs_min,
+        )
     focus_codes = None
     if "focus_codes" in body and body.get("focus_codes") is not None:
         raw_fc = body.get("focus_codes")
@@ -1616,6 +1648,35 @@ async def api_radar_clear(_request):
     def _clear():
         return sync.get_radar_singleton().clear_alerts()
     return JSONResponse({"ok": True, "radar": await asyncio.to_thread(_clear)})
+
+
+async def api_radar_feishu_test(request):
+    body, body_err = await _read_json_dict(request, max_bytes=8_192)
+    if body_err is not None:
+        return JSONResponse({"error": body_err[0]}, status_code=body_err[1])
+    cfg = await asyncio.to_thread(db.get_radar_feishu_config)
+    if isinstance(body.get("webhook"), str):
+        raw_wh = body["webhook"].strip()
+        if raw_wh and not raw_wh.startswith("••••"):
+            if not sync._validate_feishu_webhook(raw_wh):
+                return JSONResponse({"error": "飞书 Webhook 地址无效（仅允许 https://open.feishu.cn/open-apis/bot/v2/hook/...）"}, status_code=400)
+            cfg["webhook"] = raw_wh
+    if body.get("clear_secret") is True:
+        cfg["secret"] = ""
+    elif isinstance(body.get("secret"), str):
+        raw_sec = body["secret"].strip()
+        if raw_sec and not raw_sec.startswith("••••"):
+            cfg["secret"] = raw_sec[:128]
+    now_s = datetime.now(sync._CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    ok, msg = await asyncio.to_thread(
+        sync.send_feishu_webhook,
+        "【KLineRadar】飞书推送连通测试",
+        f"**连接正常**\n时间：`{now_s}`\n触发规则：先出现「急速拉升」，再转「冲板扫货」且冲板指数 ≥ `{cfg['min_score']}` 分（单股 10 分钟冷却）。",
+        cfg,
+    )
+    if not ok:
+        return JSONResponse({"error": msg}, status_code=400)
+    return JSONResponse({"ok": True, "message": msg})
 
 
 async def api_export(request):
@@ -1908,6 +1969,7 @@ routes = [
     Route("/api/radar/status", api_radar_status, methods=["GET"]),
     Route("/api/radar/stats", api_radar_stats, methods=["GET"]),
     Route("/api/radar/config", api_radar_config, methods=["POST"]),
+    Route("/api/radar/feishu/test", api_radar_feishu_test, methods=["POST"]),
     Route("/api/radar/clear", api_radar_clear, methods=["POST"]),
     Route("/api/paper/state", api_paper_state, methods=["GET"]),
     Route("/api/paper/config", api_paper_config, methods=["POST"]),

@@ -236,6 +236,29 @@ def save_radar_auto_config(auto_all=None, min_delta_wan=None):
         _setting_set("radar_min_delta_wan", str(max(100, min(50000, int(min_delta_wan)))))
 
 
+def get_radar_feishu_config():
+    """读取雷达「急拉后冲板」飞书群自定义机器人配置。"""
+    enabled = _setting_get("radar_feishu_enabled", "0") == "1"
+    webhook = str(_setting_get("radar_feishu_webhook", "") or "").strip()
+    secret = str(_setting_get("radar_feishu_secret", "") or "").strip()
+    try:
+        min_score = max(1, min(99, int(_setting_get("radar_feishu_min_score", "60"))))
+    except (TypeError, ValueError):
+        min_score = 60
+    return {"enabled": enabled, "webhook": webhook, "secret": secret, "min_score": min_score}
+
+
+def save_radar_feishu_config(enabled=None, webhook=None, secret=None, min_score=None):
+    if enabled is not None:
+        _setting_set("radar_feishu_enabled", "1" if enabled else "0")
+    if webhook is not None:
+        _setting_set("radar_feishu_webhook", str(webhook).strip())
+    if secret is not None:
+        _setting_set("radar_feishu_secret", str(secret).strip())
+    if min_score is not None:
+        _setting_set("radar_feishu_min_score", str(max(1, min(99, int(min_score)))))
+
+
 def daily_st_flags(day):
     """只返回信号当日明确记录的 ST 状态；缺失时由调用方回退到名称。"""
     _init_cache()

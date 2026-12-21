@@ -386,6 +386,52 @@ def test_radar_delta_keeps_trigger_evidence_and_updates_current_quote_without_io
     assert radar.snapshot(since=trigger["id"])["latest_quotes"][CODE]["quote_status"] == "stale"
 
 
+def test_feishu_webhook_validation_signing_and_rapid_rise_to_rush_trigger(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "CACHE_DB", tmp_path / "feishu.sqlite3")
+    monkeypatch.setattr(db, "_CACHE_INIT_PATH", None)
+    db._init_cache()
+
+    valid_hook = "https://open.feishu.cn/open-apis/bot/v2/hook/abc1234567890"
+    assert sync._validate_feishu_webhook(valid_hook)
+    assert sync._validate_feishu_webhook("https://open.larksuite.com/open-apis/bot/v2/hook/abc1234567890")
+    for bad in (
+        "http://open.feishu.cn/open-apis/bot/v2/hook/abc1234567890",
+        "https://evil.example/open-apis/bot/v2/hook/abc1234567890",
+        "https://user@open.feishu.cn/open-apis/bot/v2/hook/abc1234567890",
+        "https://open.feishu.cn:8443/open-apis/bot/v2/hook/abc1234567890",
+        "https://open.feishu.cn/open-apis/bot/v2/hook/abc1234567890?x=1",
+        "https://open.feishu.cn/other/abc1234567890",
+    ):
+        assert not sync._validate_feishu_webhook(bad), bad
+
+    sent = []
+    class FakeResp:
+        def raise_for_status(self): pass
+        def json(self): return {"code": 0}
+    class FakeSess:
+        def post(self, url, json, timeout, allow_redirects):
+            sent.append((url, json, allow_redirects))
+            return FakeResp()
+    monkeypatch.setattr(sync, "_http_session", lambda: FakeSess())
+    ok, _ = sync.send_feishu_webhook("测试", "内容", {"webhook": valid_hook, "secret": "sec123"})
+    assert ok and len(sent) == 1 and sent[0][2] is False
+    assert sent[0][1]["sign"] == sync._feishu_sign("sec123", sent[0][1]["timestamp"])
+
+    # Radar snapshot must never expose raw webhook/secret.
+    db.save_radar_feishu_config(enabled=True, webhook=valid_hook, secret="sec123", min_score=60)
+    radar = sync.IntradayRadar()
+    fs_snap = radar.snapshot()["feishu"]
+    assert fs_snap == {"enabled": True, "has_webhook": True, "has_secret": True, "min_score": 60}
+
+    # Test error redacts webhook URL.
+    class BadSess:
+        def post(self, url, **kw):
+            raise RuntimeError(f"boom {url}")
+    monkeypatch.setattr(sync, "_http_session", lambda: BadSess())
+    ok_err, msg_err = sync.send_feishu_webhook("测试", "内容", {"webhook": valid_hook, "secret": "sec123"})
+    assert not ok_err and "abc1234567890" not in msg_err
+
+
 @pytest.mark.parametrize("reset", ["clear", "day", "restart"])
 def test_radar_reset_replaces_client_signals_instead_of_merging_old_data(reset):
     radar = sync.IntradayRadar()

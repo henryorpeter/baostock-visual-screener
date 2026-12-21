@@ -3,9 +3,12 @@ from collections import OrderedDict, deque
 from bisect import bisect_left
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from datetime import date, datetime, timedelta, timezone
+import base64
 import email.utils
 from decimal import Decimal, ROUND_HALF_UP
 from functools import lru_cache
+import hashlib
+import hmac
 import json
 import logging
 import math
@@ -3030,6 +3033,95 @@ def get_sync_manager_singleton():
 # ==================== 盘中大单与拉升异动雷达（默认关闭 · 双模式） ====================
 
 _RADAR_TAG_PRIORITY = {"放量点火": 1, "急速拉升": 2, "冲板扫货": 3}
+_FEISHU_HOSTS = ("open.feishu.cn", "open.larksuite.com")
+_FEISHU_HOOK_RE = re.compile(r"^/open-apis/bot/v2/hook/[A-Za-z0-9_-]{8,128}$")
+_FEISHU_COOLDOWN_SEC = 600.0
+
+
+def _validate_feishu_webhook(url):
+    if not isinstance(url, str):
+        return False
+    u = url.strip()
+    if not u or len(u) > 300:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(u)
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "https"
+        and (parsed.hostname or "").lower() in _FEISHU_HOSTS
+        and parsed.port in (None, 443)
+        and parsed.username is None
+        and parsed.password is None
+        and not parsed.query
+        and not parsed.fragment
+        and bool(_FEISHU_HOOK_RE.fullmatch(parsed.path or ""))
+    )
+
+
+def _feishu_sign(secret, timestamp):
+    string_to_sign = f"{timestamp}\n{secret}".encode("utf-8")
+    return base64.b64encode(hmac.new(string_to_sign, digestmod=hashlib.sha256).digest()).decode("utf-8")
+
+
+def send_feishu_webhook(title, content_md, cfg=None):
+    """发送飞书群自定义机器人卡片消息；返回 (ok: bool, message: str)。"""
+    c = cfg if cfg is not None else db.get_radar_feishu_config()
+    webhook = str(c.get("webhook") or "").strip()
+    secret = str(c.get("secret") or "").strip()
+    if not _validate_feishu_webhook(webhook):
+        return False, "飞书 Webhook 地址无效（仅允许 https://open.feishu.cn/open-apis/bot/v2/hook/...）"
+    payload = {
+        "msg_type": "interactive",
+        "card": {
+            "header": {
+                "title": {"tag": "plain_text", "content": str(title)[:100]},
+                "template": "red",
+            },
+            "elements": [
+                {"tag": "markdown", "content": str(content_md)[:3500]},
+                {"tag": "note", "elements": [{"tag": "plain_text", "content": "KLineRadar 盘中雷达 · 仅供研究参考，不构成投资建议"}]},
+            ],
+        },
+    }
+    if secret:
+        ts = str(int(time.time()))
+        payload["timestamp"] = ts
+        payload["sign"] = _feishu_sign(secret, ts)
+    try:
+        resp = _http_session().post(
+            webhook,
+            json=payload,
+            timeout=6.0,
+            allow_redirects=False,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        code = data.get("code", data.get("StatusCode"))
+        if code == 0:
+            return True, "飞书推送成功"
+        return False, str(data.get("msg") or data.get("StatusMessage") or f"飞书返回错误码 {code}")
+    except Exception as exc:
+        logging.warning("飞书推送失败（error=%s）", type(exc).__name__)
+        return False, f"飞书推送异常（{type(exc).__name__}），请检查网络与 Webhook/签名配置"
+
+
+def _dispatch_radar_feishu(alert, cfg):
+    """异步推送「急拉后冲板」飞书卡片，不阻塞雷达扫描线程。"""
+    def _send():
+        dist_txt = f"{alert['dist_limit']:.2f}%" if alert.get("dist_limit") is not None else "--"
+        title = f"⚡ 急拉转冲板 · {alert['name']} ({alert['code']}) · {alert['rush_score']}分"
+        body = (
+            f"**触发时间**：{alert.get('time', '--')}\n"
+            f"**现价 / 涨幅**：`{alert['price']:.2f}`（`{alert['pctChg']:+.2f}%`）\n"
+            f"**距涨停空间**：`{dist_txt}`\n"
+            f"**短窗拉升**：`+{alert['d_pct']:.2f}%`（{alert.get('window_sec', 60)} 秒）\n"
+            f"**估算主动净买**：`{alert['buy_net_wan']:,} 万`（外盘占比 `{alert['abr']}%`）\n"
+            f"**冲板指数**：**{alert['rush_score']}/99**"
+        )
+        send_feishu_webhook(title, body, cfg)
+    threading.Thread(target=_send, name="radar-feishu-notify", daemon=True).start()
 _RADAR_FOCUS_INTERVAL = 1.0
 _RADAR_ALL_INTERVAL = 1.0     # 目标周期；单轮串行调度、最多 6 个在途批次，慢网时不叠加下一轮
 _RADAR_HORIZONS = (("p5", 300.0), ("p15", 900.0), ("p30", 1800.0))
@@ -3189,6 +3281,7 @@ class IntradayRadar:
         self._day_hits = {}      # code -> {"count": int, "max_prio": int, "tags": set[str]}
         self._alerts = deque(maxlen=120)
         self._alerts_revision = uuid.uuid4().hex
+        self._feishu_cooldown = {}  # code -> last push monotonic timestamp
         self._tracking = {}      # uid -> {"code", "t0", "done", "pclose_px", "pclose_at", "pclose_dirty"}
         self._track_by_code = {}  # code -> [uid]
         self._all_universe_cache = (0.0, [])
@@ -3294,6 +3387,7 @@ class IntradayRadar:
         self._day_hits.clear()
         self._alerts.clear()
         self._alerts_revision = uuid.uuid4().hex
+        self._feishu_cooldown.clear()
         self._tracking.clear()
         self._track_by_code.clear()
         self._seen_changes.clear()
@@ -3509,6 +3603,7 @@ class IntradayRadar:
                 dist_txt = f"{dist_limit:.1f}%" if dist_limit is not None else "--"
 
                 hit_rec = self._day_hits.setdefault(code, {"count": 0, "max_prio": -1, "tags": set()})
+                had_rapid_rise = "急速拉升" in hit_rec["tags"]
                 escalated = (hit_rec["count"] > 0 and prio > hit_rec["max_prio"]) or (len(hit_rec["tags"] | {tag}) >= 2)
                 hit_rec["count"] += 1
                 hit_rec["max_prio"] = max(hit_rec["max_prio"], prio)
@@ -3563,6 +3658,17 @@ class IntradayRadar:
                     "detail": f"{_radar_win_label(win_s)}+{d_pct_show:.2f}% · 估算主动净买{net_wan:,}万 · 外盘占比{abr_pct}% · 距涨停{dist_txt}",
                 }
                 new_alerts.append(alert)
+                if tag == "冲板扫货" and had_rapid_rise:
+                    try:
+                        fs_cfg = db.get_radar_feishu_config()
+                    except Exception:
+                        fs_cfg = None
+                    if (fs_cfg and fs_cfg.get("enabled") and fs_cfg.get("webhook")
+                            and rush_score >= int(fs_cfg.get("min_score", 60))):
+                        last_fs = self._feishu_cooldown.get(code, 0.0)
+                        if (now_mono - last_fs) >= _FEISHU_COOLDOWN_SEC:
+                            self._feishu_cooldown[code] = now_mono
+                            _dispatch_radar_feishu(alert, fs_cfg)
                 self._tracking[uid] = {
                     "code": code, "t0": tick, "done": set(),
                     "limit_up": _num_or_none(snap.get("limit_up"), 4) or 0.0, "hit_limit": False,
@@ -3972,9 +4078,19 @@ class IntradayRadar:
                     and revision in (None, self._alerts_revision)):
                 alerts = [a for a in alerts if a["id"] > since]
                 incremental = True
+            try:
+                fs_raw = db.get_radar_feishu_config()
+            except Exception:
+                fs_raw = {"enabled": False, "webhook": "", "secret": "", "min_score": 60}
             return {
                 "enabled": self._enabled,
                 "auto_all": self._auto_all,
+                "feishu": {
+                    "enabled": bool(fs_raw.get("enabled")),
+                    "has_webhook": bool(fs_raw.get("webhook")),
+                    "has_secret": bool(fs_raw.get("secret")),
+                    "min_score": int(fs_raw.get("min_score", 60)),
+                },
                 "scope": self._scope,
                 "min_delta_wan": self._min_delta_wan,
                 "exclude_st": self._exclude_st,

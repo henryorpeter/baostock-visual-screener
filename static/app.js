@@ -1237,6 +1237,47 @@
       updateRadarConfig(checked ? { auto_all: true, scope: "all", enabled: true } : { auto_all: false });
       showToast(checked ? "已开启：开盘时间自动盯紧沪深 A 股（休市零占用）" : "已关闭开盘自动开启");
     });
+    const collectRadarFeishu = () => {
+      const scoreRaw = Number($("radarFeishuMinScore")?.value);
+      const minScore = Number.isInteger(scoreRaw) && scoreRaw >= 1 && scoreRaw <= 99 ? scoreRaw : null;
+      const wh = ($("radarFeishuWebhook")?.value || "").trim();
+      const sec = ($("radarFeishuSecret")?.value || "").trim();
+      return {
+        enabled: Boolean($("radarFeishuEnabled")?.checked),
+        min_score: minScore,
+        ...(wh ? { webhook: wh } : {}),
+        ...(sec ? { secret: sec } : {}),
+      };
+    };
+    $("btnRadarFeishuSave")?.addEventListener("click", async () => {
+      const feishu = collectRadarFeishu();
+      if (feishu.min_score === null) {
+        showToast("冲板指数门槛需为 1–99 的整数", true);
+        return;
+      }
+      const prevErr = state.radar.error;
+      await updateRadarConfig({ feishu });
+      if ($("radarFeishuWebhook")) $("radarFeishuWebhook").value = "";
+      if ($("radarFeishuSecret")) $("radarFeishuSecret").value = "";
+      if (state.radar.error === prevErr) showToast("飞书推送配置已保存");
+    });
+    $("btnRadarFeishuTest")?.addEventListener("click", async () => {
+      const btn = $("btnRadarFeishuTest");
+      const feishu = collectRadarFeishu();
+      if (btn) btn.disabled = true;
+      try {
+        const res = await apiJson("/api/radar/feishu/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(feishu),
+        });
+        showToast(res.message || "飞书测试消息已发送");
+      } catch (err) {
+        showToast(err.message || "飞书测试失败", true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
     $("btnRadarSound").addEventListener("click", () => {
       state.radarSound = !state.radarSound;
       savePrefs();
@@ -5736,6 +5777,18 @@
     if (r.min_delta_wan) $("radarMinDelta").value = String(r.min_delta_wan);
     const autoEl = $("radarAutoAll");
     if (autoEl) autoEl.checked = Boolean(r.auto_all);
+    if (r.feishu) {
+      const fsEn = $("radarFeishuEnabled");
+      const fsScore = $("radarFeishuMinScore");
+      const fsWh = $("radarFeishuWebhook");
+      const fsSec = $("radarFeishuSecret");
+      const fsState = $("radarFeishuState");
+      if (fsEn && document.activeElement !== fsEn) fsEn.checked = Boolean(r.feishu.enabled);
+      if (fsScore && document.activeElement !== fsScore && r.feishu.min_score != null) fsScore.value = String(r.feishu.min_score);
+      if (fsWh) fsWh.placeholder = r.feishu.has_webhook ? "已保存 Webhook（留空保持不变）" : "飞书自定义群机器人 Webhook URL";
+      if (fsSec) fsSec.placeholder = r.feishu.has_secret ? "已保存签名 Secret（留空保持不变）" : "签名校验 Secret（未开启可留空）";
+      if (fsState) fsState.textContent = r.feishu.has_webhook ? (r.feishu.enabled ? "已启用 · 急拉转冲板" : "已配置 · 未启用") : "未配置 Webhook";
+    }
 
     const statusBar = $("radarStatusBar");
     statusBar.classList.toggle("live", Boolean(r.enabled));

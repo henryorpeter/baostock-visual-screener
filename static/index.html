@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=218" />
+  <link rel="stylesheet" href="/static/app.css?v=219" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=171" />
   <script src="/static/access.js?v=1" defer></script>
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=220" defer></script>
+  <script src="/static/app.js?v=221" defer></script>
   <script src="/static/review-toolbox.js?v=167" defer></script>
   <script src="/static/market-live.js?v=4" defer></script>
 </head>
@@ -574,6 +574,27 @@
               <input type="checkbox" id="radarAutoAll" />
               <span>开盘自动盯紧全市（09:33 / 13:00 自动启动 · 休市零占用）</span>
             </label>
+            <div class="radar-feishu-box">
+              <div class="radar-feishu-head">
+                <label class="radar-auto-row" style="margin:0" title="仅当个股当日先出现「急速拉升」、再转「冲板扫货」且冲板指数达标时推送（单股 10 分钟冷却）">
+                  <input type="checkbox" id="radarFeishuEnabled" />
+                  <span>飞书推送（急拉后冲板）</span>
+                </label>
+                <label class="radar-thresh" title="最低冲板指数（1–99）">
+                  <span>指数≥</span>
+                  <input id="radarFeishuMinScore" type="number" min="1" max="99" value="60" />
+                </label>
+              </div>
+              <input id="radarFeishuWebhook" type="password" autocomplete="off" placeholder="飞书自定义群机器人 Webhook URL" />
+              <input id="radarFeishuSecret" type="password" autocomplete="off" placeholder="签名校验 Secret（未开启可留空）" />
+              <div class="radar-feishu-actions">
+                <span class="radar-feishu-state" id="radarFeishuState">未配置 Webhook</span>
+                <div class="radar-actions">
+                  <button class="btn-mini" id="btnRadarFeishuTest" type="button">测试</button>
+                  <button class="btn-mini" id="btnRadarFeishuSave" type="button">保存</button>
+                </div>
+              </div>
+            </div>
           </div>
           <div class="radar-filter-bar" id="radarFilterBar">
             <button class="radar-pill active" data-tag="ALL" type="button">全部 <span class="rp-cnt">0</span></button>
