@@ -4286,35 +4286,47 @@
       return;
     }
     const tickKey = (t) => `${t.time}|${t.price}|${t.lots}|${t.bs}`;
+    const tickRowHtml = (t, isNew, i) => {
+      const dirCls = t.bs === 2 ? "up" : t.bs === 1 ? "down" : "muted";
+      const dirMark = t.bs === 2 ? "↑" : t.bs === 1 ? "↓" : "";
+      const newCls = isNew ? ` is-new ${t.bs === 2 ? "buy" : t.bs === 1 ? "sell" : ""}` : "";
+      const delayStyle = isNew ? ` style="animation-delay:${Math.min(i, 6) * 45}ms"` : "";
+      const tDisp = (t.time || t.hhmm || "").slice(0, 8);
+      return `
+        <div class="ob-tick-row${newCls}"${delayStyle} title="${escHtml(tDisp)} · ${fmtNum(t.price, 2)} · ${fmtNum(t.lots, 0)}手 (${fmtBookVal(t.amt_wan, t.lots, "amt")})">
+          <span class="ob-tick-time">${escHtml(tDisp)}</span>
+          <span class="ob-tick-px ${pxCls(t.price)}">${fmtNum(t.price, 2)}</span>
+          <span class="ob-tick-val ${dirCls}">${fmtBookVal(t.amt_wan, t.lots, unit)}${dirMark}</span>
+        </div>`;
+    };
+    const maxTicks = 120;
+    const viewTicks = ticks.length > maxTicks ? ticks.slice(0, maxTicks) : ticks;
     const prevTopKey = ctx.lastTopTickKey || null;
-    let newCount = 0;
-    if (prevTopKey) {
-      const idx = ticks.findIndex((t) => tickKey(t) === prevTopKey);
-      newCount = idx === -1 ? Math.min(4, ticks.length) : idx;
-    }
-    const nextTopKey = tickKey(ticks[0]);
-    if (prevTopKey === nextTopKey && listEl.dataset.unit === unit && listEl.children.length === ticks.length) {
+    const nextTopKey = tickKey(viewTicks[0]);
+    if (prevTopKey === nextTopKey && listEl.dataset.unit === unit && listEl.children.length === viewTicks.length) {
       return; // 无新成交且单位未变时不动 DOM，零闪烁
     }
+    const matchIdx = prevTopKey ? viewTicks.findIndex((t) => tickKey(t) === prevTopKey) : -1;
+    const canIncrement = (
+      matchIdx > 0
+      && listEl.dataset.unit === unit
+      && listEl.children.length > 0
+      && typeof listEl.insertAdjacentHTML === "function"
+      && typeof listEl.querySelectorAll === "function"
+    );
     ctx.lastTopTickKey = nextTopKey;
     listEl.dataset.unit = unit;
-
-    listEl.innerHTML = ticks
-      .map((t, i) => {
-        const dirCls = t.bs === 2 ? "up" : t.bs === 1 ? "down" : "muted";
-        const dirMark = t.bs === 2 ? "↑" : t.bs === 1 ? "↓" : "";
-        const isNew = i < newCount;
-        const newCls = isNew ? ` is-new ${t.bs === 2 ? "buy" : t.bs === 1 ? "sell" : ""}` : "";
-        const delayStyle = isNew ? ` style="animation-delay:${i * 45}ms"` : "";
-        const tDisp = (t.time || t.hhmm || "").slice(0, 8);
-        return `
-          <div class="ob-tick-row${newCls}"${delayStyle} title="${escHtml(tDisp)} · ${fmtNum(t.price, 2)} · ${fmtNum(t.lots, 0)}手 (${fmtBookVal(t.amt_wan, t.lots, "amt")})">
-            <span class="ob-tick-time">${escHtml(tDisp)}</span>
-            <span class="ob-tick-px ${pxCls(t.price)}">${fmtNum(t.price, 2)}</span>
-            <span class="ob-tick-val ${dirCls}">${fmtBookVal(t.amt_wan, t.lots, unit)}${dirMark}</span>
-          </div>`;
-      })
-      .join("");
+    if (canIncrement) {
+      listEl.querySelectorAll(".ob-tick-row.is-new").forEach((el) => el.classList.remove("is-new", "buy", "sell"));
+      const freshHtml = viewTicks.slice(0, matchIdx).map((t, i) => tickRowHtml(t, true, i)).join("");
+      listEl.insertAdjacentHTML("afterbegin", freshHtml);
+      while (listEl.children.length > maxTicks && listEl.lastElementChild) {
+        listEl.lastElementChild.remove();
+      }
+      return;
+    }
+    const newCount = prevTopKey ? (matchIdx === -1 ? Math.min(4, viewTicks.length) : matchIdx) : 0;
+    listEl.innerHTML = viewTicks.map((t, i) => tickRowHtml(t, i < newCount, i)).join("");
   }
 
   function updateIntradaySeries(series, data) {

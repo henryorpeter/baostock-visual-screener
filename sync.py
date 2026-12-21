@@ -858,9 +858,10 @@ def fetch_intraday_auction_curve(code, trade_date=None):
 
 _TICKS_LOCK = threading.Lock()
 _TICKS_CACHE = OrderedDict()  # code -> (mono, ticks)
+_TICKS_DAYS = {}  # code -> (trade_date_str, fetched_limit) for cache-hit & incremental merge safety
 _TICKS_OFFLINE_UNTIL = 0.0
 _TICKS_FAIL_STREAK = 0
-_TICKS_TTL = 0.8
+_TICKS_TTL = 1.5
 _OB_LOCK = threading.Lock()
 _OB_CACHE = OrderedDict()  # code -> (mono, payload)
 _OB_TTL = 0.6
@@ -869,24 +870,9 @@ _LIVE_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="live-io")
 _QUOTE_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="quote-io")
 
 
-def fetch_intraday_ticks(code, limit=18):
-    """拉取个股最新逐笔成交明细（时间 / 成交价 / 手数 / 金额万 / 买卖方向），供分时右侧盘口明细展示。"""
-    global _TICKS_OFFLINE_UNTIL, _TICKS_FAIL_STREAK
-    if not isinstance(code, str) or code == "sh.000001" or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
-        return []
-    now = time.monotonic()
-    with _TICKS_LOCK:
-        cached = _TICKS_CACHE.get(code)
-        if cached is not None and (now - cached[0]) < _TICKS_TTL:
-            _TICKS_CACHE.move_to_end(code)
-            return cached[1]
-        if now < _TICKS_OFFLINE_UNTIL:
-            return []
-    market, symbol = code.split(".", 1)
-    mkt_num = "1" if market == "sh" else "0"
-    id_param = f"{symbol}{'1' if market == 'sh' else '2'}"
+def _fetch_ticks_page(symbol, mkt_num, id_param, pagesize):
     params = {
-        "pagesize": str(max(10, min(30, int(limit)))),
+        "pagesize": str(pagesize),
         "ut": _CCA_UT,
         "dpt": "wzfscj",
         "pageindex": "0",
@@ -896,19 +882,10 @@ def fetch_intraday_ticks(code, limit=18):
         "code": symbol,
         "market": mkt_num,
     }
-    try:
-        payload = _urllib_json(_CCA_FENSHI_URL, params, "https://quote.eastmoney.com/", timeout=3.0)
-    except Exception:
-        with _TICKS_LOCK:
-            _TICKS_FAIL_STREAK += 1
-            if _TICKS_FAIL_STREAK >= 2:
-                _TICKS_OFFLINE_UNTIL = time.monotonic() + 10.0
-        return []
-    with _TICKS_LOCK:
-        _TICKS_FAIL_STREAK = 0
+    payload = _urllib_json(_CCA_FENSHI_URL, params, "https://quote.eastmoney.com/", timeout=3.0)
     rows = ((payload or {}).get("data") or {}).get("data") or []
     ticks = []
-    for item in rows[:limit]:
+    for item in rows[:pagesize]:
         try:
             t_int = int(item.get("t") or 0)
             px = float(item.get("p") or 0.0) / 1000.0
@@ -929,11 +906,68 @@ def fetch_intraday_ticks(code, limit=18):
             "amt_wan": round(px * vol_lots / 100.0, 2),
             "bs": bs,  # 2=买(红), 1=卖(绿), 4=中性
         })
+    return ticks
+
+
+def fetch_intraday_ticks(code, limit=120):
+    """拉取个股最新逐笔成交明细（首次全量，后续增量合并去重），供分时右侧盘口明细展示。"""
+    global _TICKS_OFFLINE_UNTIL, _TICKS_FAIL_STREAK
+    if not isinstance(code, str) or code == "sh.000001" or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
+        return []
+    limit = max(10, min(200, int(limit)))
+    today_s = datetime.now(_CHINA_TZ).date().isoformat()
+    now = time.monotonic()
+    prev_ticks = None
     with _TICKS_LOCK:
+        cached = _TICKS_CACHE.get(code)
+        if cached is not None:
+            meta = _TICKS_DAYS.get(code)
+            same_day = meta is not None and meta[0] == today_s
+            covered = meta is not None and meta[1] >= limit
+            if same_day and covered and (now - cached[0]) < _TICKS_TTL:
+                _TICKS_CACHE.move_to_end(code)
+                return cached[1][:limit]
+            if same_day and covered and (now - cached[0]) < 60.0 and cached[1]:
+                prev_ticks = cached[1]
+        if now < _TICKS_OFFLINE_UNTIL:
+            return prev_ticks[:limit] if prev_ticks else []
+    market, symbol = code.split(".", 1)
+    mkt_num = "1" if market == "sh" else "0"
+    id_param = f"{symbol}{'1' if market == 'sh' else '2'}"
+    incremental = prev_ticks is not None and limit > 20
+    fetch_size = 20 if incremental else limit
+    try:
+        fresh = _fetch_ticks_page(symbol, mkt_num, id_param, fetch_size)
+        if incremental and fresh:
+            top = prev_ticks[0]
+            top_key = (top["time"], top["price"], top["lots"], top["bs"])
+            match_idx = next(
+                (i for i, t in enumerate(fresh) if (t["time"], t["price"], t["lots"], t["bs"]) == top_key),
+                -1,
+            )
+            if match_idx >= 0:
+                ticks = (fresh[:match_idx] + prev_ticks)[:limit]
+            else:
+                # Gap larger than incremental batch (e.g. burst > 20 ticks); refetch full window.
+                ticks = _fetch_ticks_page(symbol, mkt_num, id_param, limit)[:limit]
+        elif incremental:
+            ticks = prev_ticks[:limit]
+        else:
+            ticks = fresh[:limit]
+    except Exception:
+        with _TICKS_LOCK:
+            _TICKS_FAIL_STREAK += 1
+            if _TICKS_FAIL_STREAK >= 2:
+                _TICKS_OFFLINE_UNTIL = time.monotonic() + 10.0
+        return prev_ticks[:limit] if prev_ticks else []
+    with _TICKS_LOCK:
+        _TICKS_FAIL_STREAK = 0
         _TICKS_CACHE[code] = (time.monotonic(), ticks)
+        _TICKS_DAYS[code] = (today_s, limit)
         _TICKS_CACHE.move_to_end(code)
         while len(_TICKS_CACHE) > 64:
-            _TICKS_CACHE.popitem(last=False)
+            evicted, _ = _TICKS_CACHE.popitem(last=False)
+            _TICKS_DAYS.pop(evicted, None)
     return ticks
 
 
@@ -1025,13 +1059,13 @@ def fetch_live_orderbook(code):
         m = re.search(rf'v_{sym}="([^"]*)"', raw)
         return m.group(1).split("~") if m else []
 
-    f_tk = _QUOTE_POOL.submit(fetch_intraday_ticks, code, 18)
+    f_tk = _QUOTE_POOL.submit(fetch_intraday_ticks, code, 120)
     try:
         qt = _get_qt()
     except Exception:
         qt = []
     try:
-        ticks = f_tk.result(timeout=0.8) or []
+        ticks = f_tk.result(timeout=1.0) or []
     except Exception:
         ticks = []
 
@@ -1238,7 +1272,7 @@ def _fetch_continuous_intraday(code, include_auction=True):
     # 复用独立极速线程池并发拉取腾讯分时、东财 09:15~09:25 竞价曲线与最新逐笔明细（不被大盘/热榜/雷达排队阻塞）
     need_extra = bool(include_auction and code != "sh.000001")
     guess_day = datetime.now(_CHINA_TZ).date().strftime("%Y-%m-%d")
-    ticks_future = _QUOTE_POOL.submit(fetch_intraday_ticks, code, 18) if need_extra else None
+    ticks_future = _QUOTE_POOL.submit(fetch_intraday_ticks, code, 120) if need_extra else None
     auc_future = _QUOTE_POOL.submit(fetch_intraday_auction_curve, code, guess_day) if (need_extra and datetime.now(_CHINA_TZ).weekday() < 5) else None
 
     try:
