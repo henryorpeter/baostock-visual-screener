@@ -1410,6 +1410,21 @@
       renderHotTable();
     });
     $("btnHotRefresh").addEventListener("click", () => loadHotRanks(true));
+    const hotBackTop = $("btnHotBackTop");
+    const hotWrap = document.querySelector("#view-hot .page-wrap");
+    if (hotBackTop && hotWrap) {
+      const syncHotBackTop = () => {
+        const y = Math.max(hotWrap.scrollTop || 0, window.scrollY || document.documentElement.scrollTop || 0);
+        hotBackTop.classList.toggle("is-visible", state.view === "hot" && y > 300);
+      };
+      hotWrap.addEventListener("scroll", syncHotBackTop, { passive: true });
+      window.addEventListener("scroll", syncHotBackTop, { passive: true });
+      document.addEventListener("kr-view-change", syncHotBackTop);
+      hotBackTop.addEventListener("click", () => {
+        hotWrap.scrollTo({ top: 0, behavior: "smooth" });
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      });
+    }
 
     // Call auction screener view events
     $("btnAucScan").addEventListener("click", () => loadCallAuction(true));

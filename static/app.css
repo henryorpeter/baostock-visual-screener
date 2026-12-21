@@ -9510,7 +9510,30 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
 }
 
 /* Touch hot rankings: keep quotes and the full reason inside each card. */
+.hot-back-top { display:none; }
 @media (max-width: 600px), (max-width: 1366px) and (any-pointer: coarse) {
+  .hot-back-top {
+    position:fixed;
+    right:16px;
+    bottom:calc(20px + env(safe-area-inset-bottom, 0px));
+    z-index:45;
+    width:44px;
+    height:44px;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    border-radius:50%;
+    border:1px solid var(--border-strong, var(--border));
+    background:var(--bg-panel);
+    color:var(--text-primary);
+    box-shadow:0 6px 18px rgba(0, 0, 0, 0.38);
+    opacity:0;
+    pointer-events:none;
+    transform:translateY(10px);
+    transition:opacity 0.2s ease, transform 0.2s ease;
+  }
+  .hot-back-top.is-visible { opacity:1; pointer-events:auto; transform:translateY(0); }
+  .hot-back-top:active { transform:scale(0.94); }
   #view-hot .hot-table-wrap { position:relative; min-width:0; border:0; background:transparent; overflow:visible; box-shadow:none; }
   #view-hot .hot-table { display:block; width:100%; min-width:0; }
   #view-hot .hot-table thead { position:absolute; height:1px; overflow:hidden; clip-path:inset(50%); }
