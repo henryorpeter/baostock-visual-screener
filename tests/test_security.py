@@ -340,6 +340,8 @@ def test_cancelled_paper_task_keeps_slot_until_worker_finishes(monkeypatch, path
         assert release.wait(5)
         return {"items": []}
     monkeypatch.setattr(web, "_SCREEN_SEM", slots)
+    monkeypatch.setattr(web, "_PAPER_BACKTEST_JOB", None, raising=False)
+    monkeypatch.setattr(web.paper_trader, "get_config", lambda: dict(web.paper_trader.DEFAULT_CONFIG))
     monkeypatch.setattr(web.paper_trader, "run_backtest", work)
     class Manager:
         refresh_picks = staticmethod(work)
@@ -359,6 +361,84 @@ def test_cancelled_paper_task_keeps_slot_until_worker_finishes(monkeypatch, path
         asyncio.run(run())
     finally:
         release.set()
+
+
+def test_backtest_waits_for_capacity_and_reuses_work_after_disconnect(monkeypatch):
+    slots = threading.BoundedSemaphore(1)
+    assert slots.acquire(blocking=False)  # A scan already occupies the available capacity.
+    started, release = threading.Event(), threading.Event()
+    cfg = {"min_score": 55}
+    calls = []
+
+    def work(days, config):
+        calls.append((days, config))
+        started.set()
+        assert release.wait(5)
+        return {"metrics": {"days": days}}
+
+    monkeypatch.setattr(web, "_SCREEN_SEM", slots)
+    monkeypatch.setattr(web, "_PAPER_BACKTEST_JOB", None, raising=False)
+    monkeypatch.setattr(web.paper_trader, "get_config", lambda: dict(cfg))
+    monkeypatch.setattr(web.paper_trader, "run_backtest", work)
+
+    async def request(days=60):
+        req, _ = _request(path="/api/paper/backtest", body=json.dumps({"days": days}).encode())
+        return await web.api_paper_backtest(req)
+
+    async def run():
+        first = asyncio.create_task(request())
+        await asyncio.sleep(.05)
+        assert not first.done(), "A busy scan must queue the replay instead of returning 429"
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        retries = [asyncio.create_task(request()) for _ in range(2)]
+        await asyncio.sleep(.05)
+        other_days = await request(90)
+        assert other_days.status_code == 429
+        assert "历史回放" in json.loads(other_days.body)["error"]
+        cfg["min_score"] = 80
+        other_config = await request()
+        assert other_config.status_code == 429, "Changed settings must not receive an old job's result"
+        slots.release()
+        assert await asyncio.to_thread(started.wait, 3)
+        assert not slots.acquire(blocking=False), "The existing concurrency limit must remain in force"
+        assert calls == [(60, {"min_score": 55})], "Queued work must keep its submitted settings"
+        release.set()
+        results = await asyncio.gather(*retries)
+        assert all(r.status_code == 200 and json.loads(r.body)["metrics"]["days"] == 60 for r in results)
+        assert len(calls) == 1, "Retrying after a disconnect must not start duplicate calculations"
+        assert slots.acquire(blocking=False)
+        slots.release()
+
+    try:
+        asyncio.run(asyncio.wait_for(run(), 5))
+    finally:
+        release.set()
+
+
+def test_failed_backtest_releases_capacity_and_allows_retry(monkeypatch):
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(web, "_SCREEN_SEM", slots)
+    monkeypatch.setattr(web, "_PAPER_BACKTEST_JOB", None, raising=False)
+    monkeypatch.setattr(web.paper_trader, "get_config", lambda: {})
+
+    def fail(*args):
+        raise ValueError("历史数据不完整")
+
+    monkeypatch.setattr(web.paper_trader, "run_backtest", fail)
+
+    async def run():
+        req, _ = _request(path="/api/paper/backtest")
+        response = await web.api_paper_backtest(req)
+        assert response.status_code == 400 and json.loads(response.body)["error"] == "历史数据不完整"
+        assert slots.acquire(blocking=False)
+        slots.release()
+        monkeypatch.setattr(web.paper_trader, "run_backtest", lambda *a: {"metrics": {"days": 60}})
+        req, _ = _request(path="/api/paper/backtest")
+        assert (await web.api_paper_backtest(req)).status_code == 200
+
+    asyncio.run(run())
 
 
 def test_web_only_page_has_no_desktop_assets_or_installer_routes():

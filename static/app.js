@@ -11161,13 +11161,13 @@
       const btn = $("btnPtBacktest");
       const days = Number($("ptBtDays")?.value) || 60;
       if (btn) { btn.disabled = true; btn.textContent = "回放中…"; }
-      setPtLoading(true, `正在执行近 ${days} 日历史回放…`, "正在计算历史指标、逐日撮合并统计结果…");
+      setPtLoading(true, `正在执行近 ${days} 日历史回放…`, "任务繁忙时会自动等待，完成后显示结果，无需重复点击");
       try {
         const res = await apiJson("/api/paper/backtest", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ days }),
-        }, 120000);
+        }, 600000);
         state.paperBtData = res;
         state.paperCurveMode = "backtest";
         state.paperHoverIdx = null;
@@ -11181,7 +11181,11 @@
         showToast(`近 ${res.metrics?.days || days} 日回放完成：收益 ${fmtPct(res.metrics?.total_return_pct)}`);
         if ($("ptRuntimeMsg")) $("ptRuntimeMsg").textContent = (res.data_warnings || []).map(dataNotice).filter(Boolean).join("；");
       } catch (err) {
-        showToast("历史回放失败：" + err.message, true);
+        if (err.message === "请求超时，请稍后重试") {
+          showToast("本次等待超时，可稍后再次点击；相同参数会继续等待尚未完成的回放");
+        } else {
+          showToast("历史回放失败：" + err.message, true);
+        }
       } finally {
         if (btn) { btn.disabled = false; btn.textContent = "历史回放"; }
         setPtLoading(false);

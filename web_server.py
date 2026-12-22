@@ -56,6 +56,7 @@ _BUILD_REVISION = source_revision()
 _UNIVERSE_CACHE = {"version": None, "data": []}
 _UNIVERSE_LOCK = threading.Lock()
 _SCREEN_SEM = threading.BoundedSemaphore(2)
+_PAPER_BACKTEST_JOB = None
 _WATCHLIST_LOCK = threading.Lock()
 _KLINE_SOURCE_TIMEOUT = 3.0
 _CODE_RE = re.compile(r"^(?:sh|sz|bj)\.[0-9]{6}$")
@@ -1957,26 +1958,51 @@ async def api_paper_reset(request):
 
 
 async def api_paper_backtest(request):
+    global _PAPER_BACKTEST_JOB
     body, err = await _read_json_dict(request, max_bytes=16_384)
     if err:
         return JSONResponse({"error": err[0]}, status_code=err[1])
     days, d_err = _parse_bounded_int(body.get("days"), 60, 10, 250, "days")
     if d_err:
         return JSONResponse({"error": d_err}, status_code=400)
-    if not _SCREEN_SEM.acquire(blocking=False):
-        return JSONResponse({"error": "当前已有扫描或回放任务运行中，请稍候再试"}, status_code=429)
-    def _run():
-        try:
-            return paper_trader.run_backtest(days)
-        finally:
-            _SCREEN_SEM.release()
+    cfg = await asyncio.to_thread(paper_trader.get_config)
+    key = (days, json.dumps(cfg, sort_keys=True))
+    job = _PAPER_BACKTEST_JOB
+    if job is not None and not job[1].done():
+        if job[0] != key:
+            return JSONResponse({"error": "另一组参数的历史回放正在运行，请等待完成后再试"},
+                                status_code=429, headers={"Retry-After": "2"})
+        task = job[1]
+    else:
+        def _run():
+            try:
+                return paper_trader.run_backtest(days, cfg)
+            finally:
+                _SCREEN_SEM.release()
+
+        async def _queued():
+            # Keep the shared capacity limit; waiting/reconnecting must not occupy extra slots.
+            while not _SCREEN_SEM.acquire(blocking=False):
+                await asyncio.sleep(.25)
+            try:
+                worker = asyncio.create_task(asyncio.to_thread(_run))
+            except BaseException:
+                _SCREEN_SEM.release()
+                raise
+            worker.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            return await asyncio.shield(worker)
+
+        def _finished(done):
+            global _PAPER_BACKTEST_JOB
+            if _PAPER_BACKTEST_JOB is not None and _PAPER_BACKTEST_JOB[1] is done:
+                _PAPER_BACKTEST_JOB = None
+            if not done.cancelled():
+                done.exception()
+
+        task = asyncio.create_task(_queued())
+        _PAPER_BACKTEST_JOB = (key, task)
+        task.add_done_callback(_finished)
     try:
-        try:
-            task = asyncio.create_task(asyncio.to_thread(_run))
-        except BaseException:
-            _SCREEN_SEM.release()
-            raise
-        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
         res = await asyncio.shield(task)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
