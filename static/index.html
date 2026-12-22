@@ -12,7 +12,7 @@
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=240" defer></script>
+  <script src="/static/app.js?v=241" defer></script>
   <script src="/static/review-toolbox.js?v=167" defer></script>
   <script src="/static/market-live.js?v=4" defer></script>
   <script src="/static/system-health.js?v=4" defer></script>
@@ -1351,6 +1351,7 @@
                   <option value="feishu">飞书群机器人（Webhook）</option>
                 </select>
               </label>
+              <span class="radar-feishu-state" id="ptNotifyState">读取中…</span>
             </div>
             <div class="settings-feishu-fields">
               <input type="password" id="ptNotifyToken" autocomplete="off" placeholder="Token / SendKey / Webhook URL（留空保持不变）" />

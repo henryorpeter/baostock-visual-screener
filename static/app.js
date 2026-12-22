@@ -656,7 +656,7 @@
       refreshSyncStatus();
       if (typeof renderRadarFeishuSettings === "function") renderRadarFeishuSettings(state.radar?.feishu);
       if (typeof refreshRadarStatus === "function") refreshRadarStatus(true);
-      if (!state.paperState && typeof loadPaperState === "function") loadPaperState(false);
+      if (typeof loadPaperNotifyConfig === "function") loadPaperNotifyConfig();
       if (typeof window !== "undefined") window.KrSystemOps?.refreshHealth();
     }
     if (typeof window !== "undefined") window.KrSubDesks?.onViewChange(view);
@@ -10004,6 +10004,12 @@
       secEl.placeholder = cfg.has_notify_secret ? "已保存签名 Secret，留空保持不变" : "未开启签名校验可留空";
     }
     $("ptNotifySecretWrap")?.classList.toggle("hidden", ($("ptNotifyChannel")?.value || "pushplus") !== "feishu");
+    const notifyStateEl = $("ptNotifyState");
+    if (notifyStateEl) {
+      notifyStateEl.textContent = cfg.has_notify_token
+        ? (cfg.notify_enabled ? "已配置 · 已启用" : "已配置 · 未启用")
+        : "未配置";
+    }
     renderPaperStrategyChips(cfg.strategies || []);
     renderPaperExecutionStatus(cfg);
   }
@@ -10852,6 +10858,21 @@
         if (btn) { btn.disabled = false; btn.textContent = "按最新行情精选"; }
         renderPaperPicks(state.paperState?.picks);
       }
+    }
+  }
+
+  async function loadPaperNotifyConfig() {
+    if (state.paperState?.config) syncPaperConfigForm(state.paperState.config);
+    try {
+      const data = await apiJson("/api/paper/state?live=0", {}, 8000);
+      if (data?.config) {
+        if (!state.paperState) state.paperState = data;
+        else state.paperState.config = data.config;
+        syncPaperConfigForm(data.config);
+      }
+    } catch (_) {
+      const el = $("ptNotifyState");
+      if (el && el.textContent === "读取中…") el.textContent = "读取失败";
     }
   }
 
