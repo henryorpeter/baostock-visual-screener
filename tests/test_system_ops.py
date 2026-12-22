@@ -98,6 +98,46 @@ def test_backup_export_restore_atomic_and_secret_preservation(isolated_ops_db):
     assert pt.get_config()["notify_token"] == "SECRET_TOKEN_999"
 
 
+def test_backup_and_restore_includes_independent_desks_and_stays_compatible(isolated_ops_db):
+    import board_trader as bt
+
+    bt.save_config("board", {"initial_cash": 80000.0, "min_rush_score": 78})
+    db.desk_account_reset("board", 80000.0)
+    db.desk_execute_buy(
+        "board",
+        {
+            "code": "sz.002361", "name": "神剑股份", "shares": 1000, "cost_price": 10.0,
+            "buy_fee": 5.0, "buy_date": "2026-12-21", "buy_strategy": "冲板扫货",
+            "buy_reason": "冲板扫货", "stop_loss": 9.5, "high_water": 10.0, "score": 82.0,
+        },
+        {
+            "trade_date": "2026-12-21", "trade_time": "10:05:00", "code": "sz.002361", "name": "神剑股份",
+            "price": 10.0, "shares": 1000, "amount": 10000.0, "fee": 5.0, "strategy": "冲板扫货", "reason": "打板",
+        },
+        69995.0,
+    )
+    db.desk_equity_upsert("board", "2026-12-21", 69995.0, 10000.0, 79995.0, -0.01, 1)
+
+    snap = system_ops.export_user_backup()
+    assert len(snap["desk_positions"]) == 1 and len(snap["desk_trades"]) == 1
+    assert "desk_config_board" in snap["settings"]
+
+    # 清空打板仓后恢复备份，独立资金/持仓/交割单/配置全部还原
+    db.desk_account_reset("board", 50000.0)
+    bt.save_config("board", {"min_rush_score": 60})
+    res = system_ops.restore_user_backup(snap)
+    assert res["ok"] is True and res["desk_positions"] == 1 and res["desk_trades"] == 1
+    assert db.desk_account_get("board")["cash"] == 69995.0
+    assert db.desk_positions_load("board")[0]["code"] == "sz.002361"
+    assert bt.get_config("board")["min_rush_score"] == 78
+
+    # 旧版备份（不含 desk_* 键）恢复时不应清空已有独立交易台数据
+    legacy = {k: v for k, v in snap.items() if not k.startswith("desk_")}
+    res_old = system_ops.restore_user_backup(legacy)
+    assert res_old["ok"] is True
+    assert db.desk_positions_load("board")[0]["code"] == "sz.002361"
+
+
 def test_prune_cache_preserves_ledger_and_daily(isolated_ops_db):
     db.watchlist_add("sz.002361", "神剑股份")
     with db.connect(timeout=15) as conn:

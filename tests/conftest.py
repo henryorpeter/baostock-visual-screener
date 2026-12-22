@@ -7,6 +7,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import db
 import sync
+import board_trader
 import paper_trader
 import resident
 
@@ -29,6 +30,7 @@ def no_background_schedulers(monkeypatch):
     monkeypatch.setattr(sync.AutoSyncManager, "start", lambda self: None)
     monkeypatch.setattr(sync.IntradayRadar, "_ensure_thread", lambda self: None)
     monkeypatch.setattr(paper_trader.PaperTradingManager, "ensure_background", lambda self: None)
+    monkeypatch.setattr(board_trader.IndependentDeskTrader, "ensure_background", lambda self: None)
     # Unit/API tests never install native jobs or affect the user's startup settings.
     monkeypatch.setattr(resident, "status", lambda **kw: {"supported": True, "installed": True, "enabled": True})
     monkeypatch.setattr(resident, "set_enabled", lambda enabled: {"installed": True, "enabled": enabled})

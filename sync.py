@@ -3383,6 +3383,7 @@ class IntradayRadar:
         self._feishu_cooldown = {}  # code -> last push monotonic timestamp
         self._tracking = {}      # uid -> {"code", "t0", "done", "pclose_px", "pclose_at", "pclose_dirty"}
         self._track_by_code = {}  # code -> [uid]
+        self._limit_up_codes = set()  # 当日最新帧处于涨停封板状态的标的，供打板仓实时算板块助攻
         self._all_universe_cache = (0.0, [])
         self._thread = None
 
@@ -3489,6 +3490,7 @@ class IntradayRadar:
         self._feishu_cooldown.clear()
         self._tracking.clear()
         self._track_by_code.clear()
+        self._limit_up_codes.clear()
         self._seen_changes.clear()
         self._rounds = 0
         self._active_day = today_str
@@ -3638,10 +3640,12 @@ class IntradayRadar:
                 if dt_3m < 15.0:
                     continue
 
-                # 可买性：已封板（含一字板）的股票买不进，不推送
+                # 可买性：已封板（含一字板）的股票买不进，不推送；同步维护实时涨停集合供打板仓算板块助攻
                 limit_up = _calc_limit_up(code, name, snap)
                 if limit_up > 0 and price >= limit_up - 0.001:
+                    self._limit_up_codes.add(code)
                     continue
+                self._limit_up_codes.discard(code)
                 dist_limit = ((limit_up / price - 1.0) * 100.0) if limit_up > 0 else None
 
                 # 防冲高回落：距近 3 分钟最高价回落不超过 0.4%
@@ -3743,6 +3747,9 @@ class IntradayRadar:
                     "buy_net_wan": net_wan,
                     "abr": abr_pct,
                     "dist_limit": round(dist_limit, 2) if dist_limit is not None else None,
+                    "limit_up": round(limit_up, 2) if limit_up > 0 else None,
+                    "amount_yi": round(amt / 1e8, 2),
+                    "re_seal": bool(limit_up > 0 and float(snap.get("high") or 0.0) >= limit_up - 0.011 and price < limit_up - 0.011),
                     "rush_score": rush_score,
                     "score_detail": score_detail,
                     "evidence_version": 1,
@@ -4167,6 +4174,7 @@ class IntradayRadar:
                 stamp = _quote_stamp(frame[6], now=now_dt)
                 latest_quotes[code] = {
                     "price": round(frame[1], 2), "pctChg": round(frame[2], 2),
+                    "amount_yi": round(frame[3] / 1e8, 2),
                     "quote_asof": stamp.strftime("%Y-%m-%d %H:%M:%S") if stamp else "",
                     "quote_status": _quote_time_status(stamp, now_dt.date().isoformat(), now=now_dt),
                 }
@@ -4207,6 +4215,7 @@ class IntradayRadar:
                 "alerts_revision": self._alerts_revision,
                 "alerts": alerts,
                 "latest_quotes": latest_quotes,
+                "limit_up_codes": sorted(self._limit_up_codes),
             }
 
 

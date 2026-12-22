@@ -1998,7 +1998,9 @@ class PaperTradingManager:
             if (isinstance(patch, dict) and any(patch.get(key) is False for key in switches)
                     and not any(cfg.get(key) for key in switches)):
                 # Pause trading before attempting OS changes, even if the OS is unavailable.
-                resident.set_enabled(False)
+                import board_trader as _bt
+                if not _bt.any_enabled():
+                    resident.set_enabled(False)
             return cfg
 
     def reset_account(self, initial_cash=None):

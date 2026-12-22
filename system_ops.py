@@ -21,7 +21,8 @@ _SECRET_QUERY_RE = re.compile(r"((?:key|token|secret|sendkey|sign)=)[^&\s\"']+",
 _FEISHU_HOOK_RE = re.compile(r"(https?://open\.feishu\.cn/open-apis/bot/v2/hook/)[A-Za-z0-9_-]+", re.IGNORECASE)
 _WECOM_HOOK_RE = re.compile(r"(https?://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=)[^&\s\"']+", re.IGNORECASE)
 
-_SETTINGS_BACKUP_KEYS = ("paper_config", "auto_sync_config", "radar_config")
+_SETTINGS_BACKUP_KEYS = ("paper_config", "auto_sync_config", "radar_config", "desk_config_board", "desk_config_tail")
+_VALID_DESK_IDS = ("board", "tail")
 _SECRET_FIELDS_BY_KEY = {
     "paper_config": ("notify_token", "notify_secret"),
     "radar_config": ("feishu_webhook", "feishu_secret"),
@@ -301,6 +302,32 @@ def export_user_backup(*, include_secrets=False):
             dict(zip(eq_cols, row))
             for row in conn.execute(f"SELECT {','.join(eq_cols)} FROM paper_equity ORDER BY day ASC")
         ]
+        da_cols = ["desk_id", "initial_cash", "cash", "updated_at"]
+        desk_accounts = [
+            dict(zip(da_cols, row))
+            for row in conn.execute(f"SELECT {','.join(da_cols)} FROM desk_account ORDER BY desk_id")
+        ]
+        dp_cols = [
+            "desk_id", "code", "name", "shares", "cost_price", "buy_fee", "buy_date",
+            "buy_strategy", "buy_reason", "stop_loss", "high_water", "score",
+        ]
+        desk_positions = [
+            dict(zip(dp_cols, row))
+            for row in conn.execute(f"SELECT {','.join(dp_cols)} FROM desk_positions ORDER BY desk_id, buy_date, code")
+        ]
+        dt_cols = [
+            "desk_id", "trade_date", "trade_time", "action", "code", "name", "price",
+            "shares", "amount", "fee", "pnl", "pnl_pct", "strategy", "reason",
+        ]
+        desk_trades = [
+            dict(zip(dt_cols, row))
+            for row in conn.execute(f"SELECT {','.join(dt_cols)} FROM desk_trades ORDER BY id ASC")
+        ]
+        de_cols = ["desk_id", "day", "cash", "market_value", "total_equity", "return_pct", "positions_cnt"]
+        desk_equity = [
+            dict(zip(de_cols, row))
+            for row in conn.execute(f"SELECT {','.join(de_cols)} FROM desk_equity ORDER BY desk_id, day ASC")
+        ]
         settings = {}
         for key in _SETTINGS_BACKUP_KEYS:
             row = conn.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
@@ -316,6 +343,10 @@ def export_user_backup(*, include_secrets=False):
         "paper_positions": paper_positions,
         "paper_trades": paper_trades,
         "paper_equity": paper_equity,
+        "desk_accounts": desk_accounts,
+        "desk_positions": desk_positions,
+        "desk_trades": desk_trades,
+        "desk_equity": desk_equity,
         "settings": settings,
     }
 
@@ -438,6 +469,73 @@ def restore_user_backup(payload):
             _finite_num(item.get("benchmark_close"), allow_none=True),
         ))
 
+    has_desks = any(k in payload for k in ("desk_accounts", "desk_positions", "desk_trades", "desk_equity"))
+    desk_accounts, desk_positions, desk_trades, desk_equities = [], [], [], []
+    if has_desks:
+        da_raw = payload.get("desk_accounts", [])
+        dp_raw = payload.get("desk_positions", [])
+        dt_raw = payload.get("desk_trades", [])
+        de_raw = payload.get("desk_equity", [])
+        if not all(isinstance(x, list) for x in (da_raw, dp_raw, dt_raw, de_raw)):
+            raise ValueError("独立交易台备份结构损坏")
+        if len(da_raw) > 20 or len(dp_raw) > 200 or len(dt_raw) > 50000 or len(de_raw) > 5000:
+            raise ValueError("独立交易台备份条数超出安全上限")
+        for item in da_raw:
+            if not isinstance(item, dict) or item.get("desk_id") not in _VALID_DESK_IDS:
+                raise ValueError("独立交易台账户信息无效")
+            ic = _finite_num(item.get("initial_cash"))
+            ca = _finite_num(item.get("cash"))
+            if ic <= 0 or ca < 0:
+                raise ValueError("独立交易台资金必须为非负数且初始资金大于 0")
+            desk_accounts.append((item["desk_id"], ic, ca, str(item.get("updated_at") or "")[:32]))
+        seen_dp = set()
+        for item in dp_raw:
+            if not isinstance(item, dict) or item.get("desk_id") not in _VALID_DESK_IDS:
+                raise ValueError("独立交易台持仓格式无效")
+            code = str(item.get("code") or "").strip()
+            if not _CODE_RE.fullmatch(code) or (item["desk_id"], code) in seen_dp:
+                raise ValueError(f"独立交易台持仓代码无效或重复：{code}")
+            seen_dp.add((item["desk_id"], code))
+            shares = int(_finite_num(item.get("shares")))
+            cost_price = _finite_num(item.get("cost_price"))
+            if shares <= 0 or cost_price <= 0:
+                raise ValueError(f"独立交易台持仓数量或成本价无效：{code}")
+            desk_positions.append((
+                item["desk_id"], code, str(item.get("name") or code)[:64], shares, cost_price,
+                max(0.0, _finite_num(item.get("buy_fee", 0.0))),
+                str(item.get("buy_date") or "")[:16],
+                str(item.get("buy_strategy") or "")[:120],
+                str(item.get("buy_reason") or "")[:400],
+                _finite_num(item.get("stop_loss"), allow_none=True),
+                _finite_num(item.get("high_water", cost_price)),
+                _finite_num(item.get("score"), allow_none=True),
+            ))
+        for item in dt_raw:
+            if not isinstance(item, dict) or item.get("desk_id") not in _VALID_DESK_IDS:
+                raise ValueError("独立交易台交割单格式无效")
+            code = str(item.get("code") or "").strip()
+            act = str(item.get("action") or "").upper()
+            if not _CODE_RE.fullmatch(code) or act not in ("BUY", "SELL"):
+                raise ValueError("独立交易台交割单代码或方向无效")
+            desk_trades.append((
+                item["desk_id"], str(item.get("trade_date") or "")[:16], str(item.get("trade_time") or "")[:16],
+                act, code, str(item.get("name") or code)[:64],
+                _finite_num(item.get("price")), int(_finite_num(item.get("shares"))),
+                _finite_num(item.get("amount")), max(0.0, _finite_num(item.get("fee", 0.0))),
+                _finite_num(item.get("pnl"), allow_none=True),
+                _finite_num(item.get("pnl_pct"), allow_none=True),
+                str(item.get("strategy") or "")[:120], str(item.get("reason") or "")[:600],
+            ))
+        for item in de_raw:
+            if not isinstance(item, dict) or item.get("desk_id") not in _VALID_DESK_IDS or not str(item.get("day") or "").strip():
+                raise ValueError("独立交易台净值记录无效")
+            desk_equities.append((
+                item["desk_id"], str(item["day"]).strip()[:16],
+                _finite_num(item.get("cash")), _finite_num(item.get("market_value")),
+                _finite_num(item.get("total_equity")), _finite_num(item.get("return_pct")),
+                int(_finite_num(item.get("positions_cnt", 0))),
+            ))
+
     db._init_cache()
     with db.connect(timeout=30) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -471,6 +569,34 @@ def restore_user_backup(payload):
                 "VALUES (?,?,?,?,?,?,?)",
                 equities,
             )
+        if has_desks:
+            conn.execute("DELETE FROM desk_account")
+            if desk_accounts:
+                conn.executemany(
+                    "INSERT INTO desk_account(desk_id,initial_cash,cash,updated_at) VALUES (?,?,?,?)",
+                    desk_accounts,
+                )
+            conn.execute("DELETE FROM desk_positions")
+            if desk_positions:
+                conn.executemany(
+                    "INSERT INTO desk_positions(desk_id,code,name,shares,cost_price,buy_fee,buy_date,"
+                    "buy_strategy,buy_reason,stop_loss,high_water,score) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    desk_positions,
+                )
+            conn.execute("DELETE FROM desk_trades")
+            if desk_trades:
+                conn.executemany(
+                    "INSERT INTO desk_trades(desk_id,trade_date,trade_time,action,code,name,price,shares,"
+                    "amount,fee,pnl,pnl_pct,strategy,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    desk_trades,
+                )
+            conn.execute("DELETE FROM desk_equity")
+            if desk_equities:
+                conn.executemany(
+                    "INSERT INTO desk_equity(desk_id,day,cash,market_value,total_equity,return_pct,positions_cnt) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    desk_equities,
+                )
         restored_settings = 0
         for key in _SETTINGS_BACKUP_KEYS:
             if key in settings_raw and isinstance(settings_raw[key], str):
@@ -486,6 +612,8 @@ def restore_user_backup(payload):
         "positions": len(positions),
         "trades": len(trades),
         "equity_days": len(equities),
+        "desk_positions": len(desk_positions),
+        "desk_trades": len(desk_trades),
         "settings": restored_settings,
     }
 
@@ -554,7 +682,7 @@ def collect_system_health():
     counts = {}
     with db.connect(timeout=15) as conn:
         existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        for tbl in ("daily", "watchlist", "paper_positions", "paper_trades", "paper_equity", "radar_log", "stock_profile", "auction_log"):
+        for tbl in ("daily", "watchlist", "paper_positions", "paper_trades", "paper_equity", "desk_positions", "desk_trades", "desk_equity", "radar_log", "stock_profile", "auction_log"):
             if tbl in existing:
                 counts[tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
     sources = source_health_snapshot()

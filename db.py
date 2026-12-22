@@ -167,6 +167,52 @@ def _init_cache():
                 return_pct REAL NOT NULL,
                 positions_cnt INTEGER NOT NULL,
                 benchmark_close REAL)""")
+            # 独立资金子交易台（board=打板仓，tail=独立爱坤战法仓，与主模拟盘 paper_* 100% 物理隔离）
+            conn.execute("""CREATE TABLE IF NOT EXISTS desk_account (
+                desk_id TEXT PRIMARY KEY,
+                initial_cash REAL NOT NULL,
+                cash REAL NOT NULL,
+                updated_at TEXT NOT NULL)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS desk_positions (
+                desk_id TEXT NOT NULL,
+                code TEXT NOT NULL,
+                name TEXT NOT NULL,
+                shares INTEGER NOT NULL,
+                cost_price REAL NOT NULL,
+                buy_fee REAL NOT NULL DEFAULT 0.0,
+                buy_date TEXT NOT NULL,
+                buy_strategy TEXT,
+                buy_reason TEXT,
+                stop_loss REAL,
+                high_water REAL NOT NULL,
+                score REAL,
+                PRIMARY KEY (desk_id, code))""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS desk_trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                desk_id TEXT NOT NULL,
+                trade_date TEXT NOT NULL,
+                trade_time TEXT NOT NULL,
+                action TEXT NOT NULL,
+                code TEXT NOT NULL,
+                name TEXT NOT NULL,
+                price REAL NOT NULL,
+                shares INTEGER NOT NULL,
+                amount REAL NOT NULL,
+                fee REAL NOT NULL,
+                pnl REAL,
+                pnl_pct REAL,
+                strategy TEXT,
+                reason TEXT)""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_desk_trades_desk_date ON desk_trades(desk_id, trade_date)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS desk_equity (
+                desk_id TEXT NOT NULL,
+                day TEXT NOT NULL,
+                cash REAL NOT NULL,
+                market_value REAL NOT NULL,
+                total_equity REAL NOT NULL,
+                return_pct REAL NOT NULL,
+                positions_cnt INTEGER NOT NULL,
+                PRIMARY KEY (desk_id, day))""")
             # 主键 (code, date) 已覆盖该组合索引，移除冗余索引并补建 date 索引以加速区间查询与 MAX(date)
             conn.execute("DROP INDEX IF EXISTS idx_daily_code_date")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_date ON daily(date)")
@@ -1249,6 +1295,185 @@ def paper_equity_load(limit=365, *, connection=None):
             "total_equity": float(r[3]), "return_pct": float(r[4]),
             "positions_cnt": int(r[5]),
             "benchmark_close": float(r[6]) if r[6] is not None else None,
+        }
+        for r in reversed(rows)
+    ]
+
+
+# ==================== 独立资金子交易台账本（board / tail，与 paper_* 完全隔离） ====================
+
+def desk_account_get(desk_id, default_initial=50000.0, *, connection=None):
+    _init_cache()
+    now_str = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    with nullcontext(connection) if connection is not None else connect(timeout=30) as conn:
+        row = conn.execute(
+            "SELECT initial_cash, cash, updated_at FROM desk_account WHERE desk_id=?", (desk_id,)
+        ).fetchone()
+        if row is None:
+            init_c = round(float(default_initial), 2)
+            conn.execute(
+                "INSERT OR IGNORE INTO desk_account(desk_id, initial_cash, cash, updated_at) VALUES (?,?,?,?)",
+                (desk_id, init_c, init_c, now_str),
+            )
+            row = conn.execute(
+                "SELECT initial_cash, cash, updated_at FROM desk_account WHERE desk_id=?", (desk_id,)
+            ).fetchone()
+    return {"desk_id": desk_id, "initial_cash": float(row[0]), "cash": float(row[1]), "updated_at": str(row[2])}
+
+
+def desk_account_reset(desk_id, initial_cash=50000.0):
+    _init_cache()
+    init_c = round(float(initial_cash), 2)
+    now_str = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    with connect(timeout=30) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM desk_positions WHERE desk_id=?", (desk_id,))
+        conn.execute("DELETE FROM desk_trades WHERE desk_id=?", (desk_id,))
+        conn.execute("DELETE FROM desk_equity WHERE desk_id=?", (desk_id,))
+        conn.execute(
+            "INSERT OR REPLACE INTO desk_account(desk_id, initial_cash, cash, updated_at) VALUES (?,?,?,?)",
+            (desk_id, init_c, init_c, now_str),
+        )
+    return {"desk_id": desk_id, "initial_cash": init_c, "cash": init_c, "updated_at": now_str}
+
+
+def desk_positions_load(desk_id, *, connection=None):
+    _init_cache()
+    with nullcontext(connection) if connection is not None else connect(timeout=30) as conn:
+        rows = conn.execute(
+            "SELECT code, name, shares, cost_price, buy_fee, buy_date, buy_strategy, buy_reason, stop_loss, high_water, score "
+            "FROM desk_positions WHERE desk_id=? ORDER BY buy_date DESC, code",
+            (desk_id,),
+        ).fetchall()
+    return [
+        {
+            "code": r[0], "name": r[1], "shares": int(r[2]), "cost_price": float(r[3]),
+            "buy_fee": float(r[4] or 0.0), "buy_date": r[5], "buy_strategy": r[6] or "",
+            "buy_reason": r[7] or "", "stop_loss": float(r[8]) if r[8] is not None else None,
+            "high_water": float(r[9]), "score": float(r[10]) if r[10] is not None else None,
+        }
+        for r in rows
+    ]
+
+
+def desk_execute_buy(desk_id, pos, trade, new_cash):
+    _init_cache()
+    now_str = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    with connect(timeout=30) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM desk_positions WHERE desk_id=? AND code=?", (desk_id, pos["code"])).fetchone():
+            raise ValueError(f"当前账户已持有 {pos['name']}，不重复建仓")
+        acct = conn.execute("SELECT cash FROM desk_account WHERE desk_id=?", (desk_id,)).fetchone()
+        if acct is None or float(acct[0]) + 1e-6 < float(trade["amount"]) + float(trade["fee"]):
+            raise ValueError("当前账户可用现金不足")
+        conn.execute(
+            "INSERT INTO desk_positions(desk_id,code,name,shares,cost_price,buy_fee,buy_date,buy_strategy,buy_reason,stop_loss,high_water,score) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                desk_id, pos["code"], pos["name"], int(pos["shares"]), float(pos["cost_price"]),
+                float(pos.get("buy_fee") or 0.0), pos["buy_date"], str(pos.get("buy_strategy") or "")[:120],
+                str(pos.get("buy_reason") or "")[:500],
+                float(pos["stop_loss"]) if pos.get("stop_loss") is not None else None,
+                float(pos.get("high_water") or pos["cost_price"]),
+                float(pos["score"]) if pos.get("score") is not None else None,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO desk_trades(desk_id,trade_date,trade_time,action,code,name,price,shares,amount,fee,pnl,pnl_pct,strategy,reason) "
+            "VALUES (?,?,?,'BUY',?,?,?,?,?,?,NULL,NULL,?,?)",
+            (
+                desk_id, trade["trade_date"], trade["trade_time"], trade["code"], trade["name"],
+                float(trade["price"]), int(trade["shares"]), float(trade["amount"]),
+                float(trade["fee"]), str(trade.get("strategy") or "")[:120], str(trade.get("reason") or "")[:500],
+            ),
+        )
+        conn.execute(
+            "UPDATE desk_account SET cash=?, updated_at=? WHERE desk_id=?",
+            (round(float(new_cash), 2), now_str, desk_id),
+        )
+
+
+def desk_execute_sell(desk_id, code, trade, new_cash):
+    _init_cache()
+    now_str = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    with connect(timeout=30) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute("SELECT 1 FROM desk_positions WHERE desk_id=? AND code=?", (desk_id, code)).fetchone():
+            raise ValueError(f"当前账户未持有 {code}")
+        conn.execute("DELETE FROM desk_positions WHERE desk_id=? AND code=?", (desk_id, code))
+        conn.execute(
+            "INSERT INTO desk_trades(desk_id,trade_date,trade_time,action,code,name,price,shares,amount,fee,pnl,pnl_pct,strategy,reason) "
+            "VALUES (?,?,?,'SELL',?,?,?,?,?,?,?,?,?,?)",
+            (
+                desk_id, trade["trade_date"], trade["trade_time"], trade["code"], trade["name"],
+                float(trade["price"]), int(trade["shares"]), float(trade["amount"]),
+                float(trade["fee"]),
+                float(trade["pnl"]) if trade.get("pnl") is not None else None,
+                float(trade["pnl_pct"]) if trade.get("pnl_pct") is not None else None,
+                str(trade.get("strategy") or "")[:120], str(trade.get("reason") or "")[:500],
+            ),
+        )
+        conn.execute(
+            "UPDATE desk_account SET cash=?, updated_at=? WHERE desk_id=?",
+            (round(float(new_cash), 2), now_str, desk_id),
+        )
+
+
+def desk_update_high_waters(desk_id, updates):
+    if not updates:
+        return
+    _init_cache()
+    with connect(timeout=30) as conn:
+        conn.executemany(
+            "UPDATE desk_positions SET high_water=? WHERE desk_id=? AND code=?",
+            [(float(hw), desk_id, code) for hw, code in updates],
+        )
+
+
+def desk_trades_load(desk_id, limit=200, *, connection=None):
+    _init_cache()
+    with nullcontext(connection) if connection is not None else connect(timeout=30) as conn:
+        rows = conn.execute(
+            "SELECT id, trade_date, trade_time, action, code, name, price, shares, amount, fee, pnl, pnl_pct, strategy, reason "
+            "FROM desk_trades WHERE desk_id=? ORDER BY id DESC LIMIT ?",
+            (desk_id, int(limit) if limit is not None else -1),
+        ).fetchall()
+    return [
+        {
+            "id": int(r[0]), "trade_date": r[1], "trade_time": r[2], "action": r[3],
+            "code": r[4], "name": r[5], "price": float(r[6]), "shares": int(r[7]),
+            "amount": float(r[8]), "fee": float(r[9]),
+            "pnl": float(r[10]) if r[10] is not None else None,
+            "pnl_pct": float(r[11]) if r[11] is not None else None,
+            "strategy": r[12] or "", "reason": r[13] or "",
+        }
+        for r in rows
+    ]
+
+
+def desk_equity_upsert(desk_id, day, cash, market_value, total_equity, return_pct, positions_cnt):
+    _init_cache()
+    with connect(timeout=30) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO desk_equity(desk_id, day, cash, market_value, total_equity, return_pct, positions_cnt) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (desk_id, str(day), round(float(cash), 2), round(float(market_value), 2),
+             round(float(total_equity), 2), round(float(return_pct), 2), int(positions_cnt)),
+        )
+
+
+def desk_equity_load(desk_id, limit=365, *, connection=None):
+    _init_cache()
+    with nullcontext(connection) if connection is not None else connect(timeout=30) as conn:
+        rows = conn.execute(
+            "SELECT day, cash, market_value, total_equity, return_pct, positions_cnt "
+            "FROM desk_equity WHERE desk_id=? ORDER BY day DESC LIMIT ?",
+            (desk_id, int(limit) if limit is not None else -1),
+        ).fetchall()
+    return [
+        {
+            "day": r[0], "cash": float(r[1]), "market_value": float(r[2]),
+            "total_equity": float(r[3]), "return_pct": float(r[4]), "positions_cnt": int(r[5]),
         }
         for r in reversed(rows)
     ]

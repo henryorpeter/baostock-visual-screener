@@ -37,6 +37,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 import uvicorn
 
+import board_trader
 import charts
 import db
 import engine
@@ -1880,6 +1881,110 @@ async def api_system_prune_cache(request):
     return JSONResponse(res)
 
 
+def _desk_mgr(request):
+    desk_id = str(request.path_params.get("desk_id") or "").strip().lower()
+    if desk_id not in board_trader.VALID_DESKS:
+        return None, JSONResponse({"error": "不支持的子交易台（仅支持 board / tail）"}, status_code=400)
+    return board_trader.get_manager(desk_id), None
+
+
+async def api_desk_state(request):
+    mgr, err = _desk_mgr(request)
+    if err:
+        return err
+    live = request.query_params.get("live", "1") != "0"
+    data = await asyncio.to_thread(mgr.get_state, live)
+    return JSONResponse(data)
+
+
+async def api_desk_config(request):
+    mgr, err = _desk_mgr(request)
+    if err:
+        return err
+    body, berr = await _read_json_dict(request, max_bytes=16_384)
+    if berr:
+        return JSONResponse({"error": berr[0]}, status_code=berr[1])
+    for bk in ("enabled", "skip_one_word", "exclude_st", "exclude_gem_star", "use_drawing_filter"):
+        if bk in body and not isinstance(body[bk], bool):
+            return JSONResponse({"error": f"{bk} 参数必须为布尔值"}, status_code=400)
+    try:
+        cfg = await asyncio.to_thread(mgr.configure, body)
+    except RuntimeError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=503)
+    await asyncio.to_thread(mgr.wake)
+    state = await asyncio.to_thread(mgr.get_state, False)
+    return JSONResponse({"ok": True, "config": cfg, "state": state})
+
+
+async def api_desk_picks(request):
+    mgr, err = _desk_mgr(request)
+    if err:
+        return err
+    cands = await asyncio.to_thread(mgr.refresh_candidates)
+    return JSONResponse({"ok": True, "candidates": cands})
+
+
+async def api_desk_run(request):
+    mgr, err = _desk_mgr(request)
+    if err:
+        return err
+    res = await asyncio.to_thread(mgr.run_cycle, True)
+    state = await asyncio.to_thread(mgr.get_state, True)
+    return JSONResponse({"ok": True, "result": res, "state": state})
+
+
+async def api_desk_buy(request):
+    mgr, err = _desk_mgr(request)
+    if err:
+        return err
+    body, berr = await _read_json_dict(request, max_bytes=8_192)
+    if berr:
+        return JSONResponse({"error": berr[0]}, status_code=berr[1])
+    code = str(body.get("code") or "").strip()
+    if not _valid_code(code):
+        return JSONResponse({"error": "股票代码格式无效"}, status_code=400)
+    name = _clean_text(body.get("name"), 40)
+    strategy = _clean_text(body.get("strategy"), 60)
+    reason = _clean_text(body.get("reason"), 200)
+    score = body.get("score")
+    if score is not None and (isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score)):
+        score = None
+    ok, msg = await asyncio.to_thread(mgr.manual_buy, code, name, score, strategy, reason)
+    state = await asyncio.to_thread(mgr.get_state, True)
+    return JSONResponse({"ok": ok, "message": msg, "state": state}, status_code=200 if ok else 400)
+
+
+async def api_desk_sell(request):
+    mgr, err = _desk_mgr(request)
+    if err:
+        return err
+    body, berr = await _read_json_dict(request, max_bytes=4_096)
+    if berr:
+        return JSONResponse({"error": berr[0]}, status_code=berr[1])
+    code = str(body.get("code") or "").strip()
+    if not _valid_code(code):
+        return JSONResponse({"error": "股票代码格式无效"}, status_code=400)
+    reason = _clean_text(body.get("reason"), 120) or "手动一键卖出"
+    ok, msg = await asyncio.to_thread(mgr.manual_sell, code, reason)
+    state = await asyncio.to_thread(mgr.get_state, True)
+    return JSONResponse({"ok": ok, "message": msg, "state": state}, status_code=200 if ok else 400)
+
+
+async def api_desk_reset(request):
+    mgr, err = _desk_mgr(request)
+    if err:
+        return err
+    body, berr = await _read_json_dict(request, max_bytes=4_096)
+    if berr:
+        return JSONResponse({"error": berr[0]}, status_code=berr[1])
+    init_c = body.get("initial_cash")
+    if init_c is not None and (isinstance(init_c, bool) or not isinstance(init_c, (int, float)) or not math.isfinite(init_c)):
+        return JSONResponse({"error": "initial_cash 必须为有效数字"}, status_code=400)
+    await asyncio.to_thread(mgr.reset_account, init_c)
+    state = await asyncio.to_thread(mgr.get_state, False)
+    return JSONResponse({"ok": True, "state": state})
+
+
 async def api_paper_buy(request):
     body, err = await _read_json_dict(request, max_bytes=16_384)
     if err:
@@ -2097,6 +2202,13 @@ routes = [
     Route("/api/system/backup", api_system_backup, methods=["GET"]),
     Route("/api/system/restore", api_system_restore, methods=["POST"]),
     Route("/api/system/prune-cache", api_system_prune_cache, methods=["POST"]),
+    Route("/api/desk/{desk_id}/state", api_desk_state, methods=["GET"]),
+    Route("/api/desk/{desk_id}/config", api_desk_config, methods=["POST"]),
+    Route("/api/desk/{desk_id}/picks", api_desk_picks, methods=["POST"]),
+    Route("/api/desk/{desk_id}/run", api_desk_run, methods=["POST"]),
+    Route("/api/desk/{desk_id}/buy", api_desk_buy, methods=["POST"]),
+    Route("/api/desk/{desk_id}/sell", api_desk_sell, methods=["POST"]),
+    Route("/api/desk/{desk_id}/reset", api_desk_reset, methods=["POST"]),
     Route("/api/export", api_export, methods=["POST"]),
     Mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static",
           middleware=[Middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)]),
@@ -2334,6 +2446,8 @@ def run_server(host="127.0.0.1", port=8506, open_browser=False, allowed_hosts=No
         sync.get_sync_manager_singleton()
         sync.get_radar_singleton().apply_saved_autostart()
         paper_trader.get_manager().ensure_background()
+        for _did in board_trader.VALID_DESKS:
+            board_trader.get_manager(_did).ensure_background()
         warm_timer = threading.Timer(1.5, engine.warm_market_cache)
         warm_timer.daemon = True
         warm_timer.start()

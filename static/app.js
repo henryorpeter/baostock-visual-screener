@@ -656,8 +656,10 @@
       refreshSyncStatus();
       if (typeof renderRadarFeishuSettings === "function") renderRadarFeishuSettings(state.radar?.feishu);
       if (typeof refreshRadarStatus === "function") refreshRadarStatus(true);
+      if (!state.paperState && typeof loadPaperState === "function") loadPaperState(false);
       if (typeof window !== "undefined") window.KrSystemOps?.refreshHealth();
     }
+    if (typeof window !== "undefined") window.KrSubDesks?.onViewChange(view);
     if (view === "market") {
       if (state.mfData) {
         requestAnimationFrame(() => {
@@ -11117,6 +11119,31 @@
       } finally {
         if (btn) btn.disabled = false;
         setPtLoading(false);
+      }
+    });
+
+    $("btnPtSaveNotify")?.addEventListener("click", async () => {
+      if (state.paperActionBusy) return;
+      const btn = $("btnPtSaveNotify");
+      if (btn) btn.disabled = true;
+      try {
+        const res = await apiJson("/api/paper/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            notify_enabled: Boolean($("ptNotifyEnabled")?.checked),
+            notify_channel: $("ptNotifyChannel")?.value || "pushplus",
+            notify_token: ($("ptNotifyToken")?.value || "").trim(),
+            notify_secret: ($("ptNotifySecret")?.value || "").trim(),
+          }),
+        });
+        if (res.state) state.paperState = res.state;
+        if (res.config) syncPaperConfigForm(res.config);
+        showToast("交易台买卖实时推送设置已保存（三套独立交易台共用）");
+      } catch (err) {
+        showToast("保存推送设置失败：" + err.message, true);
+      } finally {
+        if (btn) btn.disabled = false;
       }
     });
 

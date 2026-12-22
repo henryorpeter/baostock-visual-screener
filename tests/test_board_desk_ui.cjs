@@ -1,0 +1,126 @@
+// Direct module test for static/board-desk.js (no brittle source.indexOf slicing).
+const assert = require("node:assert/strict");
+const desk = require("../static/board-desk.js");
+
+const host = { innerHTML: "" };
+desk.renderSubDesk(host, "board", { tab: "positions", settingsOpen: true, selectedStrats: new Set() }, {
+  desk_id: "board",
+  label: "打板专用仓",
+  config: {
+    enabled: true, initial_cash: 50000, max_positions: 2, max_pos_pct: 45,
+    min_rush_score: 70, max_dist_limit_pct: 2, buy_start_time: "09:35", buy_end_time: "14:30",
+    stop_loss_pct: 5, profit_activate_pct: 3, profit_drawdown_pct: 2, exit_time: "14:45",
+    slippage_bps: 10, skip_one_word: true, exclude_st: true, exclude_gem_star: false,
+  },
+  metrics: {
+    initial_cash: 50000, cash: 28000, market_value: 23500, total_equity: 51500,
+    total_return_pct: 3.0, unrealized_pnl: 1500, position_pct: 45.6, positions_count: 1,
+    realized_pnl: 0, closed_trades: 0, win_rate: null, profit_factor: null,
+  },
+  positions: [{
+    code: "sz.002361", name: "神剑<script>", shares: 1000, cost_price: 10.5, current_price: 11.55,
+    day_pct: 10.0, unrealized_pnl: 1045, unrealized_pct: 9.95, buy_date: "2026-12-21",
+    buy_reason: "冲板扫货", sellable: true, at_limit_up: true,
+  }],
+  trades: [],
+  candidates: [{
+    code: "sh.600519", name: "冲板测试", tag: "冲板扫货", score: 86, dist_limit: 0.8,
+    price: 20.1, pctChg: 9.1, summary: "距涨停 0.8%",
+  }],
+  runtime: { running: true, last_run_at: "10:15:00", last_run_msg: "巡检正常" },
+});
+
+assert.ok(host.innerHTML.includes("打板专用仓"), "should render board desk title");
+assert.ok(host.innerHTML.includes("51,500.00"), "should format equity");
+assert.ok(host.innerHTML.includes("涨停格局中"), "should render limit-up hold badge");
+assert.ok(host.innerHTML.includes("模拟打板"), "should render board buy CTA");
+assert.ok(!host.innerHTML.includes("<script>"), "must escape HTML in stock names");
+
+const tailHost = { innerHTML: "" };
+desk.renderSubDesk(tailHost, "tail", { tab: "trades", settingsOpen: true, selectedStrats: new Set(["2560战法"]) }, {
+  desk_id: "tail",
+  label: "爱坤战法独立仓",
+  all_strategies: ["2560战法", "涨停回马枪策略"],
+  config: {
+    enabled: false, initial_cash: 50000, max_positions: 2, max_pos_pct: 45,
+    buy_start_time: "14:45", buy_end_time: "14:55", exit_time: "14:50",
+    profit_activate_pct: 2, profit_drawdown_pct: 1, stop_loss_pct: 5, min_amount_yi: 1,
+    use_drawing_filter: true, exclude_st: true, exclude_gem_star: false, strategies: ["2560战法"],
+  },
+  metrics: {
+    initial_cash: 50000, cash: 50000, market_value: 0, total_equity: 50000,
+    total_return_pct: 0, unrealized_pnl: 0, position_pct: 0, positions_count: 0,
+    realized_pnl: 0, closed_trades: 0, win_rate: null, profit_factor: null,
+  },
+  positions: [], trades: [], candidates: [], runtime: { running: false, last_run_at: "", last_run_msg: "就绪" },
+});
+assert.ok(tailHost.innerHTML.includes("爱坤战法独立仓"), "should render independent tail desk");
+assert.ok(tailHost.innerHTML.includes("2560战法"), "should render selectable strategies");
+assert.ok(tailHost.innerHTML.includes("交割单分析"), "should render trade analysis tab");
+
+// Verify 交割单分析 tab, clickable stocks, trade filter, and CSV export helper
+const anaHost = { innerHTML: "" };
+desk.renderSubDesk(anaHost, "board", { tab: "analysis", settingsOpen: false, selectedStrats: new Set() }, {
+  desk_id: "board",
+  label: "打板专用仓",
+  config: { enabled: false, max_positions: 2, buy_start_time: "09:35", buy_end_time: "14:30" },
+  metrics: {
+    initial_cash: 50000, cash: 51200, market_value: 0, total_equity: 51200,
+    total_return_pct: 2.4, unrealized_pnl: 0, position_pct: 0, positions_count: 0,
+    realized_pnl: 1200, total_fees: 25, closed_trades: 3, total_trades: 6,
+    win_rate: 66.7, profit_factor: 2.5, max_drawdown_pct: 1.8,
+  },
+  analysis: {
+    total_trades: 6, buy_count: 3, closed_trades: 3, wins: 2, losses: 1, flat: 0,
+    win_rate: 66.7, profit_factor: 2.5, avg_win: 750, avg_loss: 300, avg_pnl_pct: 2.1,
+    expectancy: 400, realized_pnl: 1200, total_fees: 25, fee_to_init_pct: 0.05,
+    max_drawdown_pct: 1.8, max_win_streak: 2, max_loss_streak: 1,
+    best_trade: { code: "sz.002361", name: "神剑股份", pnl: 900, pnl_pct: 8.5, trade_date: "2026-12-22" },
+    worst_trade: { code: "sh.600519", name: "测试标的", pnl: -300, pnl_pct: -2.5, trade_date: "2026-12-21" },
+    by_exit: [{ exit_type: "冲高回落止盈", trades: 2, wins: 2, win_rate: 100, avg_pnl_pct: 6.2, profit_factor: null, pnl: 1500 }],
+    by_strategy: [{ strategy: "冲板扫货", trades: 3, wins: 2, win_rate: 66.7, avg_pnl_pct: 2.1, profit_factor: 2.5, pnl: 1200 }],
+    by_stock: [{ code: "sz.002361", name: "神剑股份", trades: 2, wins: 2, win_rate: 100, avg_pnl_pct: 6.2, pnl: 1500 }],
+    by_day: [{ date: "2026-12-21", trades: 1, wins: 0, win_rate: 0, pnl: -300 }, { date: "2026-12-22", trades: 2, wins: 2, win_rate: 100, pnl: 1500 }],
+  },
+  positions: [],
+  trades: [
+    { trade_date: "2026-12-22", trade_time: "10:12:00", action: "SELL", code: "sz.002361", name: "神剑股份", price: 11.2, shares: 1000, amount: 11200, fee: 10, pnl: 900, pnl_pct: 8.5, strategy: "冲板扫货", reason: "冲高回落止盈" },
+  ],
+  equity: [
+    { day: "2026-12-21", total_equity: 49700, return_pct: -0.6 },
+    { day: "2026-12-22", total_equity: 51200, return_pct: 2.4 },
+  ],
+  candidates: [],
+  runtime: { running: false, last_run_at: "", last_run_msg: "就绪" },
+});
+assert.ok(anaHost.innerHTML.includes("独立资金净值曲线"), "should render equity curve SVG");
+assert.ok(anaHost.innerHTML.includes("退出原因归因") && anaHost.innerHTML.includes("冲高回落止盈"), "should render exit attribution");
+assert.ok(anaHost.innerHTML.includes("个股盈亏红黑榜") && anaHost.innerHTML.includes('data-open-code="sz.002361"'), "should render clickable stock leaderboard");
+assert.ok(anaHost.innerHTML.includes("连胜 2 · 连亏 1"), "should render streak metrics");
+
+const csv = desk.buildTradesCsv([
+  { trade_date: "2026-12-22", trade_time: "10:12:00", action: "SELL", code: "sz.002361", name: "神剑股份", price: 11.2, shares: 1000, amount: 11200, fee: 10, pnl: 900, pnl_pct: 8.5, strategy: "冲板扫货", reason: "冲高,止盈" },
+]);
+assert.ok(csv.includes("日期,时间,方向,代码") && csv.includes('"冲高,止盈"'), "should quote CSV cells containing commas");
+
+// Verify pre-warning conditional order card & copy text helper
+const preHost = { innerHTML: "" };
+const preCand = {
+  code: "sz.002361", name: "神剑股份", tag: "急速拉升", stage: "prewarn", score: 78,
+  dist_limit: 3.1, price: 10.67, pctChg: 6.7, limit_up: 11.0, trigger_price: 10.98,
+  suggested_shares: 2000, est_amount: 22000, re_seal: true, sector: "军工", sector_limit_ups: 2,
+  summary: "距涨停 3.1% · 额 3.20亿 · 板块助攻×2(军工) · 炸板回封",
+};
+desk.renderSubDesk(preHost, "board", { tab: "positions", settingsOpen: true, selectedStrats: new Set() }, {
+  desk_id: "board", label: "打板专用仓",
+  config: { enabled: true, max_positions: 2, min_amount_yi: 1.5, prewarn_enabled: true, prewarn_dist_pct: 4, prewarn_min_score: 65, require_sector_assist: false, buy_start_time: "09:35", buy_end_time: "14:30" },
+  metrics: { initial_cash: 50000, cash: 50000, market_value: 0, total_equity: 50000, total_return_pct: 0, unrealized_pnl: 0, position_pct: 0, positions_count: 0, realized_pnl: 0, closed_trades: 0, win_rate: null, profit_factor: null },
+  positions: [], trades: [], equity: [], candidates: [preCand], runtime: { running: true, last_run_at: "10:12:00", last_run_msg: "巡检正常" },
+});
+assert.ok(preHost.innerHTML.includes("提前预警 · 备条件单"), "should render prewarn badge");
+assert.ok(preHost.innerHTML.includes("炸板回封") && preHost.innerHTML.includes("板块助攻×2"), "should render re-seal & sector assist badges");
+assert.ok(preHost.innerHTML.includes("复制条件单") && preHost.innerHTML.includes("10.98"), "should render conditional order bar & copy CTA");
+const condTxt = desk.formatCondOrderText(preCand);
+assert.ok(condTxt.includes("002361 神剑股份") && condTxt.includes(">=10.98") && condTxt.includes("2000股"), "should format conditional order text");
+
+console.log("Board and independent Tail desk UI rendering, analytics, prewarn and CSV checks passed");

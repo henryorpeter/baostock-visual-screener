@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/static/app.css?v=235" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=171" />
   <link rel="stylesheet" href="/static/system-health.css?v=3" />
+  <link rel="stylesheet" href="/static/board-desk.css?v=3" />
   <script src="/static/access.js?v=1" defer></script>
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
@@ -15,6 +16,7 @@
   <script src="/static/review-toolbox.js?v=167" defer></script>
   <script src="/static/market-live.js?v=4" defer></script>
   <script src="/static/system-health.js?v=4" defer></script>
+  <script src="/static/board-desk.js?v=5" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -37,7 +39,7 @@
         <span class="nav-market-control popover-anchor"><button class="nav-tab" id="navMarketButton" type="button" aria-expanded="false" aria-controls="navMarketMenu">盘面监控</button></span>
         <button class="nav-tab" data-view="leaders" type="button" title="沪深 A 股涨停池、行业聚类与龙头候选依据">主线龙头</button>
         <button class="nav-tab" data-view="auction" type="button" title="09:25 集合竞价爆量抢筹与弱转强选股">竞价选股</button>
-        <button class="nav-tab" data-view="paper" type="button" title="模拟持仓、策略巡检与尾盘战法">模拟交易</button>
+        <button class="nav-tab" data-view="paper" type="button" title="模拟持仓、策略巡检、打板仓与爱坤战法">实盘交易</button>
         <button class="nav-tab" data-view="hot" type="button">人气热榜</button>
         <button class="nav-tab" data-view="strategies" type="button">策略矩阵</button>
         <button class="nav-tab" data-view="cache" type="button">设置</button>
@@ -953,7 +955,11 @@
   <main class="view" id="view-paper">
     <div class="page-wrap pt-wrap">
       <header class="pt-workspace-head">
-        <h1>交易台</h1>
+        <div class="pt-desk-tabs" id="ptDeskTabs" role="tablist" aria-label="交易模式切换">
+          <button class="pt-desk-tab active" data-desk="ordinary" type="button" role="tab" aria-selected="true">普通交易</button>
+          <button class="pt-desk-tab" data-desk="board" type="button" role="tab" aria-selected="false">打板</button>
+          <button class="pt-desk-tab" data-desk="tail" type="button" role="tab" aria-selected="false">爱坤战法</button>
+        </div>
         <span class="pt-workspace-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg>模拟账户</span>
       </header>
       <div class="pt-overview" id="ptOverview">
@@ -1016,14 +1022,14 @@
               </select>
               <button class="pt-bt-btn" id="btnPtBacktest" type="button" title="仅回放普通策略，不含爱坤战法；T 日收盘信号、T+1 开盘模拟撮合，历史样本并不完整">历史回放</button>
             </div>
-            <button class="btn-ghost" id="btnPtSettings" type="button">风控 / 微信</button>
+            <button class="btn-ghost" id="btnPtSettings" type="button">资金 / 风控</button>
             <button class="btn-ghost pt-danger-btn" id="btnPtReset" type="button">重置</button>
           </div>
         </div>
         <p class="pt-service-status" id="ptServiceStatus" role="status" aria-live="polite">正在确认后台常驻状态…</p>
       </section>
 
-      <section class="pt-tail-card" aria-labelledby="ptTailTitle">
+      <section class="pt-tail-card hidden" aria-labelledby="ptTailTitle">
         <button class="pt-sparrow-entry" id="btnPtTailSettings" type="button" aria-haspopup="dialog" aria-controls="ptTailDialog">
           <span class="pt-sparrow-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><g stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" transform="rotate(-25 16 16)"><circle cx="16" cy="16" r="11"/><path d="M5 16h22M16 5v22M8.2 8.2c5 4.3 5 11.3 0 15.6M23.8 8.2c-5 4.3-5 11.3 0 15.6"/></g></svg></span>
           <span class="pt-tail-copy"><span class="pt-tail-kicker">可选执行战法</span><span class="pt-sparrow-title" id="ptTailTitle">爱坤战法</span><span class="pt-sparrow-subtitle">尾盘布局 · 隔日冲高回落退出</span></span>
@@ -1056,38 +1062,10 @@
           </div>
 
           <div class="pt-set-card">
-            <div class="pt-set-title">普通交易选股策略（不影响爱坤战法）</div>
+            <div class="pt-set-title">普通交易选股策略（不影响打板与爱坤战法）</div>
             <div class="pt-strat-chips" id="ptStrategyChips"></div>
-          </div>
-
-          <div class="pt-set-card">
-            <div class="pt-set-title">买卖实时推送</div>
-            <label class="switch-row" style="margin-bottom:6px">
-              <input type="checkbox" id="ptNotifyEnabled" />
-              <span>实时模拟买卖触发时自动推送</span>
-            </label>
-            <div class="pt-form-stack">
-              <label class="pt-field">
-                <span>推送通道</span>
-                <select class="dock-select" id="ptNotifyChannel">
-                  <option value="pushplus">PushPlus 推送加（微信服务号）</option>
-                  <option value="serverchan">Server酱 Turbo（SendKey）</option>
-                  <option value="wecom">企业微信群机器人（Webhook）</option>
-                  <option value="feishu">飞书群机器人（Webhook）</option>
-                </select>
-              </label>
-              <label class="pt-field">
-                <span>Token / SendKey / Webhook URL</span>
-                <input type="password" id="ptNotifyToken" autocomplete="off" placeholder="留空表示保持已保存密钥不变" />
-              </label>
-              <label class="pt-field hidden" id="ptNotifySecretWrap">
-                <span>飞书签名 Secret（未开启可留空）</span>
-                <input type="password" id="ptNotifySecret" autocomplete="off" placeholder="未开启签名校验可留空" />
-              </label>
-              <div class="pt-notify-hint" id="ptNotifyHint">PushPlus 使用大字价格卡片；飞书支持卡片长按复制与一键唤起同花顺 App。密钥仅存本机，历史回放不推送。</div>
-            </div>
-            <div class="pt-set-btns">
-              <button class="btn-ghost" id="btnPtTestNotify" type="button">发送测试消息</button>
+            <div class="pt-set-btns" style="margin-top:auto;padding-top:12px">
+              <span class="pt-notify-hint" style="margin:0;flex:1">买卖实时推送已统一迁至顶栏「设置」页，三套独立交易台共用同一通道。</span>
               <button class="btn-primary" id="btnPtSaveCfg" type="button">保存配置</button>
             </div>
           </div>
@@ -1250,6 +1228,8 @@
         </div>
       </section>
       </div>
+      <div class="pt-subdesk hidden" id="deskBoardMount" role="tabpanel" aria-label="打板专用仓"></div>
+      <div class="pt-subdesk hidden" id="deskTailMount" role="tabpanel" aria-label="爱坤战法独立仓"></div>
     </div>
     <div class="pt-loading-mask hidden" id="ptLoadingMask" role="status" aria-live="polite">
       <div class="pt-loading-card">
@@ -1349,6 +1329,40 @@
               <div class="radar-actions">
                 <button class="btn-ghost" id="btnRadarFeishuTest" type="button">发送测试</button>
                 <button class="btn-primary" id="btnRadarFeishuSave" type="button">保存设置</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="sync-section">
+          <div class="section-title">交易台买卖实时推送（普通交易 / 打板 / 爱坤战法共用）</div>
+          <div class="radar-feishu-box settings-feishu-box">
+            <div class="sync-form-row">
+              <label class="switch-row">
+                <input type="checkbox" id="ptNotifyEnabled" />
+                <span>实时模拟买卖触发时自动推送</span>
+              </label>
+              <label class="inline-field">
+                <span>推送通道</span>
+                <select class="dock-select" id="ptNotifyChannel">
+                  <option value="pushplus">PushPlus 推送加（微信服务号）</option>
+                  <option value="serverchan">Server酱 Turbo（SendKey）</option>
+                  <option value="wecom">企业微信群机器人（Webhook）</option>
+                  <option value="feishu">飞书群机器人（Webhook）</option>
+                </select>
+              </label>
+            </div>
+            <div class="settings-feishu-fields">
+              <input type="password" id="ptNotifyToken" autocomplete="off" placeholder="Token / SendKey / Webhook URL（留空保持不变）" />
+              <div id="ptNotifySecretWrap" class="hidden pt-notify-secret-wrap">
+                <input type="password" id="ptNotifySecret" autocomplete="off" placeholder="飞书签名 Secret（未开启可留空）" />
+              </div>
+            </div>
+            <div class="radar-feishu-actions">
+              <span class="sync-note" id="ptNotifyHint" style="margin:0">PushPlus 使用大字价格卡片；飞书支持卡片长按复制与一键唤起同花顺 App。密钥仅存本机，历史回放不推送。</span>
+              <div class="radar-actions">
+                <button class="btn-ghost" id="btnPtTestNotify" type="button">发送测试消息</button>
+                <button class="btn-primary" id="btnPtSaveNotify" type="button">保存推送设置</button>
               </div>
             </div>
           </div>
