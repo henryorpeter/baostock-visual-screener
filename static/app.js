@@ -1514,7 +1514,7 @@
 
     // Keyboard shortcuts: / search, Esc close popovers or return to source, Up/Down step stock
     document.addEventListener("keydown", (e) => {
-      if ($("reviewDialog")?.open || $("ptTailDialog")?.open || $("mobileDockDialog")?.open || $("profileDialog")?.open) return;
+      if ($("reviewDialog")?.open || $("ptTailDialog")?.open || $("mobileDockDialog")?.open || $("profileDialog")?.open || $("sysHealthDialog")?.open) return;
       const tag = document.activeElement?.tagName;
       const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
       if (e.key === "/" && !inInput && !state.mfFullscreen && !e.ctrlKey && !e.metaKey && !e.altKey) {

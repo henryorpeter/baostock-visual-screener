@@ -164,3 +164,46 @@ def test_source_health_log_redaction_coalescer_and_api(isolated_ops_db):
     assert st_p == 200 and json.loads(raw_p)["ok"] is True
     st_bad, _, _ = _asgi_call(web_server.web_app, "POST", "/api/system/prune-cache", json_body={"keep_days": 0})
     assert st_bad == 400
+
+
+def test_eastmoney_push2_auto_failover_and_cooldown(monkeypatch):
+    import sync
+
+    with sync._EM_PUSH_COOLDOWN_LOCK:
+        sync._EM_PUSH_COOLDOWN.clear()
+    with system_ops._SRC_LOCK:
+        system_ops._SOURCE_STATS.pop("push2.eastmoney.com", None)
+        system_ops._SOURCE_STATS.pop("push2test.eastmoney.com", None)
+
+    seen_urls = []
+
+    def fake_direct(url, params, referer, timeout=12, retries=3):
+        seen_urls.append(url)
+        if "push2.eastmoney.com" in url:
+            raise RuntimeError("server closed abruptly")
+        system_ops.record_source_result(url, True, latency_ms=55.0)
+        return {"data": {"ok": True}}
+
+    monkeypatch.setattr(sync, "_https_json_direct", fake_direct)
+    # 1. First call tries push2, fails over to push2test immediately, and marks failover status.
+    res1 = sync._https_json("https://push2.eastmoney.com/api/qt/clist/get", {"pn": 1}, "https://quote.eastmoney.com/", timeout=4, retries=1)
+    assert res1 == {"data": {"ok": True}}
+    assert seen_urls == [
+        "https://push2.eastmoney.com/api/qt/clist/get",
+        "https://push2test.eastmoney.com/api/qt/clist/get",
+    ]
+    snap = {r["host"]: r for r in system_ops.source_health_snapshot()}
+    assert snap["push2.eastmoney.com"]["status"] == "failover"
+    assert snap["push2.eastmoney.com"]["failover_to"] == "push2test.eastmoney.com"
+    assert snap["push2test.eastmoney.com"]["status"] == "ok"
+
+    # 2. Second call during cooldown goes straight to push2test without hammering push2.
+    res2 = sync._https_json("https://push2.eastmoney.com/api/qt/clist/get", {"pn": 2}, "https://quote.eastmoney.com/", timeout=4, retries=1)
+    assert res2 == {"data": {"ok": True}}
+    assert seen_urls == [
+        "https://push2.eastmoney.com/api/qt/clist/get",
+        "https://push2test.eastmoney.com/api/qt/clist/get",
+        "https://push2test.eastmoney.com/api/qt/clist/get",
+    ]
+    with sync._EM_PUSH_COOLDOWN_LOCK:
+        sync._EM_PUSH_COOLDOWN.clear()

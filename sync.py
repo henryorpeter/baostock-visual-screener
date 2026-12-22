@@ -334,7 +334,14 @@ def _curl_json(url, params, referer, timeout=6):
     return json.loads(proc.stdout)
 
 
-def _https_json(url, params, referer, timeout=12, retries=3):
+_EM_PUSH_FAILOVER_HOSTS = ("push2.eastmoney.com", "push2his.eastmoney.com")
+_EM_PUSH_BACKUP_HOST = "push2test.eastmoney.com"
+_EM_PUSH_COOLDOWN = {}
+_EM_PUSH_COOLDOWN_LOCK = threading.Lock()
+_EM_PUSH_COOLDOWN_SEC = 300.0
+
+
+def _https_json_direct(url, params, referer, timeout=12, retries=3):
     error = None
     session = _http_session()
     # 东财 WAF 会直接断开 %2C 编码逗号的请求，保留原始 , : + ! 字符
@@ -381,8 +388,40 @@ def _https_json(url, params, referer, timeout=12, retries=3):
             error = exc
         except (requests.RequestException, ValueError) as exc:
             error = exc
-    system_ops.record_source_result(url, False, error=str(error))
     raise RuntimeError(f"HTTPS 行情备用源请求失败：{error}")
+
+
+def _https_json(url, params, referer, timeout=12, retries=3):
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if host in _EM_PUSH_FAILOVER_HOSTS:
+        backup_url = url.replace(f"://{host}/", f"://{_EM_PUSH_BACKUP_HOST}/", 1)
+        now = time.monotonic()
+        with _EM_PUSH_COOLDOWN_LOCK:
+            in_cooldown = now < _EM_PUSH_COOLDOWN.get(host, 0.0)
+        if in_cooldown:
+            try:
+                return _https_json_direct(backup_url, params, referer, timeout=timeout, retries=max(1, min(retries, 2)))
+            except Exception as exc:
+                system_ops.record_source_result(backup_url, False, error=str(exc))
+                raise
+        try:
+            return _https_json_direct(url, params, referer, timeout=timeout, retries=retries)
+        except Exception as primary_exc:
+            with _EM_PUSH_COOLDOWN_LOCK:
+                _EM_PUSH_COOLDOWN[host] = time.monotonic() + _EM_PUSH_COOLDOWN_SEC
+            try:
+                data_out = _https_json_direct(backup_url, params, referer, timeout=timeout, retries=1)
+                system_ops.record_source_failover(host, _EM_PUSH_BACKUP_HOST, error=str(primary_exc))
+                return data_out
+            except Exception as backup_exc:
+                system_ops.record_source_result(url, False, error=str(primary_exc))
+                system_ops.record_source_result(backup_url, False, error=str(backup_exc))
+                raise primary_exc
+    try:
+        return _https_json_direct(url, params, referer, timeout=timeout, retries=retries)
+    except Exception as exc:
+        system_ops.record_source_result(url, False, error=str(exc))
+        raise
 
 
 def _tonghuashun_stock_list():

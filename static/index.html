@@ -4,8 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=234" />
+  <link rel="stylesheet" href="/static/app.css?v=235" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=171" />
+  <link rel="stylesheet" href="/static/system-health.css?v=3" />
   <script src="/static/access.js?v=1" defer></script>
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
@@ -13,7 +14,7 @@
   <script src="/static/app.js?v=233" defer></script>
   <script src="/static/review-toolbox.js?v=167" defer></script>
   <script src="/static/market-live.js?v=4" defer></script>
-  <script src="/static/system-health.js?v=1" defer></script>
+  <script src="/static/system-health.js?v=4" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -1368,12 +1369,13 @@
         </div>
 
         <div class="sync-section">
-          <div class="sys-ops-head">
-            <div class="section-title" style="margin:0">系统自诊与最近告警日志</div>
-            <button class="btn-ghost" id="btnSysRefreshHealth" type="button">刷新自诊</button>
-          </div>
-          <div id="sysHealthHost" class="sys-health-host">
-            <div class="sys-ops-muted">点击「刷新自诊」查看数据源连通状态与最近告警</div>
+          <div class="section-title">系统自诊与实时日志</div>
+          <div class="sync-form-row sys-summary-bar">
+            <div class="sys-summary-pill" id="sysSummaryPill">
+              <span class="sys-summary-dot" aria-hidden="true"></span>
+              <span id="sysSummaryText">正在读取运行状态…</span>
+            </div>
+            <button class="btn-ghost" id="btnSysOpenHealth" type="button" aria-haspopup="dialog" aria-controls="sysHealthDialog">打开全息自诊舱</button>
           </div>
         </div>
       </div>
@@ -1503,6 +1505,44 @@
       </button>
     </header>
     <div class="profile-dialog-body" id="profileDialogBody"></div>
+  </dialog>
+  <dialog class="sys-health-dialog" id="sysHealthDialog" aria-labelledby="sysHealthDialogTitle">
+    <div class="sys-deck">
+      <div class="sys-deck-grip" aria-hidden="true"></div>
+      <header class="sys-deck-topbar">
+        <div class="sys-deck-title-wrap">
+          <span class="sys-deck-sigil" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+              <circle cx="12" cy="12" r="9" opacity="0.55" />
+              <circle cx="12" cy="12" r="4.5" />
+              <path d="M12 3v3M12 18v3M3 12h3M18 12h3" />
+            </svg>
+          </span>
+          <div>
+            <h2 class="sys-deck-title" id="sysHealthDialogTitle">全息系统自诊与实时日志舱</h2>
+            <div class="sys-deck-sub mono">HOLOGRAPHIC TELEMETRY &amp; DIAGNOSTICS</div>
+          </div>
+        </div>
+        <div class="sys-deck-actions">
+          <button class="sys-holo-btn" id="btnSysRefreshHealth" type="button">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <path d="M21 3v6h-6" />
+            </svg>
+            <span>重新扫描</span>
+          </button>
+          <button class="sys-holo-close" id="btnSysCloseHealth" type="button" aria-label="关闭全息自诊舱">
+            <span>关闭</span>
+            <kbd>Esc</kbd>
+          </button>
+        </div>
+      </header>
+      <div class="sys-deck-scroll">
+        <div id="sysHealthHost" class="sys-health-host">
+          <div class="sys-ops-muted">正在启动全息链路诊断…</div>
+        </div>
+      </div>
+    </div>
   </dialog>
   <div class="toast-host" id="toastHost" role="status" aria-live="polite"></div>
 </body>

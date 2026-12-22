@@ -18,11 +18,14 @@ ops.renderSystemHealth(host, {
 });
 
 assert.ok(host.innerHTML.includes("12.34 MB"), "should display DB size");
+assert.ok(host.innerHTML.includes("50,000"), "should format large row counts cleanly");
 assert.ok(host.innerHTML.includes("qt.gtimg.cn"), "should render upstream source host");
 assert.ok(host.innerHTML.includes("35ms"), "should render latency");
 assert.ok(host.innerHTML.includes("异常"), "should render error status label");
+assert.ok(host.innerHTML.includes("sys-orb-svg"), "should render holographic health ring");
 assert.ok(!host.innerHTML.includes("<script>"), "must escape HTML in log messages");
 assert.ok(!host.innerHTML.includes("<img src=x"), "must escape HTML in source error tooltips");
+assert.ok(ops.computeHealthScore([], []) === 100, "healthy empty state scores 100");
 
 ops.renderSystemHealth(host, null);
 assert.ok(host.innerHTML.includes("暂不可用"), "should handle null payload gracefully");

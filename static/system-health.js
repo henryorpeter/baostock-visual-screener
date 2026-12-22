@@ -1,4 +1,4 @@
-// Standalone modular frontend panel for personal data backup, cache maintenance, and system health.
+// Standalone modular frontend panel for personal data backup, cache maintenance, and futuristic system diagnostics.
 (function (root, factory) {
   const api = factory();
   if (typeof module === "object" && module.exports) module.exports = api;
@@ -19,53 +19,161 @@
       .replace(/'/g, "&#39;");
   }
 
+  function fmtInt(n) {
+    const v = Number(n ?? 0);
+    return Number.isFinite(v) ? Math.round(v).toLocaleString("zh-CN") : "0";
+  }
+
   function statusLabel(status) {
     if (status === "error") return "异常";
     if (status === "degraded") return "波动";
+    if (status === "failover") return "已切备用";
     return "正常";
+  }
+
+  function computeHealthScore(sources, logs) {
+    let score = 100;
+    const total = sources.length;
+    if (total > 0) {
+      const errCnt = sources.filter((s) => s.status === "error").length;
+      const warnCnt = sources.filter((s) => s.status === "degraded").length;
+      const foCnt = sources.filter((s) => s.status === "failover").length;
+      score -= Math.round(((errCnt * 1.0 + warnCnt * 0.45 + foCnt * 0.1) / total) * 55);
+    }
+    const errLogs = logs.filter((l) => l.level === "ERROR" || l.level === "CRITICAL").length;
+    score -= Math.min(25, errLogs * 5);
+    return Math.max(12, Math.min(100, score));
+  }
+
+  function latencyBarWidth(src) {
+    if (src.status === "error") return 100;
+    if (src.status === "failover") return 42;
+    if (src.status === "degraded" && src.last_latency_ms == null) return 68;
+    const ms = Number(src.last_latency_ms ?? 180);
+    if (!Number.isFinite(ms) || ms <= 0) return 22;
+    return Math.max(14, Math.min(100, Math.round((ms / 1800) * 100)));
   }
 
   function renderSystemHealth(host, data) {
     if (!host) return;
     if (!data || typeof data !== "object") {
-      host.innerHTML = `<div class="sys-ops-muted">系统自诊数据暂不可用，请点击「刷新自诊」重试</div>`;
+      host.innerHTML = `<div class="sys-ops-muted">系统自诊数据暂不可用，请点击右上角「重新扫描」重试</div>`;
       return;
     }
     const counts = data.table_counts || {};
-    const residentState = data.resident?.enabled ? "常驻已启" : "常驻未启";
+    const sources = Array.isArray(data.sources) ? data.sources : [];
+    const logs = Array.isArray(data.logs) ? data.logs : [];
+    const residentEnabled = Boolean(data.resident?.enabled);
+
+    const errSrc = sources.filter((s) => s.status === "error").length;
+    const warnSrc = sources.filter((s) => s.status === "degraded").length;
+    const foSrc = sources.filter((s) => s.status === "failover").length;
+    const okSrc = sources.length - errSrc - warnSrc - foSrc;
+    const score = computeHealthScore(sources, logs);
+    const overallCls = errSrc > 0 ? "is-err" : warnSrc > 0 || logs.length > 0 ? "is-warn" : "is-ok";
+    const overallTag = errSrc > 0 ? "链路告警" : warnSrc > 0 ? "轻度波动" : foSrc > 0 ? "容灾在线" : "全链路在线";
+    const overallDesc = errSrc > 0
+      ? `${errSrc} 个节点异常 · ${okSrc}/${sources.length} 稳定`
+      : warnSrc > 0
+        ? `${warnSrc} 个上游节点波动 · 其余 ${okSrc + foSrc} 节点可用`
+        : foSrc > 0
+          ? `主链遇限流已自动切备用（${foSrc} 节点容灾中 · 数据正常）`
+          : sources.length
+            ? `${sources.length} 个行情节点全部响应稳定`
+            : "待命中 · 产生行情请求后自动绘出链路状态";
+
+    const radius = 30;
+    const circum = 2 * Math.PI * radius;
+    const dashOffset = (circum * (1 - score / 100)).toFixed(2);
+    const gradId = "sysOrbGrad";
+
+    const heroHtml = `
+      <div class="sys-hero-core">
+        <div class="sys-orb-wrap" title="综合健康评分 ${score}%">
+          <svg class="sys-orb-svg" viewBox="0 0 80 80" aria-hidden="true">
+            <defs>
+              <linearGradient id="${gradId}" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#38bdf8" />
+                <stop offset="55%" stop-color="#a855f7" />
+                <stop offset="100%" stop-color="#f472b6" />
+              </linearGradient>
+            </defs>
+            <circle cx="40" cy="40" r="36" fill="none" stroke="rgba(125,211,252,0.22)" stroke-width="1" stroke-dasharray="3 5" class="sys-orb-orbit" />
+            <circle cx="40" cy="40" r="${radius}" fill="none" stroke="rgba(148,163,184,0.18)" stroke-width="5" />
+            <circle cx="40" cy="40" r="${radius}" fill="none" stroke="url(#${gradId})" stroke-width="5" stroke-linecap="round"
+              stroke-dasharray="${circum.toFixed(2)}" stroke-dashoffset="${dashOffset}" transform="rotate(-90 40 40)" class="sys-orb-arc" />
+          </svg>
+          <div class="sys-orb-center">
+            <span class="sys-orb-score mono">${score}</span>
+            <span class="sys-orb-unit">健康度</span>
+          </div>
+        </div>
+        <div class="sys-hero-info">
+          <div class="sys-hero-status">
+            <span>${escHtml(overallDesc)}</span>
+            <span class="sys-hero-pill ${overallCls}">${escHtml(overallTag)}</span>
+          </div>
+          <div class="sys-hero-meta mono">
+            <span>快照 ${escHtml(data.updated_at || "--")}</span>
+            <span>库体积 ${Number(data.db_mb || 0).toFixed(2)} MB</span>
+            <span>后台常驻 ${residentEnabled ? "已开启" : "未开启"}</span>
+          </div>
+        </div>
+        <div class="sys-hero-pulse mono">
+          <span class="sys-live-beacon ${overallCls}" aria-hidden="true"></span>
+          <span>TELEMETRY LIVE</span>
+        </div>
+      </div>`;
+
     const summaryItems = [
-      ["库体积", `${Number(data.db_mb || 0).toFixed(2)} MB`],
-      ["自选股", `${counts.watchlist ?? 0} 只`],
-      ["模拟持仓", `${counts.paper_positions ?? 0} 只`],
-      ["交割单", `${counts.paper_trades ?? 0} 笔`],
-      ["日线记录", `${counts.daily ?? 0}`],
-      ["档案缓存", `${counts.stock_profile ?? 0}`],
-      ["后台服务", residentState],
+      ["库体积", `${Number(data.db_mb || 0).toFixed(2)} MB`, true],
+      ["日线记录", fmtInt(counts.daily), true],
+      ["自选股", `${fmtInt(counts.watchlist)} 只`, false],
+      ["模拟持仓", `${fmtInt(counts.paper_positions)} 只`, false],
+      ["交割单", `${fmtInt(counts.paper_trades)} 笔`, false],
+      ["档案缓存", fmtInt(counts.stock_profile), false],
+      ["后台服务", residentEnabled ? "常驻已启" : "常驻未启", false],
     ];
     const summaryHtml = `<div class="sys-ops-summary">${summaryItems
-      .map(([k, v]) => `<div class="sys-ops-stat"><span>${escHtml(k)}</span><strong class="mono">${escHtml(v)}</strong></div>`)
+      .map(([k, v, accent]) => `<div class="sys-ops-stat${accent ? " is-accent" : ""}"><span>${escHtml(k)}</span><strong class="mono">${escHtml(v)}</strong></div>`)
       .join("")}</div>`;
 
-    const sources = Array.isArray(data.sources) ? data.sources : [];
     const sourcesHtml = sources.length
       ? `<div class="sys-ops-sources">${sources
           .map((s) => {
-            const cls = s.status === "error" ? "is-err" : s.status === "degraded" ? "is-warn" : "is-ok";
-            const lat = s.last_latency_ms != null ? ` ${s.last_latency_ms}ms` : "";
-            const meta = s.status === "ok"
-              ? `成功 ${s.ok_count}${lat}`
-              : `连续失败 ${s.consecutive_err} · ${s.last_error || "请求异常"}`;
-            return `<div class="sys-src-pill ${cls}" title="${escHtml(meta)}">
-              <span class="sys-src-dot" aria-hidden="true"></span>
-              <span class="sys-src-host mono">${escHtml(s.host)}</span>
-              <span class="sys-src-state">${escHtml(statusLabel(s.status))}${escHtml(lat)}</span>
+            const cls = s.status === "error" ? "is-err" : s.status === "degraded" ? "is-warn" : s.status === "failover" ? "is-fo" : "is-ok";
+            const latTxt = s.last_latency_ms != null ? `${s.last_latency_ms}ms` : "--";
+            const barW = latencyBarWidth(s);
+            const metaTip = s.status === "ok"
+              ? `成功 ${s.ok_count} · 延迟 ${latTxt}`
+              : s.status === "failover"
+                ? `已自动无缝切至 ${s.failover_to || "备用节点"}（5 分钟冷却后重探）`
+                : `连续失败 ${s.consecutive_err} · ${s.last_error || "请求异常"}`;
+            const errRow = s.status === "failover"
+              ? `<div class="sys-src-fo-note">已自动切至 ${escHtml(s.failover_to || "备用节点")} · 5 分钟冷却</div>`
+              : s.status !== "ok" && s.last_error
+                ? `<div class="sys-src-err-note" title="${escHtml(s.last_error)}">${escHtml(s.last_error)}</div>`
+                : "";
+            return `<div class="sys-src-card ${cls}" title="${escHtml(metaTip)}">
+              <div class="sys-src-top">
+                <div class="sys-src-host-wrap">
+                  <span class="sys-live-beacon ${cls}" aria-hidden="true"></span>
+                  <span class="sys-src-host mono">${escHtml(s.host)}</span>
+                </div>
+                <span class="sys-src-badge">${escHtml(statusLabel(s.status))}</span>
+              </div>
+              <div class="sys-src-bar-track"><div class="sys-src-bar-fill" style="width:${barW}%"></div></div>
+              <div class="sys-src-foot mono">
+                <span>延迟 ${escHtml(latTxt)}</span>
+                <span>成功 ${fmtInt(s.ok_count)}${s.err_count ? ` · 失败 ${fmtInt(s.err_count)}` : ""}</span>
+              </div>
+              ${errRow}
             </div>`;
           })
           .join("")}</div>`
       : `<div class="sys-ops-muted">本次启动后尚未产生外部行情请求记录</div>`;
 
-    const logs = Array.isArray(data.logs) ? data.logs : [];
-    const logsHtml = logs.length
+    const logsBody = logs.length
       ? `<div class="sys-log-list">${logs
           .map(
             (item) => `<div class="sys-log-row ${item.level === "ERROR" || item.level === "CRITICAL" ? "is-err" : "is-warn"}">
@@ -75,13 +183,29 @@
             </div>`
           )
           .join("")}</div>`
-      : `<div class="sys-ops-muted">暂无后端告警或错误日志</div>`;
+      : `<div class="sys-log-calm"><span class="sys-live-beacon is-ok" aria-hidden="true"></span><span>系统运行静默 · 当前无后端告警或错误日志</span></div>`;
+
+    const logsHtml = `
+      <div class="sys-log-console">
+        <div class="sys-log-bar mono">
+          <span class="sys-log-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span>RING BUFFER · ${logs.length} / 100 EVENTS</span>
+        </div>
+        ${logsBody}
+      </div>`;
 
     host.innerHTML = `
+      ${heroHtml}
       ${summaryHtml}
-      <div class="sys-ops-subhead"><span>上游数据源状态</span><span class="mono">${escHtml(data.updated_at || "")}</span></div>
+      <div class="sys-ops-subhead">
+        <span class="sys-ops-subhead-label">上游行情星链节点</span>
+        <span class="mono">${okSrc}/${sources.length} 正常</span>
+      </div>
       ${sourcesHtml}
-      <div class="sys-ops-subhead"><span>最近告警 / 错误日志</span><span class="mono">${logs.length} 条</span></div>
+      <div class="sys-ops-subhead">
+        <span class="sys-ops-subhead-label">实时告警与异常流</span>
+        <span class="mono">${logs.length} 条</span>
+      </div>
       ${logsHtml}`;
   }
 
@@ -101,18 +225,59 @@
     return data;
   }
 
+  function updateSummaryBar(data) {
+    if (typeof document === "undefined") return;
+    const pill = document.getElementById("sysSummaryPill");
+    const txt = document.getElementById("sysSummaryText");
+    if (!pill || !txt) return;
+    if (!data || typeof data !== "object") {
+      pill.className = "sys-summary-pill is-warn";
+      txt.textContent = "自诊状态暂不可用 · 可点击右侧进入重扫";
+      return;
+    }
+    const sources = Array.isArray(data.sources) ? data.sources : [];
+    const logs = Array.isArray(data.logs) ? data.logs : [];
+    const errSrc = sources.filter((s) => s.status === "error").length;
+    const warnSrc = sources.filter((s) => s.status === "degraded").length;
+    const okSrc = sources.length - errSrc - warnSrc;
+    const score = computeHealthScore(sources, logs);
+    const cls = errSrc > 0 ? "is-err" : warnSrc > 0 || logs.length > 0 ? "is-warn" : "is-ok";
+    pill.className = `sys-summary-pill ${cls}`;
+    const nodeTxt = sources.length ? `${okSrc}/${sources.length} 节点正常` : "待采集节点";
+    txt.textContent = `健康度 ${score} · ${nodeTxt} · ${logs.length} 条告警 · 库 ${Number(data.db_mb || 0).toFixed(1)} MB`;
+  }
+
   async function refreshHealth() {
     const host = typeof document !== "undefined" ? document.getElementById("sysHealthHost") : null;
-    if (!host) return null;
+    const btn = typeof document !== "undefined" ? document.getElementById("btnSysRefreshHealth") : null;
+    btn?.classList.add("is-spinning");
     try {
       const data = await fetchJson("/api/system/health");
-      renderSystemHealth(host, data);
+      updateSummaryBar(data);
+      if (host) renderSystemHealth(host, data);
       return data;
     } catch (err) {
-      renderSystemHealth(host, null);
+      updateSummaryBar(null);
+      if (host) renderSystemHealth(host, null);
       setStatus(`刷新自诊失败：${err.message}`, true);
       return null;
+    } finally {
+      btn?.classList.remove("is-spinning");
     }
+  }
+
+  function openHealthDialog() {
+    if (typeof document === "undefined") return;
+    const dialog = document.getElementById("sysHealthDialog");
+    if (!dialog) return;
+    if (!dialog.open) dialog.showModal();
+    refreshHealth();
+  }
+
+  function closeHealthDialog() {
+    if (typeof document === "undefined") return;
+    const dialog = document.getElementById("sysHealthDialog");
+    if (dialog?.open) dialog.close();
   }
 
   async function exportBackup() {
@@ -216,12 +381,21 @@
     });
     document.getElementById("btnSysPruneCache")?.addEventListener("click", pruneCache);
     document.getElementById("btnSysRefreshHealth")?.addEventListener("click", refreshHealth);
+    document.getElementById("btnSysOpenHealth")?.addEventListener("click", openHealthDialog);
+    document.getElementById("btnSysCloseHealth")?.addEventListener("click", closeHealthDialog);
+    const dialog = document.getElementById("sysHealthDialog");
+    dialog?.addEventListener("click", (e) => {
+      if (e.target === dialog) dialog.close();
+    });
   }
 
   return {
     escHtml,
+    computeHealthScore,
     renderSystemHealth,
     refreshHealth,
+    openHealthDialog,
+    closeHealthDialog,
     exportBackup,
     restoreBackupFile,
     pruneCache,

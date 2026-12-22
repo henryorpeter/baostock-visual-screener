@@ -119,21 +119,53 @@ def record_source_result(url_or_host, ok, *, error="", latency_ms=None):
         if ok:
             entry["ok_count"] += 1
             entry["consecutive_err"] = 0
+            entry["failover_to"] = ""
             entry["last_ok_at"] = now_str
             entry["last_ok_ts"] = now_ts
         else:
             entry["err_count"] += 1
             entry["consecutive_err"] += 1
+            entry["failover_to"] = ""
             entry["last_err_at"] = now_str
             entry["last_err_ts"] = now_ts
             entry["last_error"] = redact_secrets(error)[:200]
+
+
+def record_source_failover(primary_host, backup_host, *, error=""):
+    """主节点被上游限流/断开但已自动无缝切至备用节点时，记录为已切备用而非红警故障。"""
+    host = _host_from_url(primary_host)
+    if not host:
+        return
+    now_str = datetime.now(_CHINA_TZ).strftime("%H:%M:%S")
+    now_ts = time.time()
+    with _SRC_LOCK:
+        entry = _SOURCE_STATS.setdefault(host, {
+            "host": host,
+            "ok_count": 0,
+            "err_count": 0,
+            "consecutive_err": 0,
+            "failover_to": "",
+            "last_ok_at": "",
+            "last_ok_ts": 0.0,
+            "last_err_at": "",
+            "last_err_ts": 0.0,
+            "last_error": "",
+            "last_latency_ms": None,
+        })
+        entry["consecutive_err"] = 0
+        entry["failover_to"] = _host_from_url(backup_host)
+        entry["last_err_at"] = now_str
+        entry["last_err_ts"] = now_ts
+        entry["last_error"] = redact_secrets(error)[:200]
 
 
 def source_health_snapshot():
     with _SRC_LOCK:
         rows = []
         for item in _SOURCE_STATS.values():
-            if item["consecutive_err"] >= 3:
+            if item.get("failover_to"):
+                status = "failover"
+            elif item["consecutive_err"] >= 3:
                 status = "error"
             elif item["consecutive_err"] >= 1:
                 status = "degraded"
@@ -142,6 +174,7 @@ def source_health_snapshot():
             rows.append({
                 "host": item["host"],
                 "status": status,
+                "failover_to": item.get("failover_to") or "",
                 "ok_count": item["ok_count"],
                 "err_count": item["err_count"],
                 "consecutive_err": item["consecutive_err"],
@@ -150,7 +183,7 @@ def source_health_snapshot():
                 "last_error": item["last_error"],
                 "last_latency_ms": item["last_latency_ms"],
             })
-    order = {"error": 0, "degraded": 1, "ok": 2}
+    order = {"error": 0, "degraded": 1, "failover": 2, "ok": 3}
     rows.sort(key=lambda r: (order.get(r["status"], 9), -(r["err_count"]), r["host"]))
     return rows
 
