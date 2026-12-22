@@ -1894,3 +1894,111 @@ def test_audit_regressions_chan_box_atr_notify_and_adjust(paper_db, monkeypatch)
     ma25 = arr.copy(); ma25[:24] = np.nan; ma25[30] = np.nan
     trimmed = pt.engine._trim_indicators((arr,) * 10 + (ma25,) + (arr,) * 8)
     assert trimmed is not None and len(trimmed[0]) == 16 and np.isnan(trimmed[10][6])
+
+
+def test_paper_hardening_guards_exrights_suspended_concepts_confirm_and_benchmark(paper_db, monkeypatch):
+    dates = _seed_synthetic_market(days=90)
+    next_day = (pd.Timestamp(dates[-1]) + pd.offsets.BDay(1)).strftime("%Y-%m-%d")
+    now = datetime.fromisoformat(next_day + "T10:15:00").replace(tzinfo=pt._CHINA_TZ)
+    monkeypatch.setattr(pt, "_now_cn", lambda: now)
+    monkeypatch.setattr(pt.sync, "fetch_index_quote", lambda *a, **kw: {})
+
+    with db.connect() as conn:
+        c1 = float(conn.execute("SELECT close FROM daily WHERE code='sh.600519' AND date=?", (dates[-1],)).fetchone()[0])
+        c2 = float(conn.execute("SELECT close FROM daily WHERE code='sz.002361' AND date=?", (dates[-1],)).fetchone()[0])
+        c3 = float(conn.execute("SELECT close FROM daily WHERE code='sh.600036' AND date=?", (dates[-1],)).fetchone()[0])
+
+    # 1. block_limit_up_buy rejects limit-up and zero-ask quotes while allowing normal books.
+    cfg_lim = pt.save_config({
+        "use_drawing_filter": False, "max_positions": 5, "max_pos_pct": 25.0, "min_score": 0,
+        "block_limit_up_buy": True,
+    })
+    item1 = dict(code="sh.600519", name="测试龙头", signal_date=dates[-1], strategy_main="2560战法",
+                 score=80.0, reason="信号", strategies=["2560战法"], amount_yi=2.0, draw_note="")
+    q1 = dict(price=c1, prev_close=c1, pctChg=0.0, date=next_day, source="腾讯行情",
+              quote_ts=now.strftime("%Y%m%d%H%M%S"), tradable=True, is_st=False, name="测试龙头",
+              limit_up=round(c1 * 1.1, 2), limit_down=round(c1 * 0.9, 2), ask_vol=1000.0)
+    assert pt._buy_approval(item1, q1, cfg_lim, 100000.0, [])["allowed"]
+    assert not pt._buy_approval(item1, {**q1, "price": q1["limit_up"], "pctChg": 10.0}, cfg_lim, 100000.0, [])["allowed"]
+    assert not pt._buy_approval(item1, {**q1, "ask_vol": 0.0}, cfg_lim, 100000.0, [])["allowed"]
+
+    # 2. Ex-rights gap (>1.5% prev_close vs prior daily close) pauses mechanical stop-loss.
+    db.paper_account_reset(100000.0)
+    db.paper_execute_buy(
+        {"code": "sh.600519", "name": "除权股", "shares": 100, "cost_price": c1, "buy_fee": 5.0,
+         "buy_date": dates[-2], "buy_strategy": "2560战法", "buy_reason": "测试", "stop_loss": round(c1 * 0.95, 2),
+         "take_profit": None, "high_water": c1, "score": 80.0, "draw_note": "", "exit_plan": ""},
+        {"trade_date": dates[-2], "trade_time": "10:00:00", "code": "sh.600519", "name": "除权股",
+         "price": c1, "shares": 100, "amount": round(c1 * 100, 2), "fee": 5.0, "strategy": "2560战法", "reason": "买"},
+        round(100000.0 - c1 * 100 - 5.0, 2),
+    )
+    mgr = pt.get_manager()
+    ex_prev = round(c1 * 0.7, 2)
+    ex_q = dict(q1, price=ex_prev, prev_close=ex_prev, limit_up=round(ex_prev * 1.1, 2), limit_down=round(ex_prev * 0.9, 2))
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {"sh.600519": dict(ex_q)})
+    res_ex = mgr.run_cycle(manual=True, allow_buy=False)
+    assert any("疑似除权除息" in a for a in res_ex["actions"]), res_ex
+    assert len(db.paper_positions_load()) == 1
+
+    # 3. Suspended holding does not block new entries; max_per_concept & strict_sector_guard enforce limits.
+    db.paper_account_reset(100000.0)
+    db.paper_execute_buy(
+        {"code": "sh.600519", "name": "停牌股", "shares": 100, "cost_price": c1, "buy_fee": 5.0,
+         "buy_date": dates[-2], "buy_strategy": "2560战法", "buy_reason": "测试", "stop_loss": round(c1 * 0.9, 2),
+         "take_profit": None, "high_water": c1, "score": 80.0, "draw_note": "", "exit_plan": ""},
+        {"trade_date": dates[-2], "trade_time": "10:00:00", "code": "sh.600519", "name": "停牌股",
+         "price": c1, "shares": 100, "amount": round(c1 * 100, 2), "fee": 5.0, "strategy": "2560战法", "reason": "买"},
+        round(100000.0 - c1 * 100 - 5.0, 2),
+    )
+    db.stock_profile_save("sh.600519", {"industries": ["电子"], "region": "广东", "concepts": ["低空经济"], "themes": []})
+    db.stock_profile_save("sz.002361", {"industries": ["机械"], "region": "安徽", "concepts": ["低空经济"], "themes": []})
+    pt.save_config({
+        "enabled": True, "use_drawing_filter": False, "max_positions": 5, "max_pos_pct": 25.0, "min_score": 0,
+        "max_per_concept": 1, "strict_sector_guard": True, "block_limit_up_buy": False,
+    })
+    item2 = dict(code="sz.002361", name="同概念股", signal_date=dates[-1], strategy_main="2560战法",
+                 score=90.0, reason="信号", strategies=["2560战法"], amount_yi=2.0, draw_note="", concepts=["低空经济"])
+    item3 = dict(code="sh.600036", name="无档案股", signal_date=dates[-1], strategy_main="2560战法",
+                 score=85.0, reason="信号", strategies=["2560战法"], amount_yi=2.0, draw_note="")
+    monkeypatch.setattr(pt, "select_good_stocks", lambda **kw: {"items": [item2, item3], "date": dates[-1]})
+    monkeypatch.setattr(pt.sync, "fetch_stock_profile", lambda code, force=False: {"available": False, "code": code, "industries": [], "concepts": [], "themes": []})
+    q_susp = dict(price=c1, prev_close=c1, pctChg=0.0, date=next_day, source="腾讯行情",
+                  quote_ts=now.strftime("%Y%m%d%H%M%S"), tradable=False, suspended=True, is_st=False, name="停牌股",
+                  limit_up=round(c1 * 1.1, 2), limit_down=round(c1 * 0.9, 2))
+    q2 = dict(q1, price=c2, prev_close=c2, name="同概念股", limit_up=round(c2 * 1.1, 2), limit_down=round(c2 * 0.9, 2))
+    q3 = dict(q1, price=c3, prev_close=c3, name="无档案股", limit_up=round(c3 * 1.1, 2), limit_down=round(c3 * 0.9, 2))
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {"sh.600519": q_susp, "sz.002361": q2, "sh.600036": q3})
+    monkeypatch.setattr(mgr, "_dispatch_notify_async", lambda *a, **kw: None)
+    res_con = mgr.run_cycle(manual=True, allow_buy=True)
+    assert any("停牌持仓" in a for a in res_con["actions"]), res_con
+    assert any("同概念「低空经济」" in a for a in res_con["actions"]), res_con
+    assert any("概念档案缺失" in a for a in res_con["actions"]), res_con
+
+    # 4. apply_guards_to_tail enforces account cooldown on tail mode too.
+    pt.save_config({"apply_guards_to_tail": True, "loss_streak_limit": 1, "cooldown_days": 2, "tail_nextday_enabled": True})
+    monkeypatch.setattr(pt, "_now_cn", lambda: datetime.fromisoformat(next_day + "T14:46:00").replace(tzinfo=pt._CHINA_TZ))
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT INTO paper_trades(trade_date,trade_time,code,name,action,price,shares,amount,fee,pnl,pnl_pct,strategy,reason) "
+            "VALUES (?,?,?,?,'SELL',10,100,1000,5,-50,-5,'2560战法','止损')",
+            (dates[-1], "14:00:00", "sh.600999", "亏损股"),
+        )
+    res_tail = mgr.run_cycle(manual=False, allow_buy=True, mode="tail")
+    assert any("账户冷静期" in a for a in res_tail["actions"]), res_tail
+
+    # 5. confirm_streaks persists across restart and clears on reset; live equity benchmark & by_mode attribution work.
+    mgr._save_confirm_streaks(next_day, {(next_day, "sh.600002"): ("20261210100000", 1)})
+    assert mgr._load_confirm_streaks(next_day) == {(next_day, "sh.600002"): ("20261210100000", 1)}
+    db.paper_equity_upsert(dates[-2], 100000.0, 0.0, 100000.0, 0.0, 0, 3000.0)
+    db.paper_equity_upsert(dates[-1], 101500.0, 0.0, 101500.0, 1.5, 0, 3030.0)
+    tm = pt._trade_metrics([
+        {"action": "SELL", "pnl": 200.0, "pnl_pct": 2.0, "fee": 5.0, "strategy": "2560战法"},
+        {"action": "SELL", "pnl": -80.0, "pnl_pct": -1.0, "fee": 5.0, "strategy": "2560战法 · 爱坤战法"},
+    ])
+    assert {r["mode"] for r in tm["by_mode"]} == {"普通策略", "爱坤战法"}
+    st = mgr.get_state(with_live_quotes=False)
+    assert st["metrics"].get("benchmark_name") == "上证指数"
+    assert st["metrics"].get("benchmark_return_pct") is not None
+    assert any("bench_pct" in r for r in st["equity"])
+    mgr.reset_account(100000.0)
+    assert mgr._load_confirm_streaks(next_day) == {}

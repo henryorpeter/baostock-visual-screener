@@ -1113,15 +1113,18 @@
                 <label class="pt-field"><span class="pt-field-lbl">当日追高上限(%)<i class="pt-help pt-help-r" tabindex="0" data-tip="当日涨幅已超过此值不再追高买入，填 0 不限，短线建议 7%。">?</i></span><input type="number" id="ptMaxChase" min="0" max="20" step="0.5" value="0" /></label>
               </div>
               <label class="pt-field"><span class="pt-field-lbl">近5日累涨上限(%)<i class="pt-help pt-help-l" tabindex="0" data-tip="过滤近5个交易日已累计大涨的透支高位股，填 0 不限，建议 20%。">?</i></span><input type="number" id="ptMax5dGain" min="0" max="80" step="5" value="0" /></label>
+              <label class="switch-row"><input type="checkbox" id="ptBlockLimitUp" /><span>封死涨停 / 一字板拒买<i class="pt-help pt-help-l" tabindex="0" data-tip="达到涨停价或卖盘挂单量为 0 时禁止模拟成交，避免把实盘排不进的板算作虚高收益。">?</i></span></label>
             </div>
 
             <div class="pt-adv-group">
               <div class="pt-adv-group-title">分时、板块与确认</div>
               <label class="switch-row"><input type="checkbox" id="ptVwapGuard" /><span>分时均价(VWAP)上方买入<i class="pt-help pt-help-l" tabindex="0" data-tip="买入瞬间要求现价站稳当日分时均价线上方，避免买在弱势水下震荡。">?</i></span></label>
-              <div class="pt-adv-row2">
+              <div class="pt-adv-row3">
                 <label class="pt-field"><span class="pt-field-lbl">日内回落上限(%)<i class="pt-help" tabindex="0" data-tip="现价距当日最高点已回落超该比例则放弃买入（防长上影钓鱼线），填 0 不限，建议 2%。">?</i></span><input type="number" id="ptMaxPullback" min="0" max="15" step="0.5" value="0" /></label>
-                <label class="pt-field"><span class="pt-field-lbl">同行业最多持仓<i class="pt-help pt-help-r" tabindex="0" data-tip="同一行业板块最多同时持有几只股票（防集中踩雷），填 0 不限，小账户建议 1。">?</i></span><input type="number" id="ptMaxPerInd" min="0" max="10" step="1" value="0" /></label>
+                <label class="pt-field"><span class="pt-field-lbl">同行业最多<i class="pt-help" tabindex="0" data-tip="同一行业板块最多同时持有几只股票（防集中踩雷），填 0 不限，小账户建议 1。">?</i></span><input type="number" id="ptMaxPerInd" min="0" max="10" step="1" value="0" /></label>
+                <label class="pt-field"><span class="pt-field-lbl">同概念最多<i class="pt-help pt-help-r" tabindex="0" data-tip="同一核心概念最多同时持有几只股票（防跨行业同题材集中踩雷），填 0 不限，建议 2。">?</i></span><input type="number" id="ptMaxPerConcept" min="0" max="10" step="1" value="0" /></label>
               </div>
+              <label class="switch-row"><input type="checkbox" id="ptStrictSector" /><span>档案缺失时保守跳过<i class="pt-help pt-help-l" tabindex="0" data-tip="开启行业/概念限额后，若外部档案超时缺失则保守跳过该股，不静默放行。">?</i></span></label>
               <label class="switch-row"><input type="checkbox" id="ptHotSectorOnly" /><span>仅买强势板块共振<i class="pt-help pt-help-l" tabindex="0" data-tip="硬过滤非主线杂毛股：仅保留当日涨幅或主力净流入前 N 板块内的个股。">?</i></span></label>
               <div class="pt-adv-row3">
                 <label class="pt-field"><span class="pt-field-lbl">强势前N板块</span><input type="number" id="ptHotSectorN" min="5" max="30" step="1" value="15" /></label>
@@ -1147,6 +1150,7 @@
                 <label class="pt-field"><span class="pt-field-lbl">5日回撤停买(%)<i class="pt-help" tabindex="0" data-tip="近5日账户净值回撤超此比例触发冷静期，填 0 关闭，建议 5%。">?</i></span><input type="number" id="ptWeekDd" min="0" max="30" step="0.5" value="0" /></label>
                 <label class="pt-field"><span class="pt-field-lbl">冷静期(日)</span><input type="number" id="ptCooldownDays" min="1" max="5" step="1" value="1" /></label>
               </div>
+              <label class="switch-row"><input type="checkbox" id="ptTailRiskGuards" /><span>风控同步约束爱坤战法<i class="pt-help pt-help-l" tabindex="0" data-tip="开启后，大盘熔断、连亏/回撤冷静期及同行业/概念上限也会同步约束爱坤尾盘开仓。">?</i></span></label>
             </div>
           </div>
         </details>

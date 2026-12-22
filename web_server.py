@@ -1758,6 +1758,7 @@ async def api_paper_config(request):
         "enabled", "tail_nextday_enabled", "use_drawing_filter", "exclude_st", "exclude_gem_star",
         "notify_enabled", "clear_token", "market_guard_enabled", "vwap_guard_enabled",
         "hot_sector_only", "atr_sizing_enabled", "partial_tp_enabled",
+        "block_limit_up_buy", "strict_sector_guard", "apply_guards_to_tail",
     ):
         if bkey in body and not isinstance(body[bkey], bool):
             return JSONResponse({"error": f"{bkey} 参数必须为布尔值"}, status_code=400)

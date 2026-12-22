@@ -87,6 +87,10 @@ DEFAULT_CONFIG = {
     "buy_start_time": "",
     "max_chase_pct": 0.0,
     "max_per_industry": 0,
+    "max_per_concept": 0,
+    "strict_sector_guard": False,
+    "block_limit_up_buy": False,
+    "apply_guards_to_tail": False,
     "loss_streak_limit": 0,
     "week_drawdown_limit": 0.0,
     "cooldown_days": 1,
@@ -258,6 +262,14 @@ def _buy_approval(item, quote, cfg, cash, remaining):
     error = _board_entry_error(quote["price"], quote.get("limit_up"), quote.get("limit_down"), no_price_limit=quote.get("no_price_limit"))
     if error:
         return denied(error)
+    if cfg.get("block_limit_up_buy"):
+        ask_vol = quote.get("ask_vol")
+        if is_limit_up(item["code"], str(quote.get("name") or item["name"]), quote.get("pctChg"),
+                       price=quote["price"], limit_up_px=quote.get("limit_up"), trade_date=quote.get("date"),
+                       no_price_limit=quote.get("no_price_limit"), prev_close=quote.get("prev_close")):
+            return denied("已开启封板拒买：当前处于涨停价，实盘可能无法排单成交")
+        if _finite(ask_vol) and float(ask_vol) <= 0:
+            return denied("已开启封板拒买：盘口卖盘挂单量为 0，暂不模拟成交")
     if cfg.get("_budget_mode") != "tail":
         error = _check_vwap_pullback(quote, cfg)
         if error:
@@ -601,6 +613,7 @@ def _normalize_config(raw):
         "use_drawing_filter", "exclude_st", "exclude_gem_star", "notify_enabled",
         "market_guard_enabled", "vwap_guard_enabled", "hot_sector_only",
         "atr_sizing_enabled", "partial_tp_enabled",
+        "block_limit_up_buy", "strict_sector_guard", "apply_guards_to_tail",
     ):
         if isinstance(raw.get(bkey), bool):
             cfg[bkey] = raw[bkey]
@@ -610,6 +623,7 @@ def _normalize_config(raw):
     cfg["buy_start_time"] = bst_norm
     cfg["max_chase_pct"] = _clamp_float(raw.get("max_chase_pct"), cfg["max_chase_pct"], 0.0, 20.0)
     cfg["max_per_industry"] = _clamp_int(raw.get("max_per_industry"), cfg["max_per_industry"], 0, 10)
+    cfg["max_per_concept"] = _clamp_int(raw.get("max_per_concept"), cfg["max_per_concept"], 0, 10)
     cfg["loss_streak_limit"] = _clamp_int(raw.get("loss_streak_limit"), cfg["loss_streak_limit"], 0, 10)
     cfg["week_drawdown_limit"] = _clamp_float(raw.get("week_drawdown_limit"), cfg["week_drawdown_limit"], 0.0, 30.0)
     cfg["cooldown_days"] = _clamp_int(raw.get("cooldown_days"), cfg["cooldown_days"], 1, 5)
@@ -1783,37 +1797,47 @@ def _trade_metrics(trades):
     realized_pnl = round(sum(float(t["pnl"]) for t in sells), 2)
     total_fees = round(sum(float(t.get("fee") or 0.0) for t in trades), 2)
 
-    # 分策略拆解（含胜率、均盈、均亏、盈亏比、均收益率）
+    # 分策略拆解（含胜率、均盈、均亏、盈亏比、均收益率）与模式分账（普通策略 vs 爱坤战法）
     by_strat = {}
+    by_mode_map = {}
     for t in sells:
         sk = t.get("strategy") or "其他策略"
-        b = by_strat.setdefault(sk, {"strategy": sk, "trades": 0, "wins": 0, "win_pnl": 0.0, "loss_pnl": 0.0, "losses": 0, "pnl": 0.0, "pct_sum": 0.0})
-        b["trades"] += 1
+        mk = "爱坤战法" if "爱坤战法" in sk else "普通策略"
         pv = float(t["pnl"])
-        b["pnl"] += pv
-        b["pct_sum"] += float(t.get("pnl_pct") or 0.0)
-        if pv > 0:
-            b["wins"] += 1
-            b["win_pnl"] += pv
-        elif pv < 0:
-            b["losses"] += 1
-            b["loss_pnl"] += abs(pv)
-    strat_rows = []
-    for b in sorted(by_strat.values(), key=lambda x: x["pnl"], reverse=True):
-        s_avg_w = (b["win_pnl"] / b["wins"]) if b["wins"] else 0.0
-        s_avg_l = (b["loss_pnl"] / b["losses"]) if b["losses"] else 0.0
-        s_pf = round(s_avg_w / s_avg_l, 2) if b["wins"] and s_avg_l > 0 else None
-        strat_rows.append({
-            "strategy": b["strategy"],
-            "trades": b["trades"],
-            "wins": b["wins"],
-            "win_rate": round(100.0 * b["wins"] / b["trades"], 1),
-            "avg_pnl_pct": round(b["pct_sum"] / b["trades"], 2),
-            "avg_win": round(s_avg_w, 2),
-            "avg_loss": round(s_avg_l, 2),
-            "profit_factor": s_pf,
-            "pnl": round(b["pnl"], 2),
-        })
+        pct_v = float(t.get("pnl_pct") or 0.0)
+        for bucket_map, key_field, key_val in ((by_strat, "strategy", sk), (by_mode_map, "mode", mk)):
+            b = bucket_map.setdefault(key_val, {key_field: key_val, "trades": 0, "wins": 0, "win_pnl": 0.0, "loss_pnl": 0.0, "losses": 0, "pnl": 0.0, "pct_sum": 0.0})
+            b["trades"] += 1
+            b["pnl"] += pv
+            b["pct_sum"] += pct_v
+            if pv > 0:
+                b["wins"] += 1
+                b["win_pnl"] += pv
+            elif pv < 0:
+                b["losses"] += 1
+                b["loss_pnl"] += abs(pv)
+
+    def _finish_buckets(bucket_map, key_field):
+        rows = []
+        for b in sorted(bucket_map.values(), key=lambda x: x["pnl"], reverse=True):
+            s_avg_w = (b["win_pnl"] / b["wins"]) if b["wins"] else 0.0
+            s_avg_l = (b["loss_pnl"] / b["losses"]) if b["losses"] else 0.0
+            s_pf = round(s_avg_w / s_avg_l, 2) if b["wins"] and s_avg_l > 0 else None
+            rows.append({
+                key_field: b[key_field],
+                "trades": b["trades"],
+                "wins": b["wins"],
+                "win_rate": round(100.0 * b["wins"] / b["trades"], 1),
+                "avg_pnl_pct": round(b["pct_sum"] / b["trades"], 2),
+                "avg_win": round(s_avg_w, 2),
+                "avg_loss": round(s_avg_l, 2),
+                "profit_factor": s_pf,
+                "pnl": round(b["pnl"], 2),
+            })
+        return rows
+
+    strat_rows = _finish_buckets(by_strat, "strategy")
+    mode_rows = _finish_buckets(by_mode_map, "mode")
 
     return {
         "realized_pnl": realized_pnl,
@@ -1822,6 +1846,7 @@ def _trade_metrics(trades):
         "win_rate": win_rate,
         "profit_factor": profit_factor,
         "by_strategy": strat_rows,
+        "by_mode": mode_rows,
     }
 
 
@@ -1936,6 +1961,7 @@ class PaperTradingManager:
             self._last_tail_picks = None
             self._configuration_revision += 1
             self._confirm_streaks.clear()
+            db._setting_set("paper_confirm_streaks", "")
             if (isinstance(patch, dict) and any(patch.get(key) is False for key in switches)
                     and not any(cfg.get(key) for key in switches)):
                 # Pause trading before attempting OS changes, even if the OS is unavailable.
@@ -1948,10 +1974,36 @@ class PaperTradingManager:
             capital = save_config({"initial_cash": capital})["initial_cash"]
             db.paper_account_reset(capital)
             db._setting_set("paper_picks_display", "")
+            db._setting_set("paper_confirm_streaks", "")
             self._last_picks = self._picks_key = None
             self._last_tail_picks = None
             self._configuration_revision += 1
             self._confirm_streaks.clear()
+
+    @staticmethod
+    def _load_confirm_streaks(today_s):
+        raw = db._setting_get("paper_confirm_streaks", "")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return {}
+        if not isinstance(data, dict) or data.get("day") != today_s or not isinstance(data.get("items"), dict):
+            return {}
+        out = {}
+        for code, pair in data["items"].items():
+            if isinstance(code, str) and isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str) and isinstance(pair[1], int):
+                out[(today_s, code)] = (pair[0], pair[1])
+        return out
+
+    @staticmethod
+    def _save_confirm_streaks(today_s, streaks):
+        items = {code: [stamp, cnt] for (day, code), (stamp, cnt) in streaks.items() if day == today_s and cnt > 0}
+        try:
+            db._setting_set("paper_confirm_streaks", json.dumps({"day": today_s, "items": items}, ensure_ascii=False) if items else "")
+        except Exception:
+            pass
 
     def _loop(self):
         while not self._stop.is_set():
@@ -2031,7 +2083,28 @@ class PaperTradingManager:
                             "source": "腾讯行情",
                             "quote_ts": sp.get("quote_ts"),
                             "tradable": sp.get("status") not in ("D", "S") and sp["volume"] > 0,
+                            "suspended": sp.get("status") == "S",
+                            "ask_vol": float(sp["ask_vol"]) if _finite(sp.get("ask_vol")) else None,
                             "prev_close": sp.get("prev_close"),
+                            "name": sp.get("name"),
+                            "is_st": sp.get("isST") != "0",
+                        }
+                    elif (isinstance(sp, dict) and c in codes and sp.get("code") == c
+                          and sp.get("status") == "S" and _finite(sp.get("prev_close")) and float(sp["prev_close"]) > 0):
+                        px_s = round(float(sp["prev_close"]), 2)
+                        out[c] = {
+                            "price": px_s, "low": px_s, "high": px_s,
+                            "amount": 0.0, "volume": 0.0, "pctChg": 0.0,
+                            "date": sp.get("date"),
+                            "no_price_limit": sp.get("no_price_limit") is True,
+                            "limit_up": None if sp.get("no_price_limit") else sp.get("limit_up"),
+                            "limit_down": None if sp.get("no_price_limit") else sp.get("limit_down"),
+                            "source": "腾讯行情",
+                            "quote_ts": sp.get("quote_ts"),
+                            "tradable": False,
+                            "suspended": True,
+                            "ask_vol": 0.0,
+                            "prev_close": px_s,
                             "name": sp.get("name"),
                             "is_st": sp.get("isST") != "0",
                         }
@@ -2543,7 +2616,26 @@ class PaperTradingManager:
                 sell_reason = ""
                 partial_sell = False
                 if p["stop_loss"] and cur_px <= p["stop_loss"]:
-                    sell_reason = f"触发止损位 {p['stop_loss']:.2f}"
+                    ex_gap = False
+                    q_prev = q.get("prev_close") if q else None
+                    if _finite(q_prev) and float(q_prev) > 0:
+                        try:
+                            with db.connect() as conn:
+                                prev_row = conn.execute(
+                                    "SELECT close FROM daily WHERE code=? AND date<? ORDER BY date DESC LIMIT 1",
+                                    (p["code"], trade_day),
+                                ).fetchone()
+                            if prev_row and _finite(prev_row[0]) and float(prev_row[0]) > 0:
+                                last_close = float(prev_row[0])
+                                if abs(float(q_prev) - last_close) / last_close > 0.015:
+                                    ex_gap = True
+                                    actions.append(
+                                        f"跳过{p['name']}止损：疑似除权除息（昨收 {float(q_prev):.2f} ≠ 前日收盘 {last_close:.2f}），请核实复权"
+                                    )
+                        except Exception:
+                            pass
+                    if not ex_gap:
+                        sell_reason = f"触发止损位 {p['stop_loss']:.2f}"
                 elif p.get("exit_plan"):
                     sell_reason = tail_reason
                 else:
@@ -2658,7 +2750,9 @@ class PaperTradingManager:
                 if bst and not manual and _now_cn().strftime("%H:%M") < bst:
                     actions.append(f"未到允许建仓时段（{bst} 后开新仓，当前仅执行止盈止损）")
                     allow_buy = False
-            if (allow_buy and slots_free > 0 and not tail
+            guard_active = (not tail) or bool(cfg.get("apply_guards_to_tail"))
+            # 账户冷静期前置拦截（默认约束普通策略；开启 apply_guards_to_tail 后同步约束爱坤战法）
+            if (allow_buy and slots_free > 0 and guard_active
                     and (cfg["loss_streak_limit"] > 0 or cfg["week_drawdown_limit"] > 0)):
                 cd_msg = _check_account_cooldown(cfg, db.paper_trades_load(limit=60), db.paper_equity_load(limit=10), today_s)
                 if cd_msg:
@@ -2666,6 +2760,8 @@ class PaperTradingManager:
                     allow_buy = False
             confirm_need = int(cfg.get("confirm_rounds", 1)) if not tail and not manual else 1
             if not tail and not manual:
+                if not self._confirm_streaks:
+                    self._confirm_streaks = self._load_confirm_streaks(today_s)
                 previous_streaks, self._confirm_streaks = self._confirm_streaks, {}
             if allow_buy and slots_free > 0:
                 picks_res = select_good_stocks(cfg=cfg, live=True, top_n=12)
@@ -2676,38 +2772,73 @@ class PaperTradingManager:
                 else:
                     self._publish_picks(picks_res)
                     self._picks_key = None
-                mg_msg = "" if tail else _live_market_guard(cfg, picks_res.get("market_context"))
+                mg_msg = _live_market_guard(cfg, picks_res.get("market_context")) if guard_active else ""
                 if mg_msg:
                     actions.append(mg_msg)
                 items = [] if mg_msg or picks_res.get("stale") else sorted(picks_res.get("items") or [], key=_pick_sort_key)
                 buy_quotes = self._latest_prices_for(list(held_codes) + [item["code"] for item in items], live=True)
                 valuation_quotes = buy_quotes
-                if any(_execution_quote_error(buy_quotes.get(p["code"]), _now_cn()) for p, _ in remaining):
+                bad_held = False
+                suspended_names = []
+                updated_remaining = []
+                for p, prev_px in remaining:
+                    bq = buy_quotes.get(p["code"])
+                    if _execution_quote_error(bq, _now_cn()):
+                        if bq and bq.get("suspended") and _finite(bq.get("price")) and float(bq["price"]) > 0:
+                            updated_remaining.append((p, float(bq["price"])))
+                            suspended_names.append(p["name"])
+                        else:
+                            bad_held = True
+                            break
+                    else:
+                        updated_remaining.append((p, bq["price"]))
+                if bad_held:
                     actions.append("持仓估值缺少当日有效报价，无法核验买入预算")
                     items = []
                 else:
-                    remaining = [(p, buy_quotes[p["code"]]["price"]) for p, _ in remaining]
+                    remaining = updated_remaining
+                    if suspended_names:
+                        actions.append(f"停牌持仓（{'、'.join(suspended_names[:3])}）按前收估值，其余仓位照常评估")
 
-                # 同行业持仓计数 & 突破多轮确认计数（缺失行业档案时按需补齐）
-                max_per_ind = int(cfg.get("max_per_industry", 0)) if not tail else 0
+                # 同行业 / 同概念持仓计数 & 突破多轮确认计数（缺失档案时按需补齐）
+                max_per_ind = int(cfg.get("max_per_industry", 0)) if guard_active else 0
+                max_per_con = int(cfg.get("max_per_concept", 0)) if guard_active else 0
+                strict_sec = bool(cfg.get("strict_sector_guard"))
                 ind_counts = Counter()
-                def _resolve_ind(code_k, cached_inds=None):
-                    if cached_inds:
-                        return cached_inds[0]
-                    ind_v = _primary_industry(code_k)
-                    if not ind_v:
+                con_counts = Counter()
+                profile_memo = {}
+
+                def _resolve_profile(code_k, cached_inds=None, cached_cons=None):
+                    if code_k in profile_memo:
+                        return profile_memo[code_k]
+                    inds = [str(x).strip() for x in (cached_inds or []) if str(x).strip()]
+                    cons = [str(x).strip() for x in (cached_cons or []) if str(x).strip()]
+                    if (max_per_ind > 0 and not inds) or (max_per_con > 0 and not cons):
+                        pr = None
                         try:
-                            pr = sync.fetch_stock_profile(code_k) or {}
-                            inds_p = [str(x).strip() for x in (pr.get("industries") or []) if str(x).strip()]
-                            ind_v = inds_p[0] if inds_p else ""
+                            pr = db.stock_profile_get(code_k, max_age_days=30)
                         except Exception:
-                            ind_v = ""
-                    return ind_v
-                if max_per_ind > 0:
+                            pr = None
+                        if not pr or (max_per_ind > 0 and not pr.get("industries")) or (max_per_con > 0 and not pr.get("concepts")):
+                            try:
+                                pr = sync.fetch_stock_profile(code_k) or pr or {}
+                            except Exception:
+                                pr = pr or {}
+                        if not inds:
+                            inds = [str(x).strip() for x in (pr.get("industries") or []) if str(x).strip()]
+                        if not cons:
+                            cons = [str(x).strip() for x in (pr.get("concepts") or []) if str(x).strip()]
+                    res_p = (inds[0] if inds else "", cons)
+                    profile_memo[code_k] = res_p
+                    return res_p
+
+                if max_per_ind > 0 or max_per_con > 0:
                     for p, _ in remaining:
-                        ind_p = _resolve_ind(p["code"])
+                        ind_p, cons_p = _resolve_profile(p["code"])
                         if ind_p:
                             ind_counts[ind_p] += 1
+                        for cn in cons_p:
+                            con_counts[cn] += 1
                 for rank, item in enumerate(items, 1):
                     if slots_free <= 0:
                         break
@@ -2715,12 +2846,24 @@ class PaperTradingManager:
                         continue
                     if item["score"] < float(cfg["min_score"]):
                         continue
-                    cand_ind = ""
-                    if max_per_ind > 0:
-                        cand_ind = _resolve_ind(item["code"], item.get("industries"))
-                        if cand_ind and ind_counts[cand_ind] >= max_per_ind:
-                            actions.append(f"跳过{item['name']}：同行业「{cand_ind}」已持仓 {ind_counts[cand_ind]} 只")
-                            continue
+                    cand_ind, cand_cons = "", []
+                    if max_per_ind > 0 or max_per_con > 0:
+                        cand_ind, cand_cons = _resolve_profile(item["code"], item.get("industries"), item.get("concepts"))
+                        if max_per_ind > 0:
+                            if not cand_ind and strict_sec:
+                                actions.append(f"跳过{item['name']}：行业档案缺失（严格板块风控）")
+                                continue
+                            if cand_ind and ind_counts[cand_ind] >= max_per_ind:
+                                actions.append(f"跳过{item['name']}：同行业「{cand_ind}」已持仓 {ind_counts[cand_ind]} 只")
+                                continue
+                        if max_per_con > 0:
+                            if not cand_cons and strict_sec:
+                                actions.append(f"跳过{item['name']}：概念档案缺失（严格板块风控）")
+                                continue
+                            hit_con = next((cn for cn in cand_cons if con_counts[cn] >= max_per_con), "")
+                            if hit_con:
+                                actions.append(f"跳过{item['name']}：同概念「{hit_con}」已持仓 {con_counts[hit_con]} 只")
+                                continue
                     q = buy_quotes.get(item["code"])
                     error = _execution_quote_error(q, _now_cn())
                     if not error:
@@ -2797,6 +2940,9 @@ class PaperTradingManager:
                     held_codes.add(item["code"])
                     if max_per_ind > 0 and cand_ind:
                         ind_counts[cand_ind] += 1
+                    if max_per_con > 0 and cand_cons:
+                        for cn in cand_cons:
+                            con_counts[cn] += 1
                     slots_free -= 1
                     actions.append(f"模拟买入 {item['name']} {shares}股 @ {exec_px:.2f}")
                     pos_pct = (amt / total_eq * 100.0) if total_eq > 0 else 0.0
@@ -2809,6 +2955,8 @@ class PaperTradingManager:
                     })
                 if bought_events and not tail:
                     self._last_buy_day = today_s
+            if not tail and not manual:
+                self._save_confirm_streaks(today_s, self._confirm_streaks)
 
             # 3. Only persist today's fresh valuation; stale fallbacks must never overwrite past equity.
             valuation_now = _now_cn()
@@ -2933,6 +3081,40 @@ class PaperTradingManager:
         }]
         metrics = _compute_metrics(acct["initial_cash"], total_eq, equity)
         metrics.update(trade_metrics)
+        # 为实时净值曲线叠加同期上证指数基准收益率（优先日线收盘 + 已有 benchmark_close）
+        if len(equity) >= 2:
+            days = [r["day"] for r in equity if r.get("day")]
+            idx_map = {}
+            try:
+                with db.connect() as conn:
+                    for d_i, c_i in conn.execute(
+                        "SELECT date, close FROM daily WHERE code='sh.000001' AND date>=? AND date<=? ORDER BY date",
+                        (days[0], days[-1]),
+                    ):
+                        if _finite(c_i) and float(c_i) > 0:
+                            idx_map[str(d_i)] = float(c_i)
+            except Exception:
+                pass
+            for row in equity:
+                bc = row.get("benchmark_close")
+                if row["day"] not in idx_map and _finite(bc) and float(bc) > 0:
+                    idx_map[row["day"]] = float(bc)
+            base_idx = None
+            last_idx = None
+            for row in equity:
+                v = idx_map.get(row["day"])
+                if v is not None:
+                    if base_idx is None:
+                        base_idx = v
+                    last_idx = v
+                    row["bench_pct"] = round((v / base_idx - 1.0) * 100.0, 2)
+                elif base_idx is not None and last_idx is not None:
+                    row["bench_pct"] = round((last_idx / base_idx - 1.0) * 100.0, 2)
+            if base_idx is not None and last_idx is not None:
+                bench_ret = round((last_idx / base_idx - 1.0) * 100.0, 2)
+                metrics["benchmark_name"] = "上证指数"
+                metrics["benchmark_return_pct"] = bench_ret
+                metrics["excess_return_pct"] = round(metrics["total_return_pct"] - bench_ret, 2)
         metrics["cash"] = round(acct["cash"], 2)
         metrics["market_value"] = round(mv_total, 2)
         metrics["unrealized_pnl"] = round(unrealized_total, 2)

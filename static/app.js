@@ -9913,9 +9913,12 @@
     setVal("ptBuyStartTime", cfg.buy_start_time ?? "");
     setVal("ptMaxChase", cfg.max_chase_pct ?? 0);
     setVal("ptMax5dGain", cfg.max_5d_gain_pct ?? 0);
+    setChk("ptBlockLimitUp", cfg.block_limit_up_buy);
     setChk("ptVwapGuard", cfg.vwap_guard_enabled);
     setVal("ptMaxPullback", cfg.max_intraday_pullback_pct ?? 0);
     setVal("ptMaxPerInd", cfg.max_per_industry ?? 0);
+    setVal("ptMaxPerConcept", cfg.max_per_concept ?? 0);
+    setChk("ptStrictSector", cfg.strict_sector_guard);
     setChk("ptHotSectorOnly", cfg.hot_sector_only);
     setVal("ptHotSectorN", cfg.hot_sector_top_n ?? 15);
     setVal("ptConfirmRounds", cfg.confirm_rounds ?? 1);
@@ -9929,6 +9932,7 @@
     setVal("ptLossStreak", cfg.loss_streak_limit ?? 0);
     setVal("ptWeekDd", cfg.week_drawdown_limit ?? 0);
     setVal("ptCooldownDays", cfg.cooldown_days ?? 1);
+    setChk("ptTailRiskGuards", cfg.apply_guards_to_tail);
     setChk("ptNotifyEnabled", cfg.notify_enabled);
     setVal("ptNotifyChannel", cfg.notify_channel || "pushplus");
     const tokEl = $("ptNotifyToken");
@@ -10461,20 +10465,24 @@
     const host = $("ptStratBreakdown");
     if (!host) return;
     const rows = metrics?.by_strategy || [];
-    if (!rows.length) {
-      host.innerHTML = `<span class="muted" style="font-size:11px">卖出后将在此按策略拆解胜率、盈亏比与贡献盈亏</span>`;
+    const modeRows = metrics?.by_mode || [];
+    if (!rows.length && !modeRows.length) {
+      host.innerHTML = `<span class="muted" style="font-size:11px">卖出后将在此按模式与策略拆解胜率、盈亏比与贡献盈亏</span>`;
       return;
     }
-    host.innerHTML = rows.map((r) => {
+    const fmtPill = (r, label, extraCls = "") => {
       const pfTxt = r.profit_factor != null ? ` · 盈亏比${fmtNum(r.profit_factor, 2)}` : "";
       const avgPct = r.avg_pnl_pct != null ? ` · 均${fmtPct(r.avg_pnl_pct)}` : "";
       return `
-      <span class="pt-strat-pill mono" title="卖出 ${r.trades} 笔（含分批减仓），卖出胜率 ${fmtNum(r.win_rate, 1)}%${r.avg_win ? `，均盈 ¥${fmtNum(r.avg_win, 0)}` : ""}${r.avg_loss ? `，均亏 ¥${fmtNum(r.avg_loss, 0)}` : ""}">
-        <strong>${escHtml(r.strategy)}</strong>
+      <span class="pt-strat-pill${extraCls} mono" title="卖出 ${r.trades} 笔（含分批减仓），卖出胜率 ${fmtNum(r.win_rate, 1)}%${r.avg_win ? `，均盈 ¥${fmtNum(r.avg_win, 0)}` : ""}${r.avg_loss ? `，均亏 ¥${fmtNum(r.avg_loss, 0)}` : ""}">
+        <strong>${escHtml(label)}</strong>
         <span>${r.trades}笔 · 胜${fmtNum(r.win_rate, 0)}%${pfTxt}${avgPct}</span>
         <strong class="${pctClass(r.pnl)}">${fmtYuan(r.pnl, true)}</strong>
       </span>`;
-    }).join("");
+    };
+    const modeHtml = modeRows.length > 1 ? modeRows.map((r) => fmtPill(r, r.mode, " is-mode")).join("") : "";
+    const stratHtml = rows.map((r) => fmtPill(r, r.strategy)).join("");
+    host.innerHTML = modeHtml + stratHtml;
   }
 
   function drawPaperEquityChart() {
@@ -10926,9 +10934,12 @@
       setV("ptBuyStartTime", "09:45");
       setV("ptMaxChase", 6);
       setV("ptMax5dGain", 18);
+      setC("ptBlockLimitUp", true);
       setC("ptVwapGuard", true);
       setV("ptMaxPullback", 2);
       setV("ptMaxPerInd", 1);
+      setV("ptMaxPerConcept", 2);
+      setC("ptStrictSector", true);
       setC("ptHotSectorOnly", false);
       setV("ptHotSectorN", 15);
       setV("ptConfirmRounds", 1);
@@ -10942,6 +10953,7 @@
       setV("ptLossStreak", 3);
       setV("ptWeekDd", 5);
       setV("ptCooldownDays", 1);
+      setC("ptTailRiskGuards", true);
       showToast("已填入进阶实战风控推荐参数，请点击右侧「保存配置」生效");
     });
 
@@ -10955,7 +10967,7 @@
       if (state.paperActionBusy) return;
       const numIds = [
         "ptInitialCash", "ptMaxPos", "ptMaxPosPct", "ptStopLoss", "ptTrailAct", "ptTrailDrop", "ptMaxHold", "ptMinAmt",
-        "ptMarketMinUp", "ptMarketMaxDrop", "ptMaxChase", "ptMax5dGain", "ptMaxPullback", "ptMaxPerInd",
+        "ptMarketMinUp", "ptMarketMaxDrop", "ptMaxChase", "ptMax5dGain", "ptMaxPullback", "ptMaxPerInd", "ptMaxPerConcept",
         "ptHotSectorN", "ptConfirmRounds", "ptMinVolRatio", "ptAtrMult", "ptRiskPerTrade",
         "ptPartialPct", "ptPartialRatio", "ptLossStreak", "ptWeekDd", "ptCooldownDays",
       ];
@@ -11002,9 +11014,12 @@
         buy_start_time: buyStartTime,
         max_chase_pct: Number($("ptMaxChase")?.value ?? 0),
         max_5d_gain_pct: Number($("ptMax5dGain")?.value ?? 0),
+        block_limit_up_buy: Boolean($("ptBlockLimitUp")?.checked),
         vwap_guard_enabled: Boolean($("ptVwapGuard")?.checked),
         max_intraday_pullback_pct: Number($("ptMaxPullback")?.value ?? 0),
         max_per_industry: Number($("ptMaxPerInd")?.value ?? 0),
+        max_per_concept: Number($("ptMaxPerConcept")?.value ?? 0),
+        strict_sector_guard: Boolean($("ptStrictSector")?.checked),
         hot_sector_only: Boolean($("ptHotSectorOnly")?.checked),
         hot_sector_top_n: Number($("ptHotSectorN")?.value ?? 15),
         confirm_rounds: Number($("ptConfirmRounds")?.value ?? 1),
@@ -11018,6 +11033,7 @@
         loss_streak_limit: Number($("ptLossStreak")?.value ?? 0),
         week_drawdown_limit: Number($("ptWeekDd")?.value ?? 0),
         cooldown_days: Number($("ptCooldownDays")?.value ?? 1),
+        apply_guards_to_tail: Boolean($("ptTailRiskGuards")?.checked),
         strategies: Array.from(state.paperSelectedStrats),
         notify_enabled: Boolean($("ptNotifyEnabled")?.checked),
         notify_channel: $("ptNotifyChannel")?.value || "pushplus",
