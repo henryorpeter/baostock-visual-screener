@@ -198,7 +198,13 @@
 .review-calculator small { color: var(--text-muted); font-size: calc(var(--review-size) * 0.8571); line-height: 1.7; }
 .review-calculator :is(input, textarea) { width: 100%; min-width: 0; box-sizing: border-box; }
 .review-calculator textarea { resize: vertical; }
-.review-calc-calibration { margin-top: 16px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 8px; }
+.review-calc-calibration { margin-top: 10px; padding: 10px 14px; border: 1px solid var(--border); border-radius: 8px; }
+.review-calc-simple .review-abnormal-search { margin-bottom: 10px; }
+.review-calc-quick { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.review-dialog .review-calc-quick-btn { min-height: 30px; padding: 4px 11px; border-radius: 999px; border: 1px solid var(--border-strong); background: var(--bg-elevated); color: var(--text-primary); font-size: 12px; cursor: pointer; }
+.review-dialog .review-calc-quick-btn:hover { border-color: var(--review-solid); color: var(--review-solid); }
+.review-calc-custom-tag { margin-left: 8px; padding: 1px 6px; border-radius: 999px; background: var(--up-soft); color: var(--up); font-size: 11px; font-weight: 600; }
+.review-calc-note { margin: 10px 0 0; color: var(--text-muted); font-size: 12px; line-height: 1.6; }
 .review-dialog summary { cursor: pointer; }
 .review-calc-calibration summary, .review-calc-daily summary { padding: 5px 0; color: var(--text-secondary); font-size: calc(var(--review-size) * 0.9286); }
 .review-calc-heading { margin: 16px 0; }

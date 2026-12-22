@@ -84,7 +84,7 @@ def _eastmoney(code, bucket):
         {"secid": f"{'1' if market == 'sh' else '0'}.{symbol}",
          "fields1": "f1,f2,f3,f4,f5,f6", "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
          "klt": "101", "fqt": "0", "beg": (now - timedelta(days=240)).strftime("%Y%m%d"), "end": now.strftime("%Y%m%d")},
-        "https://quote.eastmoney.com/", timeout=5, retries=2,
+        "https://quote.eastmoney.com/", timeout=5, retries=2, allow_failover=False,
     )
     data = payload.get("data")
     if not isinstance(data, dict) or data.get("code") != symbol or data.get("market") != (1 if market == "sh" else 0):

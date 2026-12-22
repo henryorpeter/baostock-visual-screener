@@ -269,3 +269,17 @@ def test_seeded_price_and_tick_oracle():
                 down = D(str(down))
                 assert min(future_deviation(down)) <= metric["lower"]
                 assert min(future_deviation(down+D("0.01"))) > metric["lower"]
+
+
+def test_abnormal_eastmoney_disables_push2test_failover(monkeypatch):
+    seen = {}
+    def fake_https(url, params, referer, **kw):
+        seen["url"] = url
+        seen["allow_failover"] = kw.get("allow_failover")
+        raise RuntimeError("push2his blocked")
+    calc._eastmoney.cache_clear()
+    monkeypatch.setattr(calc.sync, "_https_json", fake_https)
+    with pytest.raises(RuntimeError):
+        calc._eastmoney("sz.002242", 0)
+    assert seen["allow_failover"] is False
+    calc._eastmoney.cache_clear()

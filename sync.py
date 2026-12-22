@@ -391,9 +391,9 @@ def _https_json_direct(url, params, referer, timeout=12, retries=3):
     raise RuntimeError(f"HTTPS 行情备用源请求失败：{error}")
 
 
-def _https_json(url, params, referer, timeout=12, retries=3):
+def _https_json(url, params, referer, timeout=12, retries=3, *, allow_failover=True):
     host = (urllib.parse.urlparse(url).hostname or "").lower()
-    if host in _EM_PUSH_FAILOVER_HOSTS:
+    if allow_failover and host in _EM_PUSH_FAILOVER_HOSTS:
         backup_url = url.replace(f"://{host}/", f"://{_EM_PUSH_BACKUP_HOST}/", 1)
         now = time.monotonic()
         with _EM_PUSH_COOLDOWN_LOCK:

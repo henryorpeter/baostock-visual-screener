@@ -426,7 +426,14 @@
   }
   function renderAbnormal() {
     const p = state.calc;
-    $("reviewContent").innerHTML = `<form id="reviewAbnormalSearch" class="review-calculator"><div class="review-abnormal-search"><input id="reviewAbnormalQuery" placeholder="输入沪深北 A 股代码或名称" aria-label="异动计算股票" value="${esc(state.abnormalQuery)}" required maxlength="40"><button type="submit">查询并计算</button></div><div id="reviewCalcSearchResults" class="review-search-results"></div><div class="review-calc-fields"><label>收盘交易日<input id="reviewCalcDate" type="date" min="2026-07-06" max="${today()}" value="${esc(p.date)}"><small>留空使用最新已收盘交易日</small></label><label>下一交易日指数涨跌幅假设（%）<input id="reviewCalcIndexChange" type="number" min="-50" max="50" step="0.01" value="${esc(p.index_change)}" required><small>仅用于下一交易日临界价测算</small></label></div><details class="review-calc-calibration"><summary>公告重置与同向异动次数校准</summary><div class="review-calc-fields"><label>普通异动交易所公布日<input id="reviewCalcNormalReset" type="date" min="2026-07-06" max="${today()}" value="${esc(p.normal_reset)}"><small>次一交易日起重算；复牌起重算时填复牌前一日</small></label><label>严重异动交易所公布日<input id="reviewCalcSevereReset" type="date" min="2026-07-06" max="${today()}" value="${esc(p.severe_reset)}"><small>次一交易日起重算；不用公司公告落款日替代</small></label></div><label>已核对的价格异动事件<textarea id="reviewCalcEvents" rows="2" maxlength="1024" placeholder="2026-12-01:up,2026-12-04:down">${esc(p.events)}</textarea><small>up 为上涨异动，down 为下跌异动。仅统计手工录入事件，空白不代表零次。</small></label></details></form><div class="review-access">使用已收盘行情计算，盘中最新价不当作收盘价。普通异动、严重异动分别校准公告重置；上市初期无涨跌幅限制日不参与计算。数据缺失或两路行情不一致时停止计算。</div><div id="reviewAbnormalDetail">${empty("输入股票，查看偏离值、下一交易日临界价与逐日计算明细")}</div>`;
+    const nav = typeof window !== "undefined" ? window.history?.state?.krNavigation : null;
+    const quickCode = /^(?:sh|sz|bj)[.][0-9]{6}$/.test(nav?.code || "") ? nav.code : "";
+    const quickName = quickCode ? (nav?.name || quickCode) : "";
+    const hasAdvanced = Boolean(p.date || p.normal_reset || p.severe_reset || p.events || (String(p.index_change ?? "0") !== "0"));
+    const quickBar = quickCode
+      ? `<div class="review-calc-quick"><button type="button" class="review-calc-quick-btn" data-calc-code="${esc(quickCode)}" data-calc-name="${esc(quickName)}">一键查当前股：${esc(quickName)} (${esc(quickCode)})</button></div>`
+      : "";
+    $("reviewContent").innerHTML = `<form id="reviewAbnormalSearch" class="review-calculator review-calc-simple"><div class="review-abnormal-search"><input id="reviewAbnormalQuery" placeholder="输入股票代码或名称（如 002242 或 九阳股份）" aria-label="异动计算股票" value="${esc(state.abnormalQuery)}" required maxlength="40"><button type="submit">查询异动</button></div>${quickBar}<div id="reviewCalcSearchResults" class="review-search-results"></div><details class="review-calc-calibration"><summary>高级参数与公告校准（可选，默认查最新收盘）${hasAdvanced ? '<span class="review-calc-custom-tag">已自定义</span>' : ""}</summary><div class="review-calc-fields"><label>收盘交易日<input id="reviewCalcDate" type="date" min="2026-07-06" max="${today()}" value="${esc(p.date)}"><small>留空使用最新已收盘交易日</small></label><label>下一交易日指数涨跌幅假设（%）<input id="reviewCalcIndexChange" type="number" min="-50" max="50" step="0.01" value="${esc(p.index_change)}" required><small>仅用于下一交易日临界价测算</small></label></div><div class="review-calc-fields"><label>普通异动交易所公布日<input id="reviewCalcNormalReset" type="date" min="2026-07-06" max="${today()}" value="${esc(p.normal_reset)}"><small>次一交易日起重算；复牌起重算时填复牌前一日</small></label><label>严重异动交易所公布日<input id="reviewCalcSevereReset" type="date" min="2026-07-06" max="${today()}" value="${esc(p.severe_reset)}"><small>次一交易日起重算；不用公司公告落款日替代</small></label></div><label>已核对的价格异动事件<textarea id="reviewCalcEvents" rows="2" maxlength="1024" placeholder="2026-12-01:up,2026-12-04:down">${esc(p.events)}</textarea><small>up 为上涨异动，down 为下跌异动。仅统计手工录入事件，空白不代表零次。</small></label><p class="review-calc-note">使用已收盘双路交叉核验行情计算，盘中最新价不当作收盘价；上市初期无涨跌幅限制日不参与计算。</p></details></form><div id="reviewAbnormalDetail">${empty("输入股票代码或名称，点「查询异动」立即查看 3/10/30 日偏离值与次日临界价")}</div>`;
     const fields = { date: "reviewCalcDate", normal_reset: "reviewCalcNormalReset", severe_reset: "reviewCalcSevereReset", index_change: "reviewCalcIndexChange", events: "reviewCalcEvents" };
     for (const [key, id] of Object.entries(fields)) $(id).addEventListener("change", e => { state.calc[key] = e.target.value; });
     $("reviewAbnormalSearch").addEventListener("submit", async e => {
@@ -581,7 +588,13 @@
       const dragon = e.target.closest("[data-dragon-code]");
       if (dragon) { selectDragon(dragon.dataset.dragonCode, true); return; }
       const calc = e.target.closest("[data-calc-code]");
-      if (calc) selectAbnormal(calc.dataset.calcCode);
+      if (calc) {
+        const label = calc.dataset.calcName || calc.dataset.calcCode;
+        state.abnormalQuery = label;
+        const inputEl = $("reviewAbnormalQuery");
+        if (inputEl) inputEl.value = label;
+        selectAbnormal(calc.dataset.calcCode);
+      }
       const stock = e.target.closest("[data-stock-code]");
       if (stock) {
         const code = stockCode(stock.dataset.stockCode);
