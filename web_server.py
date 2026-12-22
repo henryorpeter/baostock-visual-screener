@@ -44,8 +44,11 @@ import paper_trader
 import patterns
 import review
 import sync
+import system_ops
 from launcher import source_revision, wait_for_instance
 from app_paths import DATA_DIR
+
+system_ops.install_log_handler()
 
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -1334,14 +1337,24 @@ async def api_market_flow(request):
     if sort_by not in ("net", "pct"):
         sort_by = "net"
     force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
-    data = await asyncio.to_thread(sync.fetch_market_flow, board=board, sort_by=sort_by, force=force)
+    data = await system_ops.COALESCER.run(
+        ("market_flow", board, sort_by),
+        lambda: asyncio.to_thread(sync.fetch_market_flow, board=board, sort_by=sort_by, force=force),
+        ttl_seconds=0.0,
+        bypass=force,
+    )
     return JSONResponse(data)
 
 
 async def api_market_hotmap(request):
     """全屏「大盘星图」嵌套行业×个股热力图数据。"""
     force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
-    data = await asyncio.to_thread(sync.fetch_market_hotmap, force=force)
+    data = await system_ops.COALESCER.run(
+        ("market_hotmap",),
+        lambda: asyncio.to_thread(sync.fetch_market_hotmap, force=force),
+        ttl_seconds=0.0,
+        bypass=force,
+    )
     return JSONResponse(data)
 
 
@@ -1459,7 +1472,12 @@ async def api_leaders(request):
     if err_msg:
         return JSONResponse({"error": err_msg}, status_code=400)
     force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
-    data = await asyncio.to_thread(sync.fetch_market_leaders, force=force, days=days)
+    data = await system_ops.COALESCER.run(
+        ("leaders", days),
+        lambda: asyncio.to_thread(sync.fetch_market_leaders, force=force, days=days),
+        ttl_seconds=0.0,
+        bypass=force,
+    )
     return JSONResponse(data)
 
 
@@ -1806,6 +1824,61 @@ async def api_paper_run(_request):
     return JSONResponse({"ok": True, "result": res, "state": state})
 
 
+async def api_system_health(_request):
+    """系统自诊：数据库体积、关键表计数、外部数据源连通状态与最近告警日志。"""
+    data = await asyncio.to_thread(system_ops.collect_system_health)
+    return JSONResponse(data)
+
+
+async def api_system_backup(request):
+    """一键导出个人数据备份（自选股、模拟交易账本与配置，默认脱敏推送密钥）。"""
+    include_secrets = str(request.query_params.get("include_secrets", "0")).strip().lower() in ("1", "true", "yes")
+    payload = await asyncio.to_thread(system_ops.export_user_backup, include_secrets=include_secrets)
+    tag = date.today().strftime("%Y%m%d")
+    raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    return Response(
+        content=raw,
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="klineradar_backup_{tag}.json"'},
+    )
+
+
+async def api_system_restore(request):
+    """校验并在锁保护下原子恢复个人数据备份。"""
+    body, err = await _read_json_dict(request, max_bytes=10 * 1024 * 1024)
+    if err:
+        return JSONResponse({"error": err[0]}, status_code=err[1])
+
+    def _restore():
+        mgr = paper_trader.get_manager()
+        with mgr._lock, _WATCHLIST_LOCK:
+            res = system_ops.restore_user_backup(body)
+            mgr._last_picks = mgr._picks_key = None
+            mgr._last_tail_picks = None
+            mgr._confirm_streaks.clear()
+            mgr._configuration_revision += 1
+            mgr._trade_metrics_cache = (None, {})
+            return res
+
+    try:
+        res = await asyncio.to_thread(_restore)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return JSONResponse(res)
+
+
+async def api_system_prune_cache(request):
+    """清理过期可重建缓存表并压缩 SQLite 空间（不动日线、自选股与模拟账本）。"""
+    body, err = await _read_json_dict(request, max_bytes=4096)
+    if err:
+        return JSONResponse({"error": err[0]}, status_code=err[1])
+    keep_days = body.get("keep_days", 30)
+    if isinstance(keep_days, bool) or not isinstance(keep_days, int) or not (1 <= keep_days <= 365):
+        return JSONResponse({"error": "keep_days 需为 1–365 的整数"}, status_code=400)
+    res = await asyncio.to_thread(system_ops.prune_expired_cache, keep_days=keep_days, vacuum=True)
+    return JSONResponse(res)
+
+
 async def api_paper_buy(request):
     body, err = await _read_json_dict(request, max_bytes=16_384)
     if err:
@@ -1994,6 +2067,10 @@ routes = [
     Route("/api/paper/reset", api_paper_reset, methods=["POST"]),
     Route("/api/paper/backtest", api_paper_backtest, methods=["POST"]),
     Route("/api/paper/notify/test", api_paper_notify_test, methods=["POST"]),
+    Route("/api/system/health", api_system_health, methods=["GET"]),
+    Route("/api/system/backup", api_system_backup, methods=["GET"]),
+    Route("/api/system/restore", api_system_restore, methods=["POST"]),
+    Route("/api/system/prune-cache", api_system_prune_cache, methods=["POST"]),
     Route("/api/export", api_export, methods=["POST"]),
     Mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static",
           middleware=[Middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)]),

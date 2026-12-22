@@ -42,4 +42,6 @@ jobs:
       - run: node tests/test_paper_config_ui.cjs
       - run: node tests/test_market_data_ui.cjs
       - run: node --check static/review-toolbox.js
+      - run: node --check static/system-health.js
+      - run: node tests/test_system_ops_ui.cjs
       - run: git diff --check 4b825dc642cb6eb9a060e54bf8d69288fbee4904 HEAD -- . ':(exclude)static/lightweight-charts.standalone.production.js' ':(exclude)README.md'

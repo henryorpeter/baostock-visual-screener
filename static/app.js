@@ -656,6 +656,7 @@
       refreshSyncStatus();
       if (typeof renderRadarFeishuSettings === "function") renderRadarFeishuSettings(state.radar?.feishu);
       if (typeof refreshRadarStatus === "function") refreshRadarStatus(true);
+      if (typeof window !== "undefined") window.KrSystemOps?.refreshHealth();
     }
     if (view === "market") {
       if (state.mfData) {

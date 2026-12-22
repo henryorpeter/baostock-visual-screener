@@ -9147,6 +9147,129 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   background: var(--bg-panel);
 }
 
+/* System Backup, Cache Maintenance & Health Diagnostics */
+.sys-ops-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.sys-ops-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.sys-health-host {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sys-ops-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  gap: 8px;
+}
+
+.sys-ops-stat {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sys-ops-stat span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.sys-ops-stat strong {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.sys-ops-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+
+.sys-ops-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sys-src-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+}
+
+.sys-src-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--down);
+  flex-shrink: 0;
+}
+
+.sys-src-pill.is-warn .sys-src-dot { background: var(--gold); }
+.sys-src-pill.is-err { border-color: var(--up-border); background: var(--up-soft); }
+.sys-src-pill.is-err .sys-src-dot { background: var(--up); }
+.sys-src-host { color: var(--text-primary); }
+.sys-src-state { color: var(--text-muted); }
+
+.sys-log-list {
+  max-height: 220px;
+  overflow-y: auto;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-base);
+}
+
+.sys-log-row {
+  display: grid;
+  grid-template-columns: 92px 64px minmax(0, 1fr);
+  gap: 8px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border);
+  font-size: 11.5px;
+  line-height: 1.45;
+  align-items: baseline;
+}
+
+.sys-log-row:first-child { border-top: 0; }
+.sys-log-ts { color: var(--text-muted); }
+.sys-log-lvl { font-weight: 600; color: var(--gold); }
+.sys-log-row.is-err .sys-log-lvl { color: var(--up); }
+.sys-log-msg { color: var(--text-secondary); word-break: break-word; }
+
+.sys-ops-muted {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+#sysOpsFeedback.is-err {
+  color: var(--up);
+}
+
 /* High-Contrast Ledger Table + Risk-Reward Price Gauge */
 .pt-table-wrap {
   flex: 1 1 auto;

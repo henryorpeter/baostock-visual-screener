@@ -13,6 +13,7 @@
   <script src="/static/app.js?v=233" defer></script>
   <script src="/static/review-toolbox.js?v=167" defer></script>
   <script src="/static/market-live.js?v=4" defer></script>
+  <script src="/static/system-health.js?v=1" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -1348,6 +1349,31 @@
                 <button class="btn-primary" id="btnRadarFeishuSave" type="button">保存设置</button>
               </div>
             </div>
+          </div>
+        </div>
+
+        <div class="sync-section">
+          <div class="section-title">个人数据备份与缓存维护</div>
+          <div class="sync-form-row sys-ops-actions">
+            <button class="btn-primary" id="btnSysBackupExport" type="button">导出个人数据备份</button>
+            <button class="btn-ghost" id="btnSysBackupImport" type="button">导入备份恢复</button>
+            <input type="file" id="sysBackupFileInput" accept="application/json,.json" class="hidden" />
+            <button class="btn-ghost" id="btnSysPruneCache" type="button" title="仅清理30天前可重建的雷达、档案、竞价缓存并压缩库，不动日线、自选股与模拟账本">清理过期缓存并压缩库</button>
+            <label class="switch-row" title="默认脱敏微信/飞书推送密钥，仅本地迁移时按需勾选">
+              <input type="checkbox" id="sysBackupIncludeSecrets" />
+              <span>备份包含推送密钥</span>
+            </label>
+          </div>
+          <div class="sync-note" id="sysOpsFeedback" role="status" aria-live="polite">备份涵盖自选股、模拟持仓、历史交割单、净值曲线与策略配置（不含日线缓存，换机或防坏库建议定期导出）。</div>
+        </div>
+
+        <div class="sync-section">
+          <div class="sys-ops-head">
+            <div class="section-title" style="margin:0">系统自诊与最近告警日志</div>
+            <button class="btn-ghost" id="btnSysRefreshHealth" type="button">刷新自诊</button>
+          </div>
+          <div id="sysHealthHost" class="sys-health-host">
+            <div class="sys-ops-muted">点击「刷新自诊」查看数据源连通状态与最近告警</div>
           </div>
         </div>
       </div>

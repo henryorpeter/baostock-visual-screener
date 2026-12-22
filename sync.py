@@ -32,6 +32,7 @@ import numpy as np
 import pandas as pd
 
 import db
+import system_ops
 
 
 BAOSTOCK_AVAILABLE = None
@@ -348,30 +349,39 @@ def _https_json(url, params, referer, timeout=12, retries=3):
             response.raise_for_status()
             if "gtimg.cn" in url or "qq.com" in url or "eastmoney.com" in url:
                 _update_clock_skew((getattr(response, "headers", None) or {}).get("Date"), time.monotonic() - t_req)
-            return response.json()
+            data_out = response.json()
+            system_ops.record_source_result(url, True, latency_ms=(time.monotonic() - t_req) * 1000.0)
+            return data_out
         except (requests.RequestException, ValueError) as exc:
             error = exc
             if attempt < retries - 1:
                 time.sleep(0.3 * (attempt + 1))
     if "eastmoney.com" in url:
         try:
-            return _curl_json(url, params, referer, timeout=min(timeout, 6))
+            t_curl = time.monotonic()
+            data_out = _curl_json(url, params, referer, timeout=min(timeout, 6))
+            system_ops.record_source_result(url, True, latency_ms=(time.monotonic() - t_curl) * 1000.0)
+            return data_out
         except Exception as exc:
             error = exc
     # Only try system proxy if direct connection failed and a system proxy is configured (e.g. corporate intranet).
     global _PROXY_DEAD_UNTIL
     if urllib.request.getproxies() and time.monotonic() >= _PROXY_DEAD_UNTIL:
         try:
+            t_proxy = time.monotonic()
             response = _proxy_http_session().get(
                 req_url, headers={"Referer": referer, "Connection": "close"}, timeout=min(timeout, 3.0),
             )
             response.raise_for_status()
-            return response.json()
+            data_out = response.json()
+            system_ops.record_source_result(url, True, latency_ms=(time.monotonic() - t_proxy) * 1000.0)
+            return data_out
         except requests.exceptions.ProxyError as exc:
             _PROXY_DEAD_UNTIL = time.monotonic() + 15.0
             error = exc
         except (requests.RequestException, ValueError) as exc:
             error = exc
+    system_ops.record_source_result(url, False, error=str(error))
     raise RuntimeError(f"HTTPS 行情备用源请求失败：{error}")
 
 
@@ -2131,10 +2141,13 @@ def _fetch_tencent_snapshots(codes, progress=None, progress_range=(0.05, 0.55), 
                 t_req = time.monotonic()
                 resp = _http_session().get(url, timeout=timeout)
                 resp.raise_for_status()
-                _update_clock_skew((getattr(resp, "headers", None) or {}).get("Date"), time.monotonic() - t_req)
+                elapsed_s = time.monotonic() - t_req
+                _update_clock_skew((getattr(resp, "headers", None) or {}).get("Date"), elapsed_s)
+                system_ops.record_source_result("qt.gtimg.cn", True, latency_ms=elapsed_s * 1000.0)
                 break
-            except Exception:
+            except Exception as exc:
                 if attempt == attempts - 1:
+                    system_ops.record_source_result("qt.gtimg.cn", False, error=str(exc))
                     raise
                 time.sleep(0.4)
         resp.encoding = "gbk"
