@@ -6928,15 +6928,32 @@ def _fetch_zt_pool_day(day_s, today_s, force=False):
 
 
 def _is_excluded_zt_row(row):
-    """Skip ST/退 and Beijing Stock Exchange (北交所) rows outside HS/SZ scope; keep corrupt rows for validation."""
+    """Skip ST/退, BSE (北交所), and EastMoney suspended-stock sentinel rows outside active HS/SZ boards; keep corrupt rows for validation."""
     if not isinstance(row, dict):
         return False
     name = str(row.get("n") or "").strip()
     if "ST" in name.upper() or "退" in name:
         return True
     sym, mkt = str(row.get("c") or "").strip(), row.get("m")
-    return (not isinstance(mkt, bool) and mkt == 0 and len(sym) == 6
-            and sym.isascii() and sym.isdigit() and sym.startswith(("43", "83", "87", "88", "92")))
+    if (not isinstance(mkt, bool) and mkt == 0 and len(sym) == 6
+            and sym.isascii() and sym.isdigit() and sym.startswith(("43", "83", "87", "88", "92"))):
+        return True
+    # 东方财富涨停池会把全天停牌连板股保留为占位行（零成交零封单且 zdp=-100/0），跳过以与同花顺实盘口径一致
+    if (not isinstance(mkt, bool) and mkt in (0, 1) and name and len(sym) == 6
+            and sym.isascii() and sym.isdigit()
+            and ((mkt == 1 and sym.startswith(("60", "68"))) or (mkt == 0 and sym.startswith(("00", "30"))))):
+        p = None if isinstance(row.get("p"), bool) else _num_or_none(row.get("p"), 4)
+        zdp = None if isinstance(row.get("zdp"), bool) else _num_or_none(row.get("zdp"), 4)
+        amt = None if isinstance(row.get("amount"), bool) else _num_or_none(row.get("amount"), 4)
+        hs = None if isinstance(row.get("hs"), bool) else _num_or_none(row.get("hs"), 4)
+        fund = None if isinstance(row.get("fund"), bool) else _num_or_none(row.get("fund"), 4)
+        fbt = None if isinstance(row.get("fbt"), bool) else _num_or_none(row.get("fbt"), 4)
+        lbt = None if isinstance(row.get("lbt"), bool) else _num_or_none(row.get("lbt"), 4)
+        if (p is not None and p > 0 and p % 10 == 0
+                and zdp is not None and (zdp <= -99.9 or zdp == 0.0)
+                and amt == 0.0 and hs == 0.0 and fund == 0.0 and fbt == 0.0 and lbt == 0.0):
+            return True
+    return False
 
 
 def _parse_zt_row(row, hot_dual_codes, hot_rank_map):

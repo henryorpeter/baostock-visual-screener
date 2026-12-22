@@ -634,3 +634,16 @@ def test_bse_rows_in_zt_pool_do_not_break_history_or_completeness(monkeypatch):
     market(monkeypatch, corrupt_pools, {"sz.000721": quote("000721"), "sz.000888": quote("000888")})
     broken = sync._build_market_leaders(2, True)
     assert broken["complete"] is False and "字段异常" in broken["notice"]
+
+    # EastMoney suspended-stock sentinel row (zero turnover/seal, zdp=-100) must be skipped, not trigger invalidation.
+    suspended = pool_row("603360", m=1, n="百傲化学", p=13130, zdp=-100.0, amount=0, hs=0.0, lbc=2, fbt=0, lbt=0, fund=0, zbc=0)
+    assert sync._is_excluded_zt_row(suspended) is True
+    assert sync._confirmed_history_pool("20261210", valid + [suspended], reasons["20261210"]) is True
+    susp_pools = {"20261211": valid + [suspended], "20261210": valid + [bse]}
+    market(monkeypatch, susp_pools, {"sz.000721": quote("000721"), "sz.000888": quote("000888")})
+    clean = sync._build_market_leaders(2, True)
+    assert clean["complete"] is True and "字段异常" not in clean["notice"]
+    assert {it["code"] for it in clean["items"]} == {"sz.000721", "sz.000888"}
+    # A non-suspended row with negative zdp (non-zero trading) must still be caught as corrupt.
+    fake_susp = pool_row("603360", m=1, n="异常行", p=13130, zdp=-100.0, amount=1e7, hs=1.0, lbc=2, fbt=0, lbt=0, fund=0)
+    assert sync._is_excluded_zt_row(fake_susp) is False

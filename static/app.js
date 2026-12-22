@@ -7417,30 +7417,85 @@
       const maxThemeCnt = Math.max(1, ...currentThemes.map(t => finiteNumber(t.count) || 0));
       const themeLeaders = themeComplete ? (data.theme_leaders || []).filter(x => (!state.leadersMulti || finiteNumber(x.current_lbc) >= 2)) : [];
       const lbcTone = n => (Number(n) >= 3 ? " lbc-high" : Number(n) >= 2 ? " lbc-mid" : "");
+      const singleClass = themeLeaders.length === 1 ? " is-single" : "";
       renderLeaderEvidence(themesWrap, `
-        <div class="leaders-section-heading"><h3>活跃题材</h3><span class="leader-role-status${themeComplete ? " is-observing" : ""}">${themeComplete ? "样本已核验" : "题材待核验"}</span></div>
-        ${themeComplete ? "" : `<p class="page-sub">${escHtml(dataNotice(data.theme_notice) || "题材样本不完整，暂停候选。")}</p>`}
-        <div class="leader-theme-stats">
-          ${currentThemes.length ? currentThemes.map(t => {
-            const cnt = finiteNumber(t.count) || 0;
-            const pct = Math.max(10, Math.round((cnt / maxThemeCnt) * 100));
-            return `<div class="leader-theme-stat${themeComplete && t.is_mainline ? " is-mainline" : ""}"><div class="leader-theme-stat-top"><strong>${escHtml(t.theme)}</strong>${themeComplete && t.is_mainline ? "<small>主线观察</small>" : ""}<b class="leader-theme-cnt mono">${fmtNum(t.count, 0)}只</b></div><div class="leader-theme-bar"><i style="width:${pct}%"></i></div><span>核验 ${fmtNum(t.verified_count, 0)} 只 · 活跃 ${fmtNum(t.active_days, 0)}/${fmtNum(t.sample_days, 0)} 日</span></div>`;
-          }).join("") : `<span class="page-sub">暂无符合规则的活跃题材</span>`}
-        </div>
-        ${themeLeaders.length ? `<div class="leaders-grid">${themeLeaders.map(r => `
-          <article class="leader-card leader-evidence-card">
-            <button class="leader-stock-open" type="button" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}" data-leader-focus="${escHtml(`theme:${r.theme}:${r.code}`)}"><span class="leader-card-name"><strong>${escHtml(r.name)}</strong><span class="leader-role-pill role-sector">${escHtml(r.role || "题材领涨候选")}</span></span><span class="leader-lbc-pill${lbcTone(r.current_lbc)}">${fmtNum(r.current_lbc, 0)}板</span></button>
-            <div class="leader-card-meta"><span class="profile-chip">${escHtml(r.theme)}</span><span>${escHtml(r.sector || "行业未提供")} · 首封 ${escHtml(r.first_seal || "--")}</span></div>
-            <div class="leader-card-meta"><span>同题材封板 ${fmtNum(r.same_theme_sealed, 0)}只</span><span>此后封板 ${fmtNum(r.later_sealed_count, 0)}只</span></div>
-            <div class="leader-follow-state">带动观察 · ${escHtml(r.follow_status || "联动证据待核验")}</div>
-            <details class="leader-evidence-details" data-leader-key="${escHtml(`follow:${r.theme}:${r.code}`)}">
-              <summary data-leader-focus="${escHtml(`follow:${r.theme}:${r.code}`)}">查看同题材后续封板明细（${fmtNum(Array.isArray(r.followers) ? r.followers.length : null, 0)}只）</summary>
-              <p>首封时间已核验 ${fmtNum(r.timing_known_count, 0)} / ${fmtNum(r.timing_total, 0)}只；仅比较同日首封先后。</p>
-              ${(r.followers || []).length ? `<ul class="leader-evidence-list">${r.followers.map(f => `<li><button class="leader-stock-open leader-follow-stock" type="button" data-code="${escHtml(f.code)}" data-name="${escHtml(f.name)}" data-leader-focus="${escHtml(`follower:${r.theme}:${r.code}:${f.code}`)}"><strong>${escHtml(f.name)}</strong><span>${escHtml(shortCode(f.code))}</span></button><span>首封 ${escHtml(f.first_seal || "--")} · 晚 ${finiteNumber(f.lag_seconds) === null ? "--" : fmtNum(f.lag_seconds / 60, 1)}分钟 · ${fmtNum(f.current_lbc, 0)}板</span></li>`).join("")}</ul>` : `<p>${Array.isArray(r.followers) ? "尚无已核验的后封板股票；不据此推断板块带动。" : "暂无后续封板明细。"}</p>`}
-            </details>
-            <div class="hot-stock-sub">核验报价 ${escHtml(r.quote_asof || "时间未确认")}</div>
-            <details class="leader-evidence-details" data-leader-key="${escHtml(`reason:${r.theme}:${r.code}`)}"><summary data-leader-focus="${escHtml(`reason:${r.theme}:${r.code}`)}">题材原因与局限</summary><p>${escHtml(r.reason || "原因未提供")}</p><p>${escHtml(dataNotice(r.notice) || "时间先后不等于因果带动")}</p></details>
-          </article>`).join("")}</div>` : ""}`);
+        <div class="lt-stage">
+          <div class="leaders-section-heading lt-head">
+            <div class="lt-head-left">
+              <span class="lt-head-dot" aria-hidden="true"></span>
+              <h3>活跃题材</h3>
+              <span class="lt-hud-eyebrow mono">THEME TELEMETRY</span>
+              <span class="lt-head-count mono">${currentThemes.length} 个风口</span>
+            </div>
+            <span class="leader-role-status${themeComplete ? " is-observing" : ""}">${themeComplete ? "样本已核验" : "题材待核验"}</span>
+          </div>
+          ${themeComplete ? "" : `<p class="page-sub">${escHtml(dataNotice(data.theme_notice) || "题材样本不完整，暂停候选。")}</p>`}
+          <div class="leader-theme-stats">
+            ${currentThemes.length ? currentThemes.map((t, idx) => {
+              const cnt = finiteNumber(t.count) || 0;
+              const pct = Math.max(12, Math.round((cnt / maxThemeCnt) * 100));
+              const isMain = themeComplete && t.is_mainline;
+              const rankCls = idx === 0 ? " is-top1" : idx === 1 ? " is-top2" : idx === 2 ? " is-top3" : "";
+              const rankNo = String(idx + 1).padStart(2, "0");
+              return `<div class="leader-theme-stat${isMain ? " is-mainline" : ""}${rankCls}">
+                <div class="leader-theme-stat-top">
+                  <span class="lt-rank mono">${rankNo}</span>
+                  <strong>${escHtml(t.theme)}</strong>
+                  ${isMain ? "<small>主线观察</small>" : ""}
+                  <b class="leader-theme-cnt mono">${fmtNum(t.count, 0)}只</b>
+                </div>
+                <div class="leader-theme-bar"><i style="width:${pct}%"></i></div>
+                <div class="lt-stat-foot">
+                  <span>核验 ${fmtNum(t.verified_count, 0)} 只 · 活跃 ${fmtNum(t.active_days, 0)}/${fmtNum(t.sample_days, 0)} 日</span>
+                  <em class="lt-heat-pct mono">${pct}%</em>
+                </div>
+              </div>`;
+            }).join("") : `<span class="page-sub">暂无符合规则的活跃题材</span>`}
+          </div>
+          ${themeLeaders.length ? `
+          <div class="leaders-section-heading lt-subhead">
+            <div class="lt-head-left">
+              <span class="lt-head-dot is-gold" aria-hidden="true"></span>
+              <h4>题材领涨与带动观察</h4>
+              <span class="lt-head-count mono">${themeLeaders.length} 只核心领涨</span>
+            </div>
+          </div>
+          <div class="leaders-grid${singleClass}">${themeLeaders.map(r => `
+            <article class="leader-card leader-evidence-card lt-leader-card">
+              <div class="lt-card-main">
+                <button class="leader-stock-open lt-card-hero" type="button" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}" data-leader-focus="${escHtml(`theme:${r.theme}:${r.code}`)}">
+                  <span class="leader-card-name">
+                    <strong>${escHtml(r.name)}</strong>
+                    <span class="leader-role-pill role-sector">${escHtml(r.role || "题材领涨候选")}</span>
+                  </span>
+                  <span class="leader-lbc-pill${lbcTone(r.current_lbc)}">${fmtNum(r.current_lbc, 0)}板</span>
+                </button>
+                <div class="leader-card-meta lt-card-tags">
+                  <span class="lt-theme-label">${escHtml(r.theme)}</span>
+                  <span class="lt-sector-meta">${escHtml(r.sector || "行业未提供")} · 首封 ${escHtml(r.first_seal || "--")}</span>
+                </div>
+                <div class="leader-card-meta lt-metric-strip">
+                  <span class="lt-metric-item mono">同题材封板 ${fmtNum(r.same_theme_sealed, 0)}只</span>
+                  <span class="lt-metric-sep" aria-hidden="true"></span>
+                  <span class="lt-metric-item is-accent mono">此后封板 ${fmtNum(r.later_sealed_count, 0)}只</span>
+                </div>
+                <div class="leader-follow-state lt-follow-bar"><i class="lt-pulse-dot" aria-hidden="true"></i><span>带动观察 · ${escHtml(r.follow_status || "联动证据待核验")}</span></div>
+                <div class="hot-stock-sub lt-quote-stamp mono">核验报价 ${escHtml(r.quote_asof || "时间未确认")}</div>
+              </div>
+              <div class="lt-card-side">
+                <div class="lt-info-panel">
+                  <div class="lt-info-title">同题材后续封板明细（${fmtNum(Array.isArray(r.followers) ? r.followers.length : null, 0)}只）</div>
+                  <p class="lt-info-sub">首封时间已核验 ${fmtNum(r.timing_known_count, 0)} / ${fmtNum(r.timing_total, 0)}只；仅比较同日首封先后。</p>
+                  ${(r.followers || []).length ? `<ul class="leader-evidence-list">${r.followers.map(f => `<li><button class="leader-stock-open leader-follow-stock" type="button" data-code="${escHtml(f.code)}" data-name="${escHtml(f.name)}" data-leader-focus="${escHtml(`follower:${r.theme}:${r.code}:${f.code}`)}"><strong>${escHtml(f.name)}</strong><span>${escHtml(shortCode(f.code))}</span></button><span>首封 ${escHtml(f.first_seal || "--")} · 晚 ${finiteNumber(f.lag_seconds) === null ? "--" : fmtNum(f.lag_seconds / 60, 1)}分钟 · ${fmtNum(f.current_lbc, 0)}板</span></li>`).join("")}</ul>` : `<p class="lt-info-sub">${Array.isArray(r.followers) ? "尚无已核验的后封板股票；不据此推断板块带动。" : "暂无后续封板明细。"}</p>`}
+                </div>
+                <div class="lt-info-panel lt-reason-panel">
+                  <div class="lt-info-title">题材原因与局限</div>
+                  <p class="lt-reason-text">${escHtml(r.reason || "原因未提供")}</p>
+                  <p class="lt-info-sub">${escHtml(dataNotice(r.notice) || "时间先后不等于因果带动")}</p>
+                </div>
+              </div>
+            </article>`).join("")}</div>` : ""}
+        </div>`);
       const openThemeCard = e => {
         const card = e.target.closest(".leader-stock-open");
         if (card) openLeaderStock(card.dataset.code, card.dataset.name);
