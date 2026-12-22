@@ -22,6 +22,7 @@ import charts
 import db
 import engine
 import patterns
+import paper_model
 import resident
 import sync
 
@@ -177,37 +178,51 @@ def _size_buy(price, cfg, cash, remaining, stop_loss=None, take_profit=None, lim
     avail_cash = cash if spendable is None else max(0.0, min(cash, float(spendable)))
     entry = min(_slippage_price(price, cfg["slippage_bps"]), limit_up)
     hard_stop = entry * (1 - float(cfg["stop_loss_pct"]) / 100)
-    if cfg.get("atr_sizing_enabled") and _finite(atr14) and float(atr14) > 0:
-        atr_stop = entry - float(cfg.get("atr_stop_mult", 1.8)) * float(atr14)
-        # Never widen the ATR stop past the user's hard stop_loss_pct line.
-        base_stop = max(hard_stop, min(entry * 0.985, atr_stop))
-        stop = max(stop_loss, base_stop) if (_finite(stop_loss) and 0 < stop_loss < entry * 0.99) else base_stop
+    sized = bool(cfg.get("atr_sizing_enabled"))
+    if sized:
+        base_stop = hard_stop
+        if _finite(atr14) and atr14 > 0:
+            atr_stop = entry - float(cfg.get("atr_stop_mult", 1.8)) * float(atr14)
+            base_stop = max(hard_stop, min(entry * 0.985, atr_stop))
+        stop = max(stop_loss, base_stop) if _finite(stop_loss) and 0 < stop_loss < entry * .99 else base_stop
     else:
         stop = stop_loss if _finite(stop_loss) and 0 < stop_loss < entry * .99 else hard_stop
+    stop = round(stop, 2)
     budget = min(avail_cash, equity * float(cfg["max_pos_pct"]) / 100)
-    if cfg.get("atr_sizing_enabled") and float(cfg.get("risk_per_trade_pct", 0.0)) > 0:
-        stop_dist = max(0.01, entry - stop)
-        max_risk_yuan = equity * float(cfg["risk_per_trade_pct"]) / 100.0
-        risk_budget = (max_risk_yuan / stop_dist) * entry
-        budget = min(budget, risk_budget)
+    risk_budget = None
+    if sized:
+        risk_budget = equity * float(cfg["risk_per_trade_pct"]) / 100
+        # Use the planned exit, not today's lower band: the stop may execute in a later session.
+        exit_px = _slippage_price(stop, -float(cfg["slippage_bps"]))
+        if not 0 < exit_px < entry or not 0 < risk_budget < math.inf:
+            return dict(denied, reasons=["无法核验止损价或单笔风险预算"])
     star = code.startswith(("sh.688", "sh.689"))
     minimum = 200 if star else 100
     shares = min(int(budget // (entry * 100)) * 100, 100000)  # Conservative per-order ceiling for every supported board.
+    if risk_budget is not None:
+        shares = min(shares, int((risk_budget + 1e-6) // (100 * (entry - exit_px))) * 100)
     while shares >= minimum:
         amount = round(shares * entry, 2)
         fee = calc_buy_fee(amount, cfg)
         if amount + fee <= budget + 1e-6:
-            break
+            if risk_budget is None:
+                break
+            proceeds = round(shares * exit_px, 2)
+            planned_loss = round(amount + fee - proceeds + calc_sell_fee(proceeds, cfg), 2)
+            if planned_loss <= risk_budget + 1e-6:
+                break
         shares -= 100
     if shares < minimum:
+        if risk_budget is not None and minimum * entry + calc_buy_fee(minimum * entry, cfg) <= budget + 1e-6:
+            return dict(denied, insufficient_budget=True, reasons=[f"买入{minimum}股的预计止损及费用超过单笔风险预算 {risk_budget:.2f} 元"])
         if spendable is not None and avail_cash + 1e-6 < cash:
             if cfg.get("_budget_mode") == "tail":
-                return dict(denied, reasons=[f"爱坤战法专属资金预算（¥{avail_cash:,.2f}）不足以买入{minimum}股并支付费用"])
-            return dict(denied, reasons=[f"扣除爱坤战法预留资金后，普通可用现金（¥{avail_cash:,.2f}）不足以买入{minimum}股并支付费用"])
-        return dict(denied, reasons=[f"可用现金或单股仓位预算不足以买入{minimum}股并支付费用"])
+                return dict(denied, insufficient_budget=True, reasons=[f"爱坤战法专属资金预算（¥{avail_cash:,.2f}）不足以买入{minimum}股并支付费用"])
+            return dict(denied, insufficient_budget=True, reasons=[f"扣除爱坤战法预留资金后，普通可用现金（¥{avail_cash:,.2f}）不足以买入{minimum}股并支付费用"])
+        return dict(denied, insufficient_budget=True, reasons=[f"可用现金或单股仓位预算不足以买入{minimum}股并支付费用"])
     target = take_profit if _finite(take_profit) and take_profit > entry * 1.01 else None
     return {"allowed": True, "reasons": [], "entry_price": entry, "shares": shares, "amount": amount, "fee": fee,
-            "stop_loss": round(stop, 2), "take_profit": round(target, 2) if target else None}
+            "stop_loss": stop, "take_profit": round(target, 2) if target else None}
 
 
 def _completed_market_day(now=None):
@@ -1202,6 +1217,24 @@ def _check_account_cooldown(cfg, trades, equity_rows, today_s, *, known_days=Non
             if dd5 >= dd_lim:
                 return f"账户冷静期：近5日回撤 {dd5:.2f}% ≥ {dd_lim:g}%，暂停开新仓"
     return ""
+
+
+def _live_cooldown(cfg, today, cash, remaining, initial_cash, quotes=None):
+    if not (cfg["loss_streak_limit"] or cfg["week_drawdown_limit"]):
+        return ""
+    trades = db.paper_trades_load(limit=60) if cfg["loss_streak_limit"] else []
+    reason = _check_account_cooldown(cfg, trades, [], today)
+    if reason or not cfg["week_drawdown_limit"]:
+        return reason
+    if quotes is not None and any(_execution_quote_error(quotes.get(p["code"]), _now_cn()) for p, _ in remaining):
+        return "持仓报价待核验，无法计算账户回撤，暂停开新仓"
+    # A sale can free the only slot before this cycle has written the new equity snapshot.
+    rows = [r for r in db.paper_equity_load(limit=5) if r["day"] < today]
+    if len(rows) < 4:
+        rows.insert(0, {"total_equity": initial_cash})
+    current = round(cash + sum(p["shares"] * px for p, px in remaining), 2)
+    rows.append({"day": today, "total_equity": current})
+    return _check_account_cooldown(cfg, [], rows, today)
 
 
 def _check_vwap_pullback(quote, cfg):
@@ -2255,10 +2288,11 @@ class PaperTradingManager:
             parts.append("\n\n".join(lines))
         return "\n\n---\n\n".join(parts)
 
-    def _publish_picks(self, result):
+    def _publish_picks(self, result, cfg):
         self._last_picks = result
         if not result.get("stale") and (result.get("analysis") or {}).get("available") is True:
             db._setting_set("paper_picks_display", json.dumps(result, ensure_ascii=False, allow_nan=False))
+            paper_model.observe(result, cfg)
 
     def get_display_picks(self):
         """Saved candidates are for display only; execution still requires refresh_picks."""
@@ -2291,7 +2325,7 @@ class PaperTradingManager:
                 if res.get("stale") or key[3] != db._cache_version():
                     self._last_picks = self._picks_key = None
                     return dict(res, items=[], rejected=[], stale=True, summary="精选期间行情或股票池已更新，请重新精选")
-                self._publish_picks(res)
+                self._publish_picks(res, cfg)
                 self._picks_key = key
                 self._picks_at = time.monotonic()
             return res
@@ -2354,6 +2388,9 @@ class PaperTradingManager:
                 if error:
                     return False, f"持仓{p['name']}估值未通过：{error}"
             pairs = [(p, quotes[p["code"]]["price"]) for p in positions]
+            error = _live_cooldown(cfg, q["date"], acct["cash"], pairs, acct["initial_cash"])
+            if error:
+                return False, error
             quota = _mode_quota(cfg, acct["cash"], pairs, mode="ordinary")
             if quota["slots_free"] <= 0:
                 return False, f"已为爱坤战法预留 {quota['reserve_slots']} 个仓位名额（当前普通持仓上限 {quota['ord_slots_max']} 只），可在爱坤战法中调整预留"
@@ -2754,7 +2791,7 @@ class PaperTradingManager:
             # 账户冷静期前置拦截（默认约束普通策略；开启 apply_guards_to_tail 后同步约束爱坤战法）
             if (allow_buy and slots_free > 0 and guard_active
                     and (cfg["loss_streak_limit"] > 0 or cfg["week_drawdown_limit"] > 0)):
-                cd_msg = _check_account_cooldown(cfg, db.paper_trades_load(limit=60), db.paper_equity_load(limit=10), today_s)
+                cd_msg = _live_cooldown(cfg, today_s, cash, remaining, acct["initial_cash"], quotes)
                 if cd_msg:
                     actions.append(cd_msg)
                     allow_buy = False
@@ -2770,7 +2807,7 @@ class PaperTradingManager:
                 elif tail:
                     self._last_tail_picks = picks_res
                 else:
-                    self._publish_picks(picks_res)
+                    self._publish_picks(picks_res, cfg)
                     self._picks_key = None
                 mg_msg = _live_market_guard(cfg, picks_res.get("market_context")) if guard_active else ""
                 if mg_msg:

@@ -10922,6 +10922,22 @@
       btn.setAttribute("aria-pressed", String(state[key].has(s)));
     });
 
+    $("btnPtDrawdown")?.addEventListener("click", () => {
+      const cap = (id, limit) => {
+        const el = $(id);
+        if (!(Number(el.value) > 0 && Number(el.value) <= limit)) el.value = String(limit);
+      };
+      cap("ptMaxPosPct", 25);
+      cap("ptRiskPerTrade", 1);
+      cap("ptLossStreak", 2);
+      cap("ptWeekDd", 3);
+      for (const id of ["ptAtrSizing", "ptBlockLimitUp"]) $(id).checked = true;
+      for (const id of ["ptConfirmRounds", "ptCooldownDays"]) {
+        if (Number($(id).value) < 2) $(id).value = "2";
+      }
+      showToast("已预填：单票上限 ≤25%，单笔风险预算 ≤1%。保存配置后生效");
+    });
+
     $("btnPtPresetGuards")?.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -10934,7 +10950,7 @@
       setV("ptMarketMaxDrop", 1.2);
       setV("ptBuyStartTime", "09:45");
       setV("ptMaxChase", 6);
-      setV("ptMax5dGain", 18);
+      setV("ptMax5dGain", 15);
       setC("ptBlockLimitUp", true);
       setC("ptVwapGuard", true);
       setV("ptMaxPullback", 2);
