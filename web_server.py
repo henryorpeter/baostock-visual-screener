@@ -1884,7 +1884,7 @@ async def api_system_prune_cache(request):
 def _desk_mgr(request):
     desk_id = str(request.path_params.get("desk_id") or "").strip().lower()
     if desk_id not in board_trader.VALID_DESKS:
-        return None, JSONResponse({"error": "不支持的子交易台（仅支持 board / tail）"}, status_code=400)
+        return None, JSONResponse({"error": "不支持的子交易台（仅支持 board / tail / leader）"}, status_code=400)
     return board_trader.get_manager(desk_id), None
 
 
@@ -1904,7 +1904,13 @@ async def api_desk_config(request):
     body, berr = await _read_json_dict(request, max_bytes=16_384)
     if berr:
         return JSONResponse({"error": berr[0]}, status_code=berr[1])
-    for bk in ("enabled", "skip_one_word", "exclude_st", "exclude_gem_star", "use_drawing_filter"):
+    for bk in (
+        "enabled", "skip_one_word", "exclude_st", "exclude_gem_star", "use_drawing_filter",
+        "prewarn_enabled", "require_sector_assist",
+        "ma5_exit_enabled", "use_core_leaders", "use_capacity_leaders",
+        "use_trend_midcaps", "only_mainline_trend", "pause_on_ice_phase",
+        "trend_only_on_divergence", "require_vwap_above",
+    ):
         if bk in body and not isinstance(body[bk], bool):
             return JSONResponse({"error": f"{bk} 参数必须为布尔值"}, status_code=400)
     try:
@@ -1921,7 +1927,10 @@ async def api_desk_picks(request):
     if err:
         return err
     cands = await asyncio.to_thread(mgr.refresh_candidates)
-    return JSONResponse({"ok": True, "candidates": cands})
+    payload = {"ok": True, "candidates": cands}
+    if mgr.desk_id == "leader":
+        payload["sentiment"] = dict(mgr._last_leader_sentiment)
+    return JSONResponse(payload)
 
 
 async def api_desk_run(request):

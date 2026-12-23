@@ -1,5 +1,5 @@
-// Standalone modular frontend controller for the 3-mode independent trading desks:
-// 普通交易 (ordinary -> #ptOverview), 打板 (board -> #deskBoardMount), 爱坤战法 (tail -> #deskTailMount).
+// Standalone modular frontend controller for the 4-mode independent trading desks:
+// 普通交易 (ordinary -> #ptOverview), 打板 (board -> #deskBoardMount), 爱坤战法 (tail -> #deskTailMount), 龙头主线 (leader -> #deskLeaderMount).
 (function (root, factory) {
   const api = factory();
   if (typeof module === "object" && module.exports) module.exports = api;
@@ -45,6 +45,7 @@
     desks: {
       board: { data: null, tab: "positions", tradeFilter: "all", settingsOpen: false, busy: false, busyAct: "" },
       tail: { data: null, tab: "positions", tradeFilter: "all", settingsOpen: false, busy: false, busyAct: "", selectedStrats: new Set() },
+      leader: { data: null, tab: "positions", tradeFilter: "all", settingsOpen: false, busy: false, busyAct: "" },
     },
     pollTimer: null,
   };
@@ -318,9 +319,11 @@
       return;
     }
     const isBoard = deskId === "board";
+    const isLeader = deskId === "leader";
     const m = data.metrics;
     const cfg = data.config || {};
     const rt = data.runtime || {};
+    const sent = isLeader && data.sentiment && typeof data.sentiment === "object" ? data.sentiment : null;
     const positions = data.positions || [];
     const trades = data.trades || [];
     const candidates = data.candidates || [];
@@ -328,7 +331,19 @@
 
     const noticeText = isBoard
       ? "独立资金打板仓：对接 1 秒异动雷达冲板信号；次日连板继续格局，断板触发止损 / 冲高回落 / 尾盘兑现。模拟记录不代表实盘排队成交结果。"
-      : "独立资金爱坤战法仓：与普通交易、打板完全隔离；尾盘按专属策略布局，次日冲高回落或到点退出。";
+      : isLeader
+        ? "独立资金龙头主线仓：直连「主线龙头」核验池（核心龙头 / 容量中军 / 趋势大票中军），联动情绪温度控仓，连板格局、跌破 5 日线或回撤止盈。"
+        : "独立资金爱坤战法仓：与普通交易、打板完全隔离；尾盘按专属策略布局，次日冲高回落或到点退出。";
+
+    const sentPhase = sent && sent.phase ? String(sent.phase) : "";
+    const sentTone = sent && sent.phase_tone ? String(sent.phase_tone) : "flat";
+    const sentMetaParts = [];
+    if (sent && sent.zt_count != null) sentMetaParts.push(`涨停${sent.zt_count}家`);
+    if (sent && sent.zb_rate != null) sentMetaParts.push(`炸板${Number(sent.zb_rate).toFixed(1)}%`);
+    if (sent && sent.max_lbc != null) sentMetaParts.push(`最高${sent.max_lbc}板`);
+    const sentPillHtml = isLeader && sentPhase
+      ? `<span class="sd-sentiment-pill is-${escHtml(sentTone)} mono">情绪：${escHtml(sentPhase)}${sentMetaParts.length ? ` · ${escHtml(sentMetaParts.join(" · "))}` : ""}</span>`
+      : "";
 
     const helpIcon = (tip, pos = "") => `<i class="pt-help${pos ? ` pt-help-${pos}` : ""}" tabindex="0" data-tip="${escHtml(tip)}">?</i>`;
     const lbl = (text, tip, pos = "") => `<span class="pt-field-lbl">${escHtml(text)}${helpIcon(tip, pos)}</span>`;
@@ -358,6 +373,34 @@
           <label class="switch-row"><input type="checkbox" data-f="skip_one_word" ${cfg.skip_one_word ? "checked" : ""} /><span>跳过开盘一字板 / 卖盘为0封死板${helpIcon("开盘即一字涨停或卖盘挂单量为 0 时直接跳过，避免把实盘根本排不进的板算成模拟假暴利。", "l")}</span></label>
           <label class="switch-row"><input type="checkbox" data-f="exclude_st" ${cfg.exclude_st ? "checked" : ""} /><span>排除 ST${helpIcon("自动跳过 ST / *ST 及退市整理风险警示标的。")}</span></label>
           <label class="switch-row"><input type="checkbox" data-f="exclude_gem_star" ${cfg.exclude_gem_star ? "checked" : ""} /><span>排除双创(300/688)${helpIcon("勾选后不参与 20% 涨跌幅的创业板与科创板，仅做 10% 主板打板。")}</span></label>
+        </div>`
+      : isLeader
+        ? `
+        <div class="sd-form-grid">
+          <label class="pt-field">${lbl("独立初始资金(元)", "龙头主线仓的独立本金，与普通交易、打板、爱坤战法完全隔离。空白仓保存立即生效；已有交易需点「重置本仓」生效。", "l")}<input type="number" data-f="initial_cash" min="10000" max="100000000" step="10000" value="${escHtml(cfg.initial_cash)}" /></label>
+          <label class="pt-field">${lbl("最大持仓(只)", "龙头主线仓最多同时持有的标的数（建议 2–3 只，兼顾核心龙与趋势中军）。")}<input type="number" data-f="max_positions" min="1" max="10" step="1" value="${escHtml(cfg.max_positions)}" /></label>
+          <label class="pt-field">${lbl("单票上限(%)", "单只龙头/中军最多使用本仓总资产的比例（默认 33%）。")}<input type="number" data-f="max_pos_pct" min="10" max="100" step="5" value="${escHtml(cfg.max_pos_pct)}" /></label>
+          <label class="pt-field">${lbl("建仓开始时间", "每天允许自动低吸/承接建仓的最早时间（默认 09:40，避开开盘前 10 分钟情绪乱砸）。")}<input type="text" data-f="buy_start_time" maxlength="5" value="${escHtml(cfg.buy_start_time)}" /></label>
+          <label class="pt-field">${lbl("建仓截止时间", "每天停止自动新开仓的时间（默认 14:45）。")}<input type="text" data-f="buy_end_time" maxlength="5" value="${escHtml(cfg.buy_end_time)}" /></label>
+          <label class="pt-field">${lbl("承接涨幅下限(%)", "允许分歧低吸的当日最低涨跌幅（默认 -3%），防止接飞刀。")}<input type="number" data-f="min_buy_pct" min="-10" max="8" step="0.5" value="${escHtml(cfg.min_buy_pct)}" /></label>
+          <label class="pt-field">${lbl("承接涨幅上限(%)", "允许承接的当日最高涨跌幅（默认 +7.5%），封死涨停会自动跳过，避免追高接盘。")}<input type="number" data-f="max_buy_pct" min="0" max="19" step="0.5" value="${escHtml(cfg.max_buy_pct)}" /></label>
+          <label class="pt-field">${lbl("兜底硬止损(%)", "T+1 可卖后，若现价跌破成本下方该比例（默认 5%）立即止损；跌停封死卖不出则顺延。")}<input type="number" data-f="stop_loss_pct" min="1" max="20" step="0.5" value="${escHtml(cfg.stop_loss_pct)}" /></label>
+          <label class="pt-field">${lbl("移动止盈启动(%)", "浮盈先达到该幅度（默认 8%）后激活追踪止盈，既能拿住主升浪又防利润吐光。")}<input type="number" data-f="profit_activate_pct" min="1" max="50" step="0.5" value="${escHtml(cfg.profit_activate_pct)}" /></label>
+          <label class="pt-field">${lbl("高点回撤卖出(%)", "触发移动止盈后，从 T+1 起观察最高点回撤超该比例（默认 3%）锁定利润；封死涨停则继续格局。", "r")}<input type="number" data-f="profit_drawdown_pct" min="0.5" max="20" step="0.5" value="${escHtml(cfg.profit_drawdown_pct)}" /></label>
+          <label class="pt-field">${lbl("最长持股(交易日)", "趋势股最多持有交易日数（默认 5 天），到期未连板自动轮动释放资金。", "l")}<input type="number" data-f="max_hold_days" min="1" max="30" step="1" value="${escHtml(cfg.max_hold_days)}" /></label>
+          <label class="pt-field">${lbl("滑点(bps)", "模拟撮合滑点（5 bps = 0.05%），更贴近实盘冲击成本。")}<input type="number" data-f="slippage_bps" min="0" max="100" step="1" value="${escHtml(cfg.slippage_bps)}" /></label>
+        </div>
+        <div class="sd-checks">
+          <label class="switch-row"><input type="checkbox" data-f="use_core_leaders" ${cfg.use_core_leaders !== false ? "checked" : ""} /><span>核心龙头（空间龙 / 换手龙 / 题材领涨）${helpIcon("纳入「主线龙头」核验的最高身位空间龙、换手龙与主线题材领涨标的，未封死涨停且符合分歧承接区间时介入。", "l")}</span></label>
+          <label class="switch-row"><input type="checkbox" data-f="use_capacity_leaders" ${cfg.use_capacity_leaders !== false ? "checked" : ""} /><span>容量中军（主线大成交核心）${helpIcon("纳入同题材涨停样本中成交额领先的大容量核心中军龙。")}</span></label>
+          <label class="switch-row"><input type="checkbox" data-f="use_trend_midcaps" ${cfg.use_trend_midcaps !== false ? "checked" : ""} /><span>趋势大票中军（市值≥100亿 · 成交≥20亿 · 站稳MA5）${helpIcon("纳入「主线龙头」中的未涨停大票趋势容量压舱石，适合做波段趋势与分歧防守。")}</span></label>
+          <label class="switch-row"><input type="checkbox" data-f="only_mainline_trend" ${cfg.only_mainline_trend ? "checked" : ""} /><span>仅买主线共振趋势中军${helpIcon("勾选后过滤与当前活跃主线题材/行业无关的趋势大票，只做主线共振中军。")}</span></label>
+          <label class="switch-row"><input type="checkbox" data-f="pause_on_ice_phase" ${cfg.pause_on_ice_phase !== false ? "checked" : ""} /><span>冰点防御自动停买${helpIcon("当「情绪温度」进入「冰点防御」时暂停自动开仓，防连板核按钮退潮。", "l")}</span></label>
+          <label class="switch-row"><input type="checkbox" data-f="trend_only_on_divergence" ${cfg.trend_only_on_divergence !== false ? "checked" : ""} /><span>分歧加剧仅做趋势中军${helpIcon("当「情绪温度」处于「分歧加剧」时，自动暂停高标龙头接力，仅保留趋势大票中军低吸。")}</span></label>
+          <label class="switch-row"><input type="checkbox" data-f="require_vwap_above" ${cfg.require_vwap_above !== false ? "checked" : ""} /><span>站稳分时均价(VWAP)买入${helpIcon("要求现价不低于当日分时均价线的 99.8%，避免弱势阴跌抄底。")}</span></label>
+          <label class="switch-row"><input type="checkbox" data-f="ma5_exit_enabled" ${cfg.ma5_exit_enabled !== false ? "checked" : ""} /><span>尾盘跌破 5 日线(MA5)离场${helpIcon("T+1 后若 14:30 之后现价有效跌破 5 日均线 0.5% 以上，确认趋势走弱并自动退出。")}</span></label>
+          <label class="switch-row"><input type="checkbox" data-f="exclude_st" ${cfg.exclude_st ? "checked" : ""} /><span>排除 ST${helpIcon("自动跳过 ST / *ST 及退市整理标的。")}</span></label>
+          <label class="switch-row"><input type="checkbox" data-f="exclude_gem_star" ${cfg.exclude_gem_star ? "checked" : ""} /><span>排除双创(300/688)${helpIcon("勾选后仅做 10% 主板，不买 20% 创业板与科创板。")}</span></label>
         </div>`
       : `
         <div class="sd-form-grid">
@@ -463,10 +506,14 @@
               ? (isPre
                   ? `<span class="sd-tag is-warn">提前预警 · 备条件单</span>`
                   : `<span class="sd-tag">${escHtml(c.tag)} · ${escHtml(c.score)}分</span>`)
-              : `<span class="sd-tag">${escHtml(c.tag)} · ${escHtml(c.score)}分</span>`;
+              : isLeader
+                ? `<span class="sd-tag ${c.bucket === "trend" ? "is-trend" : "is-leader"}">${escHtml(c.tag)} · ${escHtml(c.score)}分</span>`
+                : `<span class="sd-tag">${escHtml(c.tag)} · ${escHtml(c.score)}分</span>`;
             const extraTags = isBoard
               ? `${isPre ? `<span class="sd-tag is-muted">${escHtml(c.score)}分</span>` : ""}${c.re_seal ? `<span class="sd-tag is-reseal">炸板回封</span>` : ""}${Number(c.sector_limit_ups || 0) > 0 ? `<span class="sd-tag is-assist">板块助攻×${escHtml(c.sector_limit_ups)}</span>` : (c.sector ? `<span class="sd-tag is-muted">${escHtml(c.sector)}·独狼</span>` : "")}`
-              : "";
+              : isLeader
+                ? `${c.bucket === "trend" && c.mainline_match ? `<span class="sd-tag is-assist">主线共振</span>` : ""}${Number(c.lbc || 0) >= 2 ? `<span class="sd-tag is-warn">${escHtml(c.lbc)}连板</span>` : ""}`
+                : "";
             const condLine = isBoard && c.limit_up != null
               ? `<div class="sd-cond-line mono">浮动打板：现价 ≥ <strong>${fmtMoney(c.trigger_price ?? c.limit_up)}</strong> 随盘口浮动买${Number(c.suggested_shares || 0) > 0 ? ` <strong>${c.suggested_shares}股</strong>` : ""}（封顶涨停 <strong>${fmtMoney(c.limit_up)}</strong>）</div>`
               : "";
@@ -496,7 +543,7 @@
             </div>`;
           })
           .join("")
-      : `<div class="sd-empty">${isBoard ? "当前暂无符合冲板或提前预警阈值的实时信号（开启自动打板将自动联动 1 秒全市场异动雷达）" : "暂无尾盘候选，点击右上角「刷新候选」按专属策略扫描"}</div>`;
+      : `<div class="sd-empty">${isBoard ? "当前暂无符合冲板或提前预警阈值的实时信号（开启自动打板将自动联动 1 秒全市场异动雷达）" : isLeader ? "暂无主线龙头 / 中军 / 趋势候选，点击「刷新龙头」同步最新主线龙头核验池" : "暂无尾盘候选，点击右上角「刷新候选」按专属策略扫描"}</div>`;
 
     host.innerHTML = `
       <section class="sd-hero">
@@ -518,7 +565,7 @@
           <div class="sd-kpi"><span>独立胜率 / 已实现</span><strong class="mono">${m.win_rate == null ? "--" : `${m.win_rate}%`} / ${m.profit_factor == null ? "--" : m.profit_factor}</strong><small class="mono ${pctCls(m.realized_pnl)}">${fmtMoney(m.realized_pnl, true)} · ${m.closed_trades}笔</small></div>
         </div>
         <div class="sd-actions">
-          <button type="button" class="btn-primary" data-act="picks" ${stateObj.busy ? "disabled" : ""}>${stateObj.busyAct === "picks" ? "刷新中…" : (isBoard ? "刷新冲板" : "刷新候选")}</button>
+          <button type="button" class="btn-primary" data-act="picks" ${stateObj.busy ? "disabled" : ""}>${stateObj.busyAct === "picks" ? "刷新中…" : (isBoard ? "刷新冲板" : isLeader ? "刷新龙头" : "刷新候选")}</button>
           <button type="button" class="btn-ghost" data-act="run" ${stateObj.busy ? "disabled" : ""}>${stateObj.busyAct === "run" ? "巡检中…" : "模拟一轮"}</button>
           <button type="button" class="btn-ghost pt-auto-btn${running ? " running" : ""}" data-act="toggle" aria-pressed="${running ? "true" : "false"}">${running ? "暂停自动" : "开启自动"}</button>
           <button type="button" class="btn-ghost" data-act="toggle-settings">参数设置</button>
@@ -527,7 +574,7 @@
       </section>
       <div class="sd-notice">
         <span>${running ? (rt.service?.enabled ? "后台常驻已开启 · 关闭网页仍运行 · 登录后自动启动 · 退出后自动恢复" : "已开启自动运行 · 重启服务后自动恢复") : escHtml(noticeText)}</span>
-        <span class="mono">资金与其余交易台完全隔离</span>
+        <span class="sd-notice-right">${sentPillHtml}<span class="mono">资金与其余交易台完全隔离</span></span>
       </div>
       ${settingsHtml}
       <section class="sd-grid">
@@ -544,7 +591,7 @@
         </div>
         <div class="sd-panel">
           <div class="sd-panel-head">
-            <span class="sd-panel-title">${isBoard ? "实时冲板候选" : "尾盘专属候选"} (${candidates.length})</span>
+            <span class="sd-panel-title">${isBoard ? "实时冲板候选" : isLeader ? "龙头 / 中军 / 趋势候选" : "尾盘专属候选"} (${candidates.length})</span>
             <span class="sd-sub mono">${escHtml(cfg.buy_start_time)}–${escHtml(cfg.buy_end_time)} 买入</span>
           </div>
           <div class="sd-cand-list">${candHtml}</div>
@@ -556,7 +603,9 @@
 
   function mountOf(deskId) {
     if (typeof document === "undefined") return null;
-    return document.getElementById(deskId === "board" ? "deskBoardMount" : "deskTailMount");
+    if (deskId === "board") return document.getElementById("deskBoardMount");
+    if (deskId === "leader") return document.getElementById("deskLeaderMount");
+    return document.getElementById("deskTailMount");
   }
 
   async function loadDesk(deskId, live = true) {
@@ -597,7 +646,7 @@
   }
 
   function switchDesk(deskId) {
-    if (!["ordinary", "board", "tail"].includes(deskId)) return;
+    if (!["ordinary", "board", "tail", "leader"].includes(deskId)) return;
     uiState.activeDesk = deskId;
     try { localStorage.setItem("kr_active_desk", deskId); } catch (_) {}
     if (typeof document === "undefined") return;
@@ -609,6 +658,7 @@
     document.getElementById("ptOverview")?.classList.toggle("hidden", deskId !== "ordinary");
     document.getElementById("deskBoardMount")?.classList.toggle("hidden", deskId !== "board");
     document.getElementById("deskTailMount")?.classList.toggle("hidden", deskId !== "tail");
+    document.getElementById("deskLeaderMount")?.classList.toggle("hidden", deskId !== "leader");
     if (deskId !== "ordinary") loadDesk(deskId, true);
     ensurePolling();
   }
@@ -691,7 +741,10 @@
         await loadDesk(deskId, true);
       } else if (act === "picks") {
         const res = await apiJson(`/api/desk/${deskId}/picks`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-        if (st.data) st.data.candidates = res.candidates || [];
+        if (st.data) {
+          st.data.candidates = res.candidates || [];
+          if (res.sentiment) st.data.sentiment = res.sentiment;
+        }
         renderSubDesk(host, deskId, st, st.data);
         toast(`已刷新候选（${(res.candidates || []).length} 只）`);
       } else if (act === "run") {
@@ -716,6 +769,7 @@
         if (res.state) st.data = res.state;
         renderSubDesk(host, deskId, st, st.data);
         toast("独立参数配置已保存");
+        if (deskId === "leader" && !(res.state?.candidates?.length)) loadDesk(deskId, true);
       } else if (act === "buy") {
         const res = await apiJson(`/api/desk/${deskId}/buy`, {
           method: "POST",
@@ -771,9 +825,10 @@
     });
     document.getElementById("deskBoardMount")?.addEventListener("click", (e) => handleDeskClick("board", e));
     document.getElementById("deskTailMount")?.addEventListener("click", (e) => handleDeskClick("tail", e));
+    document.getElementById("deskLeaderMount")?.addEventListener("click", (e) => handleDeskClick("leader", e));
     try {
       const saved = localStorage.getItem("kr_active_desk");
-      if (saved && ["ordinary", "board", "tail"].includes(saved) && saved !== "ordinary") {
+      if (saved && ["ordinary", "board", "tail", "leader"].includes(saved) && saved !== "ordinary") {
         switchDesk(saved);
       }
     } catch (_) {}

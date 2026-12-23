@@ -21,8 +21,8 @@ _SECRET_QUERY_RE = re.compile(r"((?:key|token|secret|sendkey|sign)=)[^&\s\"']+",
 _FEISHU_HOOK_RE = re.compile(r"(https?://open\.feishu\.cn/open-apis/bot/v2/hook/)[A-Za-z0-9_-]+", re.IGNORECASE)
 _WECOM_HOOK_RE = re.compile(r"(https?://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=)[^&\s\"']+", re.IGNORECASE)
 
-_SETTINGS_BACKUP_KEYS = ("paper_config", "auto_sync_config", "radar_config", "desk_config_board", "desk_config_tail")
-_VALID_DESK_IDS = ("board", "tail")
+_SETTINGS_BACKUP_KEYS = ("paper_config", "auto_sync_config", "radar_config", "desk_config_board", "desk_config_tail", "desk_config_leader")
+_VALID_DESK_IDS = ("board", "tail", "leader")
 _SECRET_FIELDS_BY_KEY = {
     "paper_config": ("notify_token", "notify_secret"),
     "radar_config": ("feishu_webhook", "feishu_secret"),

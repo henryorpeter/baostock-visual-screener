@@ -145,7 +145,7 @@ def test_board_one_word_skip_t1_limit_up_hold_and_broken_eod_exit(isolated_desk_
 def test_desk_http_api_routes(isolated_desk_db):
     st_bad, _ = _asgi_call(web_server.web_app, "GET", "/api/desk/unknown/state")
     assert st_bad == 400
-    for did in ("board", "tail"):
+    for did in ("board", "tail", "leader"):
         st, raw = _asgi_call(web_server.web_app, "GET", f"/api/desk/{did}/state", query_string="live=0")
         assert st == 200
         data = json.loads(raw)
@@ -154,6 +154,8 @@ def test_desk_http_api_routes(isolated_desk_db):
         assert st_cfg == 200 and json.loads(raw_cfg)["state"]["metrics"]["initial_cash"] == 60000.0
         st_rst, raw_rst = _asgi_call(web_server.web_app, "POST", f"/api/desk/{did}/reset", json_body={"initial_cash": 40000})
         assert st_rst == 200 and json.loads(raw_rst)["state"]["metrics"]["cash"] == 40000.0
+    st_bad_bool, _ = _asgi_call(web_server.web_app, "POST", "/api/desk/leader/config", json_body={"pause_on_ice_phase": "yes"})
+    assert st_bad_bool == 400
 
 
 def test_desk_auto_switch_persists_and_coordinates_resident(isolated_desk_db, monkeypatch):
@@ -394,3 +396,126 @@ def test_board_floating_price_buy_mid_surge_and_on_board_allowed(isolated_desk_d
     res = mgr.run_cycle(manual=False)
     assert any("已超出扫板区间" in a for a in res["actions"]), res
     assert all(p["code"] != "sh.600519" for p in db.desk_positions_load("board"))
+
+
+def test_leader_desk_candidates_sentiment_gate_vwap_and_ma5_exit(isolated_desk_db, monkeypatch):
+    import sync
+
+    phase_holder = {"phase": "活跃发酵"}
+
+    def fake_leaders(days=5, force=False):
+        return {
+            "sentiment": {"phase": phase_holder["phase"], "phase_tone": "warn", "zt_count": 32, "zb_rate": 38.0, "max_lbc": 5},
+            "items": [
+                {"code": "sz.000573", "name": "粤宏远A", "live_price": 10.40, "live_pct": 4.0, "amt_yi": 4.13},
+                {"code": "sz.002100", "name": "容量中军A", "live_price": 20.50, "live_pct": 2.5, "amt_yi": 22.0},
+            ],
+            "role_groups": [
+                {"key": "height", "candidates": [{"code": "sz.000573", "name": "粤宏远A", "sector": "房地产开发", "current_lbc": 5, "turn": 9.7, "amt_yi": 4.13}]},
+                {"key": "capacity", "candidates": [{"code": "sz.002100", "name": "容量中军A", "sector": "人形机器人", "theme": "人形机器人", "current_lbc": 2, "amt_yi": 22.0}]},
+            ],
+            "theme_leaders": [],
+            "trend_midcaps": [
+                {"code": "sz.002432", "name": "九安医疗", "price": 68.98, "pctChg": 3.4, "amt_yi": 37.9, "cap_yi": 322.0, "turn": 11.8, "sector": "人形机器人", "mainline_match": "人形机器人"},
+                {"code": "sh.600895", "name": "张江高科", "price": 29.36, "pctChg": 3.2, "amt_yi": 21.2, "cap_yi": 460.0, "turn": 4.6, "sector": "房地产", "mainline_match": ""},
+            ],
+        }
+
+    monkeypatch.setattr(sync, "fetch_market_leaders", fake_leaders)
+    mgr = bt.get_manager("leader")
+    mgr.reset_account(100000.0)
+
+    # 1. 候选汇总与 items 实时价回填 + only_mainline_trend 过滤生效
+    cands = mgr.refresh_candidates()
+    by_c = {c["code"]: c for c in cands}
+    assert set(by_c) == {"sz.000573", "sz.002100", "sz.002432", "sh.600895"}
+    assert by_c["sz.000573"]["price"] == 10.40 and by_c["sz.000573"]["bucket"] == "core"
+    assert by_c["sz.002432"]["tag"] == "主线趋势中军" and by_c["sh.600895"]["tag"] == "趋势大票中军"
+    mgr.configure({"only_mainline_trend": True})
+    cands_main = mgr.refresh_candidates()
+    assert "sh.600895" not in {c["code"] for c in cands_main} and "sz.002432" in {c["code"] for c in cands_main}
+    mgr.configure({"only_mainline_trend": False})
+
+    def mk_q(name, price, pct, day, *, lu, ld, prev_close, vwap=None, ts_hhmm="101500"):
+        vol = 1000000.0
+        amt = (vwap if vwap is not None else price) * vol
+        return {
+            "price": price, "low": min(price, prev_close), "high": max(price, prev_close),
+            "prev_close": prev_close, "pctChg": pct, "date": day, "amount": amt, "volume": vol,
+            "source": "腾讯行情", "quote_ts": f"{day.replace('-', '')}{ts_hhmm}",
+            "tradable": True, "is_st": False, "name": name,
+            "limit_up": lu, "limit_down": ld, "no_price_limit": False, "ask_vol": 300.0,
+        }
+
+    now_holder = {"dt": datetime(2026, 12, 23, 10, 15, 0, tzinfo=timezone(timedelta(hours=8)))}
+    monkeypatch.setattr(bt, "_now_cn", lambda: now_holder["dt"])
+    quotes_map = {
+        "sz.000573": mk_q("粤宏远A", 10.40, 4.0, "2026-12-23", lu=11.00, ld=9.00, prev_close=10.00, vwap=10.30),
+        "sz.002100": mk_q("容量中军A", 20.50, 2.5, "2026-12-23", lu=22.00, ld=18.00, prev_close=20.00, vwap=20.40),
+        "sz.002432": mk_q("九安医疗", 68.98, 3.4, "2026-12-23", lu=73.38, ld=60.04, prev_close=66.71, vwap=68.50),
+        "sh.600895": mk_q("张江高科", 29.36, 3.2, "2026-12-23", lu=31.30, ld=25.61, prev_close=28.45, vwap=30.00),  # 低于VWAP
+    }
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {c: quotes_map[c] for c in codes if c in quotes_map})
+
+    # 2. 冰点防御暂停开仓
+    phase_holder["phase"] = "冰点防御"
+    mgr.refresh_candidates()
+    res_ice = mgr.run_cycle(manual=False)
+    assert any("冰点防御" in a for a in res_ice["actions"]) and db.desk_positions_load("leader") == []
+
+    # 3. 分歧加剧 + trend_only_on_divergence：跳过高标龙头与低于 VWAP 的张江高科，仅买入站稳 VWAP 的主线趋势中军九安医疗
+    phase_holder["phase"] = "分歧加剧"
+    mgr.refresh_candidates()
+    res_div = mgr.run_cycle(manual=False)
+    held_codes = [p["code"] for p in db.desk_positions_load("leader")]
+    assert held_codes == ["sz.002432"], f"expected only trend above VWAP, got {held_codes}, actions={res_div['actions']}"
+    assert any("低于分时均价" in a for a in res_div["actions"]), res_div
+    # 独立资金隔离：不得影响打板仓
+    assert db.desk_positions_load("board") == []
+
+    # 4. 买入拦截校验：封死涨停 / 超承接涨幅上限
+    quotes_map["sz.000573"] = mk_q("粤宏远A", 11.00, 10.0, "2026-12-23", lu=11.00, ld=9.00, prev_close=10.00, vwap=10.80)
+    ok_lu, msg_lu = mgr.manual_buy("sz.000573", "粤宏远A")
+    assert ok_lu is False and "涨停" in msg_lu
+    quotes_map["sz.002100"] = mk_q("容量中军A", 21.70, 8.5, "2026-12-23", lu=22.00, ld=18.00, prev_close=20.00, vwap=21.20)
+    ok_hi, msg_hi = mgr.manual_buy("sz.002100", "容量中军A")
+    assert ok_hi is False and "安全承接区间" in msg_hi
+
+    # 5. T+1 持仓管理：涨停格局持有 -> 回落触发移动止盈
+    now_holder["dt"] = datetime(2026, 12, 24, 10, 30, 0, tzinfo=timezone(timedelta(hours=8)))
+    quotes_map["sz.002432"] = mk_q("九安医疗", 75.88, 10.0, "2026-12-24", lu=75.88, ld=62.08, prev_close=68.98, ts_hhmm="103000")
+    phase_holder["phase"] = "冰点防御"  # 阻止新买入干扰退出测试
+    mgr.refresh_candidates()
+    res_lu_hold = mgr.run_cycle(manual=False)
+    assert any("连板格局" in a for a in res_lu_hold["actions"]) and len(db.desk_positions_load("leader")) == 1
+
+    now_holder["dt"] = datetime(2026, 12, 24, 11, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+    quotes_map["sz.002432"] = mk_q("九安医疗", 72.50, 5.10, "2026-12-24", lu=75.88, ld=62.08, prev_close=68.98, ts_hhmm="110000")
+    res_trail = mgr.run_cycle(manual=False)
+    assert any("冲高回落止盈" in a for a in res_trail["actions"]), res_trail
+    assert db.desk_positions_load("leader") == []
+
+    # 6. 未激活移动止盈时，14:35 跌破 5 日线(MA5)确认离场
+    now_holder["dt"] = datetime(2026, 12, 23, 10, 20, 0, tzinfo=timezone(timedelta(hours=8)))
+    quotes_map["sz.002100"] = mk_q("容量中军A", 20.40, 2.0, "2026-12-23", lu=22.00, ld=18.00, prev_close=20.00, vwap=20.30, ts_hhmm="102000")
+    ok_b, _ = mgr.manual_buy("sz.002100", "容量中军A")
+    assert ok_b is True
+    monkeypatch.setattr(bt, "_ma5_map", lambda codes, before_day: {"sz.002100": 20.30})
+    now_holder["dt"] = datetime(2026, 12, 24, 14, 35, 0, tzinfo=timezone(timedelta(hours=8)))
+    quotes_map["sz.002100"] = mk_q("容量中军A", 19.90, -2.45, "2026-12-24", lu=22.44, ld=18.36, prev_close=20.40, ts_hhmm="143500")
+    res_ma5 = mgr.run_cycle(manual=False)
+    assert any("跌破5日线" in a for a in res_ma5["actions"]), res_ma5
+    assert db.desk_positions_load("leader") == []
+
+    # 7. 持股满 max_hold_days 自动轮动离场
+    now_holder["dt"] = datetime(2026, 12, 23, 10, 25, 0, tzinfo=timezone(timedelta(hours=8)))
+    quotes_map["sh.600895"] = mk_q("张江高科", 29.40, 3.3, "2026-12-23", lu=31.30, ld=25.61, prev_close=28.45, vwap=29.30, ts_hhmm="102500")
+    ok_c, _ = mgr.manual_buy("sh.600895", "张江高科")
+    assert ok_c is True
+    monkeypatch.setattr(bt, "_ma5_map", lambda codes, before_day: {})
+    monkeypatch.setattr(pt, "_count_trade_days_between", lambda b, c, current_session=True: 5)
+    now_holder["dt"] = datetime(2026, 12, 30, 14, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+    quotes_map["sh.600895"] = mk_q("张江高科", 29.80, 1.36, "2026-12-30", lu=32.34, ld=26.46, prev_close=29.40, ts_hhmm="140000")
+    res_exp = mgr.run_cycle(manual=False)
+    assert any("轮动离场" in a for a in res_exp["actions"]), res_exp
+    assert db.desk_positions_load("leader") == []

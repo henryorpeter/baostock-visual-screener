@@ -320,6 +320,51 @@
   font-weight: 500;
 }
 
+.sd-tag.is-leader {
+  background: var(--up-soft);
+  color: var(--up);
+}
+
+.sd-tag.is-trend {
+  background: rgba(56, 189, 248, 0.14);
+  color: #38bdf8;
+}
+
+.sd-notice-right {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sd-sentiment-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.sd-sentiment-pill.is-up {
+  background: var(--up-soft);
+  border-color: var(--up-border);
+  color: var(--up);
+}
+
+.sd-sentiment-pill.is-warn {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.35);
+  color: #f59e0b;
+}
+
+.sd-sentiment-pill.is-down {
+  background: var(--down-soft);
+  border-color: var(--down-border);
+  color: var(--down);
+}
+
 .sd-cand-card.is-prewarn {
   border-color: rgba(245, 158, 11, 0.35);
 }
@@ -626,7 +671,7 @@
   .pt-desk-tabs {
     width: 100%;
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 6px;
   }
 

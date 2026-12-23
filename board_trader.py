@@ -12,7 +12,7 @@ import paper_trader as pt
 import resident
 import sync
 
-VALID_DESKS = ("board", "tail")
+VALID_DESKS = ("board", "tail", "leader")
 
 DEFAULT_DESK_CONFIGS = {
     "board": {
@@ -61,9 +61,36 @@ DEFAULT_DESK_CONFIGS = {
         "stamp_duty_rate": 0.0005,
         "slippage_bps": 5.0,
     },
+    "leader": {
+        "enabled": False,
+        "initial_cash": 50000.0,
+        "max_positions": 3,
+        "max_pos_pct": 33.0,
+        "buy_start_time": "09:40",
+        "buy_end_time": "14:45",
+        "stop_loss_pct": 5.0,
+        "profit_activate_pct": 8.0,
+        "profit_drawdown_pct": 3.0,
+        "max_hold_days": 5,
+        "ma5_exit_enabled": True,
+        "min_buy_pct": -3.0,
+        "max_buy_pct": 7.5,
+        "use_core_leaders": True,
+        "use_capacity_leaders": True,
+        "use_trend_midcaps": True,
+        "only_mainline_trend": False,
+        "pause_on_ice_phase": True,
+        "trend_only_on_divergence": True,
+        "require_vwap_above": True,
+        "exclude_st": True,
+        "exclude_gem_star": False,
+        "commission_rate": 0.00025,
+        "stamp_duty_rate": 0.0005,
+        "slippage_bps": 5.0,
+    },
 }
 
-_DESK_LABEL = {"board": "打板专用仓", "tail": "爱坤战法独立仓"}
+_DESK_LABEL = {"board": "打板专用仓", "tail": "爱坤战法独立仓", "leader": "龙头主线独立仓"}
 _TIME_RE = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
 
 
@@ -92,6 +119,9 @@ def _normalize_config(desk_id, raw):
     for bk in (
         "enabled", "skip_one_word", "exclude_st", "exclude_gem_star",
         "use_drawing_filter", "require_sector_assist", "prewarn_enabled",
+        "ma5_exit_enabled", "use_core_leaders", "use_capacity_leaders",
+        "use_trend_midcaps", "only_mainline_trend", "pause_on_ice_phase",
+        "trend_only_on_divergence", "require_vwap_above",
     ):
         if bk in cfg and isinstance(raw.get(bk), bool):
             cfg[bk] = raw[bk]
@@ -113,6 +143,14 @@ def _normalize_config(desk_id, raw):
         cfg["buy_start_time"] = _normalize_time(raw.get("buy_start_time"), cfg["buy_start_time"], "09:30", "14:50")
         cfg["buy_end_time"] = _normalize_time(raw.get("buy_end_time"), cfg["buy_end_time"], "09:35", "14:55")
         cfg["exit_time"] = _normalize_time(raw.get("exit_time"), cfg["exit_time"], "09:35", "14:56")
+    elif desk_id == "leader":
+        cfg["max_hold_days"] = pt._clamp_int(raw.get("max_hold_days"), cfg["max_hold_days"], 1, 30)
+        cfg["min_buy_pct"] = pt._clamp_float(raw.get("min_buy_pct"), cfg["min_buy_pct"], -9.5, 5.0)
+        cfg["max_buy_pct"] = pt._clamp_float(raw.get("max_buy_pct"), cfg["max_buy_pct"], 1.0, 19.0)
+        if cfg["min_buy_pct"] >= cfg["max_buy_pct"]:
+            cfg["min_buy_pct"], cfg["max_buy_pct"] = base["min_buy_pct"], base["max_buy_pct"]
+        cfg["buy_start_time"] = _normalize_time(raw.get("buy_start_time"), cfg["buy_start_time"], "09:30", "14:50")
+        cfg["buy_end_time"] = _normalize_time(raw.get("buy_end_time"), cfg["buy_end_time"], "09:35", "14:55")
     else:
         cfg["min_score"] = pt._clamp_int(raw.get("min_score"), cfg["min_score"], 0, 300)
         cfg["min_amount_yi"] = pt._clamp_float(raw.get("min_amount_yi"), cfg["min_amount_yi"], 0.0, 200.0)
@@ -217,13 +255,45 @@ def _classify_exit_reason(reason):
     r = str(reason or "")
     if "冲高回落" in r or "止盈" in r:
         return "冲高回落止盈"
+    if "MA5" in r or "5日线" in r or "破位" in r:
+        return "跌破MA5退出"
     if "止损" in r:
         return "兜底止损"
+    if "轮动" in r or "持仓满" in r:
+        return "持股到期轮动"
     if "尾盘" in r or "到点" in r or "未连板" in r:
         return "尾盘/到点退出"
     if "手动" in r:
         return "手动卖出"
     return "其他退出"
+
+
+def _ma5_map(codes, before_day):
+    """纯本地 SQLite 查询各股截至前一日的 5 日均线，用于龙头主线仓 MA5 破位趋势保护。"""
+    clean = list(dict.fromkeys(c for c in codes if c))
+    if not clean:
+        return {}
+    out = {}
+    try:
+        with db.connect(timeout=15) as conn:
+            ph = ",".join("?" * len(clean))
+            rows = conn.execute(
+                f"SELECT code, close FROM ("
+                f"  SELECT code, close, ROW_NUMBER() OVER (PARTITION BY code ORDER BY date DESC) AS rn "
+                f"  FROM daily WHERE code IN ({ph}) AND date < ? AND volume > 0"
+                f") WHERE rn <= 5",
+                (*clean, str(before_day)),
+            ).fetchall()
+        grouped = {}
+        for c, cl in rows:
+            if _finite(cl) and float(cl) > 0:
+                grouped.setdefault(c, []).append(float(cl))
+        for c, vals in grouped.items():
+            if len(vals) >= 5:
+                out[c] = round(sum(vals[:5]) / 5.0, 2)
+    except Exception:
+        pass
+    return out
 
 
 def _finish_trade_buckets(bucket_map, key_field, extra_keys=()):
@@ -434,8 +504,11 @@ class IndependentDeskTrader:
         self._last_run_at = ""
         self._last_run_msg = f"就绪（{self.label}）"
         self._cached_tail_candidates = []
+        self._cached_leader_candidates = []
+        self._last_leader_sentiment = {}
         self._prewarn_sent = {}  # code -> trade_date（同股同日仅推一次提前预警，防刷屏）
         self._last_tail_scan_at = 0.0
+        self._last_leader_scan_at = 0.0
         self._last_eq_persist_at = 0.0
 
     def ensure_background(self):
@@ -465,6 +538,11 @@ class IndependentDeskTrader:
             if enabling:
                 resident.set_enabled(True)
             cfg = save_config(self.desk_id, patch)
+            if self.desk_id == "leader" and isinstance(patch, dict) and any(
+                k in patch for k in ("use_core_leaders", "use_capacity_leaders", "use_trend_midcaps", "only_mainline_trend", "exclude_st", "exclude_gem_star")
+            ):
+                self._cached_leader_candidates = []
+                self._last_leader_scan_at = 0.0
             if self.desk_id == "board" and cfg.get("enabled"):
                 try:
                     sync.get_radar_singleton().configure(enabled=True, scope="all")
@@ -666,12 +744,157 @@ class IndependentDeskTrader:
         self._cached_tail_candidates = items
         return list(items)
 
+    def _leader_candidates(self, cfg, *, refresh=False):
+        """直连「主线龙头」实盘核验结果，汇总核心龙头 / 容量中军 / 趋势大票中军三类候选。"""
+        if not refresh and self._cached_leader_candidates:
+            return list(self._cached_leader_candidates)
+        try:
+            data = sync.fetch_market_leaders(days=5, force=refresh) or {}
+        except Exception:
+            return list(self._cached_leader_candidates)
+        sent = data.get("sentiment") if isinstance(data.get("sentiment"), dict) else {}
+        self._last_leader_sentiment = dict(sent)
+        phase = str(sent.get("phase") or "样本待核验")
+        use_core = bool(cfg.get("use_core_leaders", True))
+        use_cap = bool(cfg.get("use_capacity_leaders", True))
+        use_trend = bool(cfg.get("use_trend_midcaps", True))
+        only_main = bool(cfg.get("only_mainline_trend", False))
+        ex_st = bool(cfg.get("exclude_st", True))
+        ex_gs = bool(cfg.get("exclude_gem_star", False))
+        items_by_code = {str(r.get("code") or ""): r for r in (data.get("items") or []) if r.get("code")}
+
+        by_code = {}
+
+        def _put(item):
+            code = str(item.get("code") or "")
+            if not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
+                return
+            name = str(item.get("name") or code)
+            if ex_st and ("ST" in name.upper() or "退" in name):
+                return
+            if ex_gs and _is_gem_star(code):
+                return
+            row = items_by_code.get(code)
+            if row:
+                if not _finite(item.get("price")) and _finite(row.get("live_price")):
+                    item["price"] = round(float(row["live_price"]), 2)
+                if not _finite(item.get("pctChg")) and _finite(row.get("live_pct")):
+                    item["pctChg"] = round(float(row["live_pct"]), 2)
+                if item.get("amt_yi") is None and _finite(row.get("amt_yi")):
+                    item["amt_yi"] = round(float(row["amt_yi"]), 2)
+            prev = by_code.get(code)
+            if prev is None or float(item["score"]) > float(prev["score"]):
+                by_code[code] = item
+
+        # 1. 核心龙头（空间龙 / 换手龙 / 主线题材领涨）
+        if use_core:
+            for grp in (data.get("role_groups") or []):
+                gkey = grp.get("key")
+                if gkey not in ("height", "exchange"):
+                    continue
+                gtitle = "空间龙" if gkey == "height" else "换手龙"
+                for c in (grp.get("candidates") or []):
+                    lbc = int(c.get("current_lbc") or c.get("lbc") or 0)
+                    sc = round(min(99.0, 88.0 + min(10.0, lbc * 2.0) + (2.0 if gkey == "height" else 0.0)), 1)
+                    sec = str(c.get("theme") or c.get("sector") or "")
+                    amt = c.get("amt_yi")
+                    turn = c.get("turn")
+                    parts = [f"{lbc}连板" if lbc >= 2 else "龙头观察"]
+                    if sec:
+                        parts.append(sec)
+                    if _finite(amt):
+                        parts.append(f"额 {float(amt):.2f}亿")
+                    if _finite(turn):
+                        parts.append(f"换手 {float(turn):.1f}%")
+                    _put({
+                        "code": c.get("code"), "name": c.get("name") or c.get("code"),
+                        "tag": gtitle, "bucket": "core", "score": sc,
+                        "price": c.get("live_price") if _finite(c.get("live_price")) else c.get("price"),
+                        "pctChg": c.get("live_pct") if _finite(c.get("live_pct")) else c.get("pctChg"),
+                        "lbc": lbc, "amt_yi": round(float(amt), 2) if _finite(amt) else None,
+                        "sector": sec, "mainline_match": sec, "phase": phase,
+                        "summary": " · ".join(parts),
+                        "quote_asof": str(c.get("quote_asof") or ""),
+                    })
+            for tl in (data.get("theme_leaders") or []):
+                lbc = int(tl.get("current_lbc") or 0)
+                if lbc < 2:
+                    continue
+                sec = str(tl.get("theme") or tl.get("sector") or "")
+                sc = round(min(96.0, 86.0 + min(8.0, lbc * 2.0)), 1)
+                _put({
+                    "code": tl.get("code"), "name": tl.get("name") or tl.get("code"),
+                    "tag": "题材领涨", "bucket": "core", "score": sc,
+                    "price": tl.get("price"), "pctChg": tl.get("pctChg"),
+                    "lbc": lbc, "amt_yi": None, "sector": sec, "mainline_match": sec, "phase": phase,
+                    "summary": f"{lbc}连板 · {sec} · 同题材封板{tl.get('same_theme_sealed') or '--'}只",
+                    "quote_asof": str(tl.get("quote_asof") or ""),
+                })
+
+        # 2. 容量中军（涨停中军龙 / 主线大成交核心）
+        if use_cap:
+            for grp in (data.get("role_groups") or []):
+                if grp.get("key") != "capacity":
+                    continue
+                for c in (grp.get("candidates") or []):
+                    amt = float(c.get("amt_yi") or 0.0)
+                    sc = round(min(95.0, 82.0 + min(10.0, amt / 5.0)), 1)
+                    sec = str(c.get("theme") or c.get("sector") or "")
+                    _put({
+                        "code": c.get("code"), "name": c.get("name") or c.get("code"),
+                        "tag": "容量中军", "bucket": "capacity", "score": sc,
+                        "price": c.get("live_price") if _finite(c.get("live_price")) else c.get("price"),
+                        "pctChg": c.get("live_pct") if _finite(c.get("live_pct")) else c.get("pctChg"),
+                        "lbc": int(c.get("current_lbc") or 0),
+                        "amt_yi": round(amt, 2) if amt > 0 else None,
+                        "sector": sec, "mainline_match": sec, "phase": phase,
+                        "summary": f"容量核心 · {sec or '主线'} · 额 {amt:.1f}亿",
+                        "quote_asof": str(c.get("quote_asof") or ""),
+                    })
+
+        # 3. 趋势大票中军（未封板压舱石：市值≥100亿、成交≥20亿、涨幅≥3%、站稳MA5）
+        if use_trend:
+            for m in (data.get("trend_midcaps") or []):
+                mm = str(m.get("mainline_match") or "")
+                if only_main and not mm:
+                    continue
+                amt = float(m.get("amt_yi") or 0.0)
+                cap = float(m.get("cap_yi") or 0.0)
+                turn = m.get("turn")
+                sc = round(min(95.0, (85.0 if mm else 76.0) + min(8.0, amt / 10.0)), 1)
+                sec = str(m.get("sector") or "")
+                parts = [f"主线共振·{mm}" if mm else (sec or "全市场趋势")]
+                if amt > 0:
+                    parts.append(f"额 {amt:.1f}亿")
+                if cap > 0:
+                    parts.append(f"市值 {cap:.0f}亿")
+                if _finite(turn):
+                    parts.append(f"换手 {float(turn):.1f}%")
+                _put({
+                    "code": m.get("code"), "name": m.get("name") or m.get("code"),
+                    "tag": "主线趋势中军" if mm else "趋势大票中军",
+                    "bucket": "trend", "score": sc,
+                    "price": m.get("price"), "pctChg": m.get("pctChg"),
+                    "lbc": 0, "amt_yi": round(amt, 2) if amt > 0 else None,
+                    "cap_yi": round(cap, 1) if cap > 0 else None,
+                    "sector": sec, "mainline_match": mm, "phase": phase,
+                    "summary": " · ".join(parts),
+                    "quote_asof": str(m.get("quote_asof") or ""),
+                })
+
+        out = list(by_code.values())
+        out.sort(key=lambda x: (-x["score"], 0 if x["mainline_match"] else 1, -(x.get("amt_yi") or 0.0), x["code"]))
+        self._cached_leader_candidates = out[:20]
+        return list(self._cached_leader_candidates)
+
     def refresh_candidates(self):
         cfg = get_config(self.desk_id)
         if self.desk_id == "board":
             acct = db.desk_account_get(self.desk_id, cfg["initial_cash"])
             positions = db.desk_positions_load(self.desk_id)
             return self._board_candidates(cfg, acct=acct, remaining=[(p, p["cost_price"]) for p in positions])
+        if self.desk_id == "leader":
+            return self._leader_candidates(cfg, refresh=True)
         return self._tail_candidates(cfg, refresh=True)
 
     def _buy_one(self, code, name, score, strategy, reason, cfg, acct, remaining, quotes):
@@ -687,12 +910,25 @@ class IndependentDeskTrader:
             return False, "当前设置排除创业板/科创板", None
         if self.desk_id == "board" and cfg.get("skip_one_word", True) and is_one_word_board(q):
             return False, "开盘一字板或卖盘为 0 封死，实盘难以排入，已跳过", None
-        if self.desk_id == "tail" and pt.is_limit_up(
+        if self.desk_id in ("tail", "leader") and pt.is_limit_up(
             code, qname, q.get("pctChg"), price=q.get("price"),
             limit_up_px=q.get("limit_up"), trade_date=q.get("date"),
             no_price_limit=q.get("no_price_limit"), prev_close=q.get("prev_close"),
         ):
             return False, "标的已封死涨停，实盘难以买入，已跳过", None
+        if self.desk_id == "leader":
+            pct_now = q.get("pctChg")
+            if _finite(pct_now):
+                if float(pct_now) < float(cfg["min_buy_pct"]) or float(pct_now) > float(cfg["max_buy_pct"]):
+                    return False, f"当日涨跌 {float(pct_now):+.2f}% 不在安全承接区间（{cfg['min_buy_pct']:g}% ~ {cfg['max_buy_pct']:g}%）", None
+            if cfg.get("require_vwap_above", True):
+                amt_q, vol_q = q.get("amount"), q.get("volume")
+                if _finite(amt_q) and _finite(vol_q) and float(amt_q) > 0 and float(vol_q) > 0:
+                    vwap = float(amt_q) / float(vol_q)
+                    ld_q, lu_q = q.get("limit_down"), q.get("limit_up")
+                    if (_finite(ld_q) and _finite(lu_q) and float(ld_q) <= vwap <= float(lu_q)
+                            and float(q["price"]) < vwap * 0.998):
+                        return False, f"现价 {float(q['price']):.2f} 低于分时均价 {vwap:.2f}，等待承接站稳", None
         with db.connect(timeout=15) as conn:
             if conn.execute(
                 "SELECT 1 FROM desk_trades WHERE desk_id=? AND code=? AND trade_date=? AND action='SELL' LIMIT 1",
@@ -734,7 +970,10 @@ class IndependentDeskTrader:
             all_codes = [p["code"] for p in positions] + [code]
             quotes = self._latest_prices_for(all_codes, live=True)
             remaining = [(p, (quotes.get(p["code"]) or {}).get("price") or p["cost_price"]) for p in positions]
-            strat = strategy or ("冲板扫货" if self.desk_id == "board" else "爱坤战法")
+            strat = strategy or (
+                "冲板扫货" if self.desk_id == "board"
+                else ("龙头主线" if self.desk_id == "leader" else "爱坤战法")
+            )
             rsn = reason or (f"手动模拟{self.label}买入")
             ok, msg, pos = self._buy_one(code, name, score, strat, rsn, cfg, acct, remaining, quotes)
             if ok:
@@ -831,6 +1070,12 @@ class IndependentDeskTrader:
             now_mono = time.monotonic()
             if self.desk_id == "board":
                 candidates = self._board_candidates(cfg, acct=acct, remaining=[(p, p["cost_price"]) for p in positions])
+            elif self.desk_id == "leader":
+                if in_buy_win and (manual or now_mono - self._last_leader_scan_at >= 60.0):
+                    self._last_leader_scan_at = now_mono
+                    candidates = self._leader_candidates(cfg, refresh=manual)
+                else:
+                    candidates = list(self._cached_leader_candidates) if in_buy_win else []
             elif in_buy_win and (manual or now_mono - self._last_tail_scan_at >= 60.0):
                 self._last_tail_scan_at = now_mono
                 candidates = self._tail_candidates(cfg, refresh=True)
@@ -838,8 +1083,20 @@ class IndependentDeskTrader:
                 candidates = list(self._cached_tail_candidates) if in_buy_win else []
             strike_cands = [c for c in candidates if c.get("stage", "strike") == "strike"]
             prewarn_cands = [c for c in candidates if c.get("stage") == "prewarn"]
+            if self.desk_id == "leader" and in_buy_win:
+                phase = str((self._last_leader_sentiment or {}).get("phase") or "")
+                if cfg.get("pause_on_ice_phase", True) and phase == "冰点防御":
+                    if strike_cands:
+                        actions.append("市场情绪处于「冰点防御」，龙头主线仓暂停新开仓防核按钮")
+                    strike_cands = []
+                elif cfg.get("trend_only_on_divergence", True) and phase == "分歧加剧":
+                    before_n = len(strike_cands)
+                    strike_cands = [c for c in strike_cands if c.get("bucket") == "trend"]
+                    if before_n and not strike_cands:
+                        actions.append("市场情绪「分歧加剧」，已跳过非趋势中军标的")
             all_codes = list({p["code"] for p in positions} | {c["code"] for c in strike_cands})
             quotes = self._latest_prices_for(all_codes, live=True) if all_codes else {}
+            ma5_by_code = _ma5_map([p["code"] for p in positions], now_dt.date().isoformat()) if (self.desk_id == "leader" and positions and cfg.get("ma5_exit_enabled", True)) else {}
 
             # 1. 次日持仓退出检查
             remaining = []
@@ -865,7 +1122,7 @@ class IndependentDeskTrader:
                     limit_up_px=q.get("limit_up"), trade_date=q.get("date"),
                     no_price_limit=q.get("no_price_limit"), prev_close=q.get("prev_close"),
                 )
-                if self.desk_id == "board" and at_lu:
+                if self.desk_id in ("board", "leader") and at_lu:
                     remaining.append((p, cur_px))
                     actions.append(f"连板格局 {p['name']}（涨停继续持有）")
                     continue
@@ -877,6 +1134,13 @@ class IndependentDeskTrader:
                     trail_px = pt._pct_price(p["high_water"], -cfg["profit_drawdown_pct"])
                     if p["high_water"] >= act_px and cur_px <= trail_px:
                         sell_reason = f"冲高回落止盈（高点 {p['high_water']:.2f} 回撤 {cfg['profit_drawdown_pct']:g}%）"
+                    elif self.desk_id == "leader":
+                        ma5 = ma5_by_code.get(p["code"])
+                        held_days = pt._count_trade_days_between(p["buy_date"], q["date"], current_session=True)
+                        if cfg.get("ma5_exit_enabled", True) and ma5 and hm >= "14:30" and cur_px < ma5 * 0.995:
+                            sell_reason = f"尾盘确认跌破5日线(MA5 {ma5:.2f})离场"
+                        elif int(cfg.get("max_hold_days") or 0) > 0 and held_days >= int(cfg["max_hold_days"]):
+                            sell_reason = f"持仓满 {cfg['max_hold_days']} 个交易日轮动离场"
                     elif hm >= cfg["exit_time"] and not (self.desk_id == "board" and at_lu):
                         sell_reason = (
                             f"次日未连板 · {cfg['exit_time']} 尾盘兑现"
@@ -986,7 +1250,11 @@ class IndependentDeskTrader:
                     reason = (
                         f"{cand['tag']}{reseal_note} · 冲板指数{cand['score']:g} · {board_pos_txt}{assist_note}"
                         if self.desk_id == "board"
-                        else f"爱坤尾盘 · {cand['tag']} · 评分{cand['score']:g}"
+                        else (
+                            f"{cand['tag']} · {cand.get('summary') or '主线龙头信号'}"
+                            if self.desk_id == "leader"
+                            else f"爱坤尾盘 · {cand['tag']} · 评分{cand['score']:g}"
+                        )
                     )
                     ok, msg, pos = self._buy_one(
                         cand["code"], cand["name"], cand["score"], cand["tag"], reason, cfg, acct, remaining, quotes
@@ -1081,16 +1349,18 @@ class IndependentDeskTrader:
         pos_pct = round((mv_total / tot_eq) * 100.0, 1) if tot_eq > 0 else 0.0
         tm = _desk_trade_metrics(all_trades, equity=equity, initial_cash=acct["initial_cash"])
         analysis = tm.pop("analysis")
-        cands = (
-            self._board_candidates(cfg, acct=acct, remaining=[(p, p["current_price"]) for p in enriched])
-            if self.desk_id == "board"
-            else list(self._cached_tail_candidates)
-        )
+        if self.desk_id == "board":
+            cands = self._board_candidates(cfg, acct=acct, remaining=[(p, p["current_price"]) for p in enriched])
+        elif self.desk_id == "leader":
+            cands = self._leader_candidates(cfg, refresh=False) if (with_live_quotes and not self._cached_leader_candidates) else list(self._cached_leader_candidates)
+        else:
+            cands = list(self._cached_tail_candidates)
         return {
             "desk_id": self.desk_id,
             "label": self.label,
             "config": cfg,
             "all_strategies": list(engine.STRATEGIES) if self.desk_id == "tail" else [],
+            "sentiment": dict(self._last_leader_sentiment) if self.desk_id == "leader" else None,
             "metrics": {
                 "initial_cash": round(acct["initial_cash"], 2),
                 "cash": round(acct["cash"], 2),

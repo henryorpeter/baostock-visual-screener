@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="/static/app.css?v=246" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=172" />
   <link rel="stylesheet" href="/static/system-health.css?v=3" />
-  <link rel="stylesheet" href="/static/board-desk.css?v=3" />
+  <link rel="stylesheet" href="/static/board-desk.css?v=4" />
   <script src="/static/access.js?v=1" defer></script>
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
@@ -16,7 +16,7 @@
   <script src="/static/review-toolbox.js?v=168" defer></script>
   <script src="/static/market-live.js?v=4" defer></script>
   <script src="/static/system-health.js?v=4" defer></script>
-  <script src="/static/board-desk.js?v=6" defer></script>
+  <script src="/static/board-desk.js?v=7" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
@@ -39,7 +39,7 @@
         <span class="nav-market-control popover-anchor"><button class="nav-tab" id="navMarketButton" type="button" aria-expanded="false" aria-controls="navMarketMenu">盘面监控</button></span>
         <button class="nav-tab" data-view="leaders" type="button" title="沪深 A 股涨停池、行业聚类与龙头候选依据">主线龙头</button>
         <button class="nav-tab" data-view="auction" type="button" title="09:25 集合竞价爆量抢筹与弱转强选股">竞价选股</button>
-        <button class="nav-tab" data-view="paper" type="button" title="模拟持仓、策略巡检、打板仓与爱坤战法">实盘交易</button>
+        <button class="nav-tab" data-view="paper" type="button" title="模拟持仓、策略巡检、打板仓、爱坤战法与龙头主线">实盘交易</button>
         <button class="nav-tab" data-view="hot" type="button">人气热榜</button>
         <button class="nav-tab" data-view="strategies" type="button">策略矩阵</button>
         <button class="nav-tab" data-view="cache" type="button">设置</button>
@@ -959,6 +959,7 @@
           <button class="pt-desk-tab active" data-desk="ordinary" type="button" role="tab" aria-selected="true">普通交易</button>
           <button class="pt-desk-tab" data-desk="board" type="button" role="tab" aria-selected="false">打板</button>
           <button class="pt-desk-tab" data-desk="tail" type="button" role="tab" aria-selected="false">爱坤战法</button>
+          <button class="pt-desk-tab" data-desk="leader" type="button" role="tab" aria-selected="false">龙头主线</button>
         </div>
         <span class="pt-workspace-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg>模拟账户</span>
       </header>
@@ -1062,10 +1063,10 @@
           </div>
 
           <div class="pt-set-card">
-            <div class="pt-set-title">普通交易选股策略（不影响打板与爱坤战法）</div>
+            <div class="pt-set-title">普通交易选股策略（不影响打板、爱坤战法与龙头主线）</div>
             <div class="pt-strat-chips" id="ptStrategyChips"></div>
             <div class="pt-set-btns" style="margin-top:auto;padding-top:12px">
-              <span class="pt-notify-hint" style="margin:0;flex:1">买卖实时推送已统一迁至顶栏「设置」页，三套独立交易台共用同一通道。</span>
+              <span class="pt-notify-hint" style="margin:0;flex:1">买卖实时推送已统一迁至顶栏「设置」页，四套独立交易台共用同一通道。</span>
               <button class="btn-primary" id="btnPtSaveCfg" type="button">保存配置</button>
             </div>
           </div>
@@ -1230,6 +1231,7 @@
       </div>
       <div class="pt-subdesk hidden" id="deskBoardMount" role="tabpanel" aria-label="打板专用仓"></div>
       <div class="pt-subdesk hidden" id="deskTailMount" role="tabpanel" aria-label="爱坤战法独立仓"></div>
+      <div class="pt-subdesk hidden" id="deskLeaderMount" role="tabpanel" aria-label="龙头主线独立仓"></div>
     </div>
     <div class="pt-loading-mask hidden" id="ptLoadingMask" role="status" aria-live="polite">
       <div class="pt-loading-card">
@@ -1335,7 +1337,7 @@
         </div>
 
         <div class="sync-section">
-          <div class="section-title">交易台买卖实时推送（普通交易 / 打板 / 爱坤战法共用）</div>
+          <div class="section-title">交易台买卖实时推送（普通交易 / 打板 / 爱坤战法 / 龙头主线共用）</div>
           <div class="radar-feishu-box settings-feishu-box">
             <div class="sync-form-row">
               <label class="switch-row">

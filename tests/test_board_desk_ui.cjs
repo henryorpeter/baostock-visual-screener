@@ -123,4 +123,36 @@ assert.ok(preHost.innerHTML.includes("复制条件单") && preHost.innerHTML.inc
 const condTxt = desk.formatCondOrderText(preCand);
 assert.ok(condTxt.includes("002361 神剑股份") && condTxt.includes(">=10.98") && condTxt.includes("2000股"), "should format conditional order text");
 
-console.log("Board and independent Tail desk UI rendering, analytics, prewarn and CSV checks passed");
+// Verify Leader (龙头主线独立仓) desk rendering: sentiment pill, settings tooltips, core & trend badges
+const leaderHost = { innerHTML: "" };
+desk.renderSubDesk(leaderHost, "leader", { tab: "positions", settingsOpen: true }, {
+  desk_id: "leader",
+  label: "龙头主线独立仓",
+  sentiment: { phase: "分歧加剧", phase_tone: "warn", zt_count: 30, zb_rate: 38.8, max_lbc: 5 },
+  config: {
+    enabled: false, initial_cash: 50000, max_positions: 3, max_pos_pct: 33,
+    buy_start_time: "09:40", buy_end_time: "14:45", min_buy_pct: -3, max_buy_pct: 7.5,
+    stop_loss_pct: 5, profit_activate_pct: 8, profit_drawdown_pct: 3, max_hold_days: 5,
+    slippage_bps: 5, use_core_leaders: true, use_capacity_leaders: true, use_trend_midcaps: true,
+    only_mainline_trend: false, pause_on_ice_phase: true, trend_only_on_divergence: true,
+    require_vwap_above: true, ma5_exit_enabled: true, exclude_st: true, exclude_gem_star: false,
+  },
+  metrics: {
+    initial_cash: 50000, cash: 50000, market_value: 0, total_equity: 50000,
+    total_return_pct: 0, unrealized_pnl: 0, position_pct: 0, positions_count: 0,
+    realized_pnl: 0, closed_trades: 0, win_rate: null, profit_factor: null,
+  },
+  positions: [], trades: [], equity: [],
+  candidates: [
+    { code: "sz.000573", name: "粤宏远A", tag: "空间龙", bucket: "core", score: 99, lbc: 5, price: 10.4, pctChg: 4.0, summary: "5连板 · 房地产开发 · 额 4.13亿" },
+    { code: "sz.002432", name: "九安医疗", tag: "主线趋势中军", bucket: "trend", score: 88.8, lbc: 0, mainline_match: "人形机器人", price: 68.98, pctChg: 3.4, summary: "主线共振·人形机器人 · 额 37.9亿 · 市值 322亿" },
+  ],
+  runtime: { running: false, last_run_at: "", last_run_msg: "就绪" },
+});
+assert.ok(leaderHost.innerHTML.includes("龙头主线独立仓"), "should render leader desk title");
+assert.ok(leaderHost.innerHTML.includes("情绪：分歧加剧 · 涨停30家 · 炸板38.8% · 最高5板"), "should render sentiment telemetry pill");
+assert.ok(leaderHost.innerHTML.includes("刷新龙头") && leaderHost.innerHTML.includes("龙头 / 中军 / 趋势候选"), "should render leader actions & panel");
+assert.ok(leaderHost.innerHTML.includes("冰点防御自动停买") && leaderHost.innerHTML.includes("尾盘跌破 5 日线(MA5)离场"), "should render leader settings controls");
+assert.ok(leaderHost.innerHTML.includes("5连板") && leaderHost.innerHTML.includes("主线共振"), "should render core lbc & mainline trend badges");
+
+console.log("Board, independent Tail, and Leader desk UI rendering, analytics, prewarn and CSV checks passed");
