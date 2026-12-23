@@ -647,3 +647,94 @@ def test_bse_rows_in_zt_pool_do_not_break_history_or_completeness(monkeypatch):
     # A non-suspended row with negative zdp (non-zero trading) must still be caught as corrupt.
     fake_susp = pool_row("603360", m=1, n="异常行", p=13130, zdp=-100.0, amount=1e7, hs=1.0, lbc=2, fbt=0, lbt=0, fund=0)
     assert sync._is_excluded_zt_row(fake_susp) is False
+
+
+def test_mainline_deduplicates_known_aliases_without_relabeling_originals(monkeypatch):
+    symbols = ['000721', '000888', '000999']
+    labels = [['人形机器人', '机器人'], ['机器人关节模组壳体'], ['机器人']]
+    pools = {'20261211': [pool_row(c, lbc=2, fbt=93500 + i * 100, lbt=93500 + i * 100) for i, c in enumerate(symbols)],
+             '20261210': [pool_row(c, lbc=1) for c in symbols]}
+    market(monkeypatch, pools, {'sz.' + c: quote(c, name='样本', volume=75000000, outer_vol=45000000,
+                                               inner_vol=30000000) for c in symbols})
+    monkeypatch.setattr(sync, '_fetch_leader_themes', lambda ds, *a: {
+        'sz.' + c: dict(reason='原始原因', themes=t, source_date=ds, board_type='换手板') for c, t in zip(symbols, labels)})
+    data = sync._build_market_leaders(2, True)
+    theme, = data['themes']
+    assert (theme['theme'], theme['count'], theme['active_days']) == ('机器人', 3, 2)
+    assert data['items'][0]['theme_tags'] == labels[0]
+    first = data['board_ladder']['rungs'][0]['stocks'][0]
+    assert first['theme'] == '人形机器人' and first['board_type'] == '换手板' and '换手龙候选' in first['role_tags']
+    assert sync.ls.family('非机器人业务') == '非机器人业务'
+    assert [r['qualified'] for r in data['theme_leaders']] == [True, True, False]
+    assert all(c['qualified'] for c in data['role_groups'][1]['candidates'])
+
+
+def test_non_limit_leader_requires_complete_constituents_and_history(monkeypatch):
+    import review
+    codes = ['sz.000721', 'sz.000888', 'sz.000999', 'sh.600001']
+    stocks = [{'code': c[3:]} for c in codes]
+    detail = dict(id=3, name='人形机器人', stockCount=4, categories=[{'stocks': stocks[:2],
+                    'children': [{'stocks': stocks[1:]}]}])
+    def fetch(kind, **kw):
+        return {'data': {'items': [dict(id=3, name='人形机器人', stockCount=4)]} if kind == 'themes' else detail}
+    monkeypatch.setattr(review, 'fetch', fetch)
+    members = sync._leader_theme_members(['机器人'])['机器人']
+    assert members == set(codes)
+    stocks.pop()
+    detail['categories'][0]['children'][0]['stocks'] = stocks[1:]
+    assert not sync._leader_theme_members(['机器人'])
+    q = {c: dict(name=c, prev_close=10, close=10.2, high=10.4, low=9.9, open=10, amount=2e9,
+                 volume=2e8, float_market_cap=2e10, turn=8, pctChg=2, quote_asof='2026-12-11 15:00:00') for c in codes}
+    q[codes[-1]].update(close=10.4, pctChg=4, amount=3e9, volume=3e8)
+    hist = {c: [(10, 1e8, 1e9, 10.2)] * 2 for c in codes}
+    def picks():
+        return sync.ls.capacity('机器人', members, q, hist)[0]
+    assert [r['code'] for r in picks()] == [codes[-1]]
+    hist[codes[0]] = []
+    assert not picks()
+    hist[codes[0]] = hist[codes[1]]
+    q[codes[-1]]['high'] = 11
+    assert not picks()  # 当日第一回落过深，不补选第二名。
+    q.pop(codes[-1])
+    assert not picks()
+
+
+def test_cycle_requires_consecutive_repair_and_high_board_feedback():
+    pools = [dict(a=1, b=1, c=1, d=1), dict(a=2, b=1), dict(a=3, d=1, e=1),
+             dict(a=4, d=2, e=1, f=1), dict(a=5, d=3, e=2, f=1, g=1)]
+    breadth = [dict(date=str(i), multi_board_count=sum(n > 1 for n in pool.values())) for i, pool in enumerate(pools)]
+    rows = {'a': dict(quote_status='live', live_pct=10)}
+    sentiment = dict(phase='活跃发酵', dt_count=5, zb_rate=12)
+    def state():
+        return sync.ls.cycle_state(breadth, pools, rows, sentiment)
+    assert state()['start'] == '1' and state()['candidates'] == ['a']
+    rows['a']['live_pct'] = -5
+    assert state()['phase'] == '分歧或退潮' and not state()['candidates']
+    rows['a']['live_pct'] = 10
+    pools[2]['a'] = 1
+    assert not state()['candidates']
+
+
+def test_radar_reuse_only_fetches_missing_quotes_and_rejects_counter_reset(monkeypatch):
+    monkeypatch.setitem(globals(), 'NOW', NOW.replace(hour=10))
+    radar = sync.IntradayRadar()
+    monkeypatch.setattr(sync, '_RADAR_SINGLETON', radar)
+    radar._enabled = True
+    radar._quotes_at = sync.time.monotonic()
+    code, other = 'sz.000721', 'sh.600001'
+    q = quote(quote_ts='20261211100000', outer_vol=110, inner_vol=60, amount=1700.)
+    radar._last_quotes = {code: q}
+    radar._history[code] = [(35980, 10, 1, 900., 60, 30, '20261211095940'),
+                            (35990, 10, 1, 1300., 90, 40, '20261211095950'),
+                            (36000, 11, 10, 1700., 110, 60, q['quote_ts'])]
+    requests = []
+    monkeypatch.setattr(sync, '_fetch_tencent_snapshots', lambda codes, **kw: requests.append(codes) or {})
+    assert sync._leader_quotes({code, other}, q['date'], True)[code] == q and requests == [[other]]
+    assert sync._leader_recent_flow(code, q) == .625
+    radar._history[code][1] = (35990, 10, 1, 1300., 40, 90, '20261211095950')
+    assert sync._leader_recent_flow(code, q) is None
+    radar._last_quotes[code] = dict(q, quote_ts='20261211095845')
+    assert sync._leader_quotes({code}, q['date'], True) == {} and requests[-1] == [code]
+    radar._last_quotes[code] = q
+    radar._quotes_at -= 5
+    assert sync._leader_quotes({code}, q['date'], True) == {} and requests[-1] == [code]

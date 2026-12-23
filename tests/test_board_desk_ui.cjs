@@ -133,6 +133,8 @@ desk.renderSubDesk(leaderHost, "leader", { tab: "positions", settingsOpen: true 
     enabled: false, initial_cash: 50000, max_positions: 3, max_pos_pct: 33,
     buy_start_time: "09:40", buy_end_time: "14:45", min_buy_pct: -3, max_buy_pct: 7.5,
     stop_loss_pct: 5, profit_activate_pct: 8, profit_drawdown_pct: 3, max_hold_days: 5,
+    risk_per_trade_pct: 1, confirm_rounds: 2, max_vwap_gap_pct: 3, max_intraday_pullback_pct: 3,
+    loss_streak_limit: 2, cooldown_days: 2, week_drawdown_limit: 3,
     slippage_bps: 5, use_core_leaders: true, use_capacity_leaders: true, use_trend_midcaps: true,
     only_mainline_trend: false, pause_on_ice_phase: true, trend_only_on_divergence: true,
     require_vwap_above: true, ma5_exit_enabled: true, exclude_st: true, exclude_gem_star: false,
@@ -144,15 +146,24 @@ desk.renderSubDesk(leaderHost, "leader", { tab: "positions", settingsOpen: true 
   },
   positions: [], trades: [], equity: [],
   candidates: [
-    { code: "sz.000573", name: "粤宏远A", tag: "空间龙", bucket: "core", score: 99, lbc: 5, price: 10.4, pctChg: 4.0, summary: "5连板 · 房地产开发 · 额 4.13亿" },
-    { code: "sz.002432", name: "九安医疗", tag: "主线趋势中军", bucket: "trend", score: 88.8, lbc: 0, mainline_match: "人形机器人", price: 68.98, pctChg: 3.4, summary: "主线共振·人形机器人 · 额 37.9亿 · 市值 322亿" },
+    { code: "sz.000573", name: "粤宏远A", tag: "空间龙", bucket: "core", buy_block: "分歧加剧，仅观察趋势中军", score: 99, lbc: 5, price: 10.4, pctChg: 4.0, summary: "5连板 · 房地产开发 · 额 4.13亿" },
+    { code: "sz.002432", name: "九安医疗", tag: "主线趋势中军", bucket: "trend", confirmed: 1, score: 88.8, lbc: 0, mainline_match: "人形机器人", price: 68.98, pctChg: 3.4, summary: "主线共振·人形机器人 · 额 37.9亿 · 市值 322亿" },
   ],
   runtime: { running: false, last_run_at: "", last_run_msg: "就绪" },
 });
 assert.ok(leaderHost.innerHTML.includes("龙头主线独立仓"), "should render leader desk title");
 assert.ok(leaderHost.innerHTML.includes("情绪：分歧加剧 · 涨停30家 · 炸板38.8% · 最高5板"), "should render sentiment telemetry pill");
 assert.ok(leaderHost.innerHTML.includes("刷新龙头") && leaderHost.innerHTML.includes("龙头 / 中军 / 趋势候选"), "should render leader actions & panel");
-assert.ok(leaderHost.innerHTML.includes("冰点防御自动停买") && leaderHost.innerHTML.includes("尾盘跌破 5 日线(MA5)离场"), "should render leader settings controls");
+assert.ok(leaderHost.innerHTML.includes("冰点防御停买") && leaderHost.innerHTML.includes("尾盘跌破 5 日线(MA5)离场"), "should render leader settings controls");
 assert.ok(leaderHost.innerHTML.includes("5连板") && leaderHost.innerHTML.includes("主线共振"), "should render core lbc & mainline trend badges");
+
+assert.match(leaderHost.innerHTML, /disabled>仅观察/);
+assert.ok(leaderHost.innerHTML.includes("复核 1/2") && leaderHost.innerHTML.includes("每笔计划风险 1%"));
+desk.renderSubDesk(leaderHost, "leader", { tab: "positions" }, {
+  config: {}, metrics: { valuation_ok: false, total_equity: null, position_pct: null, unrealized_pnl: null },
+  leader_issue: "刷新失败，暂停买入", positions: [{ code: "sz.000573", current_price: null, unrealized_pnl: null }],
+});
+assert.ok(leaderHost.innerHTML.includes("估值待核验") && leaderHost.innerHTML.includes("刷新失败，暂停买入"));
+assert.ok(leaderHost.innerHTML.includes("浮盈 --") && !leaderHost.innerHTML.includes("null%"));
 
 console.log("Board, independent Tail, and Leader desk UI rendering, analytics, prewarn and CSV checks passed");

@@ -1480,6 +1480,8 @@ async def api_leaders(request):
         ttl_seconds=0.0,
         bypass=force,
     )
+    if not force and data.get('snapshot_id') and request.query_params.get('since') == data['snapshot_id']:
+        return JSONResponse({'snapshot_id': data['snapshot_id']})
     return JSONResponse(data)
 
 
@@ -1930,6 +1932,7 @@ async def api_desk_picks(request):
     payload = {"ok": True, "candidates": cands}
     if mgr.desk_id == "leader":
         payload["sentiment"] = dict(mgr._last_leader_sentiment)
+        payload["leader_issue"] = mgr._leader_issue
     return JSONResponse(payload)
 
 
@@ -2180,7 +2183,7 @@ routes = [
     Route("/api/review/{kind}", api_review),
     Route("/api/auction", api_auction),
     Route("/api/auction/stats", api_auction_stats),
-    Route("/api/leaders", api_leaders),
+    Route("/api/leaders", api_leaders, middleware=[Middleware(GZipMiddleware, minimum_size=1024, compresslevel=2)]),
     Route("/api/leaders/evidence", api_leader_evidence),
     Route("/api/market/flow", api_market_flow),
     Route("/api/market/hotmap", api_market_hotmap),

@@ -204,6 +204,18 @@ def _init_cache():
                 strategy TEXT,
                 reason TEXT)""")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_desk_trades_desk_date ON desk_trades(desk_id, trade_date)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS leader_picks (
+                day TEXT NOT NULL, code TEXT NOT NULL, name TEXT NOT NULL, roles TEXT NOT NULL,
+                PRIMARY KEY (day, code))""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS leader_marks (
+                day TEXT NOT NULL, code TEXT NOT NULL, open_c INTEGER NOT NULL, close_c INTEGER NOT NULL,
+                prev_c INTEGER NOT NULL, upper_c INTEGER, lower_c INTEGER, volume INTEGER NOT NULL,
+                PRIMARY KEY (day, code))""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS leader_observations (
+                scan_at TEXT NOT NULL, code TEXT NOT NULL, quote_asof TEXT NOT NULL,
+                price REAL NOT NULL, tag TEXT NOT NULL, score REAL NOT NULL,
+                phase TEXT NOT NULL, decision TEXT NOT NULL, detail TEXT NOT NULL,
+                PRIMARY KEY (scan_at, code))""")
             conn.execute("""CREATE TABLE IF NOT EXISTS desk_equity (
                 desk_id TEXT NOT NULL,
                 day TEXT NOT NULL,
@@ -1330,6 +1342,8 @@ def desk_account_reset(desk_id, initial_cash=50000.0):
         conn.execute("DELETE FROM desk_positions WHERE desk_id=?", (desk_id,))
         conn.execute("DELETE FROM desk_trades WHERE desk_id=?", (desk_id,))
         conn.execute("DELETE FROM desk_equity WHERE desk_id=?", (desk_id,))
+        if desk_id == "leader":
+            conn.execute("DELETE FROM leader_observations")
         conn.execute(
             "INSERT OR REPLACE INTO desk_account(desk_id, initial_cash, cash, updated_at) VALUES (?,?,?,?)",
             (desk_id, init_c, init_c, now_str),
@@ -1356,6 +1370,52 @@ def desk_positions_load(desk_id, *, connection=None):
     ]
 
 
+def trade_fee(amount, cfg, *, sell):
+    # 合并计费后按分四舍五入，避免浮点数把 9.845 元算成 9.84 元。
+    value = Decimal(str(amount))
+    commission = max(Decimal(5), value * Decimal(str(cfg.get("commission_rate", 0.00025))))
+    fee = commission + value * Decimal("0.00001")
+    if sell:
+        fee += value * Decimal(str(cfg.get("stamp_duty_rate", 0.0005)))
+    return float(fee.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _cents(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError("金额无效，取消成交")
+    cents = Decimal(str(value)) * 100
+    if cents != int(cents):
+        raise ValueError("金额精度超过分，取消成交")
+    return int(cents)
+
+
+def _desk_cash_update(conn, desk_id, trade, new_cash, now_str, *, buy):
+    # 在持仓和交割单写入的同一事务内，以分复核原余额及实际收支。
+    price, amount, fee, after = map(_cents, (trade["price"], trade["amount"], trade["fee"], new_cash))
+    shares = trade["shares"]
+    if (type(shares) is not int or shares <= 0 or price <= 0 or amount != price * shares
+            or fee < 0 or after < 0):
+        raise ValueError("成交金额、股数或费用异常，取消成交")
+    account = conn.execute("SELECT initial_cash, cash FROM desk_account WHERE desk_id=?", (desk_id,)).fetchone()
+    if not account or _cents(account[1]) != after + fee + (amount if buy else -amount):
+        raise ValueError("账户余额与交割单不符，取消成交")
+    if desk_id == "leader":
+        row = conn.execute("SELECT value FROM app_settings WHERE key='desk_config_leader'").fetchone()
+        settings = json.loads(row[0]) if row else {}
+        if fee != _cents(trade_fee(trade["amount"], settings, sell=not buy)):
+            raise ValueError("成交费用与龙头仓费率不符，取消成交")
+        # 无出入金、无部分卖出：现金 + 在仓含费成本 = 本金 + 累计已实现净盈亏。
+        invested = sum(_cents(px) * qty + _cents(cost) for px, qty, cost in conn.execute(
+            "SELECT cost_price, shares, buy_fee FROM desk_positions WHERE desk_id=?", (desk_id,)))
+        realized, flow = conn.execute(
+            "SELECT COALESCE(SUM(CAST(ROUND(pnl*100) AS INTEGER)),0), "
+            "COALESCE(SUM(CAST(CASE action WHEN 'BUY' THEN -ROUND(amount*100) ELSE ROUND(amount*100) END - ROUND(fee*100) AS INTEGER)),0) "
+            "FROM desk_trades WHERE desk_id=?", (desk_id,)).fetchone()
+        if after != _cents(account[0]) + flow or after + invested != _cents(account[0]) + realized:
+            raise ValueError("独立仓资金与历史交割不平，已撤销本次成交")
+    conn.execute("UPDATE desk_account SET cash=?, updated_at=? WHERE desk_id=?", (after / 100, now_str, desk_id))
+
+
 def desk_execute_buy(desk_id, pos, trade, new_cash):
     _init_cache()
     now_str = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
@@ -1363,9 +1423,13 @@ def desk_execute_buy(desk_id, pos, trade, new_cash):
         conn.execute("BEGIN IMMEDIATE")
         if conn.execute("SELECT 1 FROM desk_positions WHERE desk_id=? AND code=?", (desk_id, pos["code"])).fetchone():
             raise ValueError(f"当前账户已持有 {pos['name']}，不重复建仓")
-        acct = conn.execute("SELECT cash FROM desk_account WHERE desk_id=?", (desk_id,)).fetchone()
-        if acct is None or float(acct[0]) + 1e-6 < float(trade["amount"]) + float(trade["fee"]):
-            raise ValueError("当前账户可用现金不足")
+        if (pos["code"] != trade["code"] or pos["shares"] != trade["shares"] or pos["buy_date"] != trade["trade_date"]
+                or pos["cost_price"] != trade["price"] or pos["buy_fee"] != trade["fee"]
+                or type(pos["shares"]) is not int or pos["shares"] % 100):
+            raise ValueError("持仓与买入交割信息不一致，取消成交")
+        if conn.execute("SELECT 1 FROM desk_trades WHERE desk_id=? AND code=? AND trade_date=? AND action='SELL' LIMIT 1",
+                        (desk_id, pos["code"], pos["buy_date"])).fetchone():
+            raise ValueError("该股今日已卖出，取消重复买入")
         conn.execute(
             "INSERT INTO desk_positions(desk_id,code,name,shares,cost_price,buy_fee,buy_date,buy_strategy,buy_reason,stop_loss,high_water,score) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -1387,10 +1451,7 @@ def desk_execute_buy(desk_id, pos, trade, new_cash):
                 float(trade["fee"]), str(trade.get("strategy") or "")[:120], str(trade.get("reason") or "")[:500],
             ),
         )
-        conn.execute(
-            "UPDATE desk_account SET cash=?, updated_at=? WHERE desk_id=?",
-            (round(float(new_cash), 2), now_str, desk_id),
-        )
+        _desk_cash_update(conn, desk_id, trade, new_cash, now_str, buy=True)
 
 
 def desk_execute_sell(desk_id, code, trade, new_cash):
@@ -1398,8 +1459,15 @@ def desk_execute_sell(desk_id, code, trade, new_cash):
     now_str = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
     with connect(timeout=30) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        if not conn.execute("SELECT 1 FROM desk_positions WHERE desk_id=? AND code=?", (desk_id, code)).fetchone():
-            raise ValueError(f"当前账户未持有 {code}")
+        pos = conn.execute("SELECT shares, buy_date, cost_price, buy_fee FROM desk_positions WHERE desk_id=? AND code=?",
+                           (desk_id, code)).fetchone()
+        if not pos or code != trade["code"] or pos[0] != trade["shares"]:
+            raise ValueError("持仓或股数已改变，取消卖出")
+        if pos[1] >= trade["trade_date"]:
+            raise ValueError("T+1 限制：买入当日不可卖出")
+        cost = _cents(pos[2]) * pos[0] + _cents(pos[3])
+        if _cents(trade["pnl"]) != _cents(trade["amount"]) - _cents(trade["fee"]) - cost:
+            raise ValueError("卖出净盈亏与持仓成本不符，取消成交")
         conn.execute("DELETE FROM desk_positions WHERE desk_id=? AND code=?", (desk_id, code))
         conn.execute(
             "INSERT INTO desk_trades(desk_id,trade_date,trade_time,action,code,name,price,shares,amount,fee,pnl,pnl_pct,strategy,reason) "
@@ -1413,10 +1481,7 @@ def desk_execute_sell(desk_id, code, trade, new_cash):
                 str(trade.get("strategy") or "")[:120], str(trade.get("reason") or "")[:500],
             ),
         )
-        conn.execute(
-            "UPDATE desk_account SET cash=?, updated_at=? WHERE desk_id=?",
-            (round(float(new_cash), 2), now_str, desk_id),
-        )
+        _desk_cash_update(conn, desk_id, trade, new_cash, now_str, buy=False)
 
 
 def desk_update_high_waters(desk_id, updates):

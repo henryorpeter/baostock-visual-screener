@@ -728,22 +728,12 @@ def public_config(cfg=None):
 
 # ==================== A 股撮合费用与涨跌停规则 ====================
 
-def _trade_fee(amount, cfg, *, sell):
-    # 合并计费后按分四舍五入，避免浮点数把 9.845 元算成 9.84 元。
-    value = Decimal(str(amount))
-    commission = max(Decimal(5), value * Decimal(str(cfg.get("commission_rate", 0.00025))))
-    fee = commission + value * Decimal("0.00001")
-    if sell:
-        fee += value * Decimal(str(cfg.get("stamp_duty_rate", 0.0005)))
-    return float(fee.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-
-
 def calc_buy_fee(amount, cfg):
-    return _trade_fee(amount, cfg, sell=False)
+    return db.trade_fee(amount, cfg, sell=False)
 
 
 def calc_sell_fee(amount, cfg):
-    return _trade_fee(amount, cfg, sell=True)
+    return db.trade_fee(amount, cfg, sell=True)
 
 
 def _at_limit(code, name, pct_chg, price, quoted_limit, trade_date, side, no_price_limit, prev_close):
@@ -2144,6 +2134,9 @@ class PaperTradingManager:
                             "suspended": sp.get("status") == "S",
                             "ask_vol": float(sp["ask_vol"]) if _finite(sp.get("ask_vol")) else None,
                             "best_ask": float(sp["best_ask"]) if _finite(sp.get("best_ask")) and float(sp["best_ask"]) > 0 else None,
+                            "best_bid": sp.get("best_bid"),
+                            "best_ask_shares": sp.get("best_ask_shares"),
+                            "best_bid_shares": sp.get("best_bid_shares"),
                             "prev_close": sp.get("prev_close"),
                             "name": sp.get("name"),
                             "is_st": sp.get("isST") != "0",

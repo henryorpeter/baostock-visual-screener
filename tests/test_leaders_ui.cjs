@@ -93,6 +93,12 @@ const data = {requested_days:5,days:1,trade_date:'2026-12-09',date_range:'2026-1
   assert.equal(openedStock,undefined,'summary click must not open a stock');
   element('leadersSpotlight').onclick({target:{closest:()=>({dataset:{code:candidate.code,name:candidate.name}})}});
   assert.deepEqual(openedStock,[candidate.code,candidate.name]);
+  data.trend_midcaps=[{...candidate,qualified:false,ma10:10,rising:true,breakout:false,prior_high:11}];
+  data.tracking=[{...candidate,day:'2026-12-11',shares:100,roles:{'趋势大票':false},periods:[{days:1,change:4,net:null,status:'次日涨停未买'}]}];
+  context.renderLeaders();
+  assert.match(element('leadersTrendMidcaps').innerHTML,/条件通过 0 [/] 1.*未破前高/s);
+  assert.match(element('leadersTracking').innerHTML,/趋势大票观察.*4.00%.*次日涨停未买/s);
+  assert.doesNotMatch(element('leadersTracking').innerHTML,/模拟净收益.*>0.00%/s);
   const themeOnlyRow={...multiRoleRow,code:'sz.000004',name:'题材依赖股票',role:'',role_tags:['换手龙候选','中军龙观察']};
   data.items.push(themeOnlyRow);
   data.theme_complete=false;context.renderLeaders();
@@ -263,6 +269,10 @@ const data = {requested_days:5,days:1,trade_date:'2026-12-09',date_range:'2026-1
   data.complete=true;context.renderLeaders();
   response=data;state.leadersSector='已消失行业';await context.loadLeaders();
   assert.equal(state.leadersSector,'');
+  data.snapshot_id='123';
+  response=url=>{assert.match(url,/since=123/);return {snapshot_id:'123'};};
+  await context.loadLeaders(false,true);
+  assert.equal(state.leadersData,data,'unchanged polls must preserve the full list');
   response=new Error('数据超时');await context.loadLeaders(false,true);
   assert.match(element('leadersNotice').textContent,/刷新失败.*当前结果未更新/);
   assert.doesNotMatch(element('leadersThemes').innerHTML,/题材领涨候选/,'failed refresh must pause theme candidates');

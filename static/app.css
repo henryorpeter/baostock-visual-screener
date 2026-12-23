@@ -5152,19 +5152,35 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
 .leaders-page :is(button, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .leaders-page :is(button, summary) { touch-action: manipulation; scroll-margin-block: 24px; }
 
-/* Two-Tier Institutional Hairline-Ledger Board:
-   Row 1: 空间龙 | 中军龙 | 周期总龙
-   Row 2: 换手龙 (full-width hairline grid)
-   Flat matte surfaces, zero gradient washes, zero nested card-in-card borders. */
 #leadersSpotlight {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 278px), 1fr));
   gap: 10px;
   align-items: stretch;
 }
-#leadersSpotlight .leader-evidence-details,
-#leadersSpotlight .leader-role-rule {
-  display: none;
+#leadersTracking, .leader-track-grid article {
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  border-radius: 10px;
 }
+#leadersTracking > details > summary { min-height: 38px; font-size: 14px; font-weight: 600; }
+#leadersTracking select { min-height: 36px; margin: 0 0 8px 6px; }
+.leader-track-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 268px), 1fr));
+  gap: 8px;
+  margin: 8px 0;
+}
+.leader-track-row {
+  display: grid;
+  grid-template-columns: 1fr 1.6fr 2fr;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  border-top: 1px solid var(--border);
+  padding: 5px 0;
+}
+.leader-track-row > :first-child { text-align: left; }
+.leader-track-row small { grid-column: 1 / -1; font-size: inherit; color: var(--text-muted); }
 #leadersSpotlight .leader-role-group {
   min-width: 0;
   padding: 0;
@@ -5174,13 +5190,6 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   display: flex;
   flex-direction: column;
   overflow: hidden;
-}
-#leadersSpotlight .leader-role-group[data-leader-role="height"] { order: 1; }
-#leadersSpotlight .leader-role-group[data-leader-role="capacity"] { order: 2; }
-#leadersSpotlight .leader-role-group[data-leader-role="cycle"] { order: 3; }
-#leadersSpotlight .leader-role-group[data-leader-role="exchange"] {
-  order: 4;
-  grid-column: 1 / -1;
 }
 #leadersSpotlight .leader-role-group > .leader-card-top {
   padding: 11px 16px 3px;
@@ -5221,9 +5230,6 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   gap: 1px;
   background: var(--border);
   margin-bottom: 0;
-}
-#leadersSpotlight .leader-role-group[data-leader-role="exchange"] .leader-role-candidates {
-  grid-template-columns: repeat(auto-fill, minmax(256px, 1fr));
 }
 
 .leader-role-group h3 {
@@ -5325,7 +5331,7 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   font-weight: 500;
   font-family: var(--font-mono);
 }
-.leader-role-group .leader-role-rule {
+.leader-role-rule {
   margin-top: auto;
   border-top: 1px solid var(--border);
   padding: 5px 16px 7px;
@@ -6498,8 +6504,10 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
 .trend-midcap-pct { font-size: 15px; font-weight: 700; letter-spacing: -0.02em; }
 .trend-midcap-meta {
   display: flex;
+  flex-wrap: wrap;
+  row-gap: 2px;
   align-items: baseline;
-  gap: 12px;
+  column-gap: 10px;
   padding: 0;
   border: 0;
   background: transparent;
@@ -11261,11 +11269,6 @@ body:has(dialog[open], .sm-overlay:not(.hidden)) :is(.topbar, .view, .hot-back-t
 #view-leaders #leadersSpotlight .leader-role-group:hover {
   border-color: rgba(129, 140, 248, 0.42);
   box-shadow: 0 20px 40px rgba(0, 0, 0, 0.4);
-}
-#view-leaders #leadersSpotlight .leader-role-group[data-leader-role="exchange"] .leader-role-candidates {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
-  gap: 12px;
 }
 #view-leaders #leadersSpotlight .leader-card {
   padding: 13px 15px;

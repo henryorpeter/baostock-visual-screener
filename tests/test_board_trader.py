@@ -401,11 +401,17 @@ def test_board_floating_price_buy_mid_surge_and_on_board_allowed(isolated_desk_d
 def test_leader_desk_candidates_sentiment_gate_vwap_and_ma5_exit(isolated_desk_db, monkeypatch):
     import sync
 
+    now_holder = {"dt": datetime(2026, 12, 23, 10, 15, 0, tzinfo=timezone(timedelta(hours=8)))}
+    monkeypatch.setattr(bt, "_now_cn", lambda: now_holder["dt"])
     phase_holder = {"phase": "活跃发酵"}
 
     def fake_leaders(days=5, force=False):
-        return {
-            "sentiment": {"phase": phase_holder["phase"], "phase_tone": "warn", "zt_count": 32, "zb_rate": 38.0, "max_lbc": 5},
+        now = now_holder["dt"]
+        data = {
+            "available": True, "complete": True, "data_status": "ok", "trade_date": now.date().isoformat(),
+            "updated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "themes": [{"theme": "人形机器人", "is_mainline": True, "count": 6, "active_days": 3}],
+            "sentiment": {"phase": phase_holder["phase"], "dt_count": 12, "zb_count": 20, "phase_tone": "warn", "zt_count": 32, "zb_rate": 38.0, "max_lbc": 5},
             "items": [
                 {"code": "sz.000573", "name": "粤宏远A", "live_price": 10.40, "live_pct": 4.0, "amt_yi": 4.13},
                 {"code": "sz.002100", "name": "容量中军A", "live_price": 20.50, "live_pct": 2.5, "amt_yi": 22.0},
@@ -421,6 +427,15 @@ def test_leader_desk_candidates_sentiment_gate_vwap_and_ma5_exit(isolated_desk_d
             ],
         }
 
+        for row in data["items"] + data["trend_midcaps"]:
+            row["quote_asof"] = (now - timedelta(seconds=3)).strftime("%Y-%m-%d %H:%M:%S")
+        for group in data["role_groups"]:
+            group["candidates"][0]["qualified"] = True
+        for row in data["trend_midcaps"]:
+            row.update(qualified=True, prior_high=row['price'] - .1)
+            row["ma5"] = row["price"] * .97
+        return data
+
     monkeypatch.setattr(sync, "fetch_market_leaders", fake_leaders)
     mgr = bt.get_manager("leader")
     mgr.reset_account(100000.0)
@@ -430,25 +445,25 @@ def test_leader_desk_candidates_sentiment_gate_vwap_and_ma5_exit(isolated_desk_d
     by_c = {c["code"]: c for c in cands}
     assert set(by_c) == {"sz.000573", "sz.002100", "sz.002432", "sh.600895"}
     assert by_c["sz.000573"]["price"] == 10.40 and by_c["sz.000573"]["bucket"] == "core"
-    assert by_c["sz.002432"]["tag"] == "主线趋势中军" and by_c["sh.600895"]["tag"] == "趋势大票中军"
+    assert by_c["sz.002432"]["tag"] == "主线趋势" and by_c["sh.600895"]["tag"] == "趋势大票"
     mgr.configure({"only_mainline_trend": True})
     cands_main = mgr.refresh_candidates()
     assert "sh.600895" not in {c["code"] for c in cands_main} and "sz.002432" in {c["code"] for c in cands_main}
     mgr.configure({"only_mainline_trend": False})
 
     def mk_q(name, price, pct, day, *, lu, ld, prev_close, vwap=None, ts_hhmm="101500"):
-        vol = 1000000.0
+        vol = 100000000.0
         amt = (vwap if vwap is not None else price) * vol
         return {
-            "price": price, "low": min(price, prev_close), "high": max(price, prev_close),
+            "price": price, "low": min(price, prev_close), "high": max(price, prev_close, vwap or price),
+            "best_bid": round(price - .01, 2), "best_ask": round(price + .01, 2),
+            "best_bid_shares": 10000, "best_ask_shares": 10000,
             "prev_close": prev_close, "pctChg": pct, "date": day, "amount": amt, "volume": vol,
             "source": "腾讯行情", "quote_ts": f"{day.replace('-', '')}{ts_hhmm}",
             "tradable": True, "is_st": False, "name": name,
             "limit_up": lu, "limit_down": ld, "no_price_limit": False, "ask_vol": 300.0,
         }
 
-    now_holder = {"dt": datetime(2026, 12, 23, 10, 15, 0, tzinfo=timezone(timedelta(hours=8)))}
-    monkeypatch.setattr(bt, "_now_cn", lambda: now_holder["dt"])
     quotes_map = {
         "sz.000573": mk_q("粤宏远A", 10.40, 4.0, "2026-12-23", lu=11.00, ld=9.00, prev_close=10.00, vwap=10.30),
         "sz.002100": mk_q("容量中军A", 20.50, 2.5, "2026-12-23", lu=22.00, ld=18.00, prev_close=20.00, vwap=20.40),
@@ -456,6 +471,13 @@ def test_leader_desk_candidates_sentiment_gate_vwap_and_ma5_exit(isolated_desk_d
         "sh.600895": mk_q("张江高科", 29.36, 3.2, "2026-12-23", lu=31.30, ld=25.61, prev_close=28.45, vwap=30.00),  # 低于VWAP
     }
     monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {c: quotes_map[c] for c in codes if c in quotes_map})
+
+    def next_tick():
+        now_holder["dt"] += timedelta(seconds=10)
+        for q in quotes_map.values():
+            q["quote_ts"] = now_holder["dt"].strftime("%Y%m%d%H%M%S")
+            q["amount"] += q["price"] * 10000
+            q["volume"] += 10000
 
     # 2. 冰点防御暂停开仓
     phase_holder["phase"] = "冰点防御"
@@ -466,6 +488,9 @@ def test_leader_desk_candidates_sentiment_gate_vwap_and_ma5_exit(isolated_desk_d
     # 3. 分歧加剧 + trend_only_on_divergence：跳过高标龙头与低于 VWAP 的张江高科，仅买入站稳 VWAP 的主线趋势中军九安医疗
     phase_holder["phase"] = "分歧加剧"
     mgr.refresh_candidates()
+    check = mgr.run_cycle(manual=False)
+    assert "等待新报价确认" in check["message"] and not db.desk_positions_load("leader")
+    next_tick()
     res_div = mgr.run_cycle(manual=False)
     held_codes = [p["code"] for p in db.desk_positions_load("leader")]
     assert held_codes == ["sz.002432"], f"expected only trend above VWAP, got {held_codes}, actions={res_div['actions']}"
@@ -474,10 +499,13 @@ def test_leader_desk_candidates_sentiment_gate_vwap_and_ma5_exit(isolated_desk_d
     assert db.desk_positions_load("board") == []
 
     # 4. 买入拦截校验：封死涨停 / 超承接涨幅上限
+    phase_holder["phase"] = "活跃发酵"
     quotes_map["sz.000573"] = mk_q("粤宏远A", 11.00, 10.0, "2026-12-23", lu=11.00, ld=9.00, prev_close=10.00, vwap=10.80)
+    next_tick()
     ok_lu, msg_lu = mgr.manual_buy("sz.000573", "粤宏远A")
     assert ok_lu is False and "涨停" in msg_lu
     quotes_map["sz.002100"] = mk_q("容量中军A", 21.70, 8.5, "2026-12-23", lu=22.00, ld=18.00, prev_close=20.00, vwap=21.20)
+    next_tick()
     ok_hi, msg_hi = mgr.manual_buy("sz.002100", "容量中军A")
     assert ok_hi is False and "安全承接区间" in msg_hi
 
@@ -498,8 +526,11 @@ def test_leader_desk_candidates_sentiment_gate_vwap_and_ma5_exit(isolated_desk_d
     # 6. 未激活移动止盈时，14:35 跌破 5 日线(MA5)确认离场
     now_holder["dt"] = datetime(2026, 12, 23, 10, 20, 0, tzinfo=timezone(timedelta(hours=8)))
     quotes_map["sz.002100"] = mk_q("容量中军A", 20.40, 2.0, "2026-12-23", lu=22.00, ld=18.00, prev_close=20.00, vwap=20.30, ts_hhmm="102000")
-    ok_b, _ = mgr.manual_buy("sz.002100", "容量中军A")
-    assert ok_b is True
+    phase_holder["phase"] = "活跃发酵"
+    assert "等待新报价确认" in mgr.manual_buy("sz.002100")[1]
+    next_tick()
+    ok_b, msg = mgr.manual_buy("sz.002100", "容量中军A")
+    assert ok_b, msg
     monkeypatch.setattr(bt, "_ma5_map", lambda codes, before_day: {"sz.002100": 20.30})
     now_holder["dt"] = datetime(2026, 12, 24, 14, 35, 0, tzinfo=timezone(timedelta(hours=8)))
     quotes_map["sz.002100"] = mk_q("容量中军A", 19.90, -2.45, "2026-12-24", lu=22.44, ld=18.36, prev_close=20.40, ts_hhmm="143500")
@@ -510,8 +541,10 @@ def test_leader_desk_candidates_sentiment_gate_vwap_and_ma5_exit(isolated_desk_d
     # 7. 持股满 max_hold_days 自动轮动离场
     now_holder["dt"] = datetime(2026, 12, 23, 10, 25, 0, tzinfo=timezone(timedelta(hours=8)))
     quotes_map["sh.600895"] = mk_q("张江高科", 29.40, 3.3, "2026-12-23", lu=31.30, ld=25.61, prev_close=28.45, vwap=29.30, ts_hhmm="102500")
-    ok_c, _ = mgr.manual_buy("sh.600895", "张江高科")
-    assert ok_c is True
+    assert "等待新报价确认" in mgr.manual_buy("sh.600895")[1]
+    next_tick()
+    ok_c, msg = mgr.manual_buy("sh.600895", "张江高科")
+    assert ok_c, msg
     monkeypatch.setattr(bt, "_ma5_map", lambda codes, before_day: {})
     monkeypatch.setattr(pt, "_count_trade_days_between", lambda b, c, current_session=True: 5)
     now_holder["dt"] = datetime(2026, 12, 30, 14, 0, 0, tzinfo=timezone(timedelta(hours=8)))
@@ -519,3 +552,283 @@ def test_leader_desk_candidates_sentiment_gate_vwap_and_ma5_exit(isolated_desk_d
     res_exp = mgr.run_cycle(manual=False)
     assert any("轮动离场" in a for a in res_exp["actions"]), res_exp
     assert db.desk_positions_load("leader") == []
+
+
+@pytest.fixture
+def leader_market(isolated_desk_db, monkeypatch):
+    mgr = bt.get_manager("leader")
+    mgr.reset_account(50000)
+    code = "sz.001234"
+    ctx = dict(now=datetime(2026, 12, 23, 10, 0, tzinfo=pt._CHINA_TZ), phase="活跃发酵",
+               code=code, quote={}, feed={}, calls=0)
+
+    def tick(seconds=10, **changes):
+        ctx["now"] += timedelta(seconds=seconds)
+        q = ctx["quote"]
+        q.update(date=ctx["now"].date().isoformat(), quote_ts=ctx["now"].strftime("%Y%m%d%H%M%S"),
+                 volume=q.get("volume", 300000000) + 1000, amount=q.get("amount", 3090000000) + 10400)
+        q.update(changes)
+
+    tick(0, price=10.4, pctChg=4., prev_close=10., low=10., high=10.45, best_ask=10.41, best_bid=10.39,
+         best_ask_shares=2000, best_bid_shares=2000, limit_up=11., limit_down=9., source="腾讯行情",
+         tradable=True, is_st=False, name="测试样本")
+
+    def fetch(**kw):
+        ctx["calls"] += 1
+        if ctx.get("fail"):
+            raise TimeoutError()
+        stamp = ctx["now"].strftime("%Y-%m-%d %H:%M:%S")
+        return dict(dict(available=True, complete=True, data_status="ok", updated_at=stamp, trade_date=stamp[:10],
+                         sentiment=dict(phase=ctx["phase"], zt_count=48, zb_count=12, zb_rate=20., dt_count=0, max_lbc=4),
+                         trend_midcaps=[dict(code=ctx["code"], name="测试样本", quote_asof=stamp, price=10.4,
+                                             pctChg=4., ma5=10., cap_yi=200., amt_yi=30.9, turn=15., qualified=True, prior_high=10.2)]), **ctx["feed"])
+
+    monkeypatch.setattr(bt, "_now_cn", lambda: ctx["now"])
+    monkeypatch.setattr(bt.sync, "fetch_market_leaders", fetch)
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {c: dict(ctx["quote"]) for c in codes})
+    monkeypatch.setattr(mgr, "_dispatch_notify", lambda *a, **kw: None)
+    return mgr, ctx, tick
+
+
+def test_leader_book_and_cash_reconcile_to_cent(leader_market):
+    mgr, ctx, tick = leader_market
+    code = ctx["code"]
+    assert "1/2" in mgr.run_cycle()["message"]
+    assert "1/2" in mgr.manual_buy(code)[1]  # 同一报价不能累计
+    tick()
+    assert mgr.manual_buy(code, score=999, strategy="伪造")[0]
+    pos, = db.desk_positions_load("leader")
+    assert pos["buy_strategy"] == "趋势大票" and pos["score"] < 100
+    # 10.41 + 5bps = 10.42，1% 风险最多 900 股。费用 5 + 0.09378。
+    assert (pos["shares"], pos["cost_price"], pos["buy_fee"]) == (900, 10.42, 5.09)
+    assert db.desk_account_get("leader")["cash"] == 40616.91
+    assert "T+1" in mgr.manual_sell(code)[1]
+    before = db.desk_equity_load("leader")
+    assert before[-1]["total_equity"] == 49976.91
+    tick(86400, price=10.9, pctChg=9., high=10.91, best_bid=10.89, best_ask=10.91, best_bid_shares=899)
+    assert "挂单不足" in mgr.manual_sell(code)[1]
+    # 买一 10.89 扣滑点后 10.88，卖出 9792 元，费用 9.99 元。
+    trade = dict(code=code, name=pos["name"], trade_date=ctx["quote"]["date"], trade_time="10:00:10",
+                 shares=900, price=10.88, amount=9792., fee=9.99, pnl=398.92, pnl_pct=4.25)
+    for change, cash in [({}, 50398.91), ({"amount": 9792.01}, 50398.92), ({"pnl": 398.93}, 50398.92),
+                         ({"shares": 800}, 50398.92), ({"fee": float("nan")}, 50398.92),
+                         ({"fee": 9.98, "pnl": 398.93}, 50398.93)]:
+        with pytest.raises(ValueError):
+            db.desk_execute_sell("leader", code, dict(trade, **change), cash)
+        assert db.desk_positions_load("leader") == [pos]
+        assert db.desk_account_get("leader")["cash"] == 40616.91
+        assert len(db.desk_trades_load("leader")) == 1
+    tick(best_bid_shares=900)
+    assert mgr.manual_sell(code)[0]
+    sold, bought = db.desk_trades_load("leader")
+    assert (sold["fee"], sold["amount"], sold["pnl"]) == (9.99, 9792., 398.92)
+    assert db.desk_account_get("leader")["cash"] == db.desk_equity_load("leader")[-1]["total_equity"] == 50398.92
+    assert not db.desk_positions_load("leader")
+    assert not mgr.manual_sell(code)[0] and len(db.desk_trades_load("leader")) == 2
+
+
+@pytest.mark.parametrize("problem", ["next_day", "old_feed", "missing", "timeout", "stale", "no_vwap", "no_ask", "ice", "late", "no_candidate", "chase"])
+def test_leader_never_reuses_a_bad_signal_or_bypasses_protection(leader_market, problem):
+    mgr, ctx, tick = leader_market
+    code = ctx["code"]
+    assert "1/2" in mgr.run_cycle()["message"]
+    tick(86400 if problem == "next_day" else 10)
+    if problem == "next_day":
+        ctx["phase"] = "冰点防御"
+    elif problem == "old_feed":
+        ctx["feed"]["trade_date"] = "2026-12-22"
+    elif problem == "missing":
+        ctx["feed"]["sentiment"] = {"phase": "活跃发酵"}
+    elif problem == "timeout":
+        ctx["fail"] = True
+    elif problem == "stale":
+        ctx["feed"]["updated_at"] = "2026-12-23 09:59:00"
+    elif problem == "no_vwap":
+        ctx["quote"]["amount"] = 0
+    elif problem == "no_ask":
+        ctx["quote"]["best_ask"] = None
+    elif problem == "ice":
+        ctx["phase"] = "冰点防御"
+    elif problem == "late":
+        tick(17400)  # 14:50，仍是连续竞价但已过本仓截止时间。
+    elif problem == "no_candidate":
+        ctx["feed"]["trend_midcaps"] = []
+    elif problem == "chase":
+        ctx["quote"]["amount"] = ctx["quote"]["volume"] * 10.01
+    mgr.run_cycle()
+    mgr.run_cycle(manual=True)
+    assert not mgr.manual_buy(code)[0]
+    assert not mgr._leader_confirmations
+    assert not db.desk_trades_load("leader") and db.desk_account_get("leader")["cash"] == 50000
+    if problem in ("old_feed", "timeout", "stale", "missing"):
+        assert not mgr._cached_leader_candidates and not mgr._last_leader_sentiment and mgr._leader_issue
+    if problem == "next_day":
+        assert ctx["calls"] > 1 and mgr._last_leader_sentiment["phase"] == "冰点防御"
+    with db.connect() as conn:
+        assert conn.execute("SELECT decision FROM leader_observations ORDER BY scan_at").fetchone()[0].endswith("1/2")
+
+
+def test_leader_depth_stale_valuation_and_exit_during_outage(leader_market):
+    mgr, ctx, tick = leader_market
+    tick(best_ask_shares=350)
+    mgr.run_cycle()
+    tick()
+    mgr.run_cycle()
+    pos, = db.desk_positions_load("leader")
+    assert pos["shares"] == 300
+    before = db.desk_equity_load("leader")
+    tick(30, quote_ts="20261223100000")
+    mgr.run_cycle(manual=True)
+    state = mgr.get_state()
+    assert not state["metrics"]["valuation_ok"] and state["metrics"]["total_equity"] is None
+    assert state["positions"][0]["current_price"] is None and db.desk_equity_load("leader") == before
+    tick(86400, price=9.7, low=9.6, best_bid=9.69, best_ask=9.71, pctChg=-3.)
+    ctx["fail"] = True
+    assert "止损" in mgr.run_cycle(manual=True)["message"]
+    sale, _ = db.desk_trades_load("leader")
+    assert sale["action"] == "SELL" and not db.desk_positions_load("leader")
+    assert db.desk_account_get("leader")["cash"] == round(50000 + sale["pnl"], 2)
+
+
+def test_leader_live_drawdown_reduces_or_pauses_after_loss(leader_market):
+    mgr, ctx, tick = leader_market
+    mgr.configure({"week_drawdown_limit": .5})
+    mgr.run_cycle()
+    tick()
+    mgr.run_cycle()
+    old = dict(ctx["quote"])
+    tick(86400, price=9.7, low=9.6, best_bid=9.69, best_ask=9.71, pctChg=-3.)
+    assert mgr.manual_sell(ctx["code"])[0]
+    ctx["code"] = "sz.001235"
+    ctx["quote"] = dict(old)
+    tick()
+    assert "回撤" in mgr.manual_buy(ctx["code"])[1]
+    assert "回撤" in mgr.run_cycle()["message"]
+    mgr.configure({"week_drawdown_limit": 3.})
+    mgr.run_cycle()
+    tick()
+    mgr.run_cycle()
+    pos, = db.desk_positions_load("leader")
+    assert pos["shares"] == 400  # 上笔亏损，风险预算降至净值 0.5%。
+    tick(86400, price=9.7, low=9.6, best_bid=9.69, best_ask=9.71, pctChg=-3.)
+    assert mgr.manual_sell(ctx["code"])[0]
+    ctx["code"] = "sz.001236"
+    ctx["quote"] = dict(old)
+    tick()
+    assert "连续 2 笔亏损" in mgr.run_cycle()["message"]
+    assert "冷静期" in mgr.manual_buy(ctx["code"])[1]
+    assert not db.desk_positions_load("leader")
+
+
+def test_leader_requires_verified_cap_and_five_previous_sessions(isolated_desk_db, monkeypatch):
+    day = "2026-12-23"
+    code = "sz.001234"
+    days = ["2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22"]
+    with db.connect() as conn:
+        conn.executemany("INSERT INTO daily(code,date,close,volume,amount) VALUES (?,?,?,?,?)",
+                         [(code, d, 10., 300000000., 30e8) for d in days + [day]])
+    sn = dict(date=day, quote_ts="20261223150000", name="样本", close=10.4, prev_close=10., pctChg=4.,
+              open=10., low=9.95, high=10.5, volume=300000000, amount=30e8, limit_up=11., turn=15., float_market_cap=120e8)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 23, 16, tzinfo=tz)
+    monkeypatch.setattr(bt.sync, "datetime", Clock)
+    def picks():
+        market = bt.sync._leader_market(day, days[::-1], {code}, {code: sn})
+        return bt.sync._fetch_trend_midcaps(market, set(), [], [])
+    assert picks()[0]["cap_yi"] == 120.  # 不能把成交额 / 换手率的 200 亿当作流通市值
+    sn["float_market_cap"] = None
+    assert picks() == []
+    sn["float_market_cap"] = 120e8
+    with db.connect() as conn:
+        conn.execute("UPDATE daily SET volume=0 WHERE date=?", (days[0],))
+    db._setting_set('cache_rev', 'after-correction')
+    assert picks() == [] and bt._ma5_map([code], day) == {}
+
+
+def test_observations_cannot_enter_the_desk_through_another_tag(leader_market):
+    mgr, ctx, tick = leader_market
+    assert '1/2' in mgr.run_cycle()['message']
+    tick()
+    code = ctx['code']
+    item = dict(code=code, name='样本', current_lbc=3, price=10.4, pctChg=4, amt_yi=30., cap_yi=120.,
+                turn=10., ma5=10., theme='机器人', quote_asof='2026-12-23 10:00:10', prior_high=10.2)
+    ctx['feed'].update(themes=[dict(theme='机器人', is_mainline=True)], theme_leaders=[item],
+                       role_groups=[dict(key=k, candidates=[dict(item, qualified=False)])
+                                    for k in ('height', 'exchange', 'capacity')], trend_midcaps=[item])
+    mgr.run_cycle()
+    assert not mgr.manual_buy(code)[0] and not mgr._leader_confirmations
+    assert not mgr._cached_leader_candidates and not db.desk_trades_load('leader')
+    assert db.desk_account_get('leader')['cash'] == 50000
+
+
+def test_frozen_leader_prices_calendar_fees_and_unfilled_days(isolated_desk_db):
+    from leader_signals import tracking
+    codes = ['sz.000001', 'sz.000002', 'sz.000003', 'sz.000004']
+    days = ['2026-12-10', '2026-12-11', '2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18']
+    data = dict(requested_days=5, role_groups=[], theme_leaders=[], data_status='ok',
+                trend_midcaps=[dict(code=c, qualified=True) for c in codes])
+    for i, day in enumerate(days):
+        quotes = {c: dict(name='观察', date=day, quote_asof=day + ' 15:00:00', open=10., high=11., low=9.,
+                          close=10. if i == 0 else 10.5, prev_close=10. if i <= 1 else 10.5,
+                          limit_up=11., limit_down=9., amount=100000., volume=10000) for c in codes}
+        if i == 1:
+            quotes[codes[1]]['open'] = 11.
+        if i == 2:
+            quotes[codes[2]]['close'] = 9.
+            quotes[codes[3]]['prev_close'] = 10.49
+        cal = days[i::-1]
+        if i == 0:
+            assert tracking(dict(data, members_loading=True), cal, quotes, record=True) == []
+        journal = tracking(data, cal, quotes, record=True)
+        if i == 0:
+            data['trend_midcaps'][0]['qualified'] = False
+            quotes[codes[0]]['close'] = 10.2
+            tracking(data, cal, quotes, record=True)
+            data['trend_midcaps'] = []
+        if i == 1:
+            assert journal[0]['periods'][0]['change'] == 5 and journal[0]['periods'][0]['net'] is None
+    # 10 元买 100 股，买费 5.01；10.50 卖，卖费 5.54。扣费净收益 39.45/1005.01。
+    assert [p['net'] for p in journal[0]['periods']] == [3.93, 3.93, 3.93]
+    assert journal[0]['roles'] == {'趋势大票': True}
+    assert [r['periods'][0]['status'] for r in journal[1:]] == ['次日涨停未买', '跌停未卖', '缺报价或价格不连续']
+    assert all(r['periods'][0]['net'] is None for r in journal[1:])
+    bt.get_manager('leader').reset_account(50000)
+    assert tracking(data, cal, {}, record=False) == journal
+    assert not db.desk_trades_load('leader')
+
+
+def test_trend_finds_new_breakout_beyond_prior_top_400(isolated_desk_db, monkeypatch):
+    days = ['2026-12-' + d for d in ('22', '21', '18', '17', '16', '15', '14', '11', '10', '09')]
+    day, code = '2026-12-23', 'sz.001234'
+    peers = [f'sz.{i:06d}' for i in range(1, 401)]
+    with db.connect() as conn:
+        conn.executemany('INSERT INTO daily(code,date,close,volume,amount,high) VALUES (?,?,?,?,?,?)',
+                         [(code, d, 10 - i / 10, 10000000, 99500000 - i * 1000000, 10.1) for i, d in enumerate(days)]
+                         + [(c, days[0], 10., 20000000, 201000000, 10.2) for c in peers])
+        conn.executemany('INSERT INTO stock_profile(code,industries_json) VALUES (?,?)',
+                         [(c, '["软件"]') for c in [code, *peers]])
+    universe = bt.sync._leader_universe(day)
+    assert len(universe) == 401 and code in universe
+    monkeypatch.setattr(bt.sync, '_quote_now', lambda: datetime(2026, 12, 23, 16, tzinfo=pt._CHINA_TZ))
+    quotes = {c: dict(code=c, date=day, quote_ts='20261223150000', name=c, close=10., prev_close=10.,
+                     open=10., low=9.9, high=10.1, volume=20000000, amount=2e8, pctChg=0.) for c in peers}
+    quotes[code] = dict(quotes[peers[0]], code=code, name='新启动', close=10.4, high=10.45, pctChg=4.,
+                        volume=250000000, amount=25e8, limit_up=11., turn=10., float_market_cap=150e8)
+    market = bt.sync._leader_market(day, days, universe, quotes)
+    pick, = bt.sync._fetch_trend_midcaps(market, set(), [], [])
+    assert pick['code'] == code and pick['qualified'] and pick['peer_count'] == 400
+
+
+def test_closed_leader_snapshot_is_for_display_only(leader_market):
+    mgr, ctx, tick = leader_market
+    tick(6 * 3600)
+    ctx['feed']['updated_at'] = '2026-12-23 15:56:00'
+    cfg = bt.get_config('leader')
+    ctx['feed']['items'] = [dict(code=ctx['code'], latest_zt=False, open_times=4, turn=40)]
+    candidate, = mgr._leader_candidates(cfg)
+    assert '开板' not in candidate['score_detail'] and mgr.get_state(with_live_quotes=False)['candidates']
+    assert mgr._leader_gate(cfg, ctx['now']) and not bt._fresh_leader_time(mgr._leader_asof, ctx['now'])
+    tick(86400)
+    assert mgr._leader_candidates(cfg) == []
