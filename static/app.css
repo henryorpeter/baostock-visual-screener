@@ -5157,11 +5157,13 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   gap: 10px;
   align-items: stretch;
 }
-#leadersMemory { scroll-margin-top: 68px; }
+#leadersMemoryPanel:not(.hidden) { display: flex; flex-direction: column; min-height: calc(100dvh - 190px); }
+#leadersMemory { scroll-margin-top: 68px; display: flex; flex-direction: column; flex: 1 1 auto; }
+#leadersMemoryList { display: flex; flex-direction: column; flex: 1 1 auto; }
 #leadersMemory input { width: 180px; min-width: 0; max-width: 100%; padding: 6px 10px; min-height: 36px; border: 1px solid var(--border); border-radius: 8px; color: var(--text-primary); background: var(--bg-panel); }
 .memory-filters, .memory-pages, .memory-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .memory-filters { padding: 10px 12px; }
-.memory-pages { justify-content: center; gap: 16px; font-size: 13px; padding-bottom: 8px; }
+.memory-pages { justify-content: center; gap: 16px; font-size: 13px; margin-top: auto; padding: 12px 12px 14px; }
 .memory-filters button, .memory-pages button { border: 1px solid var(--border); background: var(--bg-panel); border-radius: 8px; color: var(--text-secondary); font: inherit; font-size: 13px; min-height: 36px; padding: 4px 12px; cursor: pointer; }
 .memory-filters button[aria-pressed="true"] { border-color: var(--accent); color: var(--text-primary); font-weight: 700; }
 .memory-pages button:disabled { opacity: .45; cursor: default; }
@@ -5867,6 +5869,7 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
 .leaders-page .hot-stock-sub { font-size: 11.5px; line-height: 1.5; }
 #leadersIndustry:has(.hidden),
 #leadersSpotlight:not(.hidden) ~ .leader-fallback,
+#leadersMemory:not(.hidden) ~ .leader-fallback,
 #leadersProgress:has(section:not(.hidden)) .leader-fallback { display: none; }
 .leader-fallback { padding: 24px 0; }
 .leader-pager {

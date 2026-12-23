@@ -38,6 +38,12 @@ const data = {requested_days:5,days:1,trade_date:'2026-12-09',date_range:'2026-1
   context.renderLeaderMemory(watch);
   assert.equal((memory.innerHTML.match(/class="memory-card"/g)||[]).length,8);
   assert.doesNotMatch(memory.innerHTML,/<img>/);
+  assert.doesNotMatch(memory.innerHTML,/如何判断|memory-rule/);
+  context.window = { innerWidth: 1920, innerHeight: 1080 };
+  context.renderLeaderMemory(watch);
+  assert.equal((memory.innerHTML.match(/class="memory-card"/g)||[]).length,20,'viewport-adaptive page size on 1080p');
+  delete context.window;
+  context.renderLeaderMemory(watch);
   const memoryClick = dataset => memory.onclick({target:{closest:()=>({dataset})}});
   memoryClick({step:'1'});
   assert.match(memory.innerHTML,/sz.000010/);

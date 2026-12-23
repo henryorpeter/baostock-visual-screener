@@ -7371,6 +7371,13 @@
     return rows.slice(offset, offset + size);
   }
 
+  function leaderMemoryPageSize() {
+    if (typeof window === "undefined" || !Number.isFinite(window.innerHeight) || !Number.isFinite(window.innerWidth)) return 8;
+    const cols = window.innerWidth <= 680 ? 1 : window.innerWidth <= 1280 ? 2 : 4;
+    const rows = Math.max(2, Math.min(6, Math.floor((window.innerHeight - 300) / 140)));
+    return cols * rows;
+  }
+
   function renderLeaderMemory(data) {
     const host = $("leadersMemory"), results = $("leadersMemoryList"), search = $("leadersMemorySearch");
     if (!host || !results || !search) return;
@@ -7392,7 +7399,8 @@
       && (!query || (r.name + " " + r.code).toLowerCase().includes(query)));
     const match = (r, role) => role === "全部" || r.roles.includes(role);
     const list = rows.filter(r => match(r, selected));
-    const size = 8, pages = Math.ceil(list.length / size);
+    const size = state.leaderMemoryPageSize = leaderMemoryPageSize();
+    const pages = Math.ceil(list.length / size);
     const page = state.leaderMemoryPage = Math.max(1, Math.min(pages, state.leaderMemoryPage || 1));
     const items = list.slice((page - 1) * size, page * size);
     renderLeaderEvidence(results, `
@@ -7411,14 +7419,7 @@
           <details class="leader-evidence-details" data-leader-key="memory:${escHtml(r.code)}"><summary data-leader-focus="why:${escHtml(r.code)}">入选依据</summary>${r.evidence.map(s => `<p>${escHtml(s)}</p>`).join("")}</details>
         </article>`).join("")}
       </div>
-      ${pages > 1 ? `<div class="memory-pages"><button type="button" data-step="-1" data-leader-focus="memory-prev" ${page === 1 ? "disabled" : ""}>上一页</button><span>${page} / ${pages}</span><button type="button" data-step="1" data-leader-focus="memory-next" ${page === pages ? "disabled" : ""}>下一页</button></div>` : ""}
-      <details class="leader-evidence-details leader-role-rule" data-leader-key="memory-rule"><summary data-leader-focus="memory-rule">如何判断</summary>
-        <p>按沪深有效报价排名，剔除风险警示和退市股。身份可重叠，历史记录独立于顶部的统计周期。</p>
-        <p>人气龙：成交前50且至少20亿、换手≥5%，前5日有2日成交前100或今日上热榜，并有历史身份或前60日涨停至少2次。</p>
-        <p>历史龙头：近一年可核验日线中曾达5连板，或在行业有效成交额第一且至少15亿时达到3连板或20日上涨60%。行业按现有分类回看。</p>
-        <p>二波龙：前5至60日有历史身份，入选后从高点到后续收盘回调至少10%，再涨至少5%突破前5日高点，成交额达到前5日均值的1.2倍。</p>
-        <p>龙头反包：前2至60日有历史身份，昨日下跌收阴，今天涨至少3%，成交额超过昨天并收复前天收盘价和昨日高点。盘中形态可能变化。</p>
-      </details>`);
+      ${pages > 1 ? `<div class="memory-pages"><button type="button" data-step="-1" data-leader-focus="memory-prev" ${page === 1 ? "disabled" : ""}>上一页</button><span>${page} / ${pages}</span><button type="button" data-step="1" data-leader-focus="memory-next" ${page === pages ? "disabled" : ""}>下一页</button></div>` : ""}`);
     results.onclick = e => {
       const btn = e.target.closest("button");
       if (!btn) return;
@@ -8016,9 +8017,19 @@
         item.setAttribute("aria-pressed", String(item === tab));
         $(item.getAttribute("aria-controls")).classList.toggle("hidden", item !== tab);
       }
-      $("leadersIndustry").classList.toggle("hidden", panel !== "leadersOverview" && panel !== "leadersSamples");
+      $("leadersDaysSeg")?.classList.toggle("hidden", panel === "leadersMemoryPanel");
+      $("leadersIndustry").classList.toggle("hidden", panel !== "leadersOverview" && panel !== "leadersSamples" && panel !== "leadersMemoryPanel");
       $("btnLeadersOnly").classList.toggle("hidden", panel !== "leadersSamples");
-      $("btnLeadersMulti").classList.toggle("hidden", panel === "leadersProgress");
+      $("btnLeadersMulti").classList.toggle("hidden", panel === "leadersProgress" || panel === "leadersMemoryPanel");
+      if (panel === "leadersMemoryPanel" && state.leadersData) renderLeaderMemory(state.leadersData);
+    });
+    let memoryResizeTimer = null;
+    window.addEventListener("resize", () => {
+      if (state.view !== "leaders" || !state.leadersData) return;
+      clearTimeout(memoryResizeTimer);
+      memoryResizeTimer = setTimeout(() => {
+        if (leaderMemoryPageSize() !== state.leaderMemoryPageSize) renderLeaderMemory(state.leadersData);
+      }, 150);
     });
     const saved = window.history.state?.leaderList;
     if (saved && [1, 5, 10].includes(saved.days)) {
