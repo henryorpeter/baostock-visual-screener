@@ -308,7 +308,7 @@
     const lu = c.limit_up != null ? Number(c.limit_up).toFixed(2) : "--";
     const trig = c.trigger_price != null ? Number(c.trigger_price).toFixed(2) : lu;
     const qty = Number(c.suggested_shares || 0) > 0 ? `${c.suggested_shares}股` : "按仓位";
-    return `${digits} ${c.name || ""} | 条件单：现价>=${trig} 涨停价${lu}买入${qty}`;
+    return `${digits} ${c.name || ""} | 浮动打板：现价>=${trig} 随盘口浮动买${qty}（封顶涨停${lu}）`;
   }
 
   function renderSubDesk(host, deskId, stateObj, data) {
@@ -468,7 +468,7 @@
               ? `${isPre ? `<span class="sd-tag is-muted">${escHtml(c.score)}分</span>` : ""}${c.re_seal ? `<span class="sd-tag is-reseal">炸板回封</span>` : ""}${Number(c.sector_limit_ups || 0) > 0 ? `<span class="sd-tag is-assist">板块助攻×${escHtml(c.sector_limit_ups)}</span>` : (c.sector ? `<span class="sd-tag is-muted">${escHtml(c.sector)}·独狼</span>` : "")}`
               : "";
             const condLine = isBoard && c.limit_up != null
-              ? `<div class="sd-cond-line mono">条件单：现价 ≥ <strong>${fmtMoney(c.trigger_price ?? c.limit_up)}</strong> → 涨停 <strong>${fmtMoney(c.limit_up)}</strong>${Number(c.suggested_shares || 0) > 0 ? ` 买 <strong>${c.suggested_shares}股</strong> (约¥${Math.round(c.est_amount || 0).toLocaleString("zh-CN")})` : ""}</div>`
+              ? `<div class="sd-cond-line mono">浮动打板：现价 ≥ <strong>${fmtMoney(c.trigger_price ?? c.limit_up)}</strong> 随盘口浮动买${Number(c.suggested_shares || 0) > 0 ? ` <strong>${c.suggested_shares}股</strong>` : ""}（封顶涨停 <strong>${fmtMoney(c.limit_up)}</strong>）</div>`
               : "";
             const copyBtn = isBoard && c.limit_up != null
               ? `<button type="button" class="btn-mini" data-act="copy-cond" data-cond="${escHtml(formatCondOrderText(c))}" title="复制券商条件单参数">复制条件单</button>`

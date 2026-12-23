@@ -2143,6 +2143,7 @@ class PaperTradingManager:
                             "tradable": sp.get("status") not in ("D", "S") and sp["volume"] > 0,
                             "suspended": sp.get("status") == "S",
                             "ask_vol": float(sp["ask_vol"]) if _finite(sp.get("ask_vol")) else None,
+                            "best_ask": float(sp["best_ask"]) if _finite(sp.get("best_ask")) and float(sp["best_ask"]) > 0 else None,
                             "prev_close": sp.get("prev_close"),
                             "name": sp.get("name"),
                             "is_st": sp.get("isST") != "0",

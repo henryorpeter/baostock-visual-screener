@@ -183,7 +183,7 @@ def _is_gem_star(code):
     return str(code or "").startswith(("sz.300", "sz.301", "sh.688", "sh.689"))
 
 
-def _size_desk_buy(code, price, cfg, cash, remaining, limit_up, limit_down):
+def _size_desk_buy(code, price, cfg, cash, remaining, limit_up, limit_down, *, best_ask=None):
     denied = {"allowed": False, "reason": "", "shares": 0}
     err = pt._board_entry_error(price, limit_up, limit_down)
     if err:
@@ -191,7 +191,12 @@ def _size_desk_buy(code, price, cfg, cash, remaining, limit_up, limit_down):
     equity = cash + sum(p["shares"] * px for p, px in remaining)
     if not _finite(equity) or equity <= 0 or not _finite(cash) or cash <= 0:
         return dict(denied, reason="当前独立账户可用资金不足")
-    entry = min(pt._slippage_price(price, cfg["slippage_bps"]), float(limit_up))
+    # 按盘口实时价格浮动买入：优先用有效卖一价，否则用实时现价，加滑点且封顶不超涨停价（板上未封死时亦可买）
+    base_px = float(price)
+    if (_finite(best_ask) and float(best_ask) > 0
+            and float(limit_down) - 1e-6 <= float(best_ask) <= float(limit_up) + 1e-6):
+        base_px = float(best_ask)
+    entry = min(pt._slippage_price(base_px, cfg["slippage_bps"]), float(limit_up))
     budget = min(cash, equity * float(cfg["max_pos_pct"]) / 100.0)
     minimum = 200 if str(code).startswith(("sh.688", "sh.689")) else 100
     shares = min(int(budget // (entry * 100)) * 100, 100000)
@@ -528,14 +533,6 @@ class IndependentDeskTrader:
             dist = a.get("dist_limit")
             if not _finite(score) or not _finite(dist):
                 continue
-            score_f, dist_f = float(score), float(dist)
-            if score_f >= min_score and dist_f <= max_dist:
-                stage = "strike"
-            elif pre_on and score_f >= pre_score and max_dist < dist_f <= pre_dist:
-                stage = "prewarn"
-            else:
-                continue
-
             lq = latest_q.get(code) or {}
             amt_raw = lq.get("amount_yi") if _finite(lq.get("amount_yi")) else a.get("amount_yi")
             amt_yi = round(float(amt_raw), 2) if _finite(amt_raw) else None
@@ -545,8 +542,20 @@ class IndependentDeskTrader:
             px = lq.get("price") if _finite(lq.get("price")) else a.get("price")
             pct = lq.get("pctChg") if _finite(lq.get("pctChg")) else a.get("pctChg")
             lu_raw = a.get("limit_up")
-            if not _finite(lu_raw) and _finite(px) and float(px) > 0:
+            score_f, dist_f = float(score), float(dist)
+            if _finite(lu_raw) and float(lu_raw) > 0 and _finite(px) and float(px) > 0:
+                # 按当前实时价格重算距涨停空间，避免用过期告警误判
+                dist_f = max(0.0, (float(lu_raw) / float(px) - 1.0) * 100.0)
+            elif not _finite(lu_raw) and _finite(px) and float(px) > 0:
                 lu_raw = round(float(px) * (1.0 + dist_f / 100.0), 2)
+
+            if score_f >= min_score and dist_f <= max_dist:
+                stage = "strike"
+            elif pre_on and score_f >= pre_score and max_dist < dist_f <= pre_dist:
+                stage = "prewarn"
+            else:
+                continue
+
             lu_px, trig_px, sug_shares, est_amt = _estimate_cond_order(code, px, lu_raw, cfg, eq_val, cash_val)
             re_seal = bool(a.get("re_seal"))
 
@@ -690,7 +699,10 @@ class IndependentDeskTrader:
                 (self.desk_id, code, q["date"]),
             ).fetchone():
                 return False, "该股今日在当前独立账户已卖出，次日再评估", None
-        sized = _size_desk_buy(code, q["price"], cfg, acct["cash"], remaining, q.get("limit_up"), q.get("limit_down"))
+        sized = _size_desk_buy(
+            code, q["price"], cfg, acct["cash"], remaining, q.get("limit_up"), q.get("limit_down"),
+            best_ask=q.get("best_ask"),
+        )
         if not sized["allowed"]:
             return False, sized["reason"], None
         exec_px, shares, amt, fee = sized["entry_price"], sized["shares"], sized["amount"], sized["fee"]
@@ -928,9 +940,9 @@ class IndependentDeskTrader:
                         acct["cash"] + sum(p["shares"] * px for p, px in remaining), acct["cash"],
                     )
                     cond_line = (
-                        f"建议条件单：现价 ≥ {trig_px:.2f} 元时，以涨停价 {lu_px:.2f} 元买入 {sug_shares} 股（约 ¥{est_amt:,.0f}）"
+                        f"建议浮动委托：现价 ≥ {trig_px:.2f} 元随盘口浮动买入 {sug_shares} 股（封顶涨停价 {lu_px:.2f} 元，约 ¥{est_amt:,.0f}）"
                         if (lu_px and trig_px and sug_shares > 0)
-                        else (f"参考涨停价：{lu_px:.2f} 元（当前可用资金不足一手，仅作盯盘参考）" if lu_px else "请核对券商涨停价挂条件单")
+                        else (f"参考涨停上限：{lu_px:.2f} 元（当前可用资金不足一手，仅作盯盘参考）" if lu_px else "请核对实时盘口浮动挂单")
                     )
                     assist_txt = (
                         f"板块助攻 ×{cand['sector_limit_ups']}（{cand['sector'] or '同行业'}）"
@@ -963,8 +975,16 @@ class IndependentDeskTrader:
                         continue
                     assist_note = f" · 助攻×{cand['sector_limit_ups']}" if cand.get("sector_limit_ups", 0) > 0 else ""
                     reseal_note = " · 回封" if cand.get("re_seal") else ""
+                    q_live = quotes.get(cand["code"]) or {}
+                    live_dist = cand.get("dist_limit", 0.0)
+                    if self.desk_id == "board" and _finite(q_live.get("limit_up")) and _finite(q_live.get("price")) and float(q_live["price"]) > 0:
+                        live_dist = max(0.0, (float(q_live["limit_up"]) / float(q_live["price"]) - 1.0) * 100.0)
+                        if live_dist > float(cfg["max_dist_limit_pct"]):
+                            actions.append(f"跳过{cand['name']}：实时回落至距涨停 {live_dist:.1f}%，已超出扫板区间")
+                            continue
+                    board_pos_txt = "板上实时买入" if live_dist <= 0.05 else f"浮动买入·距涨停{live_dist:.1f}%"
                     reason = (
-                        f"{cand['tag']}{reseal_note} · 冲板指数{cand['score']:g} · 距涨停{cand.get('dist_limit', 0):.1f}%{assist_note}"
+                        f"{cand['tag']}{reseal_note} · 冲板指数{cand['score']:g} · {board_pos_txt}{assist_note}"
                         if self.desk_id == "board"
                         else f"爱坤尾盘 · {cand['tag']} · 评分{cand['score']:g}"
                     )

@@ -345,3 +345,52 @@ def test_board_radar_linkage_prewarn_sector_assist_and_filters(isolated_desk_db,
     # 同一天再次巡检，同股不重复刷屏
     board_mgr.run_cycle(manual=False)
     assert len(pushed) == 1
+
+
+def test_board_floating_price_buy_mid_surge_and_on_board_allowed(isolated_desk_db, monkeypatch):
+    now_dt = datetime(2026, 12, 23, 9, 40, 0, tzinfo=timezone(timedelta(hours=8)))
+    monkeypatch.setattr(bt, "_now_cn", lambda: now_dt)
+    mgr = bt.get_manager("board")
+    mgr.reset_account(100000.0)
+    mgr.configure({"slippage_bps": 10.0, "max_positions": 3})
+
+    # 1. 冲板途中未封板：按实时卖一价 45.15 + 10bps 浮动成交（约 45.20），而不是定死涨停价 45.90
+    q_float = {
+        "price": 45.10, "best_ask": 45.15, "low": 42.00, "high": 45.20, "prev_close": 41.73,
+        "pctChg": 8.08, "date": "2026-12-23", "source": "腾讯行情", "quote_ts": "20261223094000",
+        "tradable": True, "is_st": False, "name": "浮动冲板", "limit_up": 45.90, "limit_down": 37.56,
+        "no_price_limit": False, "ask_vol": 800.0,
+    }
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {"sz.003043": q_float})
+    ok1, msg1 = mgr.manual_buy("sz.003043", "浮动冲板", score=80)
+    assert ok1, msg1
+    p1 = next(p for p in db.desk_positions_load("board") if p["code"] == "sz.003043")
+    assert 45.15 <= p1["cost_price"] < 45.90, f"expected floating fill below limit_up, got {p1['cost_price']}"
+
+    # 2. 涨停板上但卖盘未封死（ask_vol > 0 且非一字板）：照常允许板上实时买入
+    q_on_board = {
+        **q_float, "price": 49.18, "best_ask": 49.18, "low": 46.50, "high": 49.18,
+        "prev_close": 44.71, "pctChg": 10.0, "name": "板上开口", "limit_up": 49.18, "limit_down": 40.24,
+        "ask_vol": 260.0,
+    }
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {"sz.002338": q_on_board})
+    ok2, msg2 = mgr.manual_buy("sz.002338", "板上开口", score=85)
+    assert ok2, msg2
+    p2 = next(p for p in db.desk_positions_load("board") if p["code"] == "sz.002338")
+    assert p2["cost_price"] == 49.18
+
+    # 3. 实时价已回落超出扫板区间（旧告警说距板 1%，实际已跌回距板 5%）：自动跳过不买
+    monkeypatch.setattr(mgr, "_board_candidates", lambda cfg, **kw: [{
+        "code": "sh.600519", "name": "回落股", "tag": "冲板扫货", "stage": "strike",
+        "score": 82, "dist_limit": 1.0, "sector_limit_ups": 0, "re_seal": False,
+    }])
+    q_drop = {
+        **q_float, "price": 10.45, "best_ask": 10.46, "low": 10.10, "high": 10.90,
+        "prev_close": 10.00, "pctChg": 4.5, "name": "回落股", "limit_up": 11.00, "limit_down": 9.00,
+    }
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {
+        "sz.003043": q_float, "sz.002338": q_on_board, "sh.600519": q_drop,
+    })
+    res = mgr.run_cycle(manual=False)
+    assert any("已超出扫板区间" in a for a in res["actions"]), res
+    assert all(p["code"] != "sh.600519" for p in db.desk_positions_load("board"))
