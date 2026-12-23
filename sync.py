@@ -6775,12 +6775,12 @@ def _leader_history(db_path, rev, previous):
     dates = {d: i for i, d in enumerate(previous)}
     marks = ','.join('?' for d in dates)
     with db.connect(timeout=3) as conn:
-        for c, d, cl, vol, amt, high in conn.execute(
-                f'SELECT code,date,close,volume,{db.DAILY_AMOUNT_SQL},high FROM daily '
+        for c, d, cl, vol, amt, high, op in conn.execute(
+                f'SELECT code,date,close,volume,{db.DAILY_AMOUNT_SQL},high,open FROM daily '
                 f'WHERE date IN ({marks}) ORDER BY date DESC', list(dates)):
             bars = history.setdefault(c, [])
             if len(bars) == dates[d]:
-                bars.append((cl, vol, amt, high))
+                bars.append((cl, vol, amt, high, op))
     return history
 
 
@@ -6796,18 +6796,137 @@ def _leader_universe(day):
         return set()
 
 
+def _leader_industries(conn):
+    industries = {}
+    for c, raw in conn.execute('SELECT code,industries_json FROM stock_profile'):
+        try:
+            inds = json.loads(raw or '[]')
+        except (TypeError, ValueError):
+            continue
+        if isinstance(inds, list) and inds and isinstance(inds[0], str) and inds[0] != '其他':
+            industries[c] = inds[0]
+    return industries
+
+
+def _leader_sequence(conn, code, calendar, first, last):
+    """由近到远，只取日期连续且相邻收盘价与涨跌幅相符的交易日。"""
+    rows = conn.execute('''SELECT date,close,high,pctChg FROM daily WHERE code=? AND date BETWEEN ? AND ?
+                           AND volume>0 AND isST='0' ORDER BY date DESC''', (code, calendar[last], calendar[first]))
+    newer = None
+    for i, (day, close, high, pct) in enumerate(rows, first):
+        if (day != calendar[i] or not ls.positive(close) or not ls.positive(high) or high < close
+                or (newer and abs((newer[0] / close - 1) * 100 - newer[1]) > .06)):
+            break
+        yield i, close, high
+        if type(pct) not in (float, int) or not math.isfinite(pct):
+            break
+        newer = close, pct
+
+
+@lru_cache(maxsize=1)
+def _leader_memory(db_path, rev, calendar):
+    """按日线版本缓存年度证据；只保留涨停日、行业成交第一和近期成交排名。"""
+    start = (date.fromisoformat(calendar[0]) - timedelta(days=365)).isoformat()
+    index = {d: i for i, d in enumerate(calendar) if i and d >= start}
+    hits, leaders, busy = {}, {}, {}
+    with db.connect(timeout=3) as conn:
+        conn.execute('BEGIN')
+        industries = _leader_industries(conn)
+        total = conn.execute('SELECT COUNT(*) FROM stock_names').fetchone()[0]
+        if not conn.execute('SELECT 1 FROM daily WHERE date=? AND volume>0 LIMIT 1', (calendar[1],)).fetchone():
+            return None
+        # 顺序读一次，避免按日期反复随机读取百万行。昨收、区间起点按主键取。
+        rows = conn.execute(f'''SELECT code,date,close,high,pctChg,isST,{db.DAILY_AMOUNT_SQL} FROM daily NOT INDEXED
+            WHERE (pctChg>=9 OR amount>=1500000000) AND date>=? AND date<? AND volume>0''',
+            (start, calendar[0]))
+        for code, day, close, high, pct, st, amount in rows:
+            i = index.get(day)
+            if not i or not ls.positive(close):
+                continue
+            sector = industries.get(code)
+            if sector and ls.positive(amount) and amount >= 15e8:
+                key = i, sector
+                if key not in leaders or amount > leaders[key][0]:
+                    leaders[key] = (amount, [])
+                if amount == leaders[key][0]:
+                    leaders[key][1].append((code, close, st))
+            if (not ls.positive(pct) or pct < 9 or i + 1 >= len(calendar) or high != close
+                    or str(st) != '0' or round(close, 2) != close):
+                continue
+            ratio = _board_limit_ratio(code, trade_date=day)
+            if abs(pct - ratio * 100) > 1:
+                continue
+            prior = conn.execute('SELECT close FROM daily WHERE code=? AND date=? AND volume>0',
+                                 (code, calendar[i + 1])).fetchone()
+            if (prior and ls.positive(prior[0]) and round(prior[0], 2) == prior[0]
+                    and _price_limit(prior[0], ratio) == close and abs((close / prior[0] - 1) * 100 - pct) <= .06):
+                hits.setdefault(code, set()).add(i)
+        for day in calendar[1:6]:
+            top = conn.execute(f'''SELECT code,COUNT(*) OVER () FROM daily WHERE date=? AND volume>0
+                    AND ({db.DAILY_AMOUNT_SQL})>0 ORDER BY {db.DAILY_AMOUNT_SQL} DESC,code LIMIT 100''', (day,))
+            for code, count in top:
+                if count >= total * .95:
+                    busy[code] = busy.get(code, 0) + 1
+        records = {}
+        for code, days in hits.items():
+            run = 0
+            for i in sorted(days, reverse=True):
+                run = run + 1 if i + 1 in days else 1
+                if run >= 5:
+                    records.setdefault(code, []).append((i, run, 0))
+        peers = {}
+        for code, sector in industries.items():
+            peers.setdefault(sector, []).append(code)
+        for (i, sector), (_, top) in leaders.items():
+            for code, close, st in top:
+                if str(st) != '0':
+                    continue
+                days = hits.get(code, ())
+                if all(j in days for j in range(i, i + 5)):
+                    continue  # 五板以上已按实际连板高度记录。
+                if all(j in days for j in range(i, i + 3)):
+                    event = (i, 4 if i + 3 in days else 3, 0)
+                elif i + 20 < len(calendar):
+                    base = conn.execute('SELECT close FROM daily WHERE code=? AND date=? AND volume>0',
+                                        (code, calendar[i + 20])).fetchone()
+                    if (not base or not ls.positive(base[0]) or close < 1.6 * base[0]
+                            or sum(1 for _ in _leader_sequence(conn, code, calendar, i, i + 20)) != 21):
+                        continue
+                    event = (i, 0, round((close / base[0] - 1) * 100, 1))
+                else:
+                    continue
+                # 仅查入围行业。已成交的同业不能缺金额，缺日过多也不认定行业第一。
+                members = peers[sector]
+                marks = ','.join('?' for _ in members)
+                count, valid = conn.execute(f'''SELECT COUNT(*), COUNT(CASE WHEN ({db.DAILY_AMOUNT_SQL})>0 THEN 1 END)
+                    FROM daily WHERE code IN ({marks}) AND date=? AND volume>0''', (*members, calendar[i])).fetchone()
+                if count == valid and count >= len(members) * .95:
+                    records.setdefault(code, []).append(event)
+        pullbacks = {}
+        for code, events in records.items():
+            ages = {i for i, _, _ in events if 5 <= i <= 60}
+            if not ages:
+                continue
+            low, low_day = math.inf, None
+            peak = None
+            for i, close, high in _leader_sequence(conn, code, calendar, 1, max(ages)):
+                # 倒序读取：低点必须在高点之后，高点不能早于历史入选日。
+                if low <= high * .9:
+                    peak = (i, low_day)
+                if i in ages and peak:
+                    pullbacks[code] = (i, *peak)
+                    break
+                if close < low:
+                    low, low_day = close, i
+    return records, hits, busy, pullbacks
+
+
 def _leader_market(day, previous, codes, snaps):
     industries, history = {}, {}
     try:
         history = _leader_history(db.CACHE_DB, db._setting_get('cache_rev', '0'), tuple(previous[:10]))
         with db.connect(timeout=3) as conn:
-            for c, raw in conn.execute('SELECT code,industries_json FROM stock_profile'):
-                try:
-                    inds = json.loads(raw or '[]')
-                except (TypeError, ValueError):
-                    continue
-                if isinstance(inds, list) and inds and isinstance(inds[0], str) and inds[0] != '其他':
-                    industries[c] = inds[0]
+            industries = _leader_industries(conn)
     except sqlite3.Error:
         logging.warning('龙头市场资料暂不可用', exc_info=True)
     now = _quote_now()
@@ -7568,7 +7687,7 @@ def _leader_sessions(days, now):
     cached = _LEADER_SESSION_CACHE
     if cached and cached[0] == phase and time.monotonic() - cached[1] < 60:
         return cached[2][-days:][::-1]
-    payload = _ifzq_json("/appstock/app/fqkline/get", {"param": "sh000001,day,,,40,qfq"}, timeout=4, retries=1)
+    payload = _ifzq_json("/appstock/app/fqkline/get", {"param": "sh000001,day,,,280,qfq"}, timeout=4, retries=1)
     node = (payload.get("data") or {}).get("sh000001") or {}
     rows = node.get("day") or node.get("qfqday") or []
     opened = now.weekday() < 5 and now.strftime("%H:%M") >= "09:30"
@@ -7604,7 +7723,7 @@ def _build_market_leaders(days, force, *, after_sync=False):
     universe = _leader_universe(now.date().isoformat())
     f_quotes = _LIVE_POOL.submit(_leader_quotes, universe, now.date().isoformat(), force) if universe else None
     try:
-        calendar = _leader_sessions(40, now)
+        calendar = _leader_sessions(280, now)
         sessions = calendar[:days]
     except Exception:
         sessions = []
@@ -7616,6 +7735,11 @@ def _build_market_leaders(days, force, *, after_sync=False):
         return _attach_leader_roles(result)
     latest = sessions[0]
     result["trade_date"] = fmt(latest)
+    # 年度记录与行情并行，使用独立交易日历，排除当天和未来数据。
+    memory_job = None
+    if universe and len(calendar) > 5:
+        memory_job = _LIVE_POOL.submit(_leader_memory, db.CACHE_DB, db._setting_get('cache_rev', '0'),
+                                      tuple(fmt(d) for d in calendar))
     pools, reasons = {}, {}
     f_sentiment = _IO_POOL.submit(_fetch_sentiment_pools, latest, today_s, force)
     f_members = None
@@ -7829,8 +7953,17 @@ def _build_market_leaders(days, force, *, after_sync=False):
         )
         if result["complete"] else []
     )
+    result['leader_memory'] = None
+    if memory_job and result['complete']:
+        try:
+            memory = memory_job.result(timeout=1.5)
+            if memory is not None and market['quotes']:
+                result['leader_memory'] = ls.watchlist(market, tuple(map(fmt, calendar)), memory, result,
+                                                       *_cached_hot_code_sets(fmt(latest)))
+        except (sqlite3.Error, TimeoutError, ValueError, TypeError):
+            logging.exception('龙头历史暂不可用')
     try:
-        closed = calendar[1:] if latest == today_s and now.hour < 15 else calendar
+        closed = calendar[1:40] if latest == today_s and now.hour < 15 else calendar[:40]
         result['tracking'] = ls.tracking(result, [fmt(d) for d in closed], market['quotes'],
                                          record=latest == today_s and now.hour >= 15)
     except (sqlite3.Error, ValueError, TypeError):
@@ -7851,6 +7984,7 @@ def fetch_market_leaders(force=False, days=5, *, after_sync=False):
         prior = cached[1]
         closed = (phase[1] == 6 and prior.get('data_status') == 'ok' and prior.get('theme_complete')
                   and not prior.get('pending_themes') and prior.get('tracking') is not None
+                  and prior.get('leader_memory') is not None
                   and prior.get('trade_date') == phase[0].isoformat())
         ttl = 2 if prior.get('members_loading') else 300 if closed else _LEADERS_TTL
         return prior if time.monotonic() - cached[0] < ttl else None

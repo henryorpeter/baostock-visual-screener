@@ -5157,6 +5157,35 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   gap: 10px;
   align-items: stretch;
 }
+#leadersMemory { scroll-margin-top: 68px; }
+#leadersMemory input { width: 180px; min-width: 0; max-width: 100%; padding: 6px 10px; min-height: 36px; border: 1px solid var(--border); border-radius: 8px; color: var(--text-primary); background: var(--bg-panel); }
+.memory-filters, .memory-pages, .memory-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.memory-filters { padding: 10px 12px; }
+.memory-pages { justify-content: center; gap: 16px; font-size: 13px; padding-bottom: 8px; }
+.memory-filters button, .memory-pages button { border: 1px solid var(--border); background: var(--bg-panel); border-radius: 8px; color: var(--text-secondary); font: inherit; font-size: 13px; min-height: 36px; padding: 4px 12px; cursor: pointer; }
+.memory-filters button[aria-pressed="true"] { border-color: var(--accent); color: var(--text-primary); font-weight: 700; }
+.memory-pages button:disabled { opacity: .45; cursor: default; }
+#view-leaders #leadersMemory .trend-midcap-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; padding: 0 12px 10px; background: transparent; align-items: start; }
+.memory-card { min-width: 0; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 10px; padding: 4px 10px; }
+.memory-card .leader-cand-title { flex-wrap: wrap; gap: 2px 6px; }
+.memory-card .mono { white-space: nowrap; }
+.memory-card .trend-midcap-meta { font-family: inherit; font-size: 12px; gap: 2px 8px; }
+.memory-tags { margin: 3px 0 6px; font-size: 12px; color: var(--text-secondary); }
+.memory-tags b { color: var(--text-primary); }
+.memory-tags span { border-radius: 4px; background: var(--bg-elevated); padding: 2px 4px; }
+#leadersMemory .leader-role-empty { grid-column: 1 / -1; }
+@media (max-width: 1280px) {
+  #view-leaders #leadersMemory .trend-midcap-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 680px) {
+  #view-leaders #leadersMemory .trend-midcap-grid { grid-template-columns: minmax(0, 1fr); padding: 0 8px 8px; }
+  #leadersMemory input { width: 100%; font-size: 16px; }
+  .memory-filters { display: grid; grid-template-columns: repeat(3, 1fr); padding: 8px; }
+  .memory-filters button { min-height: 40px; padding: 2px; font-size: 12px; }
+  .memory-filters button:first-child { grid-row: span 2; height: 100%; }
+  .memory-pages button { min-height: 40px; }
+}
+
 #leadersTracking, .leader-track-grid article {
   padding: 6px 12px;
   border: 1px solid var(--border);

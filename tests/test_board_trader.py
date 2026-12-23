@@ -755,6 +755,7 @@ def test_observations_cannot_enter_the_desk_through_another_tag(leader_market):
     item = dict(code=code, name='样本', current_lbc=3, price=10.4, pctChg=4, amt_yi=30., cap_yi=120.,
                 turn=10., ma5=10., theme='机器人', quote_asof='2026-12-23 10:00:10', prior_high=10.2)
     ctx['feed'].update(themes=[dict(theme='机器人', is_mainline=True)], theme_leaders=[item],
+                       leader_memory=[dict(item, roles=['二波龙', '人气龙'], qualified=False)],
                        role_groups=[dict(key=k, candidates=[dict(item, qualified=False)])
                                     for k in ('height', 'exchange', 'capacity')], trend_midcaps=[item])
     mgr.run_cycle()
@@ -819,6 +820,56 @@ def test_trend_finds_new_breakout_beyond_prior_top_400(isolated_desk_db, monkeyp
     market = bt.sync._leader_market(day, days, universe, quotes)
     pick, = bt.sync._fetch_trend_midcaps(market, set(), [], [])
     assert pick['code'] == code and pick['qualified'] and pick['peer_count'] == 400
+
+
+def test_market_wide_leader_memory(isolated_desk_db, monkeypatch):
+    sync = bt.sync
+    now = datetime(2026, 12, 23, 16, tzinfo=pt._CHINA_TZ)
+    monkeypatch.setattr(sync, '_quote_now', lambda: now)
+    calendar = tuple(d.date().isoformat() for d in (now - timedelta(days=i) for i in range(38)) if d.weekday() < 5)
+    first, other, gap, rising, future = codes = ['sh.600123', 'sz.001234', 'sz.001235', 'sh.600456', 'sh.600789']
+    assert sync._leader_memory(isolated_desk_db, 'empty', calendar) is None
+    with db.connect() as conn:
+        conn.executemany('INSERT INTO stock_profile(code,industries_json) VALUES (?,?)', [(c, '["软件"]') for c in codes])
+        for code in codes:
+            prices = [10., 11., 12.1, 13.31, 14.64, 16.10] + [14.5, 14.3] + [14.4] * 10 + [14.2]
+            if code == other:
+                prices[4:] = [13.31] * (len(prices) - 4)
+            if code == rising:
+                prices[6:] = [16.11] * (len(prices) - 6)
+            if code == future:
+                prices = [10.] * 14 + prices[:6]
+            for j, close in enumerate(prices):
+                i = len(prices) - j - (code == future)
+                if code == gap and j == 2:
+                    continue
+                prev = prices[j - 1] if j else close
+                amount = 20e8 if code == other and j == 3 else 10e8
+                conn.execute('''INSERT INTO daily(code,date,open,close,high,volume,amount,pctChg,isST,turn_source)
+                                VALUES (?,?,?,?,?,?,?,?, '0','test')''',
+                             (code, calendar[i], prev, close, max(prev, close), 1e8, amount, (close / prev - 1) * 100))
+    memory = sync._leader_memory(isolated_desk_db, 'sample', calendar)
+    assert set(memory[0]) == {first, other, rising} and memory[0][other] == [(16, 3, 0)]
+    assert set(memory[3]) == {first} and memory[3][first][0] == 14  # 高点早于近10日
+    quotes = {c: dict(code=c, name=c, date=calendar[0], quote_ts='20261223150000', close=15., prev_close=14.2,
+                      high=15., low=14., open=14.3, amount=30e8, volume=205000000, turn=9. if c == first else 3., limit_up=15.62,
+                      pctChg=5.63) for c in codes}
+    quotes[rising]['date'] = calendar[1]
+    market = sync._leader_market(calendar[0], calendar[1:11], set(codes), quotes)
+    result = dict(coverage=dict(total=len(codes)), items=[])
+    def scan():
+        return sync.ls.watchlist(market, calendar, memory, result, set(), set())
+    rows = scan()
+    assert [r['code'] for r in rows] == [first, other]
+    assert rows[0]['roles'] == ['人气龙', '历史龙头', '二波龙', '龙头反包'] and rows[0]['stage'] == '二波'
+    assert not any(r['qualified'] for r in rows)
+    market['quotes'][first].update(amount=10e8, volume=68000000)
+    assert next(r for r in scan() if r['code'] == first)['roles'] == ['历史龙头']
+    with db.connect() as conn:
+        conn.execute('DELETE FROM daily WHERE code=? AND date=?', (first, calendar[11]))
+        conn.execute('UPDATE daily SET amount=NULL WHERE code=? AND date=?', (rising, calendar[16]))
+    incomplete = sync._leader_memory(isolated_desk_db, 'gap', calendar)
+    assert not incomplete[3] and other not in incomplete[0] and first in incomplete[0]
 
 
 def test_closed_leader_snapshot_is_for_display_only(leader_market):

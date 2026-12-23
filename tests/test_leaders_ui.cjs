@@ -32,6 +32,27 @@ const data = {requested_days:5,days:1,trade_date:'2026-12-09',date_range:'2026-1
   state.leadersSector='行业A';context.renderLeaders();
   assert.deepEqual(codes(),samples.filter(r=>r.sector==='行业A').slice(10).map(r=>r.code),'filter before paging, clamp a missing page');
   state.leadersSector='';
+  const memory = element('leadersMemoryList'), search = element('leadersMemorySearch');
+  const watch = {...data, complete:true, leader_memory:samples.map((r,i)=>({...r,rank:i+1,stage:'调整',
+    roles:i===9?['历史龙头','二波龙']:['历史龙头'],evidence:['<img>']}))};
+  context.renderLeaderMemory(watch);
+  assert.equal((memory.innerHTML.match(/class="memory-card"/g)||[]).length,8);
+  assert.doesNotMatch(memory.innerHTML,/<img>/);
+  const memoryClick = dataset => memory.onclick({target:{closest:()=>({dataset})}});
+  memoryClick({step:'1'});
+  assert.match(memory.innerHTML,/sz.000010/);
+  memoryClick({role:'二波龙'});
+  assert.equal((memory.innerHTML.match(/class="memory-card"/g)||[]).length,1);
+  search.value='000009';search.oninput({});
+  assert.match(memory.innerHTML,/没有符合/);
+  memoryClick({role:'全部'});
+  assert.match(memory.innerHTML,/sz.000009/);
+  context.renderLeaderMemory({...watch,leader_memory:null});
+  assert.match(memory.innerHTML,/待核验/);
+  assert.equal(search.oninput,null);
+  state.leadersError='刷新失败';context.renderLeaderMemory(watch);
+  assert.equal(memory.innerHTML,'');
+  state.leadersError='';search.value='';
   state.leadersData=data;context.renderLeaders();
   assert.match(element('leadersTableHead').innerHTML,/核验报价/,'partial multi-day data must retain the requested multi-day view');
   assert.doesNotMatch(element('leadersTableBody').innerHTML,/19\.99|9\.99%/,'historical values must not fill a missing current quote');

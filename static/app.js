@@ -7371,6 +7371,70 @@
     return rows.slice(offset, offset + size);
   }
 
+  function renderLeaderMemory(data) {
+    const host = $("leadersMemory"), results = $("leadersMemoryList"), search = $("leadersMemorySearch");
+    if (!host || !results || !search) return;
+    if (state.leadersError || !data.complete || data.leader_memory === undefined) {
+      host.classList.add("hidden");
+      results.innerHTML = "";
+      return;
+    }
+    host.classList.remove("hidden");
+    if (!Array.isArray(data.leader_memory)) {
+      search.oninput = search.oncompositionend = null;
+      results.innerHTML = '<p class="leader-role-empty">行情待核验，请稍后刷新。</p>';
+      return;
+    }
+    const categories = ["全部", "人气龙", "历史龙头", "二波龙", "龙头反包"];
+    const selected = state.leaderMemoryRole || "全部";
+    const query = (search.value || "").trim().toLowerCase();
+    const rows = data.leader_memory.filter(r => (!state.leadersSector || r.sector === state.leadersSector)
+      && (!query || (r.name + " " + r.code).toLowerCase().includes(query)));
+    const match = (r, role) => role === "全部" || r.roles.includes(role);
+    const list = rows.filter(r => match(r, selected));
+    const size = 8, pages = Math.ceil(list.length / size);
+    const page = state.leaderMemoryPage = Math.max(1, Math.min(pages, state.leaderMemoryPage || 1));
+    const items = list.slice((page - 1) * size, page * size);
+    renderLeaderEvidence(results, `
+      <div class="memory-filters" role="group" aria-label="龙头类型">
+        ${categories.map(role => `<button type="button" data-role="${role}" data-leader-focus="memory-${role}" aria-pressed="${role === selected}">${role} <small>${rows.filter(r => match(r, role)).length}</small></button>`).join("")}
+      </div>
+      <div class="trend-midcap-grid">
+        ${!items.length ? `<span class="leader-role-empty">没有符合当前条件的股票。</span>` : ""}
+        ${items.map(r => `<article class="memory-card">
+          <button type="button" class="leader-stock-open" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}" data-leader-focus="memory:${escHtml(r.code)}">
+            <span class="leader-cand-title"><strong>${escHtml(r.name)}</strong><code class="leader-cand-code">${escHtml(shortCode(r.code))}</code></span>
+            <b class="mono ${pctClass(r.pctChg)}">${fmtPct(r.pctChg)}</b>
+          </button>
+          <div class="memory-tags"><b>${escHtml(r.stage)}</b>${r.roles.map(role => `<span>${escHtml(role)}</span>`).join("")}</div>
+          <div class="trend-midcap-meta"><span>现价 ${fmtNum(r.price,2)}</span><span>成交 ${fmtNum(r.amt_yi,2)}亿</span><span>第${fmtNum(r.rank,0)}名</span></div>
+          <details class="leader-evidence-details" data-leader-key="memory:${escHtml(r.code)}"><summary data-leader-focus="why:${escHtml(r.code)}">入选依据</summary>${r.evidence.map(s => `<p>${escHtml(s)}</p>`).join("")}</details>
+        </article>`).join("")}
+      </div>
+      ${pages > 1 ? `<div class="memory-pages"><button type="button" data-step="-1" data-leader-focus="memory-prev" ${page === 1 ? "disabled" : ""}>上一页</button><span>${page} / ${pages}</span><button type="button" data-step="1" data-leader-focus="memory-next" ${page === pages ? "disabled" : ""}>下一页</button></div>` : ""}
+      <details class="leader-evidence-details leader-role-rule" data-leader-key="memory-rule"><summary data-leader-focus="memory-rule">如何判断</summary>
+        <p>按沪深有效报价排名，剔除风险警示和退市股。身份可重叠，历史记录独立于顶部的统计周期。</p>
+        <p>人气龙：成交前50且至少20亿、换手≥5%，前5日有2日成交前100或今日上热榜，并有历史身份或前60日涨停至少2次。</p>
+        <p>历史龙头：近一年可核验日线中曾达5连板，或在行业有效成交额第一且至少15亿时达到3连板或20日上涨60%。行业按现有分类回看。</p>
+        <p>二波龙：前5至60日有历史身份，入选后从高点到后续收盘回调至少10%，再涨至少5%突破前5日高点，成交额达到前5日均值的1.2倍。</p>
+        <p>龙头反包：前2至60日有历史身份，昨日下跌收阴，今天涨至少3%，成交额超过昨天并收复前天收盘价和昨日高点。盘中形态可能变化。</p>
+      </details>`);
+    results.onclick = e => {
+      const btn = e.target.closest("button");
+      if (!btn) return;
+      if (btn.dataset.code) return openLeaderStock(btn.dataset.code, btn.dataset.name);
+      if (btn.dataset.role) state.leaderMemoryRole = btn.dataset.role;
+      state.leaderMemoryPage = btn.dataset.step ? page + Number(btn.dataset.step) : 1;
+      renderLeaderMemory(data);
+      if (btn.dataset.step) host.scrollIntoView?.({ block: "start" });
+    };
+    search.oninput = search.oncompositionend = e => {
+      if (e.isComposing) return;
+      state.leaderMemoryPage = 1;
+      renderLeaderMemory(data);
+    };
+  }
+
   function renderLeaderTracking(data) {
     const host = $("leadersTracking");
     if (!host) return;
@@ -7694,6 +7758,7 @@
       spot.onclick = null;
     }
 
+    renderLeaderMemory(data);
     const trendWrap = $("leadersTrendMidcaps");
     const trendList = rolesVerified && Array.isArray(data.trend_midcaps)
       ? data.trend_midcaps.filter(m => !state.leadersSector || m.sector === state.leadersSector) : [];

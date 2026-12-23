@@ -260,3 +260,74 @@ def tracking(result, calendar, quotes, *, record):
         output.append(dict(day=d, code=code, name=name, roles=json.loads(roles), shares=shares,
                            periods=[_outcome(series, n, shares) for n in (1, 3, 5)]))
     return output
+
+
+def watchlist(market, calendar, memory, result, dual, single):
+    """全市场观察名单。与交易候选独立，历史身份不作为建仓依据。"""
+    records, hits, busy, pullbacks = memory
+    quotes = market['quotes']
+    missing = result['coverage']['total'] - len(quotes) - len(market['inactive'])
+    conflicts = {r['code'] for r in result['items'] if r['quote_status'] == 'conflict'}
+    sealed = {r['code'] for r in result['items'] if r['latest_zt'] and r['quote_status'] in ('live', 'snapshot')}
+    ordered = sorted(quotes, key=lambda c: (-quotes[c]['amount'], c))
+    out = []
+    for rank, code in enumerate(ordered, 1):
+        q = quotes[code]
+        if 'ST' in q['name'].upper() or '退' in q['name']:
+            continue
+        previous = records.get(code, ())
+        if not previous and rank > 50:
+            continue
+        recent = sum(i <= 60 for i in hits.get(code, ()))
+        hot = code in dual or code in single
+        # 缺报价的股票即使全部排在前面，也要能进入前50。
+        popular = (rank + missing <= 50 and code not in conflicts and q['amount'] >= 20e8 and positive(q.get('turn')) and q['turn'] >= 5
+                   and (recent >= 2 or previous) and (busy.get(code, 0) >= 2 or hot))
+        if not previous and not popular:
+            continue
+        roles, reasons = [], []
+        if popular:
+            roles.append('人气龙')
+            reasons.append(f"前5日有{busy.get(code, 0)}日成交前100，前60日涨停{recent}次" + ('，今日在热榜' if hot else ''))
+        if previous:
+            roles.append('历史龙头')
+            idx, height, gain = max(previous, key=lambda x: (x[1], x[2], -x[0]))
+            record = f'{height}连板' if height else f'20日涨{gain:g}%'
+            reasons.append(f'{calendar[idx]} {record}' + (' · 行业成交领先' if height < 5 else ''))
+        bars = market['history'].get(code, ())
+        stage = '待核验'
+        px, pct = q['close'], q['pctChg']
+        if (code not in conflicts and len(bars) >= 5 and all(all(map(positive, b[:4])) and b[3] >= b[0] for b in bars[:5])
+                and abs(bars[0][0] - q['prev_close']) < .005 and positive(q.get('limit_up'))
+                and px <= q['limit_up'] and (px == q['limit_up']) == (code in sealed)):
+            ma = sum(b[0] for b in bars[:5]) / 5
+            ratio = q['amount'] / (sum(b[2] for b in bars[:5]) / 5)
+            high = max(b[3] for b in bars[:5])
+            if code in pullbacks and px > high and pct >= 5 and ratio >= 1.2:
+                age, peak, trough = pullbacks[code]
+                roles.append('二波龙')
+                reasons.append(f'{calendar[age]}入选，{calendar[peak]}高点至{calendar[trough]}收盘回调≥10%，'
+                               f'突破前5日高点{high:.2f}，成交额为5日均值{ratio:.2f}倍')
+            yesterday = bars[0]
+            if (any(2 <= r[0] <= 60 for r in previous) and positive(yesterday[4]) and yesterday[4] <= yesterday[3]
+                    and yesterday[0] < min(yesterday[4], bars[1][0]) and px > max(yesterday[3], bars[1][0])
+                    and pct >= 3 and q['amount'] > yesterday[2]):
+                roles.append('龙头反包')
+                reasons.append(f'昨日收阴，今天放量收复前天收盘价并越过昨日高点{yesterday[3]:.2f}')
+            if '二波龙' in roles:
+                stage = '二波'
+            elif px < ma and px <= high * .85:
+                stage = '退潮'
+            elif px < ma or px < high * .95:
+                stage = '调整'
+            elif pct < 0 or q['high'] > px * 1.03:
+                stage = '分歧'
+            elif px > high and pct >= 3:
+                trend = trend_metrics(q, bars, ())
+                stage = '主升' if trend and trend['rising'] and ratio >= 1 else '启动'
+            else:
+                stage = '整理'
+        out.append(dict(code=code, name=q['name'], sector=q['sector'], price=px, pctChg=pct,
+                        amt_yi=round(q['amount'] / 1e8, 2), rank=rank, stage=stage, roles=roles,
+                        evidence=reasons, qualified=False))
+    return out
