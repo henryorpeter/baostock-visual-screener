@@ -566,8 +566,8 @@ def test_replay_exit_requires_an_actual_executable_price(replay_market, price, e
     ("trailing_intraday", 10.90, 9.90, 10.73, None),
     ("partial_open", 11.15, 9.90, 11.15, "09:30:00"),
     ("target_open", 11.40, 10.80, 11.40, "09:30:00"),
-    ("target_below_floor", 10.80, 10.70, 11.03, None),
-    ("target_first", 10.80, 10.70, 11.03, None),
+    ("target_below_floor", 10.80, 10.70, 10.80, "09:30:00"),
+    ("target_first", 10.75, 10.70, 10.80, None),
 ])
 def test_replay_exits_follow_opening_time_and_first_crossed_price(
         replay_market, monkeypatch, case, opening, low, expected, time):
@@ -2002,3 +2002,58 @@ def test_paper_hardening_guards_exrights_suspended_concepts_confirm_and_benchmar
     assert any("bench_pct" in r for r in st["equity"])
     mgr.reset_account(100000.0)
     assert mgr._load_confirm_streaks(next_day) == {}
+
+
+def test_take_profit_triggers_directly_without_5pct_floor_and_fast_watch_preserves_streaks(paper_db, monkeypatch):
+    mgr = pt.get_manager()
+    mgr.reset_account(30000.0)
+    pt.save_config({"enabled": True, "stop_loss_pct": 4.0, "trailing_activate_pct": 6.0, "trailing_drop_pct": 2.0, "confirm_rounds": 2})
+
+    # Seed position matching real 金财互联 case: cost=7.40, take_profit=7.65 (+3.38% < 5%).
+    db.paper_execute_buy(
+        {
+            "code": "sz.002530", "name": "金财互联", "shares": 4000, "cost_price": 7.40,
+            "buy_fee": 7.70, "buy_date": "2026-12-22", "buy_strategy": "趋势加速拐点",
+            "buy_reason": "测试", "stop_loss": 7.12, "take_profit": 7.65, "high_water": 7.40,
+            "score": 91.0, "draw_note": "阻7.71", "exit_plan": "", "partial_sold": False,
+        },
+        {
+            "trade_date": "2026-12-22", "trade_time": "13:18:21", "code": "sz.002530", "name": "金财互联",
+            "price": 7.40, "shares": 4000, "amount": 29600.0, "fee": 7.70, "strategy": "趋势加速拐点", "reason": "买入",
+        },
+        392.30,
+    )
+
+    now_dt = datetime(2026, 12, 23, 10, 15, 0, tzinfo=pt._CHINA_TZ)
+    monkeypatch.setattr(pt, "_now_cn", lambda: now_dt)
+    monkeypatch.setattr(mgr, "_dispatch_notify_async", lambda *a, **kw: None)
+
+    # 1. Fast 2s exit-only watch (allow_buy=False) when price=7.50 must preserve _confirm_streaks & throttle equity writes.
+    mgr._confirm_streaks = {("2026-12-23", "sh.600519"): ("20261223101400", 1)}
+    mgr._last_equity_persist_at = pt.time.monotonic()
+    mgr._last_equity_persist_day = "2026-12-23"
+    eq_calls = []
+    orig_rec = mgr._record_equity_snapshot
+    monkeypatch.setattr(mgr, "_record_equity_snapshot", lambda *a, **kw: eq_calls.append(1) or orig_rec(*a, **kw))
+    q_mid = {
+        "price": 7.50, "prev_close": 7.40, "pctChg": 1.35, "date": "2026-12-23",
+        "source": "腾讯行情", "quote_ts": "20261223101500", "tradable": True, "is_st": False,
+        "name": "金财互联", "limit_up": 8.14, "limit_down": 6.66, "no_price_limit": False,
+    }
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {"sz.002530": dict(q_mid)})
+    mgr.run_cycle(manual=False, allow_buy=False, mode="ordinary")
+    assert ("2026-12-23", "sh.600519") in mgr._confirm_streaks, "fast exit-only watch must not wipe confirm streaks"
+    assert eq_calls == [], "fast exit-only watch should throttle redundant equity writes within 60s"
+
+    # 2. Touching displayed take_profit=7.65 (+3.38%, < 5%) must trigger take-profit immediately AND persist equity.
+    q_hit = dict(q_mid, price=7.66, pctChg=3.51, quote_ts="20261223101500")
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {"sz.002530": q_hit})
+    res = mgr.run_cycle(manual=False, allow_buy=False, mode="ordinary")
+    assert any("触及画线目标阻力位 7.65 止盈" in a for a in res["actions"]), res
+    assert db.paper_positions_load() == []
+    assert len(eq_calls) == 1, "completed sell must immediately persist updated equity"
+
+    # 3. Backtest intraday exit helper must also honor take_profit=7.65 directly without hidden 5% floor.
+    pos_bt = {"cost_price": 7.40, "stop_loss": 7.12, "take_profit": 7.65, "high_water": 7.40, "shares": 4000, "partial_sold": False}
+    px, rsn, _, partial = pt._replay_exit_signal(pos_bt, pt.get_config(), 7.45, 7.68, 7.38, 7.50, 1, opening=False)
+    assert px == 7.65 and "7.65" in rsn and partial is False

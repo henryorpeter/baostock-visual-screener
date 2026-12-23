@@ -1945,6 +1945,8 @@ class PaperTradingManager:
         self._valuation_lock = threading.Lock()
         self._valuation_cache = ((), 0.0, {})
         self._trade_metrics_cache = (None, {})
+        self._last_equity_persist_at = 0.0
+        self._last_equity_persist_day = ""
 
     def ensure_background(self):
         with self._background_lock:
@@ -1994,6 +1996,8 @@ class PaperTradingManager:
             self._last_tail_picks = None
             self._configuration_revision += 1
             self._confirm_streaks.clear()
+            self._last_equity_persist_at = 0.0
+            self._last_equity_persist_day = ""
             db._setting_set("paper_confirm_streaks", "")
             if (isinstance(patch, dict) and any(patch.get(key) is False for key in switches)
                     and not any(cfg.get(key) for key in switches)):
@@ -2014,6 +2018,8 @@ class PaperTradingManager:
             self._last_tail_picks = None
             self._configuration_revision += 1
             self._confirm_streaks.clear()
+            self._last_equity_persist_at = 0.0
+            self._last_equity_persist_day = ""
 
     @staticmethod
     def _load_confirm_streaks(today_s):
@@ -2043,6 +2049,7 @@ class PaperTradingManager:
     def _loop(self):
         while not self._stop.is_set():
             interval = 60.
+            t_start = time.monotonic()
             try:
                 cfg = get_config()
                 if not (cfg.get("enabled") or cfg.get("tail_nextday_enabled")):
@@ -2050,11 +2057,19 @@ class PaperTradingManager:
                 else:
                     now_dt = _now_cn()
                     hm = now_dt.strftime("%H:%M")
-                    fast_watch = cfg.get("tail_nextday_enabled")
                     in_session = not _paper_session_error(now_dt)
                     if in_session:
-                        interval = 5. if fast_watch else 60.
+                        held = db.paper_positions_load()
+                        has_ord_pos = any(not p.get("exit_plan") for p in held)
+                        # 有持仓时 2 秒极速盯盘止盈止损（仅拉持仓股轻量报价），空仓维持原节奏省资源
+                        if held:
+                            interval = 2.0
+                        elif cfg.get("tail_nextday_enabled"):
+                            interval = 5.0
+                        else:
+                            interval = 60.0
                         for mode in ("tail", "ordinary"):
+                            now_m = time.monotonic()
                             if mode == "tail":
                                 if not cfg.get("tail_nextday_enabled"):
                                     continue
@@ -2066,15 +2081,22 @@ class PaperTradingManager:
                                             "last_run_msg": f"爱坤配置无效：{tail_cfg_err}",
                                         }
                                     continue
-                                allow_buy = not _tail_buy_error(cfg, now_dt) and time.monotonic() - self._last_tail_scan_at >= 60
+                                allow_buy = not _tail_buy_error(cfg, now_dt) and now_m - self._last_tail_scan_at >= 60
                                 if allow_buy:
                                     # A failed/empty scan also consumes this minute's attempt.
-                                    self._last_tail_scan_at = time.monotonic()
+                                    self._last_tail_scan_at = now_m
                             else:
-                                if not cfg.get("enabled") or time.monotonic() - self._last_ordinary_cycle_at < 60:
+                                if not cfg.get("enabled"):
                                     continue
-                                self._last_ordinary_cycle_at = time.monotonic()
-                                allow_buy = hm >= "14:35" or (hm >= "09:40" and self._last_buy_day != now_dt.strftime("%Y-%m-%d"))
+                                buy_due = (now_m - self._last_ordinary_cycle_at) >= 60.0
+                                if buy_due:
+                                    self._last_ordinary_cycle_at = now_m
+                                    allow_buy = hm >= "14:35" or (hm >= "09:40" and self._last_buy_day != now_dt.strftime("%Y-%m-%d"))
+                                elif has_ord_pos:
+                                    # 有持仓时每 2 秒仅执行轻量止盈止损盯盘，不触发全市场选股
+                                    allow_buy = False
+                                else:
+                                    continue
                             try:
                                 self.run_cycle(manual=False, allow_buy=allow_buy, mode=mode)
                             except Exception as exc:
@@ -2088,7 +2110,8 @@ class PaperTradingManager:
                 with self._lock:
                     self._last_run_msg = f"自动轮询异常：{exc}"
                 logging.exception("自动轮询失败，将在下一轮重试")
-            self._wake.wait(timeout=interval)
+            wait_sec = max(0.2, interval - (time.monotonic() - t_start))
+            self._wake.wait(timeout=wait_sec)
             self._wake.clear()
 
     def _latest_prices_for(self, codes, live=True):
@@ -2686,7 +2709,7 @@ class PaperTradingManager:
                           and cur_px >= _pct_price(p["cost_price"], cfg["partial_tp_pct"])):
                         partial_sell = True
                         sell_reason = f"分批止盈（浮盈达 {cfg['partial_tp_pct']:g}%，减仓 {cfg['partial_tp_ratio']:g}% 并上移保本损）"
-                    elif p["take_profit"] and cur_px >= p["take_profit"] and cur_px >= _pct_price(p["cost_price"], 5):
+                    elif p["take_profit"] and cur_px >= p["take_profit"]:
                         sell_reason = f"触及画线目标阻力位 {p['take_profit']:.2f} 止盈"
                     elif int(cfg["max_hold_days"]) > 0 and _count_trade_days_between(p["buy_date"], trade_day, current_session=True) >= int(cfg["max_hold_days"]):
                         sell_reason = f"持仓满 {cfg['max_hold_days']} 个交易日轮动离场"
@@ -2798,7 +2821,8 @@ class PaperTradingManager:
                     actions.append(cd_msg)
                     allow_buy = False
             confirm_need = int(cfg.get("confirm_rounds", 1)) if not tail and not manual else 1
-            if not tail and not manual:
+            ran_ord_buy_scan = allow_buy and slots_free > 0 and not tail and not manual
+            if ran_ord_buy_scan:
                 if not self._confirm_streaks:
                     self._confirm_streaks = self._load_confirm_streaks(today_s)
                 previous_streaks, self._confirm_streaks = self._confirm_streaks, {}
@@ -2994,14 +3018,27 @@ class PaperTradingManager:
                     })
                 if bought_events and not tail:
                     self._last_buy_day = today_s
-            if not tail and not manual:
+            if ran_ord_buy_scan:
                 self._save_confirm_streaks(today_s, self._confirm_streaks)
 
-            # 3. Only persist today's fresh valuation; stale fallbacks must never overwrite past equity.
+            # 3. Only persist today's fresh valuation; throttle fast 2s exit-only polls to 60s unless a trade occurred.
             valuation_now = _now_cn()
-            valued = self._record_equity_snapshot(cash, remaining, acct["initial_cash"], valuation_now.date().isoformat(), valuation_quotes)
-            if not valued:
-                actions.append("持仓报价未通过当日时效核验，本轮不保存净值；历史净值保持原值")
+            val_day = valuation_now.date().isoformat()
+            now_mono_eq = time.monotonic()
+            should_persist_eq = (
+                manual or allow_buy or bool(sold_events) or bool(bought_events) or not remaining
+                or self._last_equity_persist_day != val_day
+                or (now_mono_eq - self._last_equity_persist_at >= 60.0)
+            )
+            if should_persist_eq:
+                valued = self._record_equity_snapshot(cash, remaining, acct["initial_cash"], val_day, valuation_quotes)
+                if valued:
+                    self._last_equity_persist_at = now_mono_eq
+                    self._last_equity_persist_day = val_day
+                else:
+                    actions.append("持仓报价未通过当日时效核验，本轮不保存净值；历史净值保持原值")
+            else:
+                valued = True
 
             # 4. 本轮所有买卖合并为一条微信通知发送（不刷屏、省配额）
             if sold_events or bought_events:
@@ -3205,7 +3242,7 @@ def _replay_exit_signal(p, c, op_px, hi_px, lo_px, cl_px, held_days, *, opening=
     part_px = _pct_price(p["cost_price"], c.get("partial_tp_pct", 6.0))
     can_partial = c.get("partial_tp_enabled") and not p.get("partial_sold") and p["shares"] >= 200
     part_reason = f"分批止盈（浮盈达 {c['partial_tp_pct']:g}%，减仓 {c['partial_tp_ratio']:g}% 并上移保本损）"
-    target_px = max(p["take_profit"], _pct_price(p["cost_price"], 5)) if p["take_profit"] else None
+    target_px = p["take_profit"] if p["take_profit"] else None
     target_reason = f"触及画线目标阻力位 {p['take_profit']:.2f}" if target_px else ""
 
     if opening:

@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import threading
+import time
 
 import db
 import engine
@@ -429,6 +430,8 @@ class IndependentDeskTrader:
         self._last_run_msg = f"就绪（{self.label}）"
         self._cached_tail_candidates = []
         self._prewarn_sent = {}  # code -> trade_date（同股同日仅推一次提前预警，防刷屏）
+        self._last_tail_scan_at = 0.0
+        self._last_eq_persist_at = 0.0
 
     def ensure_background(self):
         with self._bg_lock:
@@ -813,11 +816,14 @@ class IndependentDeskTrader:
                 return {"actions": [sess_err], "message": sess_err, "updated_at": self._last_run_at}
 
             in_buy_win = manual or (cfg["buy_start_time"] <= hm < cfg["buy_end_time"])
-            candidates = (
-                self._board_candidates(cfg, acct=acct, remaining=[(p, p["cost_price"]) for p in positions])
-                if self.desk_id == "board"
-                else (self._tail_candidates(cfg, refresh=True) if in_buy_win else [])
-            )
+            now_mono = time.monotonic()
+            if self.desk_id == "board":
+                candidates = self._board_candidates(cfg, acct=acct, remaining=[(p, p["cost_price"]) for p in positions])
+            elif in_buy_win and (manual or now_mono - self._last_tail_scan_at >= 60.0):
+                self._last_tail_scan_at = now_mono
+                candidates = self._tail_candidates(cfg, refresh=True)
+            else:
+                candidates = list(self._cached_tail_candidates) if in_buy_win else []
             strike_cands = [c for c in candidates if c.get("stage", "strike") == "strike"]
             prewarn_cands = [c for c in candidates if c.get("stage") == "prewarn"]
             all_codes = list({p["code"] for p in positions} | {c["code"] for c in strike_cands})
@@ -982,7 +988,10 @@ class IndependentDeskTrader:
                     else:
                         actions.append(f"跳过{cand['name']}：{msg}")
 
-            self._record_equity(acct, remaining, quotes)
+            traded = any(a.startswith(("买入 ", "卖出 ")) for a in actions)
+            if manual or traded or (time.monotonic() - self._last_eq_persist_at >= 60.0):
+                self._record_equity(acct, remaining, quotes)
+                self._last_eq_persist_at = time.monotonic()
             done_at = _now_cn().strftime("%H:%M:%S")
             done_msg = "；".join(actions) if actions else f"{self.label}巡检完成，当前无新触发信号"
             self._last_run_at, self._last_run_msg = done_at, done_msg
@@ -991,17 +1000,20 @@ class IndependentDeskTrader:
     def _loop(self):
         while not self._stop.is_set():
             interval = 30.0
+            t_start = time.monotonic()
             try:
                 cfg = get_config(self.desk_id)
                 if cfg.get("enabled"):
                     now_dt = _now_cn()
                     if not pt._paper_session_error(now_dt):
-                        interval = 5.0 if self.desk_id == "board" else 15.0
+                        has_pos = bool(db.desk_positions_load(self.desk_id))
+                        interval = 2.0 if has_pos else (5.0 if self.desk_id == "board" else 15.0)
                         self.run_cycle(manual=False)
             except Exception as exc:
                 self._last_run_msg = f"{self.label}巡检异常：{exc}"
                 logging.exception("%s 自动巡检失败", self.label)
-            self._wake.wait(timeout=interval)
+            wait_sec = max(0.2, interval - (time.monotonic() - t_start))
+            self._wake.wait(timeout=wait_sec)
             self._wake.clear()
 
     def get_state(self, with_live_quotes=True):
