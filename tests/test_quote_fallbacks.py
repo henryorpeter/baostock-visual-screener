@@ -1,0 +1,82 @@
+"""Unit tests for EastMoney K-line and Sina real-time quote fallbacks in sync.py."""
+from datetime import datetime, timedelta, timezone
+import sync
+
+
+class _FakeResp:
+    def __init__(self, text, status_code=200):
+        self.text = text
+        self.status_code = status_code
+        self.encoding = "gbk"
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+def test_kline_history_falls_back_to_eastmoney_when_tencent_fails(monkeypatch):
+    sync._KLINE_EXT_CACHE.clear()
+    sync._KLINE_EXT_OFFLINE_UNTIL = 0.0
+    monkeypatch.setattr(sync, "_ifzq_json", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("tx down")))
+
+    seen = {}
+
+    def fake_https_json(url, params, referer, **kw):
+        seen["url"] = url
+        seen["params"] = dict(params)
+        seen["allow_failover"] = kw.get("allow_failover")
+        return {
+            "data": {
+                "code": "002361",
+                "market": 0,
+                "klines": [
+                    "2026-12-22,7.10,7.20,7.25,7.05,100000",
+                    "2026-12-23,7.20,7.30,7.38,7.18,120000",
+                    "2026-12-24,7.36,7.24,7.39,7.19,261314",
+                ],
+            }
+        }
+
+    monkeypatch.setattr(sync, "_https_json", fake_https_json)
+    df = sync.fetch_kline_history("sz.002361", interval="日线", end_str="2026-12-24")
+    assert df is not None and len(df) == 3
+    assert seen["params"]["klt"] == "101" and seen["params"]["fqt"] == "1"
+    assert seen["allow_failover"] is False
+    assert df.iloc[-1]["close"] == 7.24 and df.iloc[-1]["volume"] == 26131400.0
+
+
+def test_index_and_snapshots_fall_back_to_sina_when_tencent_fails(monkeypatch):
+    sync._INDEX_CACHE.clear()
+    sync._INDEX_OFFLINE_UNTIL = 0.0
+    now_dt = datetime(2026, 12, 24, 14, 30, 0, tzinfo=timezone(timedelta(hours=8)))
+    monkeypatch.setattr(sync, "_quote_now", lambda: now_dt)
+
+    sina_idx = (
+        'var hq_str_sh000001="上证指数,3578.00,3578.63,3583.72,3590.00,3570.00,0,0,'
+        '400000000,450000000000,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2026-12-24,14:29:55,00,";'
+    )
+    sina_stk = (
+        'var hq_str_sz002361="神剑股份,7.360,7.300,7.240,7.390,7.190,7.240,7.250,'
+        '26131435,189656799.660,8200,7.240,216700,7.230,194800,7.220,146000,7.210,10000,7.200,'
+        '5000,7.250,12000,7.260,8000,7.270,9000,7.280,10000,7.290,2026-12-24,14:29:55,00";'
+    )
+
+    class _FakeSess:
+        def get(self, url, **kw):
+            if "qt.gtimg.cn" in url:
+                raise RuntimeError("tencent timeout")
+            if "hq.sinajs.cn" in url:
+                return _FakeResp(sina_idx if "sh000001" in url else sina_stk)
+            raise AssertionError(f"unexpected url: {url}")
+
+    monkeypatch.setattr(sync, "_http_session", lambda: _FakeSess())
+
+    idx = sync.fetch_index_quote("sh.000001")
+    assert idx and idx["available"] is True and idx["price"] == 3583.72
+    assert idx["change"] == 5.09 and idx["amount_yi"] == 4500.0 and idx["date"] == "2026-12-24"
+
+    snaps = sync._fetch_tencent_snapshots(["sz.002361"])
+    assert "sz.002361" in snaps
+    sn = snaps["sz.002361"]
+    assert sn["close"] == 7.24 and sn["best_bid"] == 7.24 and sn["best_ask"] == 7.25
+    assert sn["best_bid_shares"] == 8200.0 and sn["best_ask_shares"] == 5000.0 and sn["quote_ts"] == "20261224142955"

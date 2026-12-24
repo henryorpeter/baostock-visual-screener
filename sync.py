@@ -684,6 +684,65 @@ _KLINE_PERIOD_MAP = {
 }
 
 
+_EM_KLT_MAP = {"日线": "101", "周线": "102", "月线": "103"}
+
+
+def _fetch_eastmoney_kline_history(code, interval, end_str=None):
+    """东方财富前复权日/周/月 K 线兜底（仅在腾讯 fqkline 失败时触发，禁走 push2test）。"""
+    klt = _EM_KLT_MAP.get(interval)
+    if not klt or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
+        return None
+    market, symbol = code.split(".", 1)
+    secid = f"{'1' if market == 'sh' else '0'}.{symbol}"
+    _, count = _KLINE_PERIOD_MAP[interval]
+    params = {
+        "secid": secid,
+        "fields1": "f1,f2,f3,f4,f5,f6",
+        "fields2": "f51,f52,f53,f54,f55,f56",
+        "klt": klt,
+        "fqt": "1",
+        "lmt": str(count),
+        "end": end_str.replace("-", "") if end_str else "20500101",
+    }
+    try:
+        payload = _https_json(
+            "https://push2his.eastmoney.com/api/qt/stock/kline/get",
+            params,
+            "https://quote.eastmoney.com/",
+            timeout=6,
+            retries=1,
+            allow_failover=False,
+        )
+    except Exception:
+        return None
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        return None
+    if (("code" in data and str(data["code"]) != symbol)
+            or ("market" in data and str(data["market"]) != secid[0])):
+        return None
+    today = datetime.now(_CHINA_TZ).date().isoformat()
+    through = min(end_str or today, today)
+    rows = []
+    for line in (data.get("klines") or []):
+        if not isinstance(line, str):
+            continue
+        p = line.split(",")
+        if len(p) < 6 or not _valid_market_date(p[0], through, weekdays=(interval == "日线")):
+            continue
+        rows.append([p[0], p[1], p[2], p[3], p[4], p[5]])
+    if not rows:
+        return None
+    df = pd.DataFrame(rows, columns=["date", "open", "close", "high", "low", "volume"])
+    for col in ("open", "high", "low", "close", "volume"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df["volume"] = df["volume"] * 100.0  # 东财 K 线成交量为手，统一换算为股
+    df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    df = _sanitize_ohlcv(df.dropna(subset=["date", "open", "high", "low", "close"]))
+    df = df.sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
+    return df if not df.empty else None
+
+
 def fetch_kline_history(code, interval="日线", end_str=None):
     """按需拉取单只股票多年期前复权日线/周线/月线（腾讯 fqkline），断网或失败返回 None 回退本地 SQLite。"""
     global _KLINE_EXT_OFFLINE_UNTIL
@@ -738,15 +797,19 @@ def fetch_kline_history(code, interval="日线", end_str=None):
             if df.empty:
                 return None
             base_df = df
-            with _KLINE_EXT_LOCK:
-                _KLINE_EXT_CACHE[cache_key] = (time.monotonic(), base_df)
-                _KLINE_EXT_CACHE.move_to_end(cache_key)
-                while len(_KLINE_EXT_CACHE) > 128:
-                    _KLINE_EXT_CACHE.popitem(last=False)
         except Exception:
+            base_df = None
+        if base_df is None:
+            base_df = _fetch_eastmoney_kline_history(code, interval, end_str)
+        if base_df is None:
             with _KLINE_EXT_LOCK:
                 _KLINE_EXT_OFFLINE_UNTIL = time.monotonic() + 15.0
             return None
+        with _KLINE_EXT_LOCK:
+            _KLINE_EXT_CACHE[cache_key] = (time.monotonic(), base_df)
+            _KLINE_EXT_CACHE.move_to_end(cache_key)
+            while len(_KLINE_EXT_CACHE) > 128:
+                _KLINE_EXT_CACHE.popitem(last=False)
 
     out = base_df
     if end_str:
@@ -1545,6 +1608,144 @@ _INDEX_OFFLINE_UNTIL = 0.0
 _INDEX_TTL = 3.0
 
 
+def _fetch_sina_snapshots(codes, timeout=4.5):
+    """新浪 hq.sinajs.cn 批量实时五档快照兜底（腾讯主源整体异常时触发，不拖慢正常扫描）。"""
+    clean = [c for c in dict.fromkeys(codes or []) if isinstance(c, str) and re.fullmatch(r"(?:sh|sz)\.\d{6}", c)]
+    if not clean:
+        return {}
+    out = {}
+    sess = _http_session()
+    for i in range(0, len(clean), 80):
+        chunk = clean[i:i + 80]
+        syms = [c.replace(".", "") for c in chunk]
+        try:
+            resp = sess.get(
+                f"https://hq.sinajs.cn/list={','.join(syms)}",
+                headers={"Referer": "https://finance.sina.com.cn"},
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            resp.encoding = "gbk"
+        except Exception:
+            continue
+        for line in resp.text.splitlines():
+            m = re.match(r'\s*var\s+hq_str_(sh|sz)(\d{6})="([^"]*)";?', line)
+            if not m:
+                continue
+            code = f"{m.group(1)}.{m.group(2)}"
+            parts = m.group(3).split(",")
+            if len(parts) < 32:
+                continue
+            try:
+                name = parts[0].strip()
+                open_p, prev_close, close_p = float(parts[1]), float(parts[2]), float(parts[3])
+                high_p, low_p = float(parts[4]), float(parts[5])
+                volume, amount = float(parts[8]), float(parts[9])
+                date_s, time_s = parts[30].strip(), parts[31].strip()
+            except ValueError:
+                continue
+            if not (re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_s) and re.fullmatch(r"\d{2}:\d{2}:\d{2}", time_s)):
+                continue
+            if not all(math.isfinite(v) for v in (open_p, prev_close, close_p, high_p, low_p, volume, amount)):
+                continue
+            if close_p <= 0 or prev_close <= 0:
+                continue
+            pct_chg = round((close_p / prev_close - 1.0) * 100.0, 2)
+            bid_vol, ask_vol = 0.0, 0.0
+            for idx_b in (10, 12, 14, 16, 18):
+                try:
+                    q = float(parts[idx_b])
+                    if math.isfinite(q) and q > 0:
+                        bid_vol += q / 100.0
+                except (IndexError, ValueError):
+                    pass
+            for idx_a in (20, 22, 24, 26, 28):
+                try:
+                    q = float(parts[idx_a])
+                    if math.isfinite(q) and q > 0:
+                        ask_vol += q / 100.0
+                except (IndexError, ValueError):
+                    pass
+            try:
+                best_bid, best_bid_shares = float(parts[11]), float(parts[10])
+                if not (math.isfinite(best_bid) and math.isfinite(best_bid_shares)):
+                    best_bid = best_bid_shares = None
+            except (IndexError, ValueError):
+                best_bid = best_bid_shares = None
+            try:
+                best_ask, best_ask_shares = float(parts[21]), float(parts[20])
+                if not (math.isfinite(best_ask) and math.isfinite(best_ask_shares)):
+                    best_ask = best_ask_shares = None
+            except (IndexError, ValueError):
+                best_ask = best_ask_shares = None
+            ts = date_s.replace("-", "") + time_s.replace(":", "")
+            out[code] = {
+                "date": date_s,
+                "code": code,
+                "name": name,
+                "open": open_p,
+                "high": high_p,
+                "low": low_p,
+                "close": close_p,
+                "prev_close": prev_close,
+                "volume": volume,
+                "amount": amount,
+                "turn": float("nan"),
+                "pctChg": pct_chg,
+                "isST": "1" if "ST" in name.upper() else "0",
+                "status": "",
+                "is_delisted": False,
+                "no_price_limit": False,
+                "bid_vol": bid_vol,
+                "ask_vol": ask_vol,
+                "outer_vol": None,
+                "inner_vol": None,
+                "limit_up": None,
+                "limit_down": None,
+                "quote_ts": ts,
+                "float_market_cap": None,
+                "best_bid": best_bid,
+                "best_bid_shares": best_bid_shares,
+                "best_ask": best_ask,
+                "best_ask_shares": best_ask_shares,
+            }
+    return out
+
+
+def _fetch_sina_index_quote(code="sh.000001"):
+    """新浪大盘指数快照兜底（仅在腾讯 qt.gtimg.cn 失败时触发）。"""
+    snaps = _fetch_sina_snapshots([code], timeout=4.0)
+    sn = snaps.get(code)
+    if not sn:
+        return None
+    now_dt = _quote_now()
+    stamp = _quote_stamp(sn["quote_ts"], now=now_dt)
+    if stamp is None:
+        return None
+    price, prev_close = sn["close"], sn["prev_close"]
+    change = round(price - prev_close, 2)
+    auction = _is_auction_quote(stamp, now_dt)
+    is_live = now_dt.weekday() < 5 and (_quote_time_status(stamp, now=now_dt) == "live" or auction)
+    return {
+        "available": True,
+        "code": code,
+        "name": sn["name"] or "上证指数",
+        "price": round(price, 2),
+        "prev_close": round(prev_close, 2),
+        "open": round(sn["open"], 2),
+        "high": round(sn["high"], 2),
+        "low": round(sn["low"], 2),
+        "change": change,
+        "pctChg": round(sn["pctChg"], 2),
+        "amount_yi": round(sn["amount"] / 1e8, 2) if sn["amount"] > 0 else None,
+        "phase": "auction" if auction else None,
+        "date": stamp.date().isoformat(),
+        "quote_time": stamp.strftime("%H:%M:%S"),
+        "quote_ts": sn["quote_ts"],
+        "is_live": is_live,
+    }
+
+
 def fetch_index_quote(code="sh.000001"):
     """按需拉取大盘指数（默认上证指数 sh.000001）实时快照，3 秒内存缓存，失败返回 None。"""
     global _INDEX_OFFLINE_UNTIL
@@ -1580,6 +1781,12 @@ def fetch_index_quote(code="sh.000001"):
         low_p = float(parts[34])
         amt_wan = float(parts[37]) if parts[37] else 0.0
     except Exception:
+        fb = _fetch_sina_index_quote(code)
+        if fb:
+            with _INDEX_LOCK:
+                _INDEX_CACHE[code] = (time.monotonic(), fb)
+                _INDEX_CACHE.move_to_end(code)
+            return fb
         with _INDEX_LOCK:
             _INDEX_OFFLINE_UNTIL = time.monotonic() + 20.0
         return None
@@ -2305,6 +2512,8 @@ def _fetch_tencent_snapshots(codes, progress=None, progress_range=(0.05, 0.55), 
             snapshots.update(_fetch_batch(batches[0]))
         except Exception:
             pass
+        if not snapshots and len(codes) <= 200:
+            snapshots.update(_fetch_sina_snapshots(codes, timeout=min(float(timeout), 5.0)))
         if snapshots and on_batch is not None:
             on_batch(snapshots)
         if progress is not None:
