@@ -45,6 +45,9 @@ _THREAD_LOCAL = threading.local()
 _CHINA_TZ = timezone(timedelta(hours=8))
 
 
+_BAOSTOCK_BACKFILL_TIMEOUT = 25.0
+
+
 def _baostock_allowed():
     """允许探活兜底源；偶发故障 10 分钟后自动恢复重试，测试手动置 False 时保持禁用。"""
     if bs is None:
@@ -678,9 +681,9 @@ _KLINE_EXT_CACHE = OrderedDict()
 _KLINE_EXT_OFFLINE_UNTIL = 0.0
 _KLINE_EXT_TTL = 900.0  # 15 分钟内存缓存
 _KLINE_PERIOD_MAP = {
-    "日线": ("day", 800),    # 腾讯 fqkline 上限约 800 根（约 3.3 年日线；>800 会被服务端回退到 640）
-    "周线": ("week", 520),   # 约 10 年周线
-    "月线": ("month", 240),  # 约 20 年月线
+    "日线": ("day", 800, 15),   # 单页 800 根，向前自动衔接至上市日（最多 15 页 ≈ 50 年，逐页核验重叠日 OHLC 一致）
+    "周线": ("week", 800, 4),   # 单页 800 根，向前衔接至上市日（最多 4 页 ≈ 60 年）
+    "月线": ("month", 600, 2),  # 单页 600 根，直接覆盖上市以来全部前复权月线
 }
 
 
@@ -694,7 +697,8 @@ def _fetch_eastmoney_kline_history(code, interval, end_str=None):
         return None
     market, symbol = code.split(".", 1)
     secid = f"{'1' if market == 'sh' else '0'}.{symbol}"
-    _, count = _KLINE_PERIOD_MAP[interval]
+    _, page_size, max_pages = _KLINE_PERIOD_MAP[interval]
+    count = page_size * max_pages
     params = {
         "secid": secid,
         "fields1": "f1,f2,f3,f4,f5,f6",
@@ -755,7 +759,7 @@ def fetch_kline_history(code, interval="日线", end_str=None):
         return None
 
     now = time.monotonic()
-    period_key, count = _KLINE_PERIOD_MAP[interval]
+    period_key, count, max_pages = _KLINE_PERIOD_MAP[interval]
     # 历史截止日必须传给提供方，不能把最近 N 根简单裁剪后当成历史完整窗口。
     cache_key = (code, interval, end_str or "")
     with _KLINE_EXT_LOCK:
@@ -771,20 +775,53 @@ def fetch_kline_history(code, interval="日线", end_str=None):
     if base_df is None:
         sym = f"{market}{symbol}"
         try:
-            payload = _ifzq_json(
-                "/appstock/app/fqkline/get",
-                {"param": f"{sym},{period_key},,{end_str or ''},{count},qfq"},
-                timeout=6,
-                retries=1,
-            )
-            node = (payload.get("data") or {}).get(sym) or {}
-            raw_rows = node.get(f"qfq{period_key}") or node.get(period_key) or []
             today = datetime.now(_CHINA_TZ).date().isoformat()
             through = min(end_str or today, today)
-            rows = [r[:6] for r in raw_rows if isinstance(r, (list, tuple)) and len(r) >= 6
-                    and _valid_market_date(r[0], through, weekdays=period_key == "day")]
+
+            def _fetch_tx_page(page_end):
+                payload = _ifzq_json(
+                    "/appstock/app/fqkline/get",
+                    {"param": f"{sym},{period_key},,{page_end or ''},{count},qfq"},
+                    timeout=6,
+                    retries=1,
+                )
+                node = (payload.get("data") or {}).get(sym) or {}
+                raw_rows = node.get(f"qfq{period_key}") or node.get(period_key) or []
+                return [
+                    r[:6] for r in raw_rows
+                    if isinstance(r, (list, tuple)) and len(r) >= 6
+                    and _valid_market_date(r[0], through, weekdays=period_key == "day")
+                ]
+
+            rows = _fetch_tx_page(end_str)
             if not rows:
-                return None
+                raise RuntimeError("tencent empty")
+            # 向前分页衔接更久远前复权历史：每页必须与上页首日精确重叠（OHLC 差 ≤0.005）才拼接，确保口径绝对一致
+            deadline = time.monotonic() + 4.5
+            for _ in range(max_pages - 1):
+                if len(rows) < count - 5 or time.monotonic() >= deadline:
+                    break
+                anchor = rows[0]
+                try:
+                    prev_rows = _fetch_tx_page(anchor[0])
+                except Exception:
+                    break
+                if not prev_rows or prev_rows[0][0] >= anchor[0]:
+                    break
+                overlap = next((r for r in reversed(prev_rows) if r[0] == anchor[0]), None)
+                if overlap is None:
+                    break
+                try:
+                    if not all(abs(float(overlap[i]) - float(anchor[i])) <= 0.0051 for i in (1, 2, 3, 4)):
+                        break
+                except (TypeError, ValueError):
+                    break
+                earlier = [r for r in prev_rows if r[0] < anchor[0]]
+                if not earlier:
+                    break
+                rows = earlier + rows
+                if len(prev_rows) < count - 5:
+                    break
             df = pd.DataFrame(rows, columns=["date", "open", "close", "high", "low", "volume"])
             for col in ("open", "high", "low", "close", "volume"):
                 df[col] = pd.to_numeric(df[col], errors="coerce")
@@ -1849,6 +1886,7 @@ def _history_eastmoney(code, start, end, name="", timeout=12, retries=3):
         "https://quote.eastmoney.com/",
         timeout=timeout,
         retries=retries,
+        allow_failover=False,
     )
     data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, dict):
@@ -3043,38 +3081,63 @@ def update_cache(codes, start, end, progress):
         else:
             skipped += len(dedup_patch)
 
-    # 4. 仅针对 HTTPS 均失败的个别残余标的启用历史兜底通道（先 3 秒探活避免卡死）
+    # 4. 仅针对 HTTPS 均失败的个别残余标的启用历史兜底通道（带硬超时保护，防止 Baostock 假死卡住 94%）
     remaining = [(code, fetch_start) for code, _, fetch_start in backfill_tasks if code not in successful]
     if remaining and _baostock_allowed():
         def checked_baostock(task):
             return _checked_history(task[0], task[2], _history(task[0], task[2], effective_end))
 
+        timed_out = threading.Event()
+        bs_ok, bs_changed, bs_fail = set(), set(), {}
+        bs_err = []
+
         def fetch_baostock():
             batch = []
             tot_rem = len(remaining)
             for i, (code, fetch_start) in enumerate(remaining, 1):
+                if timed_out.is_set():
+                    break
                 try:
                     task = (code, "", fetch_start)
                     frame = _check_adjustment(task, checked_baostock(task), checked_baostock)
                 except Exception as exc:
-                    failures[code] = str(exc)
+                    bs_fail[code] = str(exc)
                 else:
-                    successful.add(code)
-                    failures.pop(code, None)
+                    if timed_out.is_set():
+                        break
+                    bs_ok.add(code)
+                    bs_fail.pop(code, None)
                     if not frame.empty:
                         batch.append(frame)
-                        changed.add(code)
-                if len(batch) >= 50:
+                        bs_changed.add(code)
+                if len(batch) >= 50 and not timed_out.is_set():
                     _flush_frames(batch)
                     batch.clear()
-                if progress is not None and (i % 10 == 0 or i == tot_rem):
+                if progress is not None and not timed_out.is_set() and (i % 10 == 0 or i == tot_rem):
                     progress.progress(0.96 + 0.04 * (i / max(1, tot_rem)), text=f"补齐残余标的 {i}/{tot_rem}")
-            if batch:
+            if batch and not timed_out.is_set():
                 _flush_frames(batch)
-        try:
-            _query(fetch_baostock)
-        except Exception:
+
+        def _run_bs():
+            try:
+                _query(fetch_baostock)
+            except Exception as exc:
+                bs_err.append(exc)
+
+        bs_thread = threading.Thread(target=_run_bs, name="sync-baostock-fallback", daemon=True)
+        bs_thread.start()
+        bs_thread.join(timeout=max(0.05, float(_BAOSTOCK_BACKFILL_TIMEOUT)))
+        if bs_thread.is_alive():
+            timed_out.set()
             _mark_baostock_down()
+        elif bs_err:
+            _mark_baostock_down()
+        else:
+            successful.update(bs_ok)
+            changed.update(bs_changed)
+            for c_ok in bs_ok:
+                failures.pop(c_ok, None)
+            failures.update(bs_fail)
 
     if confirmed_halts:
         # Advance the processed range without inventing an OHLC bar or polling again on every refresh.
@@ -3203,7 +3266,8 @@ class AutoSyncManager:
             return
         today_dt = datetime.now(_CHINA_TZ).date()
         today_str = today_dt.strftime("%Y-%m-%d")
-        start_str = (today_dt - timedelta(days=210)).strftime("%Y-%m-%d")
+        # 本地热库默认覆盖近 380 天（约 260 个交易日），完整支撑年线 MA250、RPS250 与近一年历史龙头扫描
+        start_str = (today_dt - timedelta(days=380)).strftime("%Y-%m-%d")
         self._set_state(running=True, ratio=0.02, text=f"{trigger_label}：正在获取最新 A 股股票列表…", started_at=time.monotonic(), error="")
 
         class _BgProgress:

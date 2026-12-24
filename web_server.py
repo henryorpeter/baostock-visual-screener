@@ -933,7 +933,7 @@ async def api_kline(request):
     # Optional network enrichment has a deadline; the local database remains available during outages.
     version = await asyncio.to_thread(db._cache_version)
     local_task = asyncio.to_thread(db._cache_read, code, "1990-01-01", end_str)
-    ext_task = _optional_source(sync.fetch_kline_history, code, interval, end_str)
+    ext_task = _optional_source(sync.fetch_kline_history, code, interval, end_str, timeout=6.0)
     if end_str >= today_str:
         local_frame, ext_frame, live_info = await asyncio.gather(
             local_task,

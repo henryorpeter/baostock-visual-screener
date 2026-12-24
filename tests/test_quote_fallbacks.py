@@ -80,3 +80,71 @@ def test_index_and_snapshots_fall_back_to_sina_when_tencent_fails(monkeypatch):
     sn = snaps["sz.002361"]
     assert sn["close"] == 7.24 and sn["best_bid"] == 7.24 and sn["best_ask"] == 7.25
     assert sn["best_bid_shares"] == 8200.0 and sn["best_ask_shares"] == 5000.0 and sn["quote_ts"] == "20261224142955"
+
+
+def test_baostock_backfill_hard_timeout_prevents_94pct_hang(monkeypatch, tmp_path):
+    import threading
+    import time
+    import db
+
+    monkeypatch.setattr(db, "CACHE_DB", tmp_path / "hang.sqlite3")
+    db._init_cache()
+    monkeypatch.setattr(sync, "BAOSTOCK_AVAILABLE", True)
+    monkeypatch.setattr(sync, "_BAOSTOCK_RETRY_AFTER", 0.0)
+    monkeypatch.setattr(sync, "_BAOSTOCK_BACKFILL_TIMEOUT", 0.15)
+    monkeypatch.setattr(sync, "_recent_trade_days", lambda end: ("2026-12-24", "2026-12-23"))
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda *a, **kw: {})
+    for fn in ("_history_eastmoney", "_history_http", "_history_sina"):
+        if hasattr(sync, fn):
+            monkeypatch.setattr(sync, fn, lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("https fail")))
+
+    release = threading.Event()
+
+    def hung_query(fn):
+        release.wait(timeout=3.0)
+
+    monkeypatch.setattr(sync, "_query", hung_query)
+    t0 = time.monotonic()
+    try:
+        res = sync.update_cache([("sz.002361", "神剑股份")], "2026-12-20", "2026-12-24", progress=None)
+        elapsed = time.monotonic() - t0
+    finally:
+        release.set()
+
+    assert elapsed < 1.5, f"sync hung instead of timing out: {elapsed:.2f}s"
+    assert res["failed"] == 1 and sync.BAOSTOCK_AVAILABLE is False
+
+
+def test_kline_history_pages_backward_only_when_qfq_overlap_matches(monkeypatch):
+    sync._KLINE_EXT_CACHE.clear()
+    sync._KLINE_EXT_OFFLINE_UNTIL = 0.0
+    monkeypatch.setattr(sync, "_KLINE_PERIOD_MAP", {"日线": ("day", 3, 3)})
+
+    # Page 1: 12-22..12-24; Page 2: 12-18..12-22 (exact overlap on 12-22); Page 3: mismatched price on 12-18 (must reject!)
+    pages = {
+        "": [
+            ["2026-12-22", "10.00", "10.20", "10.30", "9.90", "1000"],
+            ["2026-12-23", "10.20", "10.40", "10.50", "10.10", "1200"],
+            ["2026-12-24", "10.40", "10.60", "10.70", "10.30", "1500"],
+        ],
+        "2026-12-22": [
+            ["2026-12-18", "9.60", "9.80", "9.90", "9.50", "800"],
+            ["2026-12-21", "9.80", "10.00", "10.10", "9.70", "900"],
+            ["2026-12-22", "10.00", "10.20", "10.30", "9.90", "1000"],
+        ],
+        "2026-12-18": [
+            ["2026-12-16", "9.00", "9.20", "9.30", "8.90", "700"],
+            ["2026-12-17", "9.20", "9.50", "9.60", "9.10", "750"],
+            ["2026-12-18", "9.99", "9.99", "9.99", "9.99", "800"],  # 口径不一致，必须拒拼
+        ],
+    }
+
+    def fake_ifzq(path, params, **kw):
+        end_p = params["param"].split(",")[3]
+        return {"data": {"sz000001": {"qfqday": pages.get(end_p, [])}}}
+
+    monkeypatch.setattr(sync, "_ifzq_json", fake_ifzq)
+    df = sync.fetch_kline_history("sz.000001", interval="日线")
+    assert df is not None
+    dates = [d.strftime("%Y-%m-%d") for d in df["date"]]
+    assert dates == ["2026-12-18", "2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24"]
