@@ -393,6 +393,7 @@
           <label class="pt-field">${lbl("移动止盈启动(%)", "浮盈先达到该幅度（默认 8%）后激活追踪止盈，既能拿住主升浪又防利润吐光。")}<input type="number" data-f="profit_activate_pct" min="1" max="50" step="0.5" value="${escHtml(cfg.profit_activate_pct)}" /></label>
           <label class="pt-field">${lbl("高点回撤卖出(%)", "触发移动止盈后，从 T+1 起观察最高点回撤超该比例（默认 3%）锁定利润；封死涨停则继续格局。", "r")}<input type="number" data-f="profit_drawdown_pct" min="0.5" max="20" step="0.5" value="${escHtml(cfg.profit_drawdown_pct)}" /></label>
           <label class="pt-field">${lbl("最长持股(交易日)", "趋势股最多持有交易日数（默认 5 天），到期未连板自动轮动释放资金。", "l")}<input type="number" data-f="max_hold_days" min="1" max="30" step="1" value="${escHtml(cfg.max_hold_days)}" /></label>
+          <label class="pt-field">${lbl("最大开板次数", "核心龙头（空间龙/换手龙/题材领涨）当日允许的最大开板次数（默认 2 次），超过则归入仅观察防烂板；调大（如 4–5）可放宽分歧换手龙。")}<input type="number" data-f="max_open_times" min="0" max="20" step="1" value="${escHtml(cfg.max_open_times ?? 2)}" /></label>
           <label class="pt-field">${lbl("滑点(bps)", "模拟撮合滑点（5 bps = 0.05%），更贴近实盘冲击成本。")}<input type="number" data-f="slippage_bps" min="0" max="100" step="1" value="${escHtml(cfg.slippage_bps)}" /></label>
         </div>
         <div class="sd-checks">

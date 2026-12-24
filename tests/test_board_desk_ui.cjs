@@ -159,6 +159,7 @@ assert.ok(leaderHost.innerHTML.includes("情绪：分歧加剧 · 涨停30家 ·
 assert.ok(leaderHost.innerHTML.includes("刷新龙头") && leaderHost.innerHTML.includes("龙头 / 中军 / 趋势候选"), "should render leader actions & panel");
 assert.ok(leaderHost.innerHTML.includes("冰点防御停买") && leaderHost.innerHTML.includes("尾盘跌破 5 日线(MA5)离场"), "should render leader settings controls");
 assert.ok(leaderHost.innerHTML.includes("龙头跟踪（二波龙 / 龙头反包 / 强势人气龙）"), "should render memory leader toggle");
+assert.ok(leaderHost.innerHTML.includes("最大开板次数") && leaderHost.innerHTML.includes('data-f="max_open_times"'), "should render configurable max_open_times");
 assert.ok(leaderHost.innerHTML.includes("以损定仓") && leaderHost.innerHTML.includes("近 5 个交易日内账户净值"), "should render help tooltips on risk protection fields");
 assert.ok(leaderHost.innerHTML.includes("主线观察 · 未达买入条件") && leaderHost.innerHTML.includes("MA5 未上穿 MA10 · 仅观察"), "should render watch_candidates with reason");
 assert.ok(leaderHost.innerHTML.includes("5连板") && leaderHost.innerHTML.includes("主线共振"), "should render core lbc & mainline trend badges");

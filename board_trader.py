@@ -73,6 +73,7 @@ DEFAULT_DESK_CONFIGS = {
         "profit_activate_pct": 8.0,
         "profit_drawdown_pct": 3.0,
         "max_hold_days": 5,
+        "max_open_times": 2,
         "ma5_exit_enabled": True,
         "min_buy_pct": -3.0,
         "max_buy_pct": 7.5,
@@ -159,6 +160,7 @@ def _normalize_config(desk_id, raw):
         for key, lo, hi in (("confirm_rounds", 2, 3), ("loss_streak_limit", 1, 5), ("cooldown_days", 1, 5)):
             cfg[key] = pt._clamp_int(raw.get(key), cfg[key], lo, hi)
         cfg["max_hold_days"] = pt._clamp_int(raw.get("max_hold_days"), cfg["max_hold_days"], 1, 30)
+        cfg["max_open_times"] = pt._clamp_int(raw.get("max_open_times"), cfg["max_open_times"], 0, 20)
         cfg["min_buy_pct"] = pt._clamp_float(raw.get("min_buy_pct"), cfg["min_buy_pct"], -9.5, 5.0)
         cfg["max_buy_pct"] = pt._clamp_float(raw.get("max_buy_pct"), cfg["max_buy_pct"], 1.0, 19.0)
         if cfg["min_buy_pct"] >= cfg["max_buy_pct"]:
@@ -954,6 +956,26 @@ class IndependentDeskTrader:
                 by_code[code] = item
 
         # 1. 核心龙头（空间龙 / 换手龙 / 主线题材领涨）
+        max_opens = int(cfg.get("max_open_times", 2))
+
+        def _core_ok(cand_obj):
+            row_c = items_by_code.get(str(cand_obj.get("code") or ""))
+            opens_c = row_c.get("open_times") if row_c else None
+            if cand_obj.get("qualified") is True:
+                return opens_c is None or int(opens_c) <= max_opens
+            if max_opens <= 2 or not row_c or opens_c is None:
+                return False
+            # 用户主动放宽最大开板次数时，仅放行“因开板超 2 次被拒、其余封板/换手条件达标”的换手龙
+            turn_c = cand_obj.get("turn") if _finite(cand_obj.get("turn")) else row_c.get("turn")
+            seal_c, amt_c = row_c.get("seal_yi"), row_c.get("amt_yi")
+            return (
+                2 < int(opens_c) <= max_opens
+                and row_c.get("board_type") in ("换手板", "T字板")
+                and _finite(turn_c) and 5 <= float(turn_c) <= 30
+                and _finite(seal_c) and _finite(amt_c) and float(amt_c) > 0
+                and float(seal_c) / float(amt_c) >= 0.01
+            )
+
         if use_core:
             for grp in (data.get("role_groups") or []):
                 gkey = grp.get("key")
@@ -961,7 +983,7 @@ class IndependentDeskTrader:
                     continue
                 gtitle = "空间龙" if gkey == "height" else "换手龙"
                 for c in (grp.get("candidates") or []):
-                    if c.get('qualified') is not True:
+                    if not _core_ok(c):
                         continue
                     lbc = int(c.get("current_lbc") or c.get("lbc") or 0)
                     sec = str(c.get("theme") or c.get("sector") or "")
@@ -986,7 +1008,7 @@ class IndependentDeskTrader:
                     })
             for tl in (data.get("theme_leaders") or []):
                 lbc = int(tl.get("current_lbc") or 0)
-                if lbc < 2 or tl.get('qualified') is not True:
+                if lbc < 2 or not _core_ok(tl):
                     continue
                 sec = str(tl.get("theme") or tl.get("sector") or "")
                 _put({
@@ -1132,8 +1154,8 @@ class IndependentDeskTrader:
                 turn = c.get("turn") if _finite(c.get("turn")) else row.get("turn")
                 if ex_gs and _is_gem_star(code):
                     reason = "已排除双创(300/688) · 仅观察"
-                elif opens is not None and int(opens) > 2:
-                    reason = f"开板 {int(opens)} 次超限(上限2次) · 仅观察"
+                elif opens is not None and int(opens) > int(cfg.get("max_open_times", 2)):
+                    reason = f"开板 {int(opens)} 次超限(上限{int(cfg.get('max_open_times', 2))}次) · 仅观察"
                 elif btype == "一字板":
                     reason = "一字板难承接 · 仅观察"
                 elif _finite(turn) and not (5 <= float(turn) <= 30):

@@ -934,6 +934,19 @@ def test_leader_seal_quality_intraday_trend_pace_and_degraded_feed(leader_market
     mgr.configure({"use_memory_leaders": False})
     assert mgr._leader_candidates(bt.get_config("leader")) == []
 
+    # 4b. 可配置最大开板次数：默认 2 次拦 3 次开板，放宽至 5 次后正常入池
+    ctx["feed"].update(
+        items=[dict(code="sz.002017", open_times=3, board_type="换手板", turn=15.0, seal_yi=0.8, amt_yi=20.0, live_price=21.0, live_pct=9.9)],
+        role_groups=[dict(key="exchange", candidates=[dict(code="sz.002017", name="东信和平", current_lbc=2, amt_yi=20.0, turn=15.0, qualified=False, quote_asof=stamp)])],
+        trend_midcaps=[], leader_memory=[],
+    )
+    assert mgr._leader_candidates(bt.get_config("leader")) == []
+    assert "上限2次" in mgr.get_state(with_live_quotes=False)["watch_candidates"][0]["buy_block"]
+    mgr.configure({"max_open_times": 5})
+    cands_relaxed = mgr._leader_candidates(bt.get_config("leader"))
+    assert [c["code"] for c in cands_relaxed] == ["sz.002017"]
+    mgr.configure({"max_open_times": 2})
+
     # 5. async_leader=True 状态接口即使后台正在拉取也不阻塞、毫秒级返回且带 leader_loading
     started = bt.threading.Event()
     release = bt.threading.Event()
