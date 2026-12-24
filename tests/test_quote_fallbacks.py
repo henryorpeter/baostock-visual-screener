@@ -148,3 +148,46 @@ def test_kline_history_pages_backward_only_when_qfq_overlap_matches(monkeypatch)
     assert df is not None
     dates = [d.strftime("%Y-%m-%d") for d in df["date"]]
     assert dates == ["2026-12-18", "2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24"]
+
+
+def test_patch_missing_amounts_sohu_verifies_volume_before_updating(monkeypatch, tmp_path):
+    import db
+    import pandas as pd
+
+    monkeypatch.setattr(db, "CACHE_DB", tmp_path / "amt.sqlite3")
+    db._init_cache()
+    db._cache_write(pd.DataFrame([
+        {"code": "sz.000158", "date": "2026-12-23", "open": 18.28, "high": 20.31, "low": 18.01, "close": 19.41, "volume": 411560400.0, "amount": None, "turn": None, "pctChg": 0.47, "isST": "0"},
+        {"code": "sz.000158", "date": "2026-12-24", "open": 19.40, "high": 20.24, "low": 18.43, "close": 18.43, "volume": 329881700.0, "amount": None, "turn": None, "pctChg": -5.05, "isST": "0"},
+    ]))
+
+    class _FakeJsonResp:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return [{
+                "status": 0,
+                "code": "cn_000158",
+                "hq": [
+                    # Exact volume match -> must update
+                    ["2026-12-24", "19.40", "18.43", "-0.98", "-5.05%", "18.43", "20.24", "3298817", "636815.19", "20.74%"],
+                    # Volume mismatch (50% off) -> must reject!
+                    ["2026-12-23", "18.28", "19.41", "0.09", "0.47%", "18.01", "20.31", "2000000", "380000.00", "12.00%"],
+                ],
+            }]
+
+    class _FakeSess:
+        def get(self, url, **kw):
+            return _FakeJsonResp()
+
+    monkeypatch.setattr(sync, "_http_session", lambda: _FakeSess())
+    patched = sync._patch_missing_amounts_sohu(["sz.000158"], "2026-12-20", "2026-12-24", pause=0.0)
+    assert patched == 1
+    with db.connect() as conn:
+        r24 = conn.execute("SELECT amount, turn FROM daily WHERE code='sz.000158' AND date='2026-12-24'").fetchone()
+        r23 = conn.execute("SELECT amount, turn FROM daily WHERE code='sz.000158' AND date='2026-12-23'").fetchone()
+    assert r24 == (6368151900.0, 20.74)
+    assert r23 == (None, None)

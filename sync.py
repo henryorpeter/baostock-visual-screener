@@ -2629,6 +2629,102 @@ _GAP_PROBE_LOCK = threading.Lock()
 _GAP_RETRY_AT = OrderedDict()
 
 
+def _patch_missing_amounts_sohu(codes, start, end, *, pause=0.35, max_batches=220):
+    """通过搜狐批量历史接口补齐回补后缺失的真实成交额/换手率（逐行交叉核验成交量一致才写入）。"""
+    clean_codes = [c for c in dict.fromkeys(codes or []) if isinstance(c, str) and re.fullmatch(r"(?:sh|sz)\.\d{6}", c)]
+    if not clean_codes or not start or not end or end < start:
+        return 0
+    with db.connect(timeout=30) as conn:
+        conn.execute("CREATE TEMP TABLE _amt_need (code TEXT PRIMARY KEY)")
+        conn.executemany("INSERT OR IGNORE INTO _amt_need VALUES (?)", ((c,) for c in clean_codes))
+        null_vols = {
+            (c, d): float(v)
+            for c, d, v in conn.execute(
+                "SELECT d.code, d.date, d.volume FROM daily d "
+                "JOIN _amt_need n ON n.code = d.code "
+                "WHERE d.amount IS NULL AND d.volume > 0 AND d.date BETWEEN ? AND ?",
+                (start, end),
+            )
+        }
+    if not null_vols:
+        return 0
+    need_codes = sorted({c for c, _ in null_vols})
+    d_min = min(d for _, d in null_vols).replace("-", "")
+    d_max = max(d for _, d in null_vols).replace("-", "")
+    sess = _http_session()
+    batches = [need_codes[i:i + 25] for i in range(0, len(need_codes), 25)][:max_batches]
+    written = 0
+    pending = []
+    for i, batch in enumerate(batches, 1):
+        by_cn = {f"cn_{c.split('.')[1]}": c for c in batch}
+        data = None
+        for attempt in range(3):
+            try:
+                r = sess.get(
+                    "https://q.stock.sohu.com/hisHq",
+                    params={"code": ",".join(by_cn.keys()), "start": d_min, "end": d_max},
+                    timeout=10,
+                )
+                if r.status_code == 503:
+                    time.sleep(1.2 * (attempt + 1))
+                    continue
+                r.raise_for_status()
+                data = r.json()
+                break
+            except Exception:
+                break
+        if isinstance(data, list):
+            for entry in data:
+                if not isinstance(entry, dict) or entry.get("status") != 0:
+                    continue
+                code = by_cn.get(str(entry.get("code") or ""))
+                if not code:
+                    continue
+                for row in (entry.get("hq") or []):
+                    if not isinstance(row, list) or len(row) < 10:
+                        continue
+                    d_s = str(row[0]).strip()
+                    db_v = null_vols.get((code, d_s))
+                    if db_v is None:
+                        continue
+                    try:
+                        vol_s = float(row[7]) * 100.0
+                        amt_y = round(float(row[8]) * 10000.0, 2)
+                    except (TypeError, ValueError):
+                        continue
+                    if not (math.isfinite(amt_y) and amt_y > 0 and math.isfinite(vol_s) and vol_s > 0):
+                        continue
+                    if abs(vol_s - db_v) > max(200.0, db_v * 0.02):
+                        continue
+                    turn = None
+                    t_raw = str(row[9]).strip().rstrip("%")
+                    if t_raw and t_raw != "-":
+                        try:
+                            tv = float(t_raw)
+                            if math.isfinite(tv) and tv >= 0:
+                                turn = tv
+                        except ValueError:
+                            pass
+                    pending.append((amt_y, turn, turn, code, d_s))
+        if len(pending) >= 5000 or i == len(batches):
+            if pending:
+                with db.connect(timeout=30) as conn:
+                    cur = conn.executemany(
+                        "UPDATE daily SET amount = ?, turn = CASE WHEN turn IS NULL AND ? IS NOT NULL THEN ? ELSE turn END "
+                        "WHERE code = ? AND date = ? AND amount IS NULL",
+                        pending,
+                    )
+                    written += cur.rowcount
+                    if cur.rowcount > 0:
+                        conn.execute("INSERT OR REPLACE INTO app_settings(key, value) VALUES ('cache_rev', ?)", (str(time.time_ns()),))
+                pending.clear()
+        if pause > 0 and i < len(batches):
+            time.sleep(pause)
+    if written > 0:
+        db._invalidate_status_cache()
+    return written
+
+
 def update_cache(codes, start, end, progress):
     """方案1：交易日预检 + 批量截面极速日更 + 除权自动校验 + 连接池并发回补 + Baostock 兜底。"""
     db._init_cache()
@@ -3138,6 +3234,13 @@ def update_cache(codes, start, end, progress):
             for c_ok in bs_ok:
                 failures.pop(c_ok, None)
             failures.update(bs_fail)
+
+    # 5. 若因东财限流降级腾讯/新浪历史线留下 amount=NULL，自动走搜狐批量接口交叉核验成交量后补齐真实成交额
+    if backfill_tasks and changed:
+        try:
+            _patch_missing_amounts_sohu(changed, start, effective_end)
+        except Exception:
+            pass
 
     if confirmed_halts:
         # Advance the processed range without inventing an OHLC bar or polling again on every refresh.
