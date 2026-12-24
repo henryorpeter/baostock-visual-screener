@@ -1895,7 +1895,7 @@ async def api_desk_state(request):
     if err:
         return err
     live = request.query_params.get("live", "1") != "0"
-    data = await asyncio.to_thread(mgr.get_state, live)
+    data = await asyncio.to_thread(mgr.get_state, live, async_leader=True)
     return JSONResponse(data)
 
 
@@ -1910,7 +1910,7 @@ async def api_desk_config(request):
         "enabled", "skip_one_word", "exclude_st", "exclude_gem_star", "use_drawing_filter",
         "prewarn_enabled", "require_sector_assist",
         "ma5_exit_enabled", "use_core_leaders", "use_capacity_leaders",
-        "use_trend_midcaps", "only_mainline_trend", "pause_on_ice_phase",
+        "use_trend_midcaps", "use_memory_leaders", "only_mainline_trend", "pause_on_ice_phase",
         "trend_only_on_divergence", "require_vwap_above",
     ):
         if bk in body and not isinstance(body[bk], bool):
@@ -1933,6 +1933,7 @@ async def api_desk_picks(request):
     if mgr.desk_id == "leader":
         payload["sentiment"] = dict(mgr._last_leader_sentiment)
         payload["leader_issue"] = mgr._leader_issue
+        payload["watch_candidates"] = list(mgr._cached_leader_watch)
     return JSONResponse(payload)
 
 

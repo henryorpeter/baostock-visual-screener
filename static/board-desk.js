@@ -330,6 +330,7 @@
     const positions = data.positions || [];
     const trades = data.trades || [];
     const candidates = data.candidates || [];
+    const watchCandidates = isLeader ? (data.watch_candidates || []) : [];
     const running = Boolean(cfg.enabled);
     const held = new Set(positions.map((p) => p.code));
 
@@ -398,6 +399,7 @@
           <label class="switch-row"><input type="checkbox" data-f="use_core_leaders" ${cfg.use_core_leaders !== false ? "checked" : ""} /><span>核心龙头（空间龙 / 换手龙 / 题材领涨）${helpIcon("纳入「主线龙头」核验的最高身位空间龙、换手龙与主线题材领涨标的，未封死涨停且符合分歧承接区间时介入。", "l")}</span></label>
           <label class="switch-row"><input type="checkbox" data-f="use_capacity_leaders" ${cfg.use_capacity_leaders !== false ? "checked" : ""} /><span>容量中军（主线大成交核心）${helpIcon("比较主线题材成分，包含未涨停股。核对成交额排名、持续性、回落和板块联动，局部观察不入仓。")}</span></label>
           <label class="switch-row"><input type="checkbox" data-f="use_trend_midcaps" ${cfg.use_trend_midcaps !== false ? "checked" : ""} /><span>趋势大票（放量突破 · 强于同板块）${helpIcon("流通市值至少100亿，成交至少20亿，涨幅至少3%。还需均线向上、突破前5日高点、成交不低于前5日均值且强于同板块样本。")}</span></label>
+          <label class="switch-row"><input type="checkbox" data-f="use_memory_leaders" ${cfg.use_memory_leaders !== false ? "checked" : ""} /><span>龙头跟踪（二波龙 / 龙头反包 / 强势人气龙）${helpIcon("接入「主线龙头 → 龙头跟踪」中处于二波、反包或主升启动阶段的活口龙头，自动过滤退潮和调整期标的。", "l")}</span></label>
           <label class="switch-row"><input type="checkbox" data-f="only_mainline_trend" ${cfg.only_mainline_trend ? "checked" : ""} /><span>仅买主线趋势股${helpIcon("勾选后过滤与当前活跃主线题材/行业无关的趋势大票，只做主线趋势股。")}</span></label>
           <label class="switch-row"><input type="checkbox" data-f="pause_on_ice_phase" ${cfg.pause_on_ice_phase !== false ? "checked" : ""} /><span>冰点防御停买${helpIcon("当「情绪温度」进入「冰点防御」时手动和自动都停止买入。", "l")}</span></label>
           <label class="switch-row"><input type="checkbox" data-f="trend_only_on_divergence" ${cfg.trend_only_on_divergence !== false ? "checked" : ""} /><span>分歧加剧仅做趋势股${helpIcon("当「情绪温度」处于「分歧加剧」时，手动和自动都只允许趋势股开仓。")}</span></label>
@@ -436,11 +438,14 @@
             <summary class="sd-panel-title">开仓保护 · ${escHtml(cfg.confirm_rounds)} 轮确认 · 每笔计划风险 ${escHtml(cfg.risk_per_trade_pct)}%</summary>
             <p class="sd-sub">按净值和止损距离计算股数，包含费用和滑点。分歧、高潮或上笔亏损时风险预算减半。实际亏损可能超过计划。</p>
             <div class="sd-form-grid">${[
-              ["risk_per_trade_pct", "单笔计划风险(%)", 0.1, 2, 0.1], ["confirm_rounds", "确认轮数", 2, 3, 1],
-              ["max_vwap_gap_pct", "高于均价上限(%)", 0.5, 8, 0.1], ["max_intraday_pullback_pct", "日内回落上限(%)", 0.5, 8, 0.1],
-              ["loss_streak_limit", "连亏停买(笔)", 1, 5, 1], ["cooldown_days", "连亏暂停(交易日)", 1, 5, 1],
-              ["week_drawdown_limit", "近5日回撤停买(%)", 0.5, 10, 0.1],
-            ].map(([key, title, min, max, step]) => `<label class="pt-field"><span class="pt-field-lbl">${title}</span><input type="number" data-f="${key}" min="${min}" max="${max}" step="${step}" value="${escHtml(cfg[key])}" required /></label>`).join("")}</div>
+              ["risk_per_trade_pct", "单笔计划风险(%)", 0.1, 2, 0.1, "按「以损定仓」反推买入股数：假设触发硬止损时，这笔交易最多亏总资产的该比例（默认 1%，5万本金即单笔最多亏 500 元；分歧/高潮或上笔刚亏会自动减半）。", "l"],
+              ["confirm_rounds", "确认轮数", 2, 3, 1, "连续几轮有效新报价（间隔 ≥5 秒且成交量递增）都满足条件才真正买入，默认 2 轮，过滤脉冲毛刺与假突破。", ""],
+              ["max_vwap_gap_pct", "高于均价上限(%)", 0.5, 8, 0.1, "现价或预计成交价高出当日分时均价（VWAP）超过该幅度（默认 3%）时暂停追买，等回踩均价附近再承接。", ""],
+              ["max_intraday_pullback_pct", "日内回落上限(%)", 0.5, 8, 0.1, "如果标的从当日盘中最高点已经回落超过该幅度（默认 3%），说明冲高遇阻出货，跳过不接盘。", ""],
+              ["loss_streak_limit", "连亏停买(笔)", 1, 5, 1, "最近连续止损/亏损达到该笔数（默认 2 笔）时自动进入冷静期暂停开仓，防止逆势连续亏钱。", ""],
+              ["cooldown_days", "连亏暂停(交易日)", 1, 5, 1, "触发「连亏停买」后强制空仓冷静的交易日数（默认 2 个交易日），期满自动恢复开仓。", ""],
+              ["week_drawdown_limit", "近5日回撤停买(%)", 0.5, 10, 0.1, "近 5 个交易日内账户净值从阶段高点回撤达到该比例（默认 3%）时自动暂停新开仓（只管卖不新买），保护本金。", "r"],
+            ].map(([key, title, min, max, step, tip, pos]) => `<label class="pt-field">${lbl(title, tip, pos)}<input type="number" data-f="${key}" min="${min}" max="${max}" step="${step}" value="${escHtml(cfg[key])}" required /></label>`).join("")}</div>
           </details>` : ""}
           <div class="sd-actions">
             <button type="button" class="btn-primary" data-act="save-cfg">保存独立配置</button>
@@ -561,7 +566,33 @@
             </div>`;
           })
           .join("")
-      : `<div class="sd-empty">${isBoard ? "当前暂无符合冲板或提前预警阈值的实时信号（开启自动打板将自动联动 1 秒全市场异动雷达）" : isLeader ? escHtml(data.leader_issue || "暂无符合条件的龙头候选") : "暂无尾盘候选，点击右上角「刷新候选」按专属策略扫描"}</div>`;
+      : `<div class="sd-empty">${isBoard ? "当前暂无符合冲板或提前预警阈值的实时信号（开启自动打板将自动联动 1 秒全市场异动雷达）" : isLeader ? escHtml(data.leader_loading && !watchCandidates.length ? "正在同步全市场龙头与实时行情，请稍候…" : (data.leader_issue || (watchCandidates.length ? "当前暂无满足买入条件的达标标的，下方展示主线观察及拦截原因" : "暂无符合条件的龙头候选"))) : "暂无尾盘候选，点击右上角「刷新候选」按专属策略扫描"}</div>`;
+
+    const watchHtml = isLeader && watchCandidates.length
+      ? `<div class="sd-watch-sep">主线观察 · 未达买入条件（${watchCandidates.length}）</div>${watchCandidates
+          .map((c) => `<div class="sd-cand-card is-watch">
+              <div class="sd-cand-main">
+                <div class="sd-cand-top">
+                  <span class="sd-cand-name" data-open-code="${escHtml(c.code)}" data-open-name="${escHtml(c.name)}">${escHtml(c.name)}</span>
+                  <span class="sd-sub mono">${escHtml(c.code)}</span>
+                  <span class="sd-tag is-muted">${escHtml(c.tag)}</span>
+                  ${Number(c.lbc || 0) >= 2 ? `<span class="sd-tag is-warn">${escHtml(c.lbc)}连板</span>` : ""}
+                </div>
+                <div class="sd-cand-sub">${escHtml(c.summary || "--")}</div>
+                <div class="sd-sub mono">${escHtml((c.quote_asof || "").slice(11))} ${escHtml(c.buy_block || "仅观察")}</div>
+              </div>
+              <div class="sd-cand-right">
+                <div class="mono" style="text-align:right">
+                  <div>${fmtMoney(c.price)}</div>
+                  <div class="${pctCls(c.pctChg)}" style="font-size:11.5px">${fmtPct(c.pctChg)}</div>
+                </div>
+                <div class="sd-cand-btns">
+                  <button type="button" class="btn-mini" disabled>仅观察</button>
+                </div>
+              </div>
+            </div>`)
+          .join("")}`
+      : "";
 
     host.innerHTML = `
       <section class="sd-hero">
@@ -583,7 +614,7 @@
           <div class="sd-kpi"><span>独立胜率 / 盈亏比</span><strong class="mono">${m.win_rate == null ? "--" : `${m.win_rate}%`} / ${m.profit_factor == null ? "--" : m.profit_factor}</strong><small class="mono ${pctCls(m.realized_pnl)}">${fmtMoney(m.realized_pnl, true)} · ${m.closed_trades}笔</small></div>
         </div>
         <div class="sd-actions">
-          <button type="button" class="btn-primary" data-act="picks" ${stateObj.busy ? "disabled" : ""}>${stateObj.busyAct === "picks" ? "刷新中…" : (isBoard ? "刷新冲板" : isLeader ? "刷新龙头" : "刷新候选")}</button>
+          <button type="button" class="btn-primary" data-act="picks" ${stateObj.busy ? "disabled" : ""}>${stateObj.busyAct === "picks" ? "刷新中…" : (isBoard ? "刷新冲板" : isLeader ? (data.leader_loading ? "同步中…" : "刷新龙头") : "刷新候选")}</button>
           <button type="button" class="btn-ghost" data-act="run" ${stateObj.busy ? "disabled" : ""}>${stateObj.busyAct === "run" ? "巡检中…" : "模拟一轮"}</button>
           <button type="button" class="btn-ghost pt-auto-btn${running ? " running" : ""}" data-act="toggle" aria-pressed="${running ? "true" : "false"}">${running ? "暂停自动" : "开启自动"}</button>
           <button type="button" class="btn-ghost" data-act="toggle-settings">参数设置</button>
@@ -612,7 +643,7 @@
             <span class="sd-panel-title">${isBoard ? "实时冲板候选" : isLeader ? "龙头 / 中军 / 趋势候选" : "尾盘专属候选"} (${candidates.length})</span>
             <span class="sd-sub mono">${escHtml(cfg.buy_start_time)}–${escHtml(cfg.buy_end_time)} 买入</span>
           </div>
-          <div class="sd-cand-list">${candHtml}</div>
+          <div class="sd-cand-list">${candHtml}${watchHtml}</div>
         </div>
       </section>`;
     const wrap = host.querySelector?.(".sd-table-wrap");
@@ -641,6 +672,12 @@
         st.selectedStrats = new Set(data.config?.strategies || []);
       }
       renderSubDesk(mountOf(deskId), deskId, st, data);
+      if (deskId === "leader" && data.leader_loading && uiState.activeView === "paper" && uiState.activeDesk === "leader") {
+        clearTimeout(st.fastTimer);
+        st.fastTimer = setTimeout(() => {
+          if (uiState.activeView === "paper" && uiState.activeDesk === "leader" && !st.settingsOpen && !st.busy) loadDesk("leader", true);
+        }, 1500);
+      }
     } catch (err) {
       const host = mountOf(deskId);
       if (st.loading !== request || st.settingsOpen) return;
@@ -686,7 +723,11 @@
     document.getElementById("deskBoardMount")?.classList.toggle("hidden", deskId !== "board");
     document.getElementById("deskTailMount")?.classList.toggle("hidden", deskId !== "tail");
     document.getElementById("deskLeaderMount")?.classList.toggle("hidden", deskId !== "leader");
-    if (deskId !== "ordinary") loadDesk(deskId, true);
+    if (deskId !== "ordinary") {
+      const st = uiState.desks[deskId];
+      if (st && !st.data) renderSubDesk(mountOf(deskId), deskId, st, null);
+      loadDesk(deskId, true);
+    }
     ensurePolling();
   }
 
@@ -778,6 +819,7 @@
         const res = await apiJson(`/api/desk/${deskId}/picks`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
         if (st.data) {
           st.data.candidates = res.candidates || [];
+          if (res.watch_candidates !== undefined) st.data.watch_candidates = res.watch_candidates || [];
           if (res.sentiment) st.data.sentiment = res.sentiment;
           st.data.leader_issue = res.leader_issue || "";
         }

@@ -54,26 +54,48 @@ def usable_quote(q):
             and q['low'] - tolerance <= q['amount'] / q['volume'] <= q['high'] + tolerance)
 
 
+def _intraday_elapsed_ratio(quote_asof):
+    """按沪深 240 分钟连续交易时长折算盘中已开盘比例，避免早盘量比被全天均额压低。"""
+    m = re.search(r"(\d{2}):(\d{2})", str(quote_asof or ""))
+    if not m:
+        return 1.0
+    hh, mm = int(m.group(1)), int(m.group(2))
+    mins = hh * 60 + mm
+    if mins <= 9 * 60 + 30:
+        return 15.0 / 240.0
+    if mins < 11 * 60 + 30:
+        return max(15.0, float(mins - (9 * 60 + 30))) / 240.0
+    if mins < 13 * 60:
+        return 120.0 / 240.0
+    if mins < 15 * 60:
+        return float(120 + mins - 13 * 60) / 240.0
+    return 1.0
+
+
 def seal_quality(row, q, recent=None):
     """封板数据只证明封住过；首封与末封之差不是开板时长。"""
     first, last, opens = row['first_seal'], row['last_seal'], row['open_times']
     resealed = bool(first and last and opens is not None and
                     ((opens == 0 and first == last) or (opens > 0 and last > first)))
-    quality = (positive(row['seal_yi']) and positive(row['amt_yi'])
-               and row['seal_yi'] / row['amt_yi'] >= .01 and resealed and opens <= 2)
+    seal_ratio = (row['seal_yi'] / row['amt_yi']) if (positive(row['seal_yi']) and positive(row['amt_yi'])) else 0.0
+    quality = (seal_ratio >= .01 and resealed and opens <= 2)
     notes = [f"首封 {first} · 末封 {last} · 开板 {opens} 次" if resealed else '开板或回封记录待核验',
-             f"封单占成交 {row['seal_yi'] / row['amt_yi']:.1%}" if positive(row['seal_yi']) and positive(row['amt_yi']) else '封单比例待核验']
+             f"封单占成交 {seal_ratio:.1%}" if seal_ratio > 0 else '封单比例待核验']
     outer, inner = q.get('outer_vol'), q.get('inner_vol')
     flow = None
     if (usable_quote(q) and positive(outer) and positive(inner)
             and abs(outer + inner - q['volume']) <= max(100, q['volume'] * .01)):
         flow = outer / (outer + inner)
-    support = (flow is not None and flow > .5 and q['close'] >= q['amount'] / q['volume']
+    # 封死涨停后砸向买一封单的成交会被计入内盘，强封单(≥5%)不再因外盘倒挂误杀。
+    strong_seal = seal_ratio >= .05 and (recent is None or recent >= .3)
+    flow_ok = (flow is not None and flow > .5) or (usable_quote(q) and strong_seal)
+    support = (flow_ok and q['close'] >= q['amount'] / q['volume']
                and q['low'] < q['close'] and abs(q['close'] - row['price']) < .005)
     notes.append(f'当日外盘占比 {flow:.1%} · 分时均价 {q["amount"] / q["volume"]:.2f}' if flow is not None else '外内盘或均价未核实')
     if recent is not None:
         notes.append(f'近一分钟外盘增量占比 {recent:.1%}')
-        support = support and recent > .5
+        if not strong_seal:
+            support = support and recent > .5
     return bool(quality and support and positive(row.get('turn')) and 5 <= row['turn'] <= 30
                 and row.get('board_type') in ('换手板', 'T字板')), notes
 
@@ -89,14 +111,20 @@ def trend_metrics(quote, bars, peers):
     ma10 = (sum(b[0] for b in bars[:10]) / 10 if len(bars) >= 10
             and all(positive(b[0]) and positive(b[1]) for b in bars[:10]) else None)
     base = [b[2] for b in bars[:5]]
-    volume_ratio = amt / (sum(base) / 5) if all(map(positive, base)) else None
+    elapsed = _intraday_elapsed_ratio(quote.get("quote_asof"))
+    volume_ratio = amt / ((sum(base) / 5) * elapsed) if all(map(positive, base)) else None
     prior_high = max(b[3] for b in bars[:5]) if all(positive(b[3]) for b in bars[:5]) else None
     breakout = px > prior_high if prior_high else None
     relative = quote['pctChg'] - median(peers) if len(peers) >= 3 else None
-    # 只用已成交额，不用盘中线性外推全天量。均线斜率、突破均不能包含未来日线。
-    rising = ma10 is not None and ma5 > ma10 and bars[0][0] > bars[5][0] and px > bars[4][0]
-    strong = (usable_quote(quote) and rising and breakout and volume_ratio is not None and volume_ratio >= 1
-              and relative is not None and relative > 0)
+    live_ma5 = (px + sum(b[0] for b in bars[:4])) / 5
+    live_ma10 = ((px + sum(b[0] for b in bars[:9])) / 10 if len(bars) >= 9
+                 and all(positive(b[0]) for b in bars[:9]) else None)
+    rising = (
+        (ma10 is not None and ma5 > ma10 and bars[0][0] > bars[5][0] and px > bars[4][0])
+        or (live_ma10 is not None and live_ma5 > live_ma10 and px > bars[4][0])
+    )
+    rel_ok = True if relative is None else relative > 0
+    strong = (usable_quote(quote) and rising and breakout and volume_ratio is not None and volume_ratio >= 1 and rel_ok)
     return dict(ma5=ma5, ma10=ma10, rising=rising, breakout=breakout, prior_high=prior_high,
                 amount_ratio=round(volume_ratio, 3) if volume_ratio is not None else None,
                 relative_pct=round(relative, 2) if relative is not None else None,
@@ -301,7 +329,8 @@ def watchlist(market, calendar, memory, result, dual, single):
                 and abs(bars[0][0] - q['prev_close']) < .005 and positive(q.get('limit_up'))
                 and px <= q['limit_up'] and (px == q['limit_up']) == (code in sealed)):
             ma = sum(b[0] for b in bars[:5]) / 5
-            ratio = q['amount'] / (sum(b[2] for b in bars[:5]) / 5)
+            elapsed = _intraday_elapsed_ratio(q.get("quote_asof"))
+            ratio = q['amount'] / ((sum(b[2] for b in bars[:5]) / 5) * elapsed)
             high = max(b[3] for b in bars[:5])
             if code in pullbacks and px > high and pct >= 5 and ratio >= 1.2:
                 age, peak, trough = pullbacks[code]
@@ -311,7 +340,7 @@ def watchlist(market, calendar, memory, result, dual, single):
             yesterday = bars[0]
             if (any(2 <= r[0] <= 60 for r in previous) and positive(yesterday[4]) and yesterday[4] <= yesterday[3]
                     and yesterday[0] < min(yesterday[4], bars[1][0]) and px > max(yesterday[3], bars[1][0])
-                    and pct >= 3 and q['amount'] > yesterday[2]):
+                    and pct >= 3 and q['amount'] > yesterday[2] * elapsed):
                 roles.append('龙头反包')
                 reasons.append(f'昨日收阴，今天放量收复前天收盘价并越过昨日高点{yesterday[3]:.2f}')
             if '二波龙' in roles:
@@ -329,5 +358,5 @@ def watchlist(market, calendar, memory, result, dual, single):
                 stage = '整理'
         out.append(dict(code=code, name=q['name'], sector=q['sector'], price=px, pctChg=pct,
                         amt_yi=round(q['amount'] / 1e8, 2), rank=rank, stage=stage, roles=roles,
-                        evidence=reasons, qualified=False))
+                        quote_asof=q.get('quote_asof', ''), evidence=reasons, qualified=False))
     return out

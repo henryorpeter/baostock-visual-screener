@@ -79,6 +79,7 @@ DEFAULT_DESK_CONFIGS = {
         "use_core_leaders": True,
         "use_capacity_leaders": True,
         "use_trend_midcaps": True,
+        "use_memory_leaders": True,
         "only_mainline_trend": False,
         "pause_on_ice_phase": True,
         "trend_only_on_divergence": True,
@@ -128,7 +129,7 @@ def _normalize_config(desk_id, raw):
         "enabled", "skip_one_word", "exclude_st", "exclude_gem_star",
         "use_drawing_filter", "require_sector_assist", "prewarn_enabled",
         "ma5_exit_enabled", "use_core_leaders", "use_capacity_leaders",
-        "use_trend_midcaps", "only_mainline_trend", "pause_on_ice_phase",
+        "use_trend_midcaps", "use_memory_leaders", "only_mainline_trend", "pause_on_ice_phase",
         "trend_only_on_divergence", "require_vwap_above",
     ):
         if bk in cfg and isinstance(raw.get(bk), bool):
@@ -554,10 +555,14 @@ class IndependentDeskTrader:
         self._last_run_msg = f"就绪（{self.label}）"
         self._cached_tail_candidates = []
         self._cached_leader_candidates = []
+        self._cached_leader_watch = []
         self._last_leader_sentiment = {}
         self._leader_asof = None
         self._leader_issue = ""
         self._leader_confirmations = {}
+        self._leader_snapshot_lock = threading.Lock()
+        self._leader_refresh_lock = threading.Lock()
+        self._leader_refreshing = False
         self._prewarn_sent = {}  # code -> trade_date（同股同日仅推一次提前预警，防刷屏）
         self._last_tail_scan_at = 0.0
         self._last_leader_scan_at = 0.0
@@ -796,24 +801,61 @@ class IndependentDeskTrader:
         return list(items)
 
     def _clear_leaders(self, issue=""):
-        self._cached_leader_candidates = []
-        self._last_leader_sentiment = {}
-        self._leader_asof = None
-        self._last_leader_scan_at = 0.0
-        self._leader_issue = issue
-        self._leader_confirmations.clear()
+        with self._leader_snapshot_lock:
+            self._cached_leader_candidates = []
+            self._cached_leader_watch = []
+            self._last_leader_sentiment = {}
+            self._leader_asof = None
+            self._last_leader_scan_at = 0.0
+            self._leader_issue = issue
+            self._leader_confirmations.clear()
         return []
 
-    def _leader_candidates(self, cfg, *, refresh=False):
+    def _trigger_leader_refresh_async(self):
+        with self._leader_refresh_lock:
+            if self._leader_refreshing:
+                return
+            self._leader_refreshing = True
+
+        def _worker():
+            try:
+                cfg = get_config(self.desk_id)
+                data = sync.fetch_market_leaders(days=5, force=False) or {}
+                now = _now_cn()
+                if data.get("trade_date") == now.date().isoformat() and data.get("updated_at"):
+                    try:
+                        stamp = datetime.strptime(data["updated_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=now.tzinfo)
+                        if not _fresh_leader_time(stamp, now, display=True):
+                            data = sync.fetch_market_leaders(days=5, force=True) or {}
+                    except Exception:
+                        pass
+                with self._lock:
+                    self._leader_candidates(get_config(self.desk_id), refresh=False, prefetched=data)
+            except Exception:
+                logging.exception("后台异步刷新龙头候选失败")
+            finally:
+                with self._leader_refresh_lock:
+                    self._leader_refreshing = False
+
+        threading.Thread(target=_worker, name="desk-leader-refresh", daemon=True).start()
+
+    def _leader_candidates(self, cfg, *, refresh=False, prefetched=None):
         # 只有行情层的短缓存可复用。交易台的展示列表不作为下一次巡检的输入。
         try:
-            data = sync.fetch_market_leaders(days=5, force=refresh) or {}
+            data = prefetched if isinstance(prefetched, dict) else (sync.fetch_market_leaders(days=5, force=refresh) or {})
             now = _now_cn()
             if data.get("trade_date") != now.date().isoformat():
                 return self._clear_leaders("今日龙头数据待更新，暂停买入")
             stamp = datetime.strptime(data["updated_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=now.tzinfo)
+            if prefetched is None and not refresh and not _fresh_leader_time(stamp, now, display=True):
+                data = sync.fetch_market_leaders(days=5, force=True) or {}
+                now = _now_cn()
+                if data.get("trade_date") != now.date().isoformat():
+                    return self._clear_leaders("今日龙头数据待更新，暂停买入")
+                stamp = datetime.strptime(data["updated_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=now.tzinfo)
             if (data.get("complete") is not True or data.get("available") is not True
-                    or data.get("data_status") != "ok" or not _fresh_leader_time(stamp, now, display=True)):
+                    or data.get("data_status") not in ("ok", "degraded")
+                    or not _fresh_leader_time(stamp, now, display=True)):
                 return self._clear_leaders("龙头数据不完整或已过期，暂停买入")
             sent = data.get("sentiment") or {}
             if (sent.get("phase") not in ("冰点防御", "分歧加剧", "高潮防分化", "活跃发酵", "结构修复")
@@ -821,24 +863,27 @@ class IndependentDeskTrader:
                     or not _finite(sent.get("zb_rate")) or not 0 <= sent["zb_rate"] <= 100):
                 return self._clear_leaders("市场情绪待核验，暂停买入")
             items = self._rank_leaders(data, cfg, now)
+            watch_items = self._build_leader_watch(data, cfg, {c["code"] for c in items})
         except Exception:
             logging.exception("龙头候选刷新失败")
             return self._clear_leaders("龙头刷新失败，暂停买入")
-        if (not self._leader_asof or not _fresh_leader_time(self._leader_asof, now)
-                or stamp < self._leader_asof or self._last_leader_sentiment.get("phase") != sent["phase"]):
-            self._leader_confirmations.clear()
-        current = {c["code"]: c["tag"] for c in items}
-        self._leader_confirmations = {code: v for code, v in self._leader_confirmations.items()
-                                      if current.get(code) == v["tag"]}
-        if stamp == self._leader_asof:
-            decisions = {c["code"]: c["decision"] for c in self._cached_leader_candidates if "decision" in c}
-            for item in items:
-                if item["code"] in decisions:
-                    item["decision"] = decisions[item["code"]]
-        self._leader_asof = stamp
-        self._last_leader_sentiment = dict(sent)
-        self._cached_leader_candidates = items
-        self._leader_issue = ""
+        with self._leader_snapshot_lock:
+            if (not self._leader_asof or not _fresh_leader_time(self._leader_asof, now)
+                    or stamp < self._leader_asof or self._last_leader_sentiment.get("phase") != sent["phase"]):
+                self._leader_confirmations.clear()
+            current = {c["code"]: c["tag"] for c in items}
+            self._leader_confirmations = {code: v for code, v in self._leader_confirmations.items()
+                                          if current.get(code) == v["tag"]}
+            if stamp == self._leader_asof:
+                decisions = {c["code"]: c["decision"] for c in self._cached_leader_candidates if "decision" in c}
+                for item in items:
+                    if item["code"] in decisions:
+                        item["decision"] = decisions[item["code"]]
+            self._leader_asof = stamp
+            self._last_leader_sentiment = dict(sent)
+            self._cached_leader_candidates = items
+            self._cached_leader_watch = watch_items
+            self._leader_issue = ""
         return list(items)
 
     @staticmethod
@@ -847,6 +892,7 @@ class IndependentDeskTrader:
         use_core = bool(cfg.get("use_core_leaders", True))
         use_cap = bool(cfg.get("use_capacity_leaders", True))
         use_trend = bool(cfg.get("use_trend_midcaps", True))
+        use_memory = bool(cfg.get("use_memory_leaders", True))
         only_main = bool(cfg.get("only_mainline_trend", False))
         ex_st = bool(cfg.get("exclude_st", True))
         ex_gs = bool(cfg.get("exclude_gem_star", False))
@@ -892,7 +938,7 @@ class IndependentDeskTrader:
             board = row if row and row.get('latest_zt') else {}
             turn = item.get("turn") or board.get("turn")
             factors = {
-                "角色": {"空间龙": 57, "换手龙": 56, "题材领涨": 55, "容量中军": 54}.get(item["tag"], 53),
+                "角色": {"空间龙": 57, "换手龙": 56, "题材领涨": 55, "二波龙": 55, "容量中军": 54, "龙头反包": 54, "人气龙": 53}.get(item["tag"], 53),
                 "连板": min(8, item["lbc"] * 2),
                 "成交": round(min(8, item["amt_yi"] / 8), 1),
                 "主线": min(8, int(group.get("active_days", 0)) * 2),
@@ -1011,9 +1057,148 @@ class IndependentDeskTrader:
                     "quote_asof": str(m.get("quote_asof") or ""),
                 })
 
+        # 4. 龙头跟踪（二波龙 / 龙头反包 / 强势人气龙，仅纳活口阶段，过滤退潮与调整）
+        if use_memory:
+            for m in (data.get("leader_memory") or []):
+                roles = set(m.get("roles") or [])
+                stage = str(m.get("stage") or "")
+                is_second_or_rev = ("二波龙" in roles or "龙头反包" in roles) and stage in ("二波", "主升", "启动", "分歧", "整理")
+                is_hot_launch = ("人气龙" in roles) and stage in ("二波", "主升", "启动")
+                if not (is_second_or_rev or is_hot_launch):
+                    continue
+                tag = "二波龙" if "二波龙" in roles else ("龙头反包" if "龙头反包" in roles else "人气龙")
+                amt = m.get("amt_yi")
+                sec = str(m.get("sector") or "")
+                parts = [stage, "/".join(r for r in ("二波龙", "龙头反包", "人气龙") if r in roles)]
+                if sec:
+                    parts.append(sec)
+                if _finite(amt):
+                    parts.append(f"额 {float(amt):.1f}亿")
+                if m.get("rank"):
+                    parts.append(f"成交第{m['rank']}名")
+                _put({
+                    "code": m.get("code"), "name": m.get("name") or m.get("code"),
+                    "tag": tag, "bucket": "memory",
+                    "price": m.get("price"), "pctChg": m.get("pctChg"),
+                    "lbc": 0, "amt_yi": round(float(amt), 2) if _finite(amt) else None,
+                    "sector": sec, "mainline_match": sec, "phase": phase,
+                    "summary": " · ".join(p for p in parts if p),
+                    "quote_asof": str(m.get("quote_asof") or ""),
+                })
+
         out = list(by_code.values())
         out.sort(key=lambda x: (-x["score"], 0 if x["mainline_match"] else 1, -(x.get("amt_yi") or 0.0), x["code"]))
         return out[:20]
+
+    @staticmethod
+    def _build_leader_watch(data, cfg, tradeable_codes):
+        """汇总「主线龙头」中未通过严审的观察标的，供交易台透明展示拦截原因，绝不参与自动/手动下单。"""
+        ex_st = bool(cfg.get("exclude_st", True))
+        ex_gs = bool(cfg.get("exclude_gem_star", False))
+        items_by_code = {str(r.get("code") or ""): r for r in (data.get("items") or []) if r.get("code")}
+        watch = {}
+
+        def _add(code, name, tag, bucket, price, pct, summary, reason, *, lbc=0, quote_asof="", prio=0, amt_yi=0.0):
+            code = str(code or "")
+            if not re.fullmatch(r"(?:sh|sz)\.\d{6}", code) or code in tradeable_codes or code in watch:
+                return
+            name = str(name or code)
+            if ex_st and ("ST" in name.upper() or "退" in name):
+                return
+            row = items_by_code.get(code) or {}
+            if not _finite(price) and _finite(row.get("live_price")):
+                price = round(float(row["live_price"]), 2)
+            if not _finite(pct) and _finite(row.get("live_pct")):
+                pct = round(float(row["live_pct"]), 2)
+            watch[code] = {
+                "code": code, "name": name, "tag": tag, "bucket": bucket, "lbc": int(lbc or 0),
+                "price": round(float(price), 2) if _finite(price) else None,
+                "pctChg": round(float(pct), 2) if _finite(pct) else None,
+                "summary": summary, "watch_only": True, "buy_block": reason,
+                "quote_asof": str(quote_asof or row.get("quote_asof") or ""),
+                "_prio": prio, "_amt": float(amt_yi or 0.0),
+            }
+
+        for grp in (data.get("role_groups") or []):
+            gkey = grp.get("key")
+            if gkey not in ("height", "exchange", "capacity"):
+                continue
+            gtitle = {"height": "空间龙", "exchange": "换手龙", "capacity": "容量中军"}[gkey]
+            for c in (grp.get("candidates") or []):
+                code = str(c.get("code") or "")
+                row = items_by_code.get(code) or {}
+                opens = row.get("open_times")
+                btype = row.get("board_type")
+                turn = c.get("turn") if _finite(c.get("turn")) else row.get("turn")
+                if ex_gs and _is_gem_star(code):
+                    reason = "已排除双创(300/688) · 仅观察"
+                elif opens is not None and int(opens) > 2:
+                    reason = f"开板 {int(opens)} 次超限(上限2次) · 仅观察"
+                elif btype == "一字板":
+                    reason = "一字板难承接 · 仅观察"
+                elif _finite(turn) and not (5 <= float(turn) <= 30):
+                    reason = f"换手 {float(turn):.1f}% 不在5%–30% · 仅观察"
+                else:
+                    reason = "封单/晋级条件未满 · 仅观察"
+                lbc = int(c.get("current_lbc") or 0)
+                sec = str(c.get("theme") or c.get("sector") or "")
+                amt = c.get("amt_yi")
+                parts = [f"{lbc}连板" if lbc >= 2 else gtitle]
+                if sec:
+                    parts.append(sec)
+                if _finite(amt):
+                    parts.append(f"额 {float(amt):.2f}亿")
+                _add(code, c.get("name"), gtitle, "core" if gkey != "capacity" else "capacity",
+                     c.get("live_price") or c.get("price"), c.get("live_pct") or c.get("pctChg"),
+                     " · ".join(parts), reason, lbc=lbc, quote_asof=c.get("quote_asof"), prio=3, amt_yi=amt or 0.0)
+
+        for m in (data.get("trend_midcaps") or []):
+            code = str(m.get("code") or "")
+            if ex_gs and _is_gem_star(code):
+                reason = "已排除双创(300/688) · 仅观察"
+            elif m.get("qualified") is True:
+                reason = "非主线趋势(已勾选仅买主线) · 仅观察"
+            elif m.get("rising") is False:
+                reason = "MA5 未上穿 MA10 · 仅观察"
+            elif m.get("breakout") is False:
+                reason = "未突破前5日高点 · 仅观察"
+            elif m.get("amount_ratio") is not None and float(m["amount_ratio"]) < 1.0:
+                reason = f"量比 {float(m['amount_ratio']):.2f} < 1 · 仅观察"
+            elif m.get("relative_pct") is not None and float(m["relative_pct"]) <= 0:
+                reason = "弱于同板块中位数 · 仅观察"
+            else:
+                reason = "趋势突破条件未满 · 仅观察"
+            amt = float(m.get("amt_yi") or 0.0)
+            cap = float(m.get("cap_yi") or 0.0)
+            parts = [str(m.get("mainline_match") or m.get("sector") or "趋势大票"), f"额 {amt:.1f}亿", f"市值 {cap:.0f}亿"]
+            _add(code, m.get("name"), "趋势大票", "trend", m.get("price"), m.get("pctChg"),
+                 " · ".join(parts), reason, quote_asof=m.get("quote_asof"), prio=2, amt_yi=amt)
+
+        for m in (data.get("leader_memory") or []):
+            roles = set(m.get("roles") or [])
+            stage = str(m.get("stage") or "")
+            if "人气龙" not in roles and "二波龙" not in roles and "龙头反包" not in roles:
+                continue
+            if stage not in ("二波", "主升", "启动", "分歧", "整理"):
+                continue
+            code = str(m.get("code") or "")
+            tag = "二波龙" if "二波龙" in roles else ("龙头反包" if "龙头反包" in roles else "人气龙")
+            if ex_gs and _is_gem_star(code):
+                reason = "已排除双创(300/688) · 仅观察"
+            elif not cfg.get("use_memory_leaders", True):
+                reason = "未勾选龙头跟踪策略 · 仅观察"
+            else:
+                reason = f"{tag}{stage}阶段 · 仅观察"
+            amt = float(m.get("amt_yi") or 0.0)
+            parts = [stage, str(m.get("sector") or ""), f"额 {amt:.1f}亿"]
+            _add(code, m.get("name"), tag, "memory", m.get("price"), m.get("pctChg"),
+                 " · ".join(p for p in parts if p), reason, quote_asof=m.get("quote_asof"), prio=1, amt_yi=amt)
+
+        out = sorted(watch.values(), key=lambda x: (-x["_prio"], -x["_amt"], x["code"]))[:8]
+        for x in out:
+            x.pop("_prio", None)
+            x.pop("_amt", None)
+        return out
 
     def refresh_candidates(self):
         cfg = get_config(self.desk_id)
@@ -1587,7 +1772,7 @@ class IndependentDeskTrader:
             self._wake.wait(timeout=wait_sec)
             self._wake.clear()
 
-    def get_state(self, with_live_quotes=True):
+    def get_state(self, with_live_quotes=True, *, async_leader=False):
         cfg = get_config(self.desk_id)
         with db.connect(timeout=15) as conn:
             conn.execute("BEGIN")
@@ -1645,19 +1830,42 @@ class IndependentDeskTrader:
         analysis = tm.pop("analysis")
         sentiment = None
         issue = ""
+        leader_loading = False
+        watch_cands = []
         if self.desk_id == "board":
             cands = self._board_candidates(cfg, acct=acct, remaining=[(p, p["current_price"]) for p in enriched])
         elif self.desk_id == "leader":
-            with self._lock:
-                now = _now_cn()
-                if with_live_quotes and (not _fresh_leader_time(self._leader_asof, now)
-                                         or (now - self._leader_asof).total_seconds() >= sync._LEADERS_TTL):
-                    self._leader_candidates(get_config(self.desk_id))
-                elif self._leader_asof and not _fresh_leader_time(self._leader_asof, now, display=True):
-                    self._clear_leaders("龙头数据待更新，暂停买入")
-                issue = self._leader_issue
-                sentiment = dict(self._last_leader_sentiment)
-                cands = self._leader_view(cfg)
+            now = _now_cn()
+            if async_leader:
+                with self._leader_snapshot_lock:
+                    asof = self._leader_asof
+                    need_refresh = with_live_quotes and (not _fresh_leader_time(asof, now)
+                                                         or (now - asof).total_seconds() >= sync._LEADERS_TTL)
+                    if asof and not _fresh_leader_time(asof, now, display=True) and not need_refresh:
+                        self._cached_leader_candidates = []
+                        self._cached_leader_watch = []
+                        self._last_leader_sentiment = {}
+                        self._leader_asof = None
+                        self._leader_issue = "龙头数据待更新，暂停买入"
+                    issue = self._leader_issue
+                    sentiment = dict(self._last_leader_sentiment)
+                    cands = self._leader_view(cfg)
+                    watch_cands = list(self._cached_leader_watch)
+                if need_refresh:
+                    self._trigger_leader_refresh_async()
+                with self._leader_refresh_lock:
+                    leader_loading = self._leader_refreshing
+            else:
+                with self._lock:
+                    if with_live_quotes and (not _fresh_leader_time(self._leader_asof, now)
+                                             or (now - self._leader_asof).total_seconds() >= sync._LEADERS_TTL):
+                        self._leader_candidates(get_config(self.desk_id))
+                    elif self._leader_asof and not _fresh_leader_time(self._leader_asof, now, display=True):
+                        self._clear_leaders("龙头数据待更新，暂停买入")
+                    issue = self._leader_issue
+                    sentiment = dict(self._last_leader_sentiment)
+                    cands = self._leader_view(cfg)
+                    watch_cands = list(self._cached_leader_watch)
         else:
             cands = list(self._cached_tail_candidates)
         return {
@@ -1667,6 +1875,7 @@ class IndependentDeskTrader:
             "all_strategies": list(engine.STRATEGIES) if self.desk_id == "tail" else [],
             "sentiment": sentiment,
             "leader_issue": issue,
+            "leader_loading": leader_loading,
             "metrics": {
                 "initial_cash": round(acct["initial_cash"], 2),
                 "cash": round(acct["cash"], 2),
@@ -1684,6 +1893,7 @@ class IndependentDeskTrader:
             "trades": trades,
             "equity": equity,
             "candidates": cands,
+            "watch_candidates": watch_cands,
             "runtime": {
                 "running": bool(cfg.get("enabled") and self._thread and self._thread.is_alive()),
                 "service": resident.status(background=True),

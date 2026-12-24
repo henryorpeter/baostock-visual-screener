@@ -883,3 +883,78 @@ def test_closed_leader_snapshot_is_for_display_only(leader_market):
     assert mgr._leader_gate(cfg, ctx['now']) and not bt._fresh_leader_time(mgr._leader_asof, ctx['now'])
     tick(86400)
     assert mgr._leader_candidates(cfg) == []
+
+
+def test_leader_seal_quality_intraday_trend_pace_and_degraded_feed(leader_market):
+    import leader_signals as ls
+
+    # 1. 强封板（封单占成交 74.8%）不应因封板后砸盘算内盘(外盘 33%)被误杀；弱封板(1.5%)仍拦截
+    q_seal = dict(open=9.4, high=9.71, low=9.35, close=9.71, prev_close=8.83,
+                  amount=3.5e8, volume=36500000, outer_vol=12150000, inner_vol=24350000)
+    row_strong = dict(first_seal="09:31:03", last_seal="09:31:45", open_times=1,
+                      seal_yi=2.62, amt_yi=3.50, price=9.71, turn=5.53, board_type="换手板")
+    assert ls.seal_quality(row_strong, q_seal)[0] is True
+    assert ls.seal_quality({**row_strong, "seal_yi": 0.05}, q_seal)[0] is False
+
+    # 2. 早盘 10:11 成交按已开盘分钟折算量比，且当日放量突破使实时 MA5 上穿 MA10 时通过；收盘时同样成交额不通过
+    bars = [(6.92, 1e8, 38e8, 7.19), (6.40, 1e8, 38e8, 6.50), (6.20, 1e8, 38e8, 6.30),
+            (6.22, 1e8, 38e8, 6.35), (6.20, 1e8, 38e8, 6.30)] + [(6.55, 1e8, 38e8, 6.60)] * 5
+    q_am = dict(open=7.0, high=7.50, low=6.95, close=7.46, prev_close=6.92, pctChg=7.8,
+                amount=24.8e8, volume=3.4e8, quote_asof="2026-12-24 10:11:00")
+    m_am = ls.trend_metrics(q_am, bars, [0.5, 1.0, -0.5])
+    assert m_am and m_am["qualified"] is True and m_am["amount_ratio"] > 3.0
+    m_pm = ls.trend_metrics({**q_am, "quote_asof": "2026-12-24 15:00:00"}, bars, [0.5, 1.0, -0.5])
+    assert m_pm and m_pm["qualified"] is False and m_pm["amount_ratio"] < 1.0
+
+    # 3. 池内偶发单只股报价冲突导致 data_status='degraded' 时，已核验单只候选仍可正常展示
+    mgr, ctx, _ = leader_market
+    ctx["feed"]["data_status"] = "degraded"
+    cands = mgr._leader_candidates(bt.get_config("leader"))
+    assert len(cands) == 1 and cands[0]["code"] == ctx["code"]
+
+    # 4. 龙头跟踪(二波龙/反包/强势人气龙)接入可独立开关，退潮股不入池；未达严审的观察股进入 watch_candidates 且绝不可交易
+    stamp = ctx["now"].strftime("%Y-%m-%d %H:%M:%S")
+    ctx["feed"].update(
+        items=[dict(code="sz.000573", open_times=12, board_type="换手板", turn=27.8, live_price=7.3, live_pct=9.9)],
+        role_groups=[dict(key="height", candidates=[dict(code="sz.000573", name="粤宏远A", current_lbc=6, amt_yi=8.2, turn=27.8, qualified=False, quote_asof=stamp)])],
+        trend_midcaps=[dict(code="sz.002086", name="东方海洋", price=7.08, pctChg=7.08, amt_yi=26.4, cap_yi=118.0, qualified=False, rising=False, breakout=True, quote_asof=stamp)],
+        leader_memory=[
+            dict(code="sz.002242", name="九阳股份", sector="小家电", price=16.2, pctChg=5.5, amt_yi=32.0, rank=12, stage="二波", roles=["人气龙", "历史龙头", "二波龙"], quote_asof=stamp),
+            dict(code="sz.002384", name="东山精密", sector="电子", price=67.0, pctChg=-5.0, amt_yi=80.0, rank=3, stage="退潮", roles=["人气龙"], quote_asof=stamp),
+        ],
+    )
+    cands_mem = mgr._leader_candidates(bt.get_config("leader"))
+    assert [c["code"] for c in cands_mem] == ["sz.002242"] and cands_mem[0]["tag"] == "二波龙"
+    watch = mgr.get_state(with_live_quotes=False)["watch_candidates"]
+    watch_by_code = {w["code"]: w for w in watch}
+    assert "sz.000573" in watch_by_code and "开板 12 次" in watch_by_code["sz.000573"]["buy_block"]
+    assert "sz.002086" in watch_by_code and "MA5 未上穿 MA10" in watch_by_code["sz.002086"]["buy_block"]
+    assert "sz.002384" not in watch_by_code  # 退潮股不刷屏
+    assert not mgr.manual_buy("sz.000573")[0]  # 观察股绝不能下单
+    mgr.configure({"use_memory_leaders": False})
+    assert mgr._leader_candidates(bt.get_config("leader")) == []
+
+    # 5. async_leader=True 状态接口即使后台正在拉取也不阻塞、毫秒级返回且带 leader_loading
+    started = bt.threading.Event()
+    release = bt.threading.Event()
+    orig_fetch = bt.sync.fetch_market_leaders
+
+    def slow_fetch(**kw):
+        started.set()
+        release.wait(timeout=3.0)
+        return orig_fetch(**kw)
+
+    mgr._clear_leaders()
+    bt.sync.fetch_market_leaders = slow_fetch
+    try:
+        t0 = bt.time.monotonic()
+        st = mgr.get_state(with_live_quotes=True, async_leader=True)
+        elapsed = bt.time.monotonic() - t0
+        assert elapsed < 0.5 and st["leader_loading"] is True and st["metrics"]["cash"] == 50000.0
+        assert started.wait(timeout=1.0)
+    finally:
+        release.set()
+        bt.sync.fetch_market_leaders = orig_fetch
+        deadline = bt.time.monotonic() + 2.0
+        while mgr._leader_refreshing and bt.time.monotonic() < deadline:
+            bt.time.sleep(0.01)

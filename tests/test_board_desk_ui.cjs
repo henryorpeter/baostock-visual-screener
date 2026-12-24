@@ -149,12 +149,18 @@ desk.renderSubDesk(leaderHost, "leader", { tab: "positions", settingsOpen: true 
     { code: "sz.000573", name: "粤宏远A", tag: "空间龙", bucket: "core", buy_block: "分歧加剧，仅观察趋势中军", score: 99, lbc: 5, price: 10.4, pctChg: 4.0, summary: "5连板 · 房地产开发 · 额 4.13亿" },
     { code: "sz.002432", name: "九安医疗", tag: "主线趋势中军", bucket: "trend", confirmed: 1, score: 88.8, lbc: 0, mainline_match: "人形机器人", price: 68.98, pctChg: 3.4, summary: "主线共振·人形机器人 · 额 37.9亿 · 市值 322亿" },
   ],
+  watch_candidates: [
+    { code: "sz.002086", name: "东方海洋", tag: "趋势大票", bucket: "trend", lbc: 0, price: 7.08, pctChg: 7.08, summary: "农林牧渔 · 额 26.4亿", watch_only: true, buy_block: "MA5 未上穿 MA10 · 仅观察", quote_asof: "2026-12-24 10:25:00" },
+  ],
   runtime: { running: false, last_run_at: "", last_run_msg: "就绪" },
 });
 assert.ok(leaderHost.innerHTML.includes("龙头主线独立仓"), "should render leader desk title");
 assert.ok(leaderHost.innerHTML.includes("情绪：分歧加剧 · 涨停30家 · 炸板38.8% · 最高5板"), "should render sentiment telemetry pill");
 assert.ok(leaderHost.innerHTML.includes("刷新龙头") && leaderHost.innerHTML.includes("龙头 / 中军 / 趋势候选"), "should render leader actions & panel");
 assert.ok(leaderHost.innerHTML.includes("冰点防御停买") && leaderHost.innerHTML.includes("尾盘跌破 5 日线(MA5)离场"), "should render leader settings controls");
+assert.ok(leaderHost.innerHTML.includes("龙头跟踪（二波龙 / 龙头反包 / 强势人气龙）"), "should render memory leader toggle");
+assert.ok(leaderHost.innerHTML.includes("以损定仓") && leaderHost.innerHTML.includes("近 5 个交易日内账户净值"), "should render help tooltips on risk protection fields");
+assert.ok(leaderHost.innerHTML.includes("主线观察 · 未达买入条件") && leaderHost.innerHTML.includes("MA5 未上穿 MA10 · 仅观察"), "should render watch_candidates with reason");
 assert.ok(leaderHost.innerHTML.includes("5连板") && leaderHost.innerHTML.includes("主线共振"), "should render core lbc & mainline trend badges");
 
 assert.match(leaderHost.innerHTML, /disabled>仅观察/);
@@ -165,5 +171,11 @@ desk.renderSubDesk(leaderHost, "leader", { tab: "positions" }, {
 });
 assert.ok(leaderHost.innerHTML.includes("估值待核验") && leaderHost.innerHTML.includes("刷新失败，暂停买入"));
 assert.ok(leaderHost.innerHTML.includes("浮盈 --") && !leaderHost.innerHTML.includes("null%"));
+desk.renderSubDesk(leaderHost, "leader", { tab: "positions" }, {
+  desk_id: "leader", label: "龙头主线独立仓", config: { buy_start_time: "09:40", buy_end_time: "14:45" },
+  metrics: { initial_cash: 50000, cash: 50000, total_equity: 50000, total_return_pct: 0, unrealized_pnl: 0, position_pct: 0, positions_count: 0, realized_pnl: 0, closed_trades: 0 },
+  positions: [], trades: [], candidates: [], watch_candidates: [], leader_loading: true, runtime: { running: false },
+});
+assert.ok(leaderHost.innerHTML.includes("正在同步全市场龙头与实时行情") && leaderHost.innerHTML.includes("同步中…"), "should show non-blocking loading state");
 
 console.log("Board, independent Tail, and Leader desk UI rendering, analytics, prewarn and CSV checks passed");

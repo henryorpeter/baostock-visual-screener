@@ -7599,7 +7599,7 @@ def _attach_leader_roles(result, market=None):
         recent = _leader_recent_flow(row['code'], quote) if row['current_lbc'] >= 2 else None
         qualified, evidence = ls.seal_quality(row, quote, recent)
         promoted = row.get('previous_lbc', 0) == row['current_lbc'] - 1 and row['current_lbc'] >= 2
-        row['board_verified'] = bool(qualified and promoted and result['theme_complete'] and result['data_status'] == 'ok')
+        row['board_verified'] = bool(qualified and promoted and result['theme_complete'] and result['complete'] and row['quote_status'] in ('live', 'snapshot'))
         row['seal_evidence'] = evidence + ['前一交易日晋级已核对' if promoted else '缺少相邻日晋级证据']
         if height >= 2 and row['current_lbc'] == height and row['quote_status'] in ('live', 'snapshot'):
             add('height', row, '空间龙候选', [f'市场最高 {height} 连板，同高度并列。', *row['seal_evidence']])
@@ -7642,7 +7642,7 @@ def _attach_leader_roles(result, market=None):
                     winner['current_lbc'] = row.get('current_lbc', 0)
                     q = market['quotes'][winner['code']]
                     below_limit = ls.positive(q.get('limit_up')) and q['close'] < q['limit_up'] - .005
-                    winner['qualified'] = (theme['active_days'] >= 2 and result['data_status'] == 'ok'
+                    winner['qualified'] = (theme['active_days'] >= 2 and result['complete']
                                            and (below_limit or row.get('board_verified') is True))
                     if row:
                         row['role_tags'].append(winner['role'])
@@ -7969,6 +7969,7 @@ def _build_market_leaders(days, force, *, after_sync=False):
     except (sqlite3.Error, ValueError, TypeError):
         logging.exception('龙头收盘跟踪暂不可用')
         result['tracking'] = None
+    result["updated_at"] = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
     return result
 
 
