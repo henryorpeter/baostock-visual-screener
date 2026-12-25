@@ -45,13 +45,16 @@
     currentCode: null,
     currentName: "",
     interval: "日线",
-    overlays: new Set(["MA"]),
+    overlays: new Set(["MA", "九转"]),
     subs: new Set(["VOL", "MACD"]),
     draws: new Set(),
     drawPrimitive: null,
+    tdNinePrimitive: null,
+    tdNineByTime: new Map(),
     compactSubs: false,
     klineData: null,
     intradayData: null,
+    fivedayData: null,
     intradayCtx: null,
     intradayTimer: null,
     intradayInFlight: false,
@@ -401,6 +404,34 @@
         };
   }
 
+  const MORE_INTERVALS = new Set(["120分", "60分", "30分", "15分", "5分", "1分", "年K"]);
+  const MINUTE_INTERVALS = new Set(["120分", "60分", "30分", "15分", "5分", "1分"]);
+  const ALL_INTERVALS = new Set(["分时", "日线", "周线", "月线", "五日", ...MORE_INTERVALS]);
+  const isMinuteInterval = (iv = state.interval) => MINUTE_INTERVALS.has(iv);
+  const isCyqInterval = (iv = state.interval) => iv === "日线" || iv === "周线" || iv === "月线";
+
+  function syncIntervalButtonsUI() {
+    const grp = $("intervalGroup");
+    if (!grp) return;
+    const iv = state.interval;
+    const isMore = MORE_INTERVALS.has(iv);
+    grp.querySelectorAll(":scope > .tb-btn[data-interval]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.interval === iv);
+    });
+    const moreBtn = $("intervalMoreBtn");
+    const moreLabel = $("intervalMoreLabel");
+    if (moreBtn) moreBtn.classList.toggle("active", isMore);
+    if (moreLabel) moreLabel.textContent = isMore ? iv : "更多";
+    $("intervalMorePop")?.querySelectorAll(".tb-more-opt").forEach((b) => {
+      b.classList.toggle("active", b.dataset.interval === iv);
+    });
+  }
+
+  function closeIntervalMorePop() {
+    $("intervalMorePop")?.classList.add("hidden");
+    $("intervalMoreBtn")?.setAttribute("aria-expanded", "false");
+  }
+
   function applyTheme(theme) {
     state.theme = theme === "light" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", state.theme);
@@ -409,6 +440,7 @@
       // Re-render candlesticks/histograms cleanly with theme-adjusted up/down colors
       state.intradayCtx = null;
       if (state.interval === "分时" && state.intradayData?.code === state.currentCode) renderIntradayChart(state.intradayData);
+      else if (state.interval === "五日" && state.fivedayData?.code === state.currentCode) renderFivedayChart(state.fivedayData);
       else if (state.klineData?.code === state.currentCode) renderChart(state.klineData);
     }
     if (state.view === "hot" && state.hotData) {
@@ -476,17 +508,20 @@
         if (Array.isArray(prefs.overlays)) {
           state.overlays = new Set(prefs.overlays.filter((k) => validOv.has(k)));
         }
+        // 首次上线「神奇九转」时自动为老用户开启一次，后续尊重用户手动开关偏好
+        if (validOv.has("九转") && !storedValue("kr_td9_init")) {
+          state.overlays.add("九转");
+          try { localStorage.setItem("kr_td9_init", "1"); } catch (_) {}
+        }
         if (Array.isArray(prefs.subs)) {
           state.subs = new Set(prefs.subs.filter((k) => validSub.has(k)));
         }
         if (Array.isArray(prefs.draws)) {
           state.draws = new Set(prefs.draws.filter((k) => validDraw.has(k)));
         }
-        if (["分时", "日线", "周线", "月线"].includes(prefs.interval)) {
+        if (ALL_INTERVALS.has(prefs.interval)) {
           state.interval = prefs.interval;
-          $("intervalGroup").querySelectorAll(".tb-btn").forEach((b) => {
-            b.classList.toggle("active", b.dataset.interval === state.interval);
-          });
+          syncIntervalButtonsUI();
         }
         if (typeof prefs.excludeSt === "boolean") {
           state.excludeSt = prefs.excludeSt;
@@ -582,10 +617,8 @@
         syncBackButton();
         if (navigation.code && (state.currentCode !== navigation.code || state.interval !== navigation.interval || state.klineRange?.end !== navigation.klineRange?.end)) {
           state.interval = navigation.interval;
-          $("intervalGroup").querySelectorAll(".tb-btn").forEach((b) => {
-            b.classList.toggle("active", b.dataset.interval === state.interval);
-          });
-          if (/^(sh|sz|bj)\.[0-9]{6}$/.test(navigation.code) && ["分时", "日线", "周线", "月线"].includes(navigation.interval)) {
+          syncIntervalButtonsUI();
+          if (/^(sh|sz|bj)\.[0-9]{6}$/.test(navigation.code) && ALL_INTERVALS.has(navigation.interval)) {
             openStock(navigation.code, navigation.name, { fromView: navigation.fromView, range: navigation.klineRange, restoreHistory: true });
           }
         }
@@ -646,8 +679,15 @@
       rememberNavigation(true);
     }
     document.querySelectorAll(".nav-tab").forEach((b) => {
-      b.classList.toggle("active", b.id === "navMarketButton" ? ["market", "live"].includes(view) : b.dataset.view === view);
+      b.classList.toggle("active", b.id === "navMarketButton" ? view === "market" : b.dataset.view === view);
     });
+    document.querySelectorAll(".nav-sub-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.view === view);
+    });
+    if (["market", "live"].includes(view)) {
+      $("navMarketGroup")?.classList.add("is-open");
+      $("navMarketButton")?.setAttribute("aria-expanded", "true");
+    }
     document.querySelectorAll(".view").forEach((el) => {
       el.classList.toggle("active", el.id === `view-${view}`);
     });
@@ -788,18 +828,35 @@
     $("navMarketButton").addEventListener("click", (e) => {
       e.stopPropagation();
       const menu = $("navMarketMenu");
-      const open = menu.classList.contains("hidden");
+      const group = $("navMarketGroup");
+      const collapsedDesktop = $("appShell")?.classList.contains("sidebar-collapsed") && !window.matchMedia("(max-width: 960px)").matches;
+      if (collapsedDesktop) {
+        // 52px 极简图标栏模式：向右轻弹子菜单方便点选大盘直播
+        const open = menu.classList.contains("hidden");
+        closeAllPopovers();
+        switchView("market");
+        if (open) {
+          const rect = $("navMarketButton").getBoundingClientRect();
+          const width = 128;
+          menu.style.width = `${width}px`;
+          menu.style.left = `${Math.min(rect.right + 6, window.innerWidth - width - 10)}px`;
+          menu.style.top = `${Math.max(50, Math.min(rect.top, window.innerHeight - 56))}px`;
+          menu.classList.remove("hidden");
+          $("navMarketButton").setAttribute("aria-expanded", "true");
+          if (e.detail === 0) $("navMarketLive").focus();
+        }
+        return;
+      }
+      // 展开侧栏模式：直接在「盘面监控」下方内嵌展开/收起子菜单，不遮挡右侧内容
       closeAllPopovers();
-      switchView("market");
-      if (open) {
-        const rect = $("navMarketButton").getBoundingClientRect();
-        const width = rect.width;
-        menu.style.width = `${width}px`;
-        menu.style.left = `${Math.max(10, Math.min(rect.left, window.innerWidth - width - 10))}px`;
-        menu.style.top = `${rect.bottom}px`;
-        menu.classList.remove("hidden");
+      if (state.view === "market" && group) {
+        const nextOpen = !group.classList.contains("is-open");
+        group.classList.toggle("is-open", nextOpen);
+        $("navMarketButton").setAttribute("aria-expanded", nextOpen ? "true" : "false");
+      } else {
+        group?.classList.add("is-open");
         $("navMarketButton").setAttribute("aria-expanded", "true");
-        if (e.detail === 0) $("navMarketLive").focus();
+        switchView("market");
       }
     });
     $("navMarketButton").addEventListener("keydown", (e) => {
@@ -817,8 +874,64 @@
       if (!$("navMarketMenu").classList.contains("hidden")) closeAllPopovers();
     }, { capture: true, passive: true });
     $("navTabs").addEventListener("click", (e) => {
-      const btn = e.target.closest(".nav-tab");
-      if (btn?.dataset.view) switchView(btn.dataset.view);
+      const btn = e.target.closest(".nav-tab, .nav-sub-tab");
+      if (btn?.dataset.view) {
+        switchView(btn.dataset.view);
+        closeMobileSidebar();
+      }
+    });
+
+    // 左侧导航栏展开 / 收起（桌面端 176px <-> 52px 图标条，窄屏 <=960px 抽屉模式）
+    const appShell = $("appShell");
+    const sidebarBackdrop = $("sidebarBackdrop");
+    const btnSidebarToggle = $("btnSidebarToggle");
+    const btnSidebarCollapse = $("btnSidebarCollapse");
+    const isNarrowViewport = () => window.matchMedia("(max-width: 960px)").matches;
+    const syncSidebarAria = () => {
+      if (!appShell || !btnSidebarToggle) return;
+      const expanded = isNarrowViewport()
+        ? appShell.classList.contains("sidebar-mobile-open")
+        : !appShell.classList.contains("sidebar-collapsed");
+      btnSidebarToggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+    };
+    const triggerChartsResize = () => {
+      window.dispatchEvent(new Event("resize"));
+      setTimeout(() => window.dispatchEvent(new Event("resize")), 210);
+    };
+    const closeMobileSidebar = () => {
+      if (!appShell) return;
+      appShell.classList.remove("sidebar-mobile-open");
+      sidebarBackdrop?.classList.add("hidden");
+      syncSidebarAria();
+    };
+    const toggleSidebar = () => {
+      if (!appShell) return;
+      closeAllPopovers();
+      if (isNarrowViewport()) {
+        const open = !appShell.classList.contains("sidebar-mobile-open");
+        appShell.classList.toggle("sidebar-mobile-open", open);
+        sidebarBackdrop?.classList.toggle("hidden", !open);
+      } else {
+        const collapsed = !appShell.classList.contains("sidebar-collapsed");
+        appShell.classList.toggle("sidebar-collapsed", collapsed);
+        try { localStorage.setItem("kr_sidebar_collapsed", collapsed ? "1" : "0"); } catch (_) {}
+        triggerChartsResize();
+      }
+      syncSidebarAria();
+    };
+    try {
+      if (appShell && localStorage.getItem("kr_sidebar_collapsed") === "1") {
+        appShell.classList.add("sidebar-collapsed");
+      }
+    } catch (_) {}
+    syncSidebarAria();
+    btnSidebarToggle?.addEventListener("click", toggleSidebar);
+    btnSidebarCollapse?.addEventListener("click", toggleSidebar);
+    $("btnSidebarMobileClose")?.addEventListener("click", closeMobileSidebar);
+    sidebarBackdrop?.addEventListener("click", closeMobileSidebar);
+    window.addEventListener("resize", () => {
+      if (!isNarrowViewport()) closeMobileSidebar();
+      else syncSidebarAria();
     });
 
     $("shIndexBtn").addEventListener("click", () => {
@@ -1041,24 +1154,23 @@
       runScreen();
     });
 
-    // Intervals (分时 / 日线 / 周线 / 月线)
-    $("intervalGroup").addEventListener("click", (e) => {
-      const btn = e.target.closest(".tb-btn");
-      if (!btn || btn.dataset.interval === state.interval) return;
-      state.interval = btn.dataset.interval;
-      if (state.interval === "分时" && state.klineRange?.end && state.klineRange.end < marketToday()) {
+    // Intervals (分时 / 日线 / 周线 / 月线 / 五日 / 更多: 120分~1分 / 年K)
+    const selectInterval = (nextIv) => {
+      if (!nextIv || !ALL_INTERVALS.has(nextIv)) return;
+      closeIntervalMorePop();
+      if (nextIv === state.interval) return;
+      state.interval = nextIv;
+      if ((nextIv === "分时" || nextIv === "五日" || isMinuteInterval(nextIv)) && state.klineRange?.end && state.klineRange.end < marketToday()) {
         state.klineRange = null;
         $("btnToggleTermFlow").disabled = false;
-        showToast("已退出历史回看，显示最新分时行情");
+        showToast(`已退出历史回看，显示最新${nextIv}行情`);
       }
       state.diagReqSeq++;
       state.diagData = null;
       syncDiagSummaryBadges(null);
       savePrefs();
       rememberNavigation();
-      $("intervalGroup").querySelectorAll(".tb-btn").forEach((b) => {
-        b.classList.toggle("active", b === btn);
-      });
+      syncIntervalButtonsUI();
       syncToolbarModeUI();
       if (state.currentCode) {
         const codeNow = state.currentCode;
@@ -1068,11 +1180,43 @@
               loadDiagnosis(codeNow, "日线", false);
             }
           });
+        } else if (state.interval === "五日") {
+          stopIntradayPolling();
+          loadFiveday(codeNow, state.currentName).then(() => {
+            if (state.currentCode === codeNow && state.interval === "五日") {
+              loadDiagnosis(codeNow, "日线", false);
+            }
+          });
         } else {
           stopIntradayPolling();
           loadKline(codeNow, state.currentName);
         }
       }
+    };
+
+    $("intervalGroup").addEventListener("click", (e) => {
+      const moreBtn = e.target.closest("#intervalMoreBtn");
+      if (moreBtn) {
+        e.stopPropagation();
+        const pop = $("intervalMorePop");
+        if (!pop) return;
+        const willOpen = pop.classList.contains("hidden");
+        pop.classList.toggle("hidden", !willOpen);
+        moreBtn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+        return;
+      }
+      const opt = e.target.closest(".tb-more-opt[data-interval]");
+      if (opt) {
+        selectInterval(opt.dataset.interval);
+        return;
+      }
+      const btn = e.target.closest(".tb-btn[data-interval]");
+      if (btn) selectInterval(btn.dataset.interval);
+    });
+
+    document.addEventListener("click", (e) => {
+      const wrap = $("intervalMoreWrap");
+      if (wrap && !wrap.contains(e.target)) closeIntervalMorePop();
     });
 
     const syncAuctionToggleUI = () => {
@@ -3118,8 +3262,141 @@
     };
   }
 
+  // ==================== 神奇九转 (TD Sequential 9-Setup) ====================
+  function computeTdNine(bars) {
+    // 同花顺标准神奇九转：连续 close[i] < close[i-4] 记低九(1..9)，> 记高九(1..9)；
+    // 满 9 后如继续满足则从 1 重新计数；仅展示完整 1..9 序列与末尾仍在延续的最新序列，避免短序列噪点。
+    if (!Array.isArray(bars) || bars.length < 5) return [];
+    const out = [];
+    let upRun = [];
+    let dnRun = [];
+    const flush = (run, dir, keepIncomplete) => {
+      if (!run.length) return;
+      if (run.length === 9 || keepIncomplete) {
+        for (let k = 0; k < run.length; k++) {
+          out.push({ idx: run[k], count: k + 1, dir });
+        }
+      }
+    };
+    for (let i = 4; i < bars.length; i++) {
+      const cur = Number(bars[i]?.close);
+      const ref = Number(bars[i - 4]?.close);
+      if (!Number.isFinite(cur) || !Number.isFinite(ref)) {
+        flush(upRun, "up", false); upRun = [];
+        flush(dnRun, "down", false); dnRun = [];
+        continue;
+      }
+      if (cur > ref) {
+        upRun.push(i);
+        if (upRun.length === 9) { flush(upRun, "up", false); upRun = []; }
+      } else {
+        flush(upRun, "up", false); upRun = [];
+      }
+      if (cur < ref) {
+        dnRun.push(i);
+        if (dnRun.length === 9) { flush(dnRun, "down", false); dnRun = []; }
+      } else {
+        flush(dnRun, "down", false); dnRun = [];
+      }
+    }
+    flush(upRun, "up", true);
+    flush(dnRun, "down", true);
+    return out;
+  }
+
+  function createTdNinePrimitive(chart, series, bars, items) {
+    let requestUpdateCb = null;
+    const renderer = {
+      draw(target) {
+        if (!state.overlays.has("九转") || !items.length) return;
+        target.useMediaCoordinateSpace(({ context: g, mediaSize }) => {
+          const W = mediaSize.width;
+          const H = mediaSize.height;
+          if (W < 40 || H < 40) return;
+          const ts = chart.timeScale();
+          const range = ts.getVisibleLogicalRange();
+          const minIdx = range ? Math.max(0, Math.floor(range.from) - 2) : 0;
+          const maxIdx = range ? Math.min(bars.length - 1, Math.ceil(range.to) + 2) : bars.length - 1;
+          const dark = state.theme !== "light";
+
+          g.save();
+          g.beginPath();
+          g.rect(0, 0, W, H);
+          g.clip();
+          g.textAlign = "center";
+          g.textBaseline = "middle";
+
+          for (const it of items) {
+            if (it.idx < minIdx || it.idx > maxIdx) continue;
+            const b = bars[it.idx];
+            if (!b) continue;
+            const x = ts.logicalToCoordinate(it.idx);
+            const rawY = series.priceToCoordinate(it.dir === "up" ? b.high : b.low);
+            if (x === null || rawY === null || !Number.isFinite(x) || !Number.isFinite(rawY)) continue;
+            if (x < -12 || x > W + 12) continue;
+
+            const isNine = it.count === 9;
+            const sz = isNine ? 15 : 13;
+            const half = sz * 0.5;
+            const y = it.dir === "up"
+              ? Math.max(half + 2, rawY - half - 4)
+              : Math.min(H - half - 2, rawY + half + 4);
+            const rx = Math.round(x - half);
+            const ry = Math.round(y - half);
+
+            let bg, fg, bd;
+            if (it.dir === "down") {
+              if (isNine) {
+                bg = "#ef4444"; fg = "#ffffff"; bd = "#dc2626";
+              } else {
+                bg = dark ? "rgba(245, 158, 11, 0.24)" : "#fef3c7";
+                fg = dark ? "#fbbf24" : "#b45309";
+                bd = dark ? "rgba(251, 191, 36, 0.42)" : "#fcd34d";
+              }
+            } else {
+              if (isNine) {
+                bg = "#10b981"; fg = "#ffffff"; bd = "#059669";
+              } else {
+                bg = dark ? "rgba(16, 185, 129, 0.22)" : "#d1fae5";
+                fg = dark ? "#34d399" : "#047857";
+                bd = dark ? "rgba(52, 211, 153, 0.42)" : "#6ee7b7";
+              }
+            }
+
+            g.beginPath();
+            const rr = 3;
+            g.moveTo(rx + rr, ry);
+            g.arcTo(rx + sz, ry, rx + sz, ry + sz, rr);
+            g.arcTo(rx + sz, ry + sz, rx, ry + sz, rr);
+            g.arcTo(rx, ry + sz, rx, ry, rr);
+            g.arcTo(rx, ry, rx + sz, ry, rr);
+            g.closePath();
+            g.fillStyle = bg;
+            g.fill();
+            g.strokeStyle = bd;
+            g.lineWidth = 0.8;
+            g.stroke();
+
+            g.font = `${isNine ? "700 10.5px" : "600 9.5px"} ui-monospace, SFMono-Regular, Menlo, monospace`;
+            g.fillStyle = fg;
+            g.fillText(String(it.count), rx + half, ry + half + 0.5);
+          }
+          g.restore();
+        });
+      },
+    };
+    const view = { zOrder: () => "top", renderer: () => renderer };
+    return {
+      attached({ requestUpdate }) { requestUpdateCb = requestUpdate; },
+      detached() { requestUpdateCb = null; },
+      updateAllViews() {},
+      paneViews() { return [view]; },
+      requestUpdate() { requestUpdateCb?.(); },
+    };
+  }
+
   function renderIndicatorChips() {
-    const overlays = state.bootstrap.main_overlays || ["MA", "EMA", "BOLL", "BBI", "SAR", "KC"];
+    const overlays = state.bootstrap.main_overlays || ["MA", "EMA", "BOLL", "BBI", "SAR", "KC", "九转"];
     const subs = state.bootstrap.sub_indicators || ["VOL", "MACD", "KDJ", "RSI", "WR", "CCI", "OBV", "ATR"];
 
     const ovHost = $("overlayChips");
@@ -3156,15 +3433,19 @@
   // ==================== OPEN STOCK & K-LINE / INTRADAY CHART ====================
   function syncToolbarModeUI() {
     const isMin = state.interval === "分时";
-    $("klineIndWrap").classList.toggle("hidden", isMin);
-    $("drawPickerWrap").classList.toggle("hidden", isMin);
-    $("klineEndWrap").classList.toggle("hidden", isMin);
+    const isFive = state.interval === "五日";
+    const isLine = isMin || isFive;
+    const isMinK = isMinuteInterval();
+    $("klineIndWrap").classList.toggle("hidden", isLine);
+    $("drawPickerWrap").classList.toggle("hidden", isLine || isMinK);
+    $("btnToggleChipPeak")?.classList.toggle("hidden", !isCyqInterval());
+    $("klineEndWrap").classList.toggle("hidden", isLine || isMinK);
     $("intradayToolbarMeta").classList.toggle("hidden", !isMin);
-    $("klineZoomControls").classList.toggle("hidden", isMin || !state.chart);
+    $("klineZoomControls").classList.toggle("hidden", isLine || !state.chart);
   }
 
   function syncKlineZoomUI() {
-    const scale = state.interval === "分时" ? null : state.chart?.timeScale();
+    const scale = (state.interval === "分时" || state.interval === "五日") ? null : state.chart?.timeScale();
     const range = scale?.getVisibleLogicalRange();
     const count = state.klineData?.bars?.length || 0;
     const maxSpan = count + (hasProjectionDraw() ? 14 : 4);
@@ -3378,9 +3659,9 @@
     renderProfileStrip(null);
     state.klineRange = opts.range || (opts.useScanRange ? state.scanRange : null);
     const historical = state.klineRange?.end && state.klineRange.end < marketToday();
-    if (historical && state.interval === "分时") {
+    if (historical && (state.interval === "分时" || state.interval === "五日" || isMinuteInterval())) {
       state.interval = "日线";
-      $("intervalGroup").querySelectorAll(".tb-btn").forEach(b => b.classList.toggle("active", b.dataset.interval === state.interval));
+      syncIntervalButtonsUI();
     }
     if (historical && state.tfOpen) toggleTermFlow(false);
     $("btnToggleTermFlow").disabled = Boolean(historical);
@@ -3411,6 +3692,9 @@
     loadStockProfile(code);
     if (state.interval === "分时") {
       await loadIntraday(code, name, false);
+      if (state.currentCode === code) loadDiagnosis(code, "日线", false);
+    } else if (state.interval === "五日") {
+      await loadFiveday(code, name);
       if (state.currentCode === code) loadDiagnosis(code, "日线", false);
     } else {
       stopIntradayPolling();
@@ -3852,8 +4136,11 @@
 
   function clearPriceChart(message = "") {
     clearTimeout(state.fitTimer);
+    window.KrChipPeak?.detach();
     state.intradayCtx = null;
     state.drawPrimitive = null;
+    state.tdNinePrimitive = null;
+    state.tdNineByTime.clear();
     state.lastLegendTime = null;
     state.barByTime.clear();
     state.prevCloseByTime.clear();
@@ -4969,8 +5256,228 @@
       if (ctx === state.intradayCtx && ctx.hasAuc) drawAuctionCanvas(ctx);
     });
     state.chartResizeObs.observe(scrollWrap);
+    state.chartResizeObs.observe(mount);
     requestAnimationFrame(fitStandardDay);
     state.fitTimer = setTimeout(fitStandardDay, 80);
+  }
+
+  async function loadFiveday(code, name) {
+    const seq = ++state.klineReqSeq;
+    state.klineData = null;
+    state.intradayData = null;
+    state.fivedayData = null;
+    state.lastLiveOb = null;
+    clearPriceChart("正在加载五日分时…");
+    renderTickerStrip({ code, name, ticker: {} });
+    setChartLoading(true);
+    try {
+      const data = await apiJson(`/api/fiveday/${encodeURIComponent(code)}`, { signal: state.stockAbortCtrl?.signal }, 12000);
+      if (seq !== state.klineReqSeq || state.interval !== "五日" || code !== state.currentCode) return;
+      if (data.code !== code || !Array.isArray(data.points)) throw new Error("五日分时返回数据无效");
+      state.fivedayData = data;
+      state.currentName = data.name || name || code;
+      renderTickerStrip(data);
+      renderFivedayChart(data);
+    } catch (err) {
+      if (seq === state.klineReqSeq) {
+        clearPriceChart(`五日分时加载失败：${err.message}`);
+        showToast(err.message, true);
+      }
+    } finally {
+      if (seq === state.klineReqSeq) setChartLoading(false);
+    }
+  }
+
+  function renderFivedayChart(data) {
+    const mount = $("chartMount");
+    const scrollWrap = $("chartScrollWrap");
+    clearPriceChart();
+
+    const pts = data.points || [];
+    const days = data.days || [];
+    const metaEl = $("chartRangeMeta");
+    if (metaEl) {
+      metaEl.textContent = days.length ? `近 ${days.length} 日分时 · ${days[0].date.slice(5)}~${days[days.length - 1].date.slice(5)}` : "";
+    }
+    if (!pts.length || typeof LightweightCharts === "undefined") {
+      clearPriceChart(typeof LightweightCharts === "undefined" ? "图表组件未能加载，请刷新页面" : "暂无五日分时数据");
+      return;
+    }
+
+    const p = intradayPalette();
+    const dark = state.theme !== "light";
+    const wrapH = chartViewportHeight(scrollWrap);
+    mount.style.height = wrapH + "px";
+
+    const byTs = new Map();
+    const dayTickByTs = new Map();
+    const dayStartIdxs = [];
+    for (let d = 0; d < days.length; d++) {
+      if (d > 0) dayStartIdxs.push(days[d].start_idx);
+      const midIdx = days[d].start_idx + Math.floor((days[d].count || 1) * 0.5);
+      dayTickByTs.set(midIdx * 60, days[d].date.slice(5));
+    }
+
+    const priceData = [];
+    const avgData = [];
+    const volData = [];
+    for (let i = 0; i < pts.length; i++) {
+      const pt = pts[i];
+      const ts = i * 60;
+      byTs.set(ts, pt);
+      priceData.push({ time: ts, value: pt.price });
+      if (finiteNumber(pt.avg) !== null) avgData.push({ time: ts, value: pt.avg });
+      const prevPx = i > 0 ? pts[i - 1].price : (data.prev_close || pt.price);
+      volData.push({ time: ts, value: pt.volume || 0, color: pt.price >= prevPx ? p.volUp : p.volDown });
+    }
+
+    const chart = LightweightCharts.createChart(mount, {
+      autoSize: true,
+      handleScroll: false,
+      handleScale: false,
+      layout: {
+        background: { color: p.bg },
+        textColor: p.text,
+        fontSize: 11,
+        fontFamily: "'Inter', -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif",
+        attributionLogo: false,
+        panes: { enableResize: true, separatorColor: p.sep, separatorHoverColor: p.sepHover },
+      },
+      grid: { vertLines: { visible: false }, horzLines: { color: p.grid } },
+      crosshair: {
+        mode: LightweightCharts.CrosshairMode.Normal,
+        vertLine: { color: p.crosshair, width: 1, style: LightweightCharts.LineStyle.Dashed, labelBackgroundColor: p.labelBg },
+        horzLine: { color: p.crosshair, width: 1, style: LightweightCharts.LineStyle.Dashed, labelBackgroundColor: p.labelBg },
+      },
+      rightPriceScale: { borderColor: p.border, scaleMargins: { top: 0.06, bottom: 0.06 } },
+      timeScale: {
+        borderColor: p.border,
+        timeVisible: true,
+        secondsVisible: false,
+        tickMarkFormatter: (t) => dayTickByTs.get(Math.round(Number(t))) || (byTs.get(Math.round(Number(t)))?.date?.slice(5) || ""),
+      },
+      localization: {
+        locale: "zh-CN",
+        timeFormatter: (t) => byTs.get(Math.round(Number(t)))?.label || "",
+      },
+    });
+    state.chart = chart;
+
+    const priceSeries = chart.addSeries(LightweightCharts.AreaSeries, {
+      lineColor: p.priceLine,
+      lineWidth: 1.6,
+      topColor: p.priceTop,
+      bottomColor: p.priceBottom,
+      priceLineVisible: false,
+      lastValueVisible: true,
+      priceFormat: { type: "price", precision: 2, minMove: 0.01 },
+    }, 0);
+    priceSeries.setData(priceData);
+
+    // 每日竖向分隔虚线图元
+    if (dayStartIdxs.length && typeof priceSeries.attachPrimitive === "function") {
+      const divPrimitive = {
+        paneViews: () => [{
+          zOrder: () => "bottom",
+          renderer: () => ({
+            draw(target) {
+              target.useMediaCoordinateSpace(({ context: g, mediaSize }) => {
+                const ts = chart.timeScale();
+                g.save();
+                g.strokeStyle = dark ? "rgba(148, 163, 184, 0.24)" : "rgba(100, 116, 139, 0.26)";
+                g.lineWidth = 1;
+                g.setLineDash([3, 3]);
+                for (const idx of dayStartIdxs) {
+                  const x = ts.logicalToCoordinate(idx);
+                  if (x !== null && Number.isFinite(x)) {
+                    const xs = Math.round(x) + 0.5;
+                    g.beginPath();
+                    g.moveTo(xs, 0);
+                    g.lineTo(xs, mediaSize.height);
+                    g.stroke();
+                  }
+                }
+                g.restore();
+              });
+            },
+          }),
+        }],
+      };
+      priceSeries.attachPrimitive(divPrimitive);
+    }
+
+    if (finiteNumber(data.prev_close) !== null) {
+      priceSeries.createPriceLine({
+        price: data.prev_close,
+        color: p.prevLine,
+        lineWidth: 1,
+        lineStyle: LightweightCharts.LineStyle.Dashed,
+        axisLabelVisible: true,
+        title: "基准",
+      });
+    }
+
+    if (avgData.length) {
+      const avgSeries = chart.addSeries(LightweightCharts.LineSeries, {
+        color: p.avgLine,
+        lineWidth: 1.2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+      }, 0);
+      avgSeries.setData(avgData);
+    }
+
+    const volSeries = chart.addSeries(LightweightCharts.HistogramSeries, {
+      priceFormat: { type: "volume" },
+      priceLineVisible: false,
+      lastValueVisible: false,
+    }, 1);
+    volSeries.setData(volData);
+
+    const panes = chart.panes();
+    if (panes.length >= 2) {
+      panes[0].setHeight(Math.round(wrapH * 0.74));
+      panes[1].setHeight(Math.max(64, wrapH - Math.round(wrapH * 0.74)));
+    }
+    chart.timeScale().fitContent();
+
+    const basePrev = finiteNumber(data.prev_close);
+    const updateFiveLegend = (pt) => {
+      if (!pt) return;
+      const chg = basePrev > 0 ? (pt.price / basePrev - 1) * 100 : null;
+      const cls = pctClass(chg);
+      $("crosshairLegend").innerHTML = [
+        `<span class="lg-item"><strong>${escHtml(pt.label)}</strong></span>`,
+        `<span class="lg-item"><span class="lg-k">现价</span><span class="${cls}">${fmtTradePrice(pt.price)} ${fmtPct(chg)}</span></span>`,
+        `<span class="lg-item" style="color:${p.avgLine}">均价 ${fmtNum(pt.avg, 2)}</span>`,
+        `<span class="lg-item"><span class="lg-k">量</span>${fmtVol(pt.volume)}</span>`,
+      ].join("");
+    };
+    const lastPt = pts[pts.length - 1];
+    updateFiveLegend(lastPt);
+
+    chart.subscribeCrosshairMove((param) => {
+      const pt = param && param.time !== undefined ? byTs.get(Math.round(Number(param.time))) : null;
+      updateFiveLegend(pt || lastPt);
+    });
+
+    state.chartResizeObs = new ResizeObserver(() => {
+      cancelAnimationFrame(state.resizeRaf);
+      state.resizeRaf = requestAnimationFrame(() => {
+        if (!state.chart || state.interval !== "五日") return;
+        const nextH = chartViewportHeight(scrollWrap);
+        mount.style.height = nextH + "px";
+        const ps = state.chart.panes();
+        if (ps.length >= 2) {
+          ps[0].setHeight(Math.round(nextH * 0.74));
+          ps[1].setHeight(Math.max(64, nextH - Math.round(nextH * 0.74)));
+        }
+        state.chart.timeScale().fitContent();
+      });
+    });
+    state.chartResizeObs.observe(scrollWrap);
+    state.chartResizeObs.observe(mount);
   }
 
   async function loadKline(code, name) {
@@ -4997,7 +5504,8 @@
       renderChart(data);
       const warning = data.data_warnings?.find(item => !item.includes("采用已取得的周期快照"));
       if (warning) showToast(dataNotice(warning) || "部分行情暂不可用，当前展示可用数据。", true);
-      loadDiagnosis(code, interval, false);
+      const diagInterval = (interval === "日线" || interval === "周线" || interval === "月线") ? interval : (interval === "年K" ? "月线" : "日线");
+      loadDiagnosis(code, diagInterval, false);
     } catch (err) {
       if (seq === state.klineReqSeq) {
         clearPriceChart(`K 线行情加载失败：${err.message}`);
@@ -5129,11 +5637,21 @@
     clearPriceChart();
 
     const bars = data.bars || [];
+    const isMinK = Boolean(data.is_minute || isMinuteInterval(data.interval));
+    const fmtMinTs = (t) => {
+      const d = new Date(Number(t) * 1000);
+      if (Number.isNaN(d.getTime())) return "";
+      const mo = String(d.getUTCMonth() + 1).padStart(2, "0");
+      const da = String(d.getUTCDate()).padStart(2, "0");
+      const hh = String(d.getUTCHours()).padStart(2, "0");
+      const mm = String(d.getUTCMinutes()).padStart(2, "0");
+      return `${mo}-${da} ${hh}:${mm}`;
+    };
     const metaEl = $("chartRangeMeta");
     if (metaEl) {
       if (bars.length > 0) {
-        const d0 = bars[0].time.slice(0, 7);
-        const d1 = bars[bars.length - 1].time.slice(0, 7);
+        const d0 = isMinK ? String(bars[0].time_label || "").slice(5, 16) : String(bars[0].time).slice(0, 7);
+        const d1 = isMinK ? String(bars[bars.length - 1].time_label || "").slice(5, 16) : String(bars[bars.length - 1].time).slice(0, 7);
         metaEl.textContent = `${bars.length} 根 · ${d0}~${d1}`;
       } else {
         metaEl.textContent = "";
@@ -5189,14 +5707,17 @@
       },
       timeScale: {
         borderColor: p.border,
-        timeVisible: false,
+        timeVisible: isMinK,
+        secondsVisible: false,
         fixLeftEdge: true,
         fixRightEdge: !hasProjectionDraw(),
         rightOffset: hasProjectionDraw() ? 14 : 4,
         barSpacing: bars.length > 150 ? 6 : 9,
+        ...(isMinK ? { tickMarkFormatter: (t) => fmtMinTs(t) } : {}),
       },
       localization: {
         locale: "zh-CN",
+        ...(isMinK ? { timeFormatter: (t) => fmtMinTs(t) } : {}),
       },
     });
     state.chart = chart;
@@ -5258,6 +5779,17 @@
     state.drawPrimitive = createAnalysisPrimitive(chart, candle);
     if (typeof candle.attachPrimitive === "function") {
       candle.attachPrimitive(state.drawPrimitive);
+    }
+    // 挂载神奇九转 (TD Sequential 9-Setup) Canvas 小方标（全 K 线周期通用）
+    const tdItems = computeTdNine(bars);
+    state.tdNineByTime.clear();
+    for (const it of tdItems) {
+      const b = bars[it.idx];
+      if (b) state.tdNineByTime.set(b.time, it);
+    }
+    state.tdNinePrimitive = createTdNinePrimitive(chart, candle, bars, tdItems);
+    if (typeof candle.attachPrimitive === "function") {
+      candle.attachPrimitive(state.tdNinePrimitive);
     }
     syncDrawUI();
 
@@ -5360,8 +5892,8 @@
     state.paneSubMap = paneSubMap;
     applyPaneHeights(totalH);
 
-    // Default visible window: 日线/周线默认展示近 110 根（左拖或滚轮可看全部多年历史），月线直接展示近 140 月/全景
-    const defaultSpan = state.interval === "月线" ? 140 : 110;
+    // Default visible window: 分钟线默认近 90 根看清九转结构，日/周线近 110 根，月/年线近 140 根
+    const defaultSpan = isMinK ? 90 : (state.interval === "月线" || state.interval === "年K" ? 140 : 110);
     const rightPad = hasProjectionDraw() ? 14 : 4;
     state.isFullZoom = false;
     if (bars.length > defaultSpan + 5) {
@@ -5370,16 +5902,22 @@
       chart.timeScale().fitContent();
       if (hasProjectionDraw()) chart.timeScale().scrollToPosition(14, false);
     }
-    chart.timeScale().subscribeVisibleLogicalRangeChange(syncKlineZoomUI);
+    chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
+      syncKlineZoomUI();
+      if (isCyqInterval(data.interval)) window.KrChipPeak?.onRangeChange();
+    });
     syncKlineZoomUI();
 
     // Create subpane floating legends & update for latest bar
     const latestBar = bars[bars.length - 1];
     updateLegends(latestBar, paneSubMap);
+    if (isCyqInterval(data.interval)) window.KrChipPeak?.attach(chart, candle, data);
+    else window.KrChipPeak?.detach();
 
     chart.subscribeCrosshairMove((param) => {
-      const b = param && param.time ? state.barByTime.get(param.time) : null;
+      const b = param && param.time !== undefined ? state.barByTime.get(param.time) : null;
       updateLegends(b || latestBar, paneSubMap);
+      if (isCyqInterval(data.interval)) window.KrChipPeak?.onCrosshair(b ? b.time : null);
     });
 
     state.chartResizeObs = new ResizeObserver(() => {
@@ -5387,6 +5925,7 @@
       state.resizeRaf = requestAnimationFrame(() => resizeChart());
     });
     state.chartResizeObs.observe(scrollWrap);
+    state.chartResizeObs.observe(mount);
     mount.onpointerup = () => requestAnimationFrame(() => positionSubpaneLegends(state.paneSubMap));
     requestAnimationFrame(() => positionSubpaneLegends(state.paneSubMap));
     setTimeout(() => positionSubpaneLegends(state.paneSubMap), 80);
@@ -5465,8 +6004,14 @@
     }
     updateSubLayoutUI(wrapH, h, activeSubs.length);
     applyPaneHeights(h);
-    requestAnimationFrame(() => positionSubpaneLegends(state.paneSubMap));
-    setTimeout(() => positionSubpaneLegends(state.paneSubMap), 80);
+    requestAnimationFrame(() => {
+      positionSubpaneLegends(state.paneSubMap);
+      window.KrChipPeak?.redraw();
+    });
+    setTimeout(() => {
+      positionSubpaneLegends(state.paneSubMap);
+      window.KrChipPeak?.redraw();
+    }, 80);
   }
 
   function updateLegends(bar, paneSubMap) {
@@ -5487,12 +6032,15 @@
     const chg = prev > 0 ? (bar.close / prev - 1) * 100 : null;
     const cls = pctClass(chg);
 
+    const isMinK = Boolean(state.klineData?.is_minute || isMinuteInterval());
+    const timeText = bar.time_label || String(bar.time);
+    const adjPrefix = (state.currentCode === "sh.000001" || isMinK) ? "" : "复权 ";
     const parts = [
-      `<span class="lg-item"><strong>${escHtml(bar.time)}</strong></span>`,
+      `<span class="lg-item"><strong>${escHtml(timeText)}</strong></span>`,
       `<span class="lg-item"><span class="lg-k">开</span><span class="${cls}">${fmtNum(bar.open, 2)}</span></span>`,
       `<span class="lg-item"><span class="lg-k">高</span><span class="${cls}">${fmtNum(bar.high, 2)}</span></span>`,
       `<span class="lg-item"><span class="lg-k">低</span><span class="${cls}">${fmtNum(bar.low, 2)}</span></span>`,
-      `<span class="lg-item"><span class="lg-k">收</span><span class="${cls}">${fmtTradePrice(bar.close)} · ${state.currentCode === "sh.000001" ? "" : "复权 "}${fmtPct(chg)}</span></span>`,
+      `<span class="lg-item"><span class="lg-k">收</span><span class="${cls}">${fmtTradePrice(bar.close)} · ${adjPrefix}${fmtPct(chg)}</span></span>`,
     ];
 
     const p = chartPalette();
@@ -5530,6 +6078,13 @@
       parts.push(
         `<span class="lg-item" style="color:${p.violet}">KC ${fmtNum(bar.kc_up, 2)}/${fmtNum(bar.kc_dn, 2)}</span>`
       );
+    }
+    if (state.overlays.has("九转")) {
+      const td = state.tdNineByTime.get(bar.time);
+      if (td) {
+        const tdCol = td.dir === "down" ? (td.count === 9 ? "#ef4444" : p.gold) : (td.count === 9 ? "#10b981" : p.cyan);
+        parts.push(`<span class="lg-item" style="color:${tdCol};font-weight:600">${td.dir === "down" ? "低九" : "高九"} ${td.count}</span>`);
+      }
     }
     $("crosshairLegend").innerHTML = parts.join("");
 
@@ -6152,9 +6707,7 @@
       // 点开异动股时自动切到「分时」直接看盘中拉升波形
       if (state.interval !== "分时") {
         state.interval = "分时";
-        $("intervalGroup").querySelectorAll(".tb-btn").forEach((b) => {
-          b.classList.toggle("active", b.dataset.interval === "分时");
-        });
+        syncIntervalButtonsUI();
         syncToolbarModeUI();
       }
       openStock(card.dataset.code, card.dataset.name, { useScanRange: false });
@@ -6419,9 +6972,7 @@
       switchView("terminal");
       if (state.interval !== "分时") {
         state.interval = "分时";
-        $("intervalGroup").querySelectorAll(".tb-btn").forEach((b) => {
-          b.classList.toggle("active", b.dataset.interval === "分时");
-        });
+        syncIntervalButtonsUI();
         syncToolbarModeUI();
       }
       openStock(tr.dataset.code, tr.dataset.name, { useScanRange: false, fromView: "auction" });
@@ -6879,9 +7430,7 @@
       switchView("terminal");
       if (state.interval !== "分时") {
         state.interval = "分时";
-        $("intervalGroup").querySelectorAll(".tb-btn").forEach((b) => {
-          b.classList.toggle("active", b.dataset.interval === "分时");
-        });
+        syncIntervalButtonsUI();
         syncToolbarModeUI();
       }
       openStock(tr.dataset.code, tr.dataset.name, { useScanRange: false, fromHot: true });
@@ -7104,9 +7653,7 @@
     switchView("terminal");
     if (state.interval !== "分时") {
       state.interval = "分时";
-      $("intervalGroup")?.querySelectorAll(".tb-btn").forEach((b) => {
-        b.classList.toggle("active", b.dataset.interval === "分时");
-      });
+      syncIntervalButtonsUI();
       syncToolbarModeUI();
     }
     openStock(code, name || code, { useScanRange: false, fromView: "leaders" });

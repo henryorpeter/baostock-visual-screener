@@ -247,6 +247,91 @@
     txt.textContent = `健康度 ${score} · ${nodeTxt} · ${logs.length} 条告警 · 库 ${Number(data.db_mb || 0).toFixed(1)} MB`;
   }
 
+  function renderHithinkStatus(ht) {
+    if (typeof document === "undefined" || !ht || typeof ht !== "object") return;
+    const chk = document.getElementById("htEnabled");
+    const note = document.getElementById("htStatusNote");
+    if (chk) chk.checked = ht.enabled !== false;
+    if (note) {
+      const srcMap = { settings: "页面保存", env: "环境变量", none: "未配置" };
+      const keyPart = ht.configured ? `密钥 ${ht.masked_key || "***"}（${srcMap[ht.source] || ht.source}）` : "未配置密钥";
+      note.textContent = `${keyPart} · ${ht.state_label || ""}`;
+      note.classList.toggle("is-err", ht.state === "auth_error");
+    }
+  }
+
+  async function refreshHithink() {
+    try {
+      const ht = await fetchJson("/api/system/hithink");
+      renderHithinkStatus(ht);
+      return ht;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function saveHithink(clearKey = false) {
+    if (busy) return;
+    busy = true;
+    const note = document.getElementById("htStatusNote");
+    try {
+      const keyInp = document.getElementById("htApiKey");
+      const chk = document.getElementById("htEnabled");
+      const body = {
+        enabled: chk ? Boolean(chk.checked) : true,
+        clear_key: Boolean(clearKey),
+      };
+      if (!clearKey && keyInp && keyInp.value.trim()) {
+        body.api_key = keyInp.value.trim();
+      }
+      const res = await fetchJson("/api/system/hithink", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (keyInp) keyInp.value = "";
+      renderHithinkStatus(res);
+      if (note) note.textContent = `${clearKey ? "已清除本地密钥 · " : "配置已保存 · "}${note.textContent}`;
+    } catch (err) {
+      if (note) {
+        note.textContent = `保存失败：${err.message}`;
+        note.classList.add("is-err");
+      }
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function testHithink() {
+    if (busy) return;
+    busy = true;
+    const note = document.getElementById("htStatusNote");
+    if (note) {
+      note.classList.remove("is-err");
+      note.textContent = "正在测试同花顺 Financial-API 连通性…";
+    }
+    try {
+      const keyInp = document.getElementById("htApiKey");
+      const body = keyInp && keyInp.value.trim() ? { api_key: keyInp.value.trim() } : {};
+      const res = await fetchJson("/api/system/hithink/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (note) {
+        note.textContent = res.message || (res.ok ? "连接成功" : "连接失败");
+        note.classList.toggle("is-err", !res.ok);
+      }
+    } catch (err) {
+      if (note) {
+        note.textContent = `测试失败：${err.message}`;
+        note.classList.add("is-err");
+      }
+    } finally {
+      busy = false;
+    }
+  }
+
   async function refreshHealth() {
     const host = typeof document !== "undefined" ? document.getElementById("sysHealthHost") : null;
     const btn = typeof document !== "undefined" ? document.getElementById("btnSysRefreshHealth") : null;
@@ -254,6 +339,7 @@
     try {
       const data = await fetchJson("/api/system/health");
       updateSummaryBar(data);
+      if (data && data.hithink) renderHithinkStatus(data.hithink);
       if (host) renderSystemHealth(host, data);
       return data;
     } catch (err) {
@@ -380,6 +466,30 @@
       if (file) restoreBackupFile(file);
     });
     document.getElementById("btnSysPruneCache")?.addEventListener("click", pruneCache);
+    document.getElementById("btnHtSave")?.addEventListener("click", () => saveHithink(false));
+    document.getElementById("btnHtClear")?.addEventListener("click", () => saveHithink(true));
+    document.getElementById("btnHtTest")?.addEventListener("click", testHithink);
+    refreshHithink();
+    // 设置页左侧分组导航切换
+    const navBtns = document.querySelectorAll("#settingsNav .settings-nav-btn[data-settings-tab]");
+    const panes = document.querySelectorAll("#view-cache .settings-pane[data-settings-pane]");
+    const activateSettingsTab = (tab) => {
+      if (!tab) return;
+      navBtns.forEach((b) => {
+        const on = b.dataset.settingsTab === tab;
+        b.classList.toggle("active", on);
+        b.setAttribute("aria-selected", on ? "true" : "false");
+      });
+      panes.forEach((p) => p.classList.toggle("active", p.dataset.settingsPane === tab));
+      try { sessionStorage.setItem("kr_settings_tab", tab); } catch (_) {}
+    };
+    navBtns.forEach((b) => b.addEventListener("click", () => activateSettingsTab(b.dataset.settingsTab)));
+    try {
+      const savedTab = sessionStorage.getItem("kr_settings_tab");
+      if (savedTab && document.querySelector(`#settingsNav .settings-nav-btn[data-settings-tab="${savedTab}"]`)) {
+        activateSettingsTab(savedTab);
+      }
+    } catch (_) {}
     document.getElementById("btnSysRefreshHealth")?.addEventListener("click", refreshHealth);
     document.getElementById("btnSysOpenHealth")?.addEventListener("click", openHealthDialog);
     document.getElementById("btnSysCloseHealth")?.addEventListener("click", closeHealthDialog);

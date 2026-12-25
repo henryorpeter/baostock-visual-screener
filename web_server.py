@@ -42,6 +42,7 @@ import board_trader
 import charts
 import db
 import engine
+import hithink
 import paper_trader
 import patterns
 import review
@@ -60,7 +61,7 @@ _UNIVERSE_LOCK = threading.Lock()
 _SCREEN_SEM = threading.BoundedSemaphore(2)
 _PAPER_BACKTEST_JOB = None
 _WATCHLIST_LOCK = threading.Lock()
-_KLINE_SOURCE_TIMEOUT = 3.0
+_KLINE_SOURCE_TIMEOUT = 6.0
 _CODE_RE = re.compile(r"^(?:sh|sz|bj)\.[0-9]{6}$")
 _DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -874,8 +875,9 @@ def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info)
     if use_live_ticker and live_info is not None:
         base_kline = _merge_live_bar_into_kline(base_kline, live_info["quote"], interval, already_resampled=use_ext)
     kdf = charts._resample_kline(base_kline, interval, already_resampled=use_ext)
-    analysis = patterns.analyze_kline(kdf, interval=interval)
+    analysis = {} if interval in charts.MINUTE_INTERVALS else patterns.analyze_kline(kdf, interval=interval)
     times = kdf["time"].tolist()
+    time_labels = kdf["time_label"].tolist() if "time_label" in kdf.columns else None
     n = len(times)
     col_data = {}
     for col in _KLINE_EXPORT_COLS[1:]:
@@ -889,7 +891,10 @@ def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info)
         else:
             col_data[col] = [None] * n
     cols = _KLINE_EXPORT_COLS[1:]
-    bars = [{"time": times[i], **{col: col_data[col][i] for col in cols}} for i in range(n)]
+    if time_labels is not None:
+        bars = [{"time": times[i], "time_label": time_labels[i], **{col: col_data[col][i] for col in cols}} for i in range(n)]
+    else:
+        bars = [{"time": times[i], **{col: col_data[col][i] for col in cols}} for i in range(n)]
     return bars, analysis
 
 
@@ -910,8 +915,69 @@ async def api_kline(request):
     if not _valid_code(code):
         return JSONResponse({"error": "股票代码格式无效（需如 sh.600519 / sz.000001）"}, status_code=400)
     interval = request.query_params.get("interval", "日线")
-    if interval not in ("日线", "周线", "月线"):
+    if interval not in ("日线", "周线", "月线", "年K", *charts.MINUTE_INTERVALS):
         interval = "日线"
+
+    # 分钟级 K 线（1/5/15/30/60/120分）独立极速通道
+    if interval in charts.MINUTE_INTERVALS:
+        (min_df, src_label), live_info, wl_rows = await asyncio.gather(
+            asyncio.to_thread(sync.fetch_minute_kline, code, interval, 320),
+            asyncio.to_thread(sync.fetch_intraday_minute, code, False),
+            asyncio.to_thread(db.watchlist_load),
+        )
+        if min_df is None or min_df.empty:
+            return JSONResponse({"error": f"暂无法获取 {code} 的 {interval} K 线数据，请稍后重试"}, status_code=503)
+        bars, analysis = await asyncio.to_thread(_build_kline_bars, min_df, interval, True, False, None)
+        name_map = dict(await asyncio.to_thread(_get_universe_cached))
+        name = (live_info.get("name") if live_info else None) or name_map.get(code, code)
+        if name == code and code == "sh.000001":
+            name = "上证指数"
+        q = live_info.get("quote") if isinstance(live_info, dict) else None
+        last_b = bars[-1]
+        prev_b = bars[-2] if len(bars) > 1 else None
+        t_open = _clean_num(q["open"], 2) if q else last_b["open"]
+        t_high = _clean_num(q["high"], 2) if q else last_b["high"]
+        t_low = _clean_num(q["low"], 2) if q else last_b["low"]
+        t_close = _clean_num(q["close"], 2) if q else last_b["close"]
+        t_chg = _clean_num(q["pctChg"], 2) if q else (round((last_b["close"] / prev_b["close"] - 1) * 100, 2) if prev_b and prev_b["close"] else None)
+        t_amp = _clean_num(q["amp"], 2) if q else None
+        t_turn = _clean_num(q["turn"], 2) if q else None
+        t_amt = _clean_num(q["amount"], 0) if q else None
+        t_vol = _clean_num(q["volume"], 0) if q else last_b["volume"]
+        wl_codes = {r[0] for r in wl_rows}
+        return JSONResponse({
+            "code": code,
+            "name": name,
+            "interval": interval,
+            "is_minute": True,
+            "history_source": "minute",
+            "history_source_label": src_label or "分钟K线",
+            "data_warnings": [],
+            "bar_count": len(bars),
+            "float_shares": None,
+            "in_watchlist": code in wl_codes,
+            "ticker": {
+                "date": q["date"] if q else str(last_b.get("time_label") or "")[:10],
+                "open": t_open,
+                "high": t_high,
+                "low": t_low,
+                "close": t_close,
+                "pctChg": t_chg,
+                "amp": t_amp,
+                "turn": t_turn,
+                "turn_source": "腾讯行情" if t_turn is not None else None,
+                "amount": t_amt,
+                "amount_str": charts._fmt_amount(t_amt) if t_amt else "--",
+                "volume_str": charts._fmt_volume(t_vol) if t_vol else "--",
+                "rsi6": last_b.get("rsi6"),
+                "macd_trend": f"{interval} K线",
+                "is_live": bool(q and q.get("is_live")),
+                "quote_time": (q.get("quote_time") or "") if q else "",
+            },
+            "bars": bars,
+            "analysis": analysis,
+        })
+
     today_dt = _today()
     today_str = today_dt.strftime("%Y-%m-%d")
     end_str = (request.query_params.get("end") or today_str).strip()
@@ -934,7 +1000,8 @@ async def api_kline(request):
     # Optional network enrichment has a deadline; the local database remains available during outages.
     version = await asyncio.to_thread(db._cache_version)
     local_task = asyncio.to_thread(db._cache_read, code, "1990-01-01", end_str)
-    ext_task = _optional_source(sync.fetch_kline_history, code, interval, end_str, timeout=6.0)
+    ext_interval = "月线" if interval == "年K" else interval
+    ext_task = _optional_source(sync.fetch_kline_history, code, ext_interval, end_str)
     if end_str >= today_str:
         local_frame, ext_frame, live_info = await asyncio.gather(
             local_task,
@@ -948,7 +1015,7 @@ async def api_kline(request):
     use_ext = False
     appended_local = False
     if ext_frame is not None and not ext_frame.empty:
-        if interval in ("周线", "月线"):
+        if interval in ("周线", "月线", "年K"):
             use_ext = True
         elif local_frame.empty or len(ext_frame) > len(local_frame):
             use_ext = True
@@ -992,7 +1059,7 @@ async def api_kline(request):
         and live_info.get("date", "") >= max_hist_date
         and (live_info.get("is_live") or live_info.get("date", "") > local_last_date)
     )
-    if use_ext and interval in ("周线", "月线"):
+    if use_ext and interval in ("周线", "月线", "年K"):
         use_live_ticker = False
         data_warnings.append(f"{interval}采用已取得的周期快照，未混入单日行情；实时价格及日成交量请查看日线或分时。")
     if use_live_ticker:
@@ -1070,12 +1137,26 @@ async def api_kline(request):
     history_source_label = "腾讯前复权历史 + 本地日线" if appended_local else ("腾讯前复权历史" if use_ext else "本地日线")
     volumes = dict(zip(base_kline.date.dt.strftime("%Y-%m-%d"), base_kline.volume)) if interval == "日线" else {}
     volumes[ticker_date] = _clean_num(latest_vol)
+    def _same_cyq_vol(a, b):
+        return (a is not None and b is not None and a > 0 and b > 0
+                and abs(a - b) / max(a, b) <= 0.015)
+
     local_turns = {}
+    local_cyq_turns = {}
     for row in local_frame.itertuples(index=False):
         day = row.date.strftime("%Y-%m-%d")
-        if (isinstance(row.turn_source, str) and _clean_num(row.turn) is not None
-                and sync._same_daily_volume(row.volume, volumes.get(day))):
-            local_turns[day] = (float(row.turn), row.turn_source)
+        t_v = _clean_num(getattr(row, "turn", None), 4)
+        v_v = _clean_num(getattr(row, "volume", None))
+        amt_v = _clean_num(getattr(row, "amount", None), 2)
+        exp_v = volumes.get(day)
+        if isinstance(row.turn_source, str) and t_v is not None:
+            if sync._same_daily_volume(v_v, exp_v):
+                local_turns[day] = (float(t_v), row.turn_source)
+            if t_v >= 0 and (interval != "日线" or _same_cyq_vol(v_v, exp_v)):
+                local_cyq_turns[day] = float(t_v)
+        elif t_v is not None and t_v > 0 and amt_v is not None and amt_v > 0:
+            if interval != "日线" or _same_cyq_vol(v_v, exp_v):
+                local_cyq_turns[day] = float(t_v)
     recent_days = set(base_kline["date"].tail(160).dt.strftime("%Y-%m-%d")) if interval == "日线" else set()
     turn_days = {day for day in recent_days if (volumes.get(day) or 0) > 0 and day not in local_turns}
     if is_live:
@@ -1087,7 +1168,7 @@ async def api_kline(request):
         if turn_days else asyncio.sleep(0, result={})
     )
     (bars, analysis), wl_rows, daily_stats = await asyncio.gather(
-        asyncio.to_thread(_build_kline_bars, base_kline, interval, use_ext, use_live_ticker, live_info),
+        asyncio.to_thread(_build_kline_bars, base_kline, interval, use_ext and interval != "年K", use_live_ticker, live_info),
         asyncio.to_thread(db.watchlist_load),
         stats_task,
     )
@@ -1104,9 +1185,57 @@ async def api_kline(request):
         if quote_turn is not None and quote_turn >= 0:
             turns.setdefault(ticker_date, (quote_turn, "腾讯行情"))
     latest_turn, turn_source = turns.get(ticker_date, (None, None))
+    # 供筹码峰 CYQ 计算：整理本地真实成交额、周/月线近 1 年真实聚合换手率及最近可核验流通股本（绝不伪造；指数不下发股本）
+    is_index_code = code.startswith("sh.000") or code.startswith("sz.399")
+    local_amounts = {}
+    float_shares = None
+    weekly_turns = {}
+    monthly_turns = {}
+    for row in local_frame.itertuples(index=False):
+        day = row.date.strftime("%Y-%m-%d")
+        amt_v = _clean_num(getattr(row, "amount", None), 2)
+        if amt_v is not None and amt_v > 0:
+            local_amounts[day] = amt_v
+        if is_index_code:
+            continue
+        t_v = _clean_num(getattr(row, "turn", None), 4)
+        v_v = _clean_num(getattr(row, "volume", None))
+        has_real_turn = (
+            (isinstance(getattr(row, "turn_source", None), str) and t_v is not None and t_v >= 0)
+            or (t_v is not None and t_v > 0 and amt_v is not None and amt_v > 0)
+        )
+        if has_real_turn:
+            if v_v and v_v > 0 and t_v > 0:
+                float_shares = round(v_v / (t_v / 100.0))
+            iso = row.date.isocalendar()
+            wk_key = (int(iso.year), int(iso.week))
+            weekly_turns[wk_key] = weekly_turns.get(wk_key, 0.0) + t_v
+            ym_key = day[:7]
+            monthly_turns[ym_key] = monthly_turns.get(ym_key, 0.0) + t_v
+    if not is_index_code and float_shares is None and latest_turn and latest_turn > 0 and latest_vol and _clean_num(latest_vol):
+        float_shares = round(float(latest_vol) / (float(latest_turn) / 100.0))
+
     if interval == "日线":
         for bar in bars:
             bar["turn"], bar["turn_source"] = turns.get(bar["time"], (None, None))
+            if not is_index_code and bar["turn"] is None and bar["time"] in local_cyq_turns:
+                bar["local_turn"] = local_cyq_turns[bar["time"]]
+            if bar.get("amount") is None and bar["time"] in local_amounts:
+                bar["amount"] = local_amounts[bar["time"]]
+    elif interval == "周线":
+        for bar in bars:
+            try:
+                iso = pd.Timestamp(bar["time"]).isocalendar()
+                wt = weekly_turns.get((int(iso.year), int(iso.week)))
+            except Exception:
+                wt = None
+            bar["turn"] = round(wt, 3) if wt is not None else None
+            bar["turn_source"] = "本地日线聚合" if wt is not None else None
+    elif interval == "月线":
+        for bar in bars:
+            mt = monthly_turns.get(bar["time"][:7])
+            bar["turn"] = round(mt, 3) if mt is not None else None
+            bar["turn_source"] = "本地日线聚合" if mt is not None else None
 
     last_bar = bars[-1] if bars else {}
     dif_v = last_bar.get("dif")
@@ -1150,6 +1279,7 @@ async def api_kline(request):
         "history_source_label": history_source_label,
         "data_warnings": data_warnings,
         "bar_count": len(bars),
+        "float_shares": float_shares,
         "in_watchlist": code in wl_codes,
         "ticker": ticker_payload,
         "bars": bars,
@@ -1226,6 +1356,60 @@ async def api_diagnosis(request):
     if historical:
         diag["points"]["fundamental"] = ["未提供当时已披露的财报与历史估值，本次仅按技术结构和量能评估"]
     return JSONResponse(diag)
+
+
+async def api_fiveday(request):
+    """返回单只股票近 5 个交易日分时走势数据（含每日分界、分时均价与顶部实时摘要）。"""
+    code = request.path_params["code"].strip()
+    if not _valid_code(code):
+        return JSONResponse({"error": "股票代码格式无效（需如 sh.600519 / sz.000001）"}, status_code=400)
+
+    fd, live, wl_rows = await asyncio.gather(
+        asyncio.to_thread(sync.fetch_fiveday_minute, code),
+        asyncio.to_thread(sync.fetch_intraday_minute, code, False),
+        asyncio.to_thread(db.watchlist_load),
+    )
+    if fd is None:
+        return JSONResponse({"error": f"暂无法获取 {code} 的五日分时行情，请稍后重试"}, status_code=503)
+
+    name = fd.get("name") or (live.get("name") if live else None)
+    if not name:
+        name_map = dict(await asyncio.to_thread(_get_universe_cached))
+        name = name_map.get(code, code)
+    if name == code and code == "sh.000001":
+        name = "上证指数"
+    q = live.get("quote") if isinstance(live, dict) else None
+    last_pt = fd["points"][-1]
+    prev_close = fd["prev_close"]
+    wl_codes = {r[0] for r in wl_rows}
+    return JSONResponse({
+        "code": code,
+        "name": name,
+        "date": fd["date"],
+        "prev_close": prev_close,
+        "days": fd["days"],
+        "points": fd["points"],
+        "source": fd["source"],
+        "in_watchlist": code in wl_codes,
+        "ticker": {
+            "date": q["date"] if q else fd["date"],
+            "open": _clean_num(q["open"], 2) if q else None,
+            "high": _clean_num(q["high"], 2) if q else None,
+            "low": _clean_num(q["low"], 2) if q else None,
+            "close": _clean_num(q["close"], 2) if q else last_pt["price"],
+            "pctChg": _clean_num(q["pctChg"], 2) if q else (round((last_pt["price"] / prev_close - 1) * 100, 2) if prev_close else None),
+            "amp": _clean_num(q["amp"], 2) if q else None,
+            "turn": _clean_num(q["turn"], 2) if q else None,
+            "turn_source": "腾讯行情" if (q and _clean_num(q["turn"]) is not None) else None,
+            "amount": _clean_num(q["amount"], 0) if q else None,
+            "amount_str": charts._fmt_amount(q["amount"]) if q else "--",
+            "volume_str": charts._fmt_volume(q["volume"]) if q else "--",
+            "rsi6": None,
+            "macd_trend": f"五日基准 {prev_close:.2f}",
+            "is_live": bool(q and q.get("is_live")),
+            "quote_time": (q.get("quote_time") or "") if q else "",
+        },
+    })
 
 
 async def api_intraday(request):
@@ -1374,6 +1558,36 @@ async def api_stock_flow(request):
 
 async def api_review(request):
     kind = request.path_params["kind"]
+    if kind == "abnormal-monitor":
+        st = str(request.query_params.get("state", "current")).strip().lower()
+        if st not in ("current", "history"):
+            return JSONResponse({"error": "state 仅支持 current 或 history"}, status_code=400)
+        page, error = _parse_bounded_int(request.query_params.get("page"), 1, 1, 50, "page", clamp=False)
+        if error:
+            return JSONResponse({"error": error}, status_code=400)
+        size, error = _parse_bounded_int(request.query_params.get("size"), 30, 1, 30, "size", clamp=False)
+        if error:
+            return JSONResponse({"error": error}, status_code=400)
+        force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
+        res = await asyncio.to_thread(hithink.fetch_abnormal_monitor_list, st, page, size, force=force)
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})
+    if kind == "anomaly-stock":
+        raw_code = str(request.query_params.get("code", "")).strip()
+        if not re.fullmatch(r"(?:(?:sh|sz|bj)[.]?[0-9]{6}|[0-9]{6}(?:\.(?:SH|SZ|BJ))?)", raw_code, re.IGNORECASE):
+            return JSONResponse({"error": "无效的股票代码"}, status_code=400)
+        ths = raw_code.upper()
+        if re.fullmatch(r"(?:SH|SZ|BJ)\.[0-9]{6}", ths):
+            mkt, sym = ths.split(".", 1)
+            ths = f"{sym}.{mkt}"
+        elif re.fullmatch(r"(?:SH|SZ|BJ)[0-9]{6}", ths):
+            ths = f"{ths[2:]}.{ths[:2]}"
+        elif re.fullmatch(r"[0-9]{6}", ths):
+            pfx = "SH" if ths.startswith(("6", "9")) and not ths.startswith("92") else ("BJ" if ths.startswith(("43", "83", "87", "88", "92")) else "SZ")
+            ths = f"{ths}.{pfx}"
+        if not hithink.is_available():
+            return JSONResponse({"available": False, "item": None}, headers={"Cache-Control": "no-store"})
+        res_map = await asyncio.to_thread(hithink.fetch_anomaly_analysis_by_codes, [ths])
+        return JSONResponse({"available": True, "item": res_map.get(ths)}, headers={"Cache-Control": "no-store"})
     if kind not in (*review._LISTS, "theme", "dragon-detail", "dragon-seat", "dragon-seat-stock", "abnormal", "abnormal-detail"):
         return JSONResponse({"error": "未找到复盘功能"}, status_code=404)
     params = {}
@@ -1835,6 +2049,88 @@ async def api_system_health(_request):
     return JSONResponse(data)
 
 
+async def api_system_hithink_get(_request):
+    """查询同花顺 Financial-API 配置与熔断状态（不返回明文密钥）。"""
+    return JSONResponse(await asyncio.to_thread(hithink.status_summary))
+
+
+async def api_system_hithink_post(request):
+    """保存同花顺 Financial-API 密钥与开关，并立即重置熔断器。"""
+    body, err = await _read_json_dict(request, max_bytes=8192)
+    if err:
+        return JSONResponse({"error": err[0]}, status_code=err[1])
+    api_key = body.get("api_key")
+    enabled = body.get("enabled")
+    clear_key = bool(body.get("clear_key"))
+    if api_key is not None and not isinstance(api_key, str):
+        return JSONResponse({"error": "api_key 格式无效"}, status_code=400)
+    if enabled is not None and not isinstance(enabled, bool):
+        return JSONResponse({"error": "enabled 必须为布尔值"}, status_code=400)
+    res = await asyncio.to_thread(hithink.save_config, api_key=api_key, enabled=enabled, clear_key=clear_key)
+    return JSONResponse({"ok": True, **res})
+
+
+async def api_system_hithink_test(request):
+    """测试同花顺 Financial-API 连通性。"""
+    body, err = await _read_json_dict(request, max_bytes=8192)
+    if err:
+        body = {}
+    api_key = body.get("api_key") if isinstance(body.get("api_key"), str) else None
+    res = await asyncio.to_thread(hithink.test_connection, api_key=api_key)
+    return JSONResponse(res)
+
+
+async def api_news_topics(request):
+    """同花顺热门深度专题（含逻辑传导链与游标翻页）。"""
+    cursor = str(request.query_params.get("cursor", "")).strip()
+    limit, err = _parse_bounded_int(request.query_params.get("limit"), 10, 1, 10, "limit", clamp=True)
+    if err:
+        return JSONResponse({"error": err}, status_code=400)
+    imp = str(request.query_params.get("important_only", "0")).strip().lower() in ("1", "true", "yes")
+    force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
+    res = await asyncio.to_thread(hithink.fetch_news_topics, cursor=cursor, limit=limit, important_only=imp, force=force)
+    return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+
+async def api_news_flash(request):
+    """同花顺 7×24 实时快讯（支持 6 个公开栏目与游标翻历史）。"""
+    tag_id, err = _parse_bounded_int(request.query_params.get("tag_id"), 21103, 1, 999999, "tag_id", clamp=False)
+    if err:
+        return JSONResponse({"error": err}, status_code=400)
+    seq = str(request.query_params.get("seq", "0")).strip() or "0"
+    force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
+    res = await asyncio.to_thread(hithink.fetch_news_flash, tag_id=tag_id, seq=seq, force=force)
+    return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+
+async def api_news_article(request):
+    """同花顺快讯/资讯安全净化正文详情。"""
+    seq = str(request.query_params.get("seq", "")).strip()
+    res = await asyncio.to_thread(hithink.fetch_news_article, seq)
+    return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+
+async def api_news_stock(request):
+    """单只个股的分时新闻与公告列表。"""
+    code = str(request.query_params.get("code", "")).strip()
+    news_offset = str(request.query_params.get("news_offset", "first")).strip() or "first"
+    notice_ctime = str(request.query_params.get("notice_ctime", "0")).strip() or "0"
+    classify = str(request.query_params.get("classify", "all")).strip() or "all"
+    force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
+    res = await asyncio.to_thread(
+        hithink.fetch_stock_news_bundle, code,
+        news_offset=news_offset, notice_ctime=notice_ctime, classify=classify, force=force,
+    )
+    return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+
+async def api_news_notice_detail(request):
+    """单条公告的 AI 结构化解读。"""
+    seq = str(request.query_params.get("seq", "")).strip()
+    res = await asyncio.to_thread(hithink.fetch_notice_detail, seq)
+    return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+
 async def api_system_backup(request):
     """一键导出个人数据备份（自选股、模拟交易账本与配置，默认脱敏推送密钥）。"""
     include_secrets = str(request.query_params.get("include_secrets", "0")).strip().lower() in ("1", "true", "yes")
@@ -2176,6 +2472,7 @@ routes = [
     Route("/api/screen", api_screen, methods=["POST"]),
     Route("/api/screen/stream", api_screen_stream, methods=["POST"]),
     Route("/api/kline/{code:path}", api_kline),
+    Route("/api/fiveday/{code:path}", api_fiveday),
     Route("/api/intraday/mini", api_intraday_mini, methods=["POST"]),
     Route("/api/intraday/{code:path}", api_intraday),
     Route("/api/orderbook/{code:path}", api_orderbook),
@@ -2213,6 +2510,14 @@ routes = [
     Route("/api/paper/backtest", api_paper_backtest, methods=["POST"]),
     Route("/api/paper/notify/test", api_paper_notify_test, methods=["POST"]),
     Route("/api/system/health", api_system_health, methods=["GET"]),
+    Route("/api/system/hithink", api_system_hithink_get, methods=["GET"]),
+    Route("/api/system/hithink", api_system_hithink_post, methods=["POST"]),
+    Route("/api/system/hithink/test", api_system_hithink_test, methods=["POST"]),
+    Route("/api/news/topics", api_news_topics, methods=["GET"]),
+    Route("/api/news/flash", api_news_flash, methods=["GET"]),
+    Route("/api/news/article", api_news_article, methods=["GET"]),
+    Route("/api/news/stock", api_news_stock, methods=["GET"]),
+    Route("/api/news/notice-detail", api_news_notice_detail, methods=["GET"]),
     Route("/api/system/backup", api_system_backup, methods=["GET"]),
     Route("/api/system/restore", api_system_restore, methods=["POST"]),
     Route("/api/system/prune-cache", api_system_prune_cache, methods=["POST"]),

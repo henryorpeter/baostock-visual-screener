@@ -21,7 +21,7 @@
     const date = new Date(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw) ? raw.replace(" ", "T") + "+08:00" : raw);
     return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
   };
-  const state = { tab: "themes", date: "", data: null, request: 0, detail: 0, controller: null, chart: null, themeQuery: "", themeSort: "changePercent", selected: null, abnormalQuery: "", calc: { code: "", date: "", normal_reset: "", severe_reset: "", index_change: "0", events: "" } };
+  const state = { tab: "themes", date: "", data: null, request: 0, detail: 0, controller: null, chart: null, themeQuery: "", themeSort: "changePercent", selected: null, abnormalQuery: "", abnormalMonitorState: "current", abnormalMonitorPage: 1, abnormalMonitorFilter: "", abnormalMonitorItems: [], calc: { code: "", date: "", normal_reset: "", severe_reset: "", index_change: "0", events: "" } };
   const clampPosition = (x, y, width, height, vw, vh) => ({
     x: Math.max(8, Math.min(vw - width - 8, x)),
     y: Math.max(8, Math.min(vh - height - 8, y)),
@@ -433,7 +433,8 @@
     const quickBar = quickCode
       ? `<div class="review-calc-quick"><button type="button" class="review-calc-quick-btn" data-calc-code="${esc(quickCode)}" data-calc-name="${esc(quickName)}">一键查当前股：${esc(quickName)} (${esc(quickCode)})</button></div>`
       : "";
-    $("reviewContent").innerHTML = `<form id="reviewAbnormalSearch" class="review-calculator review-calc-simple"><div class="review-abnormal-search"><input id="reviewAbnormalQuery" placeholder="输入股票代码或名称（如 002242 或 九阳股份）" aria-label="异动计算股票" value="${esc(state.abnormalQuery)}" required maxlength="40"><button type="submit">查询异动</button></div>${quickBar}<div id="reviewCalcSearchResults" class="review-search-results"></div><details class="review-calc-calibration"><summary>高级参数与公告校准（可选，默认查最新收盘）${hasAdvanced ? '<span class="review-calc-custom-tag">已自定义</span>' : ""}</summary><div class="review-calc-fields"><label>收盘交易日<input id="reviewCalcDate" type="date" min="2026-07-06" max="${today()}" value="${esc(p.date)}"><small>留空使用最新已收盘交易日</small></label><label>下一交易日指数涨跌幅假设（%）<input id="reviewCalcIndexChange" type="number" min="-50" max="50" step="0.01" value="${esc(p.index_change)}" required><small>仅用于下一交易日临界价测算</small></label></div><div class="review-calc-fields"><label>普通异动交易所公布日<input id="reviewCalcNormalReset" type="date" min="2026-07-06" max="${today()}" value="${esc(p.normal_reset)}"><small>次一交易日起重算；复牌起重算时填复牌前一日</small></label><label>严重异动交易所公布日<input id="reviewCalcSevereReset" type="date" min="2026-07-06" max="${today()}" value="${esc(p.severe_reset)}"><small>次一交易日起重算；不用公司公告落款日替代</small></label></div><label>已核对的价格异动事件<textarea id="reviewCalcEvents" rows="2" maxlength="1024" placeholder="2026-12-01:up,2026-12-04:down">${esc(p.events)}</textarea><small>up 为上涨异动，down 为下跌异动。仅统计手工录入事件，空白不代表零次。</small></label><p class="review-calc-note">使用已收盘双路交叉核验行情计算，盘中最新价不当作收盘价；上市初期无涨跌幅限制日不参与计算。</p></details></form><div id="reviewAbnormalDetail">${empty("输入股票代码或名称，点「查询异动」立即查看 3/10/30 日偏离值与次日临界价")}</div>`;
+    $("reviewContent").innerHTML = `<div class="review-layout review-abn-layout"><aside id="reviewAbnormalMonitor" class="review-sidebar review-abn-sidebar" aria-label="异动监控股票"></aside><div class="review-detail review-abn-workspace"><form id="reviewAbnormalSearch" class="review-calculator review-calc-simple"><div class="review-abnormal-search"><input id="reviewAbnormalQuery" placeholder="输入股票代码或名称（如 002242 或 九阳股份）" aria-label="异动计算股票" value="${esc(state.abnormalQuery)}" required maxlength="40"><button type="submit">查询异动</button></div>${quickBar}<div id="reviewCalcSearchResults" class="review-search-results"></div><details class="review-calc-calibration"><summary>高级参数与公告校准（可选，默认查最新收盘）${hasAdvanced ? '<span class="review-calc-custom-tag">已自定义</span>' : ""}</summary><div class="review-calc-fields"><label>收盘交易日<input id="reviewCalcDate" type="date" min="2026-07-06" max="${today()}" value="${esc(p.date)}"><small>留空使用最新已收盘交易日</small></label><label>下一交易日指数涨跌幅假设（%）<input id="reviewCalcIndexChange" type="number" min="-50" max="50" step="0.01" value="${esc(p.index_change)}" required><small>仅用于下一交易日临界价测算</small></label></div><div class="review-calc-fields"><label>普通异动交易所公布日<input id="reviewCalcNormalReset" type="date" min="2026-07-06" max="${today()}" value="${esc(p.normal_reset)}"><small>次一交易日起重算；复牌起重算时填复牌前一日</small></label><label>严重异动交易所公布日<input id="reviewCalcSevereReset" type="date" min="2026-07-06" max="${today()}" value="${esc(p.severe_reset)}"><small>次一交易日起重算；不用公司公告落款日替代</small></label></div><label>已核对的价格异动事件<textarea id="reviewCalcEvents" rows="2" maxlength="1024" placeholder="2026-12-01:up,2026-12-04:down">${esc(p.events)}</textarea><small>up 为上涨异动，down 为下跌异动。仅统计手工录入事件，空白不代表零次。</small></label><p class="review-calc-note">使用已收盘双路交叉核验行情计算，盘中最新价不当作收盘价；上市初期无涨跌幅限制日不参与计算。</p></details></form><div id="reviewAbnormalDetail">${empty("点选左侧异动监控股票或上方输入代码，立即查看异动原因与 3/10/30 日偏离值")}</div></div></div>`;
+    loadAbnormalMonitor(false);
     const fields = { date: "reviewCalcDate", normal_reset: "reviewCalcNormalReset", severe_reset: "reviewCalcSevereReset", index_change: "reviewCalcIndexChange", events: "reviewCalcEvents" };
     for (const [key, id] of Object.entries(fields)) $(id).addEventListener("change", e => { state.calc[key] = e.target.value; });
     $("reviewAbnormalSearch").addEventListener("submit", async e => {
@@ -463,29 +464,139 @@
     if (state.calc.code) selectAbnormal(state.calc.code);
   }
 
+  function renderAbnormalMonitorList(data) {
+    const host = $("reviewAbnormalMonitor");
+    if (!host || state.tab !== "abnormal") return;
+    const st = state.abnormalMonitorState || "current";
+    const pg = state.abnormalMonitorPage || 1;
+    const q = (state.abnormalMonitorFilter || "").trim().toLowerCase();
+    const rawItems = Array.isArray(data?.items) ? data.items : [];
+    // 同只标的多次上榜合并去重，保留最新一条监控周期并标注次数
+    const dedup = [];
+    const seenMap = new Map();
+    for (const it of rawItems) {
+      const k = (it.code || it.thscode || it.name || "").toLowerCase();
+      if (!k) continue;
+      if (seenMap.has(k)) {
+        seenMap.get(k)._hits += 1;
+      } else {
+        const copy = { ...it, _hits: 1 };
+        seenMap.set(k, copy);
+        dedup.push(copy);
+      }
+    }
+    const filtered = q
+      ? dedup.filter(it => `${it.name} ${it.code} ${it.thscode} ${it.anomaly_tag || ""} ${(it.anomaly_keywords || []).join(" ")}`.toLowerCase().includes(q))
+      : dedup;
+    const pag = data?.pagination || {};
+    const fmtRange = (s, e) => {
+      const short = (d) => (d && d.length >= 10 ? d.slice(5) : d || "--");
+      return `${short(s)} ~ ${e ? short(e) : "持续"}`;
+    };
+    const tools = `<div class="review-sidebar-tools"><div class="review-panel-title"><strong>异动监控名单</strong><span class="review-count">${dedup.length}</span></div><div class="review-abn-seg"><button type="button" class="${st === "current" ? "active" : ""}" data-abn-state="current">当前监控</button><button type="button" class="${st === "history" ? "active" : ""}" data-abn-state="history">历史监控</button></div><input type="search" id="reviewAbnFilter" placeholder="筛选名称、代码或关键词…" value="${esc(state.abnormalMonitorFilter || "")}" aria-label="筛选异动监控股票"></div>`;
+    let body = "";
+    if (!data?.available) {
+      body = `<div class="review-abn-empty">${esc(data?.reason || "暂未获取到异动监控名单")}</div>`;
+    } else if (!filtered.length) {
+      body = `<div class="review-abn-empty">${q ? "无匹配监控标的" : "当前暂无异动监控记录"}</div>`;
+    } else {
+      body = `<div class="review-sidebar-list">${filtered.map(it => {
+        const active = state.calc.code && it.code && state.calc.code.toLowerCase() === it.code.toLowerCase();
+        const badgeCls = it.is_severe ? "is-severe" : "is-focus";
+        const kws = Array.isArray(it.anomaly_keywords) ? it.anomaly_keywords.slice(0, 2) : [];
+        const kwText = kws.join(" · ");
+        const tagCls = /涨|拉升/.test(it.anomaly_tag || "") ? "up" : (/跌|下挫/.test(it.anomaly_tag || "") ? "down" : "");
+        const tagHtml = it.anomaly_tag ? `<span class="review-abn-dir ${tagCls}">${esc(it.anomaly_tag)}</span>` : "";
+        return `<button type="button" class="review-list-row review-abn-row${active ? " active" : ""}" ${it.code ? `data-calc-code="${esc(it.code)}" data-calc-name="${esc(it.name)}"` : "disabled"}><div class="review-abn-row-top"><span class="review-abn-name">${esc(it.name)}</span><span class="review-abn-code">${esc((it.thscode || it.code || "").split(".")[0])}</span><span class="review-abn-badge ${badgeCls}">${esc(it.monitor_label)}</span></div><div class="review-abn-row-sub"><span>${esc(fmtRange(it.start_date, it.end_date))}${it._hits > 1 ? ` · ${it._hits}次` : ""}</span>${tagHtml}</div>${kwText ? `<div class="review-abn-row-kw">${esc(kwText)}</div>` : ""}</button>`;
+      }).join("")}</div>`;
+    }
+    const pager = (pg > 1 || pag.has_next)
+      ? `<div class="review-abn-pager"><button type="button" data-abn-page="${pg - 1}" ${pg <= 1 ? "disabled" : ""}>上一页</button><span>第 ${pg} 页</span><button type="button" data-abn-page="${pg + 1}" ${!pag.has_next ? "disabled" : ""}>下一页</button></div>`
+      : "";
+    host.innerHTML = `${tools}${body}${pager}`;
+    const filterEl = $("reviewAbnFilter");
+    if (filterEl) {
+      filterEl.addEventListener("input", e => {
+        state.abnormalMonitorFilter = e.target.value;
+        renderAbnormalMonitorList(state.abnormalMonitorData);
+        const inp = $("reviewAbnFilter");
+        if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+      });
+    }
+    host.querySelectorAll("[data-abn-state]").forEach(btn => btn.addEventListener("click", () => {
+      const next = btn.dataset.abnState;
+      if (next === state.abnormalMonitorState && state.abnormalMonitorPage === 1) return;
+      state.abnormalMonitorState = next;
+      state.abnormalMonitorPage = 1;
+      state.abnormalMonitorFilter = "";
+      loadAbnormalMonitor(false);
+    }));
+    host.querySelectorAll("[data-abn-page]").forEach(btn => btn.addEventListener("click", () => {
+      const np = parseInt(btn.dataset.abnPage, 10);
+      if (!Number.isFinite(np) || np < 1) return;
+      state.abnormalMonitorPage = np;
+      loadAbnormalMonitor(false);
+    }));
+  }
+
+  async function loadAbnormalMonitor(force = false) {
+    const host = $("reviewAbnormalMonitor");
+    if (!host || state.tab !== "abnormal") return;
+    const st = state.abnormalMonitorState || "current";
+    const pg = state.abnormalMonitorPage || 1;
+    host.innerHTML = `<div class="review-sidebar-tools"><div class="review-panel-title"><strong>异动监控名单</strong></div><div class="review-abn-seg"><button type="button" class="${st === "current" ? "active" : ""}" data-abn-state="current">当前监控</button><button type="button" class="${st === "history" ? "active" : ""}" data-abn-state="history">历史监控</button></div></div><div class="review-abn-empty">正在加载异动监控股票…</div>`;
+    try {
+      const qs = new URLSearchParams({ state: st, page: String(pg), size: "30", ...(force ? { force: "1" } : {}) });
+      const resp = await fetch(`/api/review/abnormal-monitor?${qs.toString()}`, { signal: state.controller?.signal });
+      const data = await resp.json().catch(() => ({}));
+      if (state.tab !== "abnormal" || !$("reviewAbnormalMonitor")) return;
+      state.abnormalMonitorData = data;
+      renderAbnormalMonitorList(data);
+    } catch (err) {
+      if (err.name === "AbortError" || state.tab !== "abnormal") return;
+      host.innerHTML = `<div class="review-sidebar-tools"><div class="review-panel-title"><strong>异动监控名单</strong></div></div><div class="review-abn-empty">加载失败：${esc(err.message)}</div>`;
+    }
+  }
+
+  function buildAnomalyCard(anomaly) {
+    if (!anomaly || (!anomaly.content && !(anomaly.keywords && anomaly.keywords.length))) return "";
+    return `<section class="review-card review-anomaly-detail-card"><div class="review-anomaly-detail-head"><h4>当日异动原因解读 <small>同花顺官方</small></h4><div class="review-abn-kws">${anomaly.tag_name ? `<span class="review-abn-tag">${esc(anomaly.tag_name)}</span>` : ""}${(anomaly.keywords || []).map(k => `<span class="review-abn-kw">${esc(k)}</span>`).join("")}</div></div>${anomaly.content ? `<div class="review-anomaly-detail-body">${esc(anomaly.content)}</div>` : ""}</section>`;
+  }
+
   async function selectAbnormal(code) {
     state.calc.code = code;
+    document.querySelectorAll("#reviewAbnormalMonitor .review-abn-row").forEach(el => {
+      el.classList.toggle("active", (el.dataset.calcCode || "").toLowerCase() === String(code || "").toLowerCase());
+    });
     const seq = ++state.detail;
     $("reviewAbnormalDetail").innerHTML = empty("正在获取并交叉核验收盘行情，完成后计算…");
     $("reviewAbnormalDetail").setAttribute("aria-busy", "true");
     $("reviewCalcSearchResults").innerHTML = "";
     try {
       const params = Object.fromEntries(Object.entries(state.calc).filter(([, value]) => value !== ""));
-      const result = await getData("abnormal-detail", params, state.controller.signal);
+      const [calcRes, anomalyRes] = await Promise.allSettled([
+        getData("abnormal-detail", params, state.controller.signal),
+        fetch(`/api/review/anomaly-stock?code=${encodeURIComponent(code)}`, { signal: state.controller.signal })
+          .then(r => (r.ok ? r.json() : null)).catch(() => null),
+      ]);
       if (seq !== state.detail || state.tab !== "abnormal") return;
-      setSource(result);
-      renderCalculation(result.data);
-    } catch (error) {
-      if (seq === state.detail && error.name !== "AbortError") {
+      const anomaly = anomalyRes.status === "fulfilled" ? (anomalyRes.value?.item || null) : null;
+      if (calcRes.status === "fulfilled") {
+        setSource(calcRes.value);
+        renderCalculation(calcRes.value.data, anomaly);
+      } else {
+        const error = calcRes.reason;
+        if (error && error.name === "AbortError") return;
         $("reviewSourceStatus").textContent = "计算未完成，未展示旧结果";
-        $("reviewAbnormalDetail").innerHTML = empty(error.message, true);
+        $("reviewAbnormalDetail").innerHTML = `${buildAnomalyCard(anomaly)}<div class="review-empty review-error"><span>${esc(error?.message || "计算所需收盘行情暂不可用，请稍后重试")}</span><button type="button" data-abn-retry="${esc(code)}">重新计算</button></div>`;
+        $("reviewAbnormalDetail").querySelector("[data-abn-retry]")?.addEventListener("click", () => selectAbnormal(code));
       }
     } finally {
       if (seq === state.detail) $("reviewAbnormalDetail").removeAttribute("aria-busy");
     }
   }
 
-  function renderCalculation(d) {
+  function renderCalculation(d, anomaly) {
     const points = value => number(value) === null ? "--" : fixed(value, 4) + " 个百分点";
     const metric = item => {
       const title = item.days === 3 ? "3 日内 · 普通异动价格条件" : `${item.days} 日内 · 严重异动价格条件`;
@@ -495,7 +606,8 @@
     };
     const turnover = d.turnover;
     const repeat = d.repeated_events;
-    $("reviewAbnormalDetail").innerHTML = `<section class="review-card review-calc-heading"><div class="review-detail-actions"><h3>${esc(d.name)} <small>${esc(d.code)}</small></h3><button type="button" data-stock-code="${esc(d.code.split(".")[1])}" data-stock-name="${esc(d.name)}">打开个股行情 ↗</button></div><div class="review-stats"><span>收盘价<b>${fixed(d.price)}</b></span><span>收盘交易日<b>${esc(d.trade_date)}</b></span><span>交易板块<b>${esc(d.rules.board)}</b></span><span>对应基准<b>${esc(d.rules.benchmark_name)}</b></span></div><p class="review-muted">规则版本 ${esc(d.rule_version)} · ${esc(d.formula)}<br>下一交易日基准指数涨跌幅假设 ${pct(d.index_assumption)}。临界价按 0.01 元最小变动单位，上行向上取整、下行向下取整。</p></section><div class="review-columns review-calc-metrics">${d.metrics.map(metric).join("")}</div><div class="review-calc-fields review-calc-extra"><section class="review-card"><h4>主板换手率条件</h4>${turnover.available ? `<p>近 3 日日均换手 / 前 5 日日均换手：<b>${fixed(turnover.ratio, 4)} 倍</b></p><p>近 3 日累计换手：<b>${fixed(turnover.total, 4)}%</b></p><p>${turnover.hit === null ? "接近阈值，公开换手率精度不足以判定" : turnover.hit ? "达到 30 倍且累计 20% 的数值条件" : "当前未同时达到 30 倍与累计 20% 的数值条件"}</p>` : '<p class="review-muted">当前板块不适用，或重置后数据不足，无法核验本条件。</p>'}</section><section class="review-card"><h4>10 日内多次同向异动</h4><p>本板块要求 ${repeat.required} 次同向价格异动。</p><p>录入的上涨事件 ${repeat.up} 次 / 下跌事件 ${repeat.down} 次。</p><p class="review-muted">仅统计已录入公告事件，不推定事件清单完整。事件认定和重置日期须按公告核对，未录入不代表未发生。</p></section></div><div class="review-access">${d.warnings.map(dataNotice).filter(Boolean).map(message => `<div>${esc(message)}</div>`).join("")}</div><details class="review-calc-daily"><summary>逐日核对明细 · 最近 ${d.daily.length} 个交易日</summary><div class="review-table-wrap"><table class="review-table"><thead><tr><th>交易日</th><th>收盘价</th><th>参考前收盘</th><th>股票涨跌</th><th>指数收盘</th><th>指数前收盘</th><th>指数涨跌</th><th>当日偏离</th></tr></thead><tbody>${d.daily.map(row => `<tr><td>${esc(row.date)}${row.excluded ? "（不参与）" : ""}</td><td>${fixed(row.close)}</td><td>${fixed(row.preclose)}</td><td class="${tone(row.stock_change)}">${number(row.stock_change) === null ? "--" : fixed(row.stock_change, 4) + "%"}</td><td>${fixed(row.index_close, 3)}</td><td>${fixed(row.index_preclose, 3)}</td><td>${number(row.index_change) === null ? "--" : fixed(row.index_change, 4) + "%"}</td><td class="${tone(row.deviation)}">${fixed(row.deviation, 4)}</td></tr>`).join("")}</tbody></table></div></details>`;
+    const anomalyCard = buildAnomalyCard(anomaly);
+    $("reviewAbnormalDetail").innerHTML = `${anomalyCard}<section class="review-card review-calc-heading"><div class="review-detail-actions"><h3>${esc(d.name)} <small>${esc(d.code)}</small></h3><button type="button" data-stock-code="${esc(d.code.split(".")[1])}" data-stock-name="${esc(d.name)}">打开个股行情 ↗</button></div><div class="review-stats"><span>收盘价<b>${fixed(d.price)}</b></span><span>收盘交易日<b>${esc(d.trade_date)}</b></span><span>交易板块<b>${esc(d.rules.board)}</b></span><span>对应基准<b>${esc(d.rules.benchmark_name)}</b></span></div><p class="review-muted">规则版本 ${esc(d.rule_version)} · ${esc(d.formula)}<br>下一交易日基准指数涨跌幅假设 ${pct(d.index_assumption)}。临界价按 0.01 元最小变动单位，上行向上取整、下行向下取整。</p></section><div class="review-columns review-calc-metrics">${d.metrics.map(metric).join("")}</div><div class="review-calc-fields review-calc-extra"><section class="review-card"><h4>主板换手率条件</h4>${turnover.available ? `<p>近 3 日日均换手 / 前 5 日日均换手：<b>${fixed(turnover.ratio, 4)} 倍</b></p><p>近 3 日累计换手：<b>${fixed(turnover.total, 4)}%</b></p><p>${turnover.hit === null ? "接近阈值，公开换手率精度不足以判定" : turnover.hit ? "达到 30 倍且累计 20% 的数值条件" : "当前未同时达到 30 倍与累计 20% 的数值条件"}</p>` : '<p class="review-muted">当前板块不适用，或重置后数据不足，无法核验本条件。</p>'}</section><section class="review-card"><h4>10 日内多次同向异动</h4><p>本板块要求 ${repeat.required} 次同向价格异动。</p><p>录入的上涨事件 ${repeat.up} 次 / 下跌事件 ${repeat.down} 次。</p><p class="review-muted">仅统计已录入公告事件，不推定事件清单完整。事件认定和重置日期须按公告核对，未录入不代表未发生。</p></section></div><div class="review-access">${d.warnings.map(dataNotice).filter(Boolean).map(message => `<div>${esc(message)}</div>`).join("")}</div><details class="review-calc-daily"><summary>逐日核对明细 · 最近 ${d.daily.length} 个交易日</summary><div class="review-table-wrap"><table class="review-table"><thead><tr><th>交易日</th><th>收盘价</th><th>参考前收盘</th><th>股票涨跌</th><th>指数收盘</th><th>指数前收盘</th><th>指数涨跌</th><th>当日偏离</th></tr></thead><tbody>${d.daily.map(row => `<tr><td>${esc(row.date)}${row.excluded ? "（不参与）" : ""}</td><td>${fixed(row.close)}</td><td>${fixed(row.preclose)}</td><td class="${tone(row.stock_change)}">${number(row.stock_change) === null ? "--" : fixed(row.stock_change, 4) + "%"}</td><td>${fixed(row.index_close, 3)}</td><td>${fixed(row.index_preclose, 3)}</td><td>${number(row.index_change) === null ? "--" : fixed(row.index_change, 4) + "%"}</td><td class="${tone(row.deviation)}">${fixed(row.deviation, 4)}</td></tr>`).join("")}</tbody></table></div></details>`;
   }
 
 

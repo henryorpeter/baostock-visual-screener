@@ -8,6 +8,7 @@ import json
 import re
 import time
 
+import hithink
 import sync
 
 
@@ -203,6 +204,103 @@ def _sina(code, bucket):
                     if metadata and metadata.get("start") == bars[0]["day"].replace("-", "") else [])
 
 
+def _hithink(code, bucket):
+    """同花顺官方不复权日线兜底（东财 push2his 限流时启用；个股用前复权/不复权比值精确还原除权昨收）。"""
+    if not hithink.is_available():
+        return None
+    thscode = hithink.to_thscode(code)
+    if not thscode:
+        return None
+    now = datetime.now(sync._CHINA_TZ).date()
+    start_ms = hithink.day_to_shanghai_ms((now - timedelta(days=260)).isoformat())
+    end_ms = hithink.day_to_shanghai_ms(now.isoformat(), end_of_day=True)
+    is_index = code in {"sh.000002", "sz.399107", "sz.399102", "sh.000688", "bj.899050"}
+    if is_index:
+        raw_data = hithink.request_json(
+            "/api/a-share-index/prices/historical",
+            {"thscode": thscode, "interval": "1d", "start": start_ms, "end": end_ms},
+            timeout=5.0,
+        )
+        qfq_closes = {}
+        metadata = None
+    else:
+        raw_data = hithink.request_json(
+            "/api/a-share/prices/historical",
+            {"thscode": thscode, "interval": "1d", "start": start_ms, "end": end_ms, "adjust": "none"},
+            timeout=5.0,
+        )
+        qfq_data = hithink.request_json(
+            "/api/a-share/prices/historical",
+            {"thscode": thscode, "interval": "1d", "start": start_ms, "end": end_ms, "adjust": "forward"},
+            timeout=5.0,
+        )
+        if not isinstance(qfq_data, dict) or not isinstance(qfq_data.get("item"), list):
+            return None
+        qfq_closes = {}
+        for b in qfq_data["item"]:
+            dt = hithink.ms_to_shanghai_dt((b or {}).get("date_ms"))
+            if dt is not None and b.get("close_price") is not None:
+                c_val = _decimal(b["close_price"])
+                if c_val > 0:
+                    qfq_closes[dt.date().isoformat()] = c_val
+        metadata = _ths(code, bucket)
+    if not isinstance(raw_data, dict) or not isinstance(raw_data.get("item"), list):
+        return None
+    bars = []
+    for b in raw_data["item"]:
+        if not isinstance(b, dict):
+            continue
+        dt = hithink.ms_to_shanghai_dt(b.get("date_ms"))
+        if dt is None:
+            continue
+        day = _day(dt.date().isoformat())
+        op = _decimal(b["open_price"])
+        hi = _decimal(b["high_price"])
+        lo = _decimal(b["low_price"])
+        close = _decimal(b["close_price"])
+        vol = _decimal(b["volume"])
+        if min(op, lo, close) <= 0 or hi < max(op, lo, close) or lo > min(op, close) or vol < 0 or day > now.isoformat():
+            return None
+        bars.append(dict(day=day, close=close, volume=vol))
+    bars.sort(key=lambda x: x["day"])
+    dedup = []
+    for bar in bars:
+        if dedup and bar["day"] == dedup[-1]["day"]:
+            dedup[-1] = bar
+        else:
+            dedup.append(bar)
+    bars = dedup
+    if len(bars) < 2:
+        return None
+    result, previous = [], None
+    for bar in bars:
+        day, close, volume = bar["day"], bar["close"], bar["volume"]
+        if previous:
+            preclose = previous["close"]
+            if not is_index:
+                qc_cur = qfq_closes.get(day)
+                qc_prev = qfq_closes.get(previous["day"])
+                if not qc_cur or not qc_prev:
+                    return None
+                f_cur = qc_cur / close
+                f_prev = qc_prev / previous["close"]
+                if abs(f_cur - f_prev) > Decimal("0.0001") * f_cur:
+                    preclose = (previous["close"] * f_prev / f_cur).quantize(_CENT, rounding=ROUND_HALF_UP)
+            result.append(dict(date=day, close=close, preclose=preclose, turn=None, volume=volume))
+        previous = bar
+    if not result:
+        return None
+    return dict(
+        name=metadata["name"] if metadata else code,
+        rows=result,
+        total=metadata["total"] if metadata else len(bars) + 1000,
+        listing_start=metadata.get("start") if metadata else None,
+        resolution=Decimal("0.001") if is_index else None,
+        excluded_dates=[bar["day"] for bar in bars[:1 if code.startswith("bj.") else 5]]
+            if metadata and metadata.get("start") == bars[0]["day"].replace("-", "") else [],
+    )
+
+
 @lru_cache(maxsize=128)
 def _primary(code, bucket):
     try:
@@ -211,6 +309,13 @@ def _primary(code, bucket):
         except DataError:
             raise
         except RuntimeError:
+            if hithink.is_available():
+                try:
+                    ht = _hithink(code, bucket)
+                    if ht is not None:
+                        return ht
+                except Exception:
+                    pass
             return _sina(code, bucket)
     except (ValueError, KeyError, TypeError) as exc:
         raise DataError("日线或除权因子格式未通过校验") from exc

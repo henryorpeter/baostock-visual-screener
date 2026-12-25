@@ -3,8 +3,9 @@ import numpy as np
 import pandas as pd
 
 
-MAIN_OVERLAYS = ("MA", "EMA", "BOLL", "BBI", "SAR", "KC")
+MAIN_OVERLAYS = ("MA", "EMA", "BOLL", "BBI", "SAR", "KC", "九转")
 SUB_INDICATORS = ("VOL", "MACD", "KDJ", "RSI", "WR", "CCI", "OBV", "ATR")
+MINUTE_INTERVALS = ("1分", "5分", "15分", "30分", "60分", "120分")
 
 
 def _sar_series(high, low, step=0.02, max_af=0.20):
@@ -99,6 +100,8 @@ def _resample_kline(frame, interval, already_resampled=False, for_drawing=False)
         period = d.date.dt.to_period("W-FRI")
     elif interval == "月线":
         period = d.date.dt.to_period("M")
+    elif interval == "年K":
+        period = d.date.dt.to_period("Y")
     else:
         period = None
     if period is not None:
@@ -172,7 +175,13 @@ def _resample_kline(frame, interval, already_resampled=False, for_drawing=False)
         tp_md_arr[13:] = np.mean(np.abs(win - np.mean(win, axis=1, keepdims=True)), axis=1)
     tp_md = pd.Series(tp_md_arr, index=d.index)
     d["cci"] = (tp - tp_ma) / (0.015 * tp_md.replace(0, float("nan")))
-    d["time"] = pd.to_datetime(d.date).dt.strftime("%Y-%m-%d")
+    dt_s = pd.to_datetime(d.date)
+    if interval in MINUTE_INTERVALS:
+        # 北京墙钟转 Unix 秒（供 LightweightCharts 分钟 K 线直接按北京时间渲染刻度）
+        d["time"] = ((dt_s - pd.Timestamp("1970-01-01")) // pd.Timedelta("1s")).astype(np.int64)
+        d["time_label"] = dt_s.dt.strftime("%Y-%m-%d %H:%M")
+    else:
+        d["time"] = dt_s.dt.strftime("%Y-%m-%d")
     return d
 
 

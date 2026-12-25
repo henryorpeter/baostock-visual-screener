@@ -25,11 +25,12 @@ _SECRET_QUERY_RE = re.compile(r"((?:key|token|secret|sendkey|sign)=)[^&\s\"']+",
 _FEISHU_HOOK_RE = re.compile(r"(https?://open\.feishu\.cn/open-apis/bot/v2/hook/)[A-Za-z0-9_-]+", re.IGNORECASE)
 _WECOM_HOOK_RE = re.compile(r"(https?://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=)[^&\s\"']+", re.IGNORECASE)
 
-_SETTINGS_BACKUP_KEYS = ("paper_config", "auto_sync_config", "radar_config", "desk_config_board", "desk_config_tail", "desk_config_leader")
+_SETTINGS_BACKUP_KEYS = ("paper_config", "auto_sync_config", "radar_config", "desk_config_board", "desk_config_tail", "desk_config_leader", "hithink_config")
 _VALID_DESK_IDS = ("board", "tail", "leader")
 _SECRET_FIELDS_BY_KEY = {
     "paper_config": ("notify_token", "notify_secret"),
     "radar_config": ("feishu_webhook", "feishu_secret"),
+    "hithink_config": ("api_key",),
 }
 
 
@@ -726,6 +727,11 @@ def collect_system_health():
                 counts[tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
     sources = source_health_snapshot()
     logs = recent_logs(50)
+    try:
+        import hithink as _ht
+        ht_status = _ht.status_summary()
+    except Exception:
+        ht_status = None
     return {
         "updated_at": datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S"),
         "db_mb": size_mb,
@@ -733,4 +739,5 @@ def collect_system_health():
         "sources": sources,
         "logs": logs,
         "resident": resident.status(background=True),
+        "hithink": ht_status,
     }

@@ -240,7 +240,7 @@
 
 .sd-table-wrap {
   overflow-x: auto;
-  max-height: 430px;
+  max-height: max(280px, calc(100vh - 385px));
   overflow-y: auto;
 }
 
@@ -249,7 +249,7 @@
   flex-direction: column;
   gap: 8px;
   padding: 12px;
-  max-height: 430px;
+  max-height: max(280px, calc(100vh - 385px));
   overflow-y: auto;
 }
 

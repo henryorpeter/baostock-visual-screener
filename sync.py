@@ -32,6 +32,7 @@ import numpy as np
 import pandas as pd
 
 import db
+import hithink
 import leader_signals as ls
 import system_ops
 
@@ -800,6 +801,18 @@ def fetch_kline_history(code, interval="日线", end_str=None):
             base_df = None
 
     if base_df is None:
+        # 同花顺官方前复权 K 线优先（支持日/周/月与上市以来多窗翻页），额度耗尽或未配置时自动切腾讯/东财兜底
+        if hithink.is_available():
+            try:
+                ht_df = hithink.fetch_kline_history_df(code, interval=interval, end_str=end_str)
+                if ht_df is not None and not ht_df.empty:
+                    ht_df = _sanitize_ohlcv(ht_df)
+                    ht_df = ht_df.sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
+                    if not ht_df.empty:
+                        base_df = ht_df
+            except Exception:
+                base_df = None
+    if base_df is None:
         sym = f"{market}{symbol}"
         try:
             today = datetime.now(_CHINA_TZ).date().isoformat()
@@ -1417,6 +1430,254 @@ def _auction_intraday(code, include_auction, now_dt):
     }
 
 
+_MINUTE_KLINE_CACHE = OrderedDict()
+_MINUTE_KLINE_LOCK = threading.Lock()
+_FIVEDAY_CACHE = OrderedDict()
+_FIVEDAY_LOCK = threading.Lock()
+_MINUTE_KLINE_TTL = 20.0
+_TENCENT_MIN_MAP = {"1分": "m1", "5分": "m5", "15分": "m15", "30分": "m30", "60分": "m60", "120分": "m60"}
+_SINA_MIN_SCALE = {"5分": 5, "15分": 15, "30分": 30, "60分": 60, "120分": 60}
+
+
+def _aggregate_120m(df):
+    """按 A 股上下午盘（09:30-11:30 / 13:00-15:00）将 60 分钟 K 线聚合为 120 分钟 K 线。"""
+    if df is None or df.empty:
+        return df
+    work = df.sort_values("date").copy()
+    sess = work["date"].dt.strftime("%Y-%m-%d") + np.where(work["date"].dt.hour < 12, " 11:30:00", " 15:00:00")
+    work["_sess"] = pd.to_datetime(sess)
+    agg = work.groupby("_sess", sort=True).agg(
+        date=("_sess", "last"),
+        open=("open", "first"),
+        high=("high", "max"),
+        low=("low", "min"),
+        close=("close", "last"),
+        volume=("volume", "sum"),
+    ).reset_index(drop=True)
+    return agg
+
+
+def fetch_minute_kline(code, interval="60分", count=320):
+    """按需拉取单只 A 股分钟级 K 线（1/5/15/30/60/120分）：腾讯 mkline 主源 + 新浪兜底。"""
+    if not isinstance(code, str) or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
+        return None, ""
+    m_key = _TENCENT_MIN_MAP.get(interval)
+    if not m_key:
+        return None, ""
+    market, symbol = code.split(".", 1)
+    sym = f"{market}{symbol}"
+    req_count = max(60, min(640, int(count * 2 if interval == "120分" else count)))
+
+    now = time.monotonic()
+    cache_key = (code, interval)
+    with _MINUTE_KLINE_LOCK:
+        cached = _MINUTE_KLINE_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < _MINUTE_KLINE_TTL:
+            _MINUTE_KLINE_CACHE.move_to_end(cache_key)
+            return cached[1].copy(), cached[2]
+
+    df = None
+    source_label = ""
+    # 1) 腾讯 mkline 主源
+    try:
+        payload = _ifzq_json(
+            "/appstock/app/kline/mkline",
+            {"param": f"{sym},{m_key},,{req_count}"},
+            timeout=4.0,
+            retries=1,
+        )
+        node = (payload.get("data") or {}).get(sym) if isinstance(payload, dict) else None
+        raw_rows = node.get(m_key) if isinstance(node, dict) else None
+        if isinstance(raw_rows, list) and raw_rows:
+            recs = []
+            for row in raw_rows:
+                if not isinstance(row, (list, tuple)) or len(row) < 6:
+                    continue
+                ts_raw = str(row[0] or "").strip()
+                if len(ts_raw) != 12 or not ts_raw.isdigit():
+                    continue
+                try:
+                    dt = datetime.strptime(ts_raw, "%Y%m%d%H%M")
+                    op, cl, hi, lo, vol_lots = float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[5])
+                except (ValueError, TypeError):
+                    continue
+                if op <= 0 or cl <= 0 or hi < lo or vol_lots < 0:
+                    continue
+                recs.append({
+                    "date": pd.Timestamp(dt),
+                    "open": op,
+                    "high": hi,
+                    "low": lo,
+                    "close": cl,
+                    "volume": vol_lots * 100.0,
+                })
+            if recs:
+                df = pd.DataFrame(recs).drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
+                source_label = "腾讯分钟K线"
+    except Exception:
+        df = None
+
+    # 2) 新浪分钟 K 线兜底（支持 5/15/30/60/120 分）
+    if (df is None or df.empty) and interval in _SINA_MIN_SCALE:
+        scale = _SINA_MIN_SCALE[interval]
+        try:
+            resp = _http_session().get(
+                "https://quotes.sina.cn/cn/api/jsonp_v2.php/var_x=/CN_MarketDataService.getKLineData",
+                params={"symbol": sym, "scale": str(scale), "ma": "no", "datalen": str(min(320, req_count))},
+                timeout=4.0,
+            )
+            resp.raise_for_status()
+            txt = resp.text
+            lpar, rpar = txt.find("("), txt.rfind(")")
+            if lpar >= 0 and rpar > lpar:
+                arr = json.loads(txt[lpar + 1:rpar])
+                recs = []
+                for item in (arr if isinstance(arr, list) else []):
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        dt = pd.Timestamp(item["day"])
+                        op, hi, lo, cl = float(item["open"]), float(item["high"]), float(item["low"]), float(item["close"])
+                        vol = float(item.get("volume") or 0.0)
+                    except (KeyError, ValueError, TypeError):
+                        continue
+                    if op <= 0 or cl <= 0 or hi < lo or vol < 0:
+                        continue
+                    recs.append({"date": dt, "open": op, "high": hi, "low": lo, "close": cl, "volume": vol})
+                if recs:
+                    df = pd.DataFrame(recs).drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
+                    source_label = "新浪分钟K线"
+        except Exception:
+            df = None
+
+    if df is None or df.empty:
+        return None, ""
+    if interval == "120分":
+        df = _aggregate_120m(df)
+        source_label = f"{source_label}(120分聚合)"
+
+    with _MINUTE_KLINE_LOCK:
+        _MINUTE_KLINE_CACHE[cache_key] = (time.monotonic(), df.copy(), source_label)
+        while len(_MINUTE_KLINE_CACHE) > 96:
+            _MINUTE_KLINE_CACHE.popitem(last=False)
+    return df, source_label
+
+
+def fetch_fiveday_minute(code):
+    """按需拉取单只 A 股近 5 个交易日分时曲线（腾讯 day/query）。"""
+    if not isinstance(code, str) or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
+        return None
+    market, symbol = code.split(".", 1)
+    sym = f"{market}{symbol}"
+
+    now = time.monotonic()
+    with _FIVEDAY_LOCK:
+        cached = _FIVEDAY_CACHE.get(code)
+        if cached is not None and (now - cached[0]) < _MINUTE_KLINE_TTL:
+            _FIVEDAY_CACHE.move_to_end(code)
+            return cached[1]
+
+    try:
+        payload = _ifzq_json("/appstock/app/day/query", {"code": sym}, timeout=4.0, retries=1)
+    except Exception:
+        return None
+
+    node = (payload.get("data") or {}).get(sym) if isinstance(payload, dict) else None
+    raw_days = node.get("data") if isinstance(node, dict) else None
+    if not isinstance(raw_days, list) or not raw_days:
+        return None
+
+    # 腾讯按新到旧返回，反转为时间递增顺序
+    ordered = [d for d in reversed(raw_days) if isinstance(d, dict) and d.get("data")]
+    if not ordered:
+        return None
+
+    points = []
+    days_meta = []
+    for day_item in ordered:
+        raw_d = str(day_item.get("date") or "").strip()
+        if len(raw_d) != 8 or not raw_d.isdigit():
+            continue
+        trade_date = f"{raw_d[:4]}-{raw_d[4:6]}-{raw_d[6:8]}"
+        try:
+            day_prec = float(day_item.get("prec"))
+        except (TypeError, ValueError):
+            day_prec = None
+        start_idx = len(points)
+        prev_cum_vol = 0.0
+        cum_pv = 0.0
+        cum_v_fallback = 0.0
+        day_count = 0
+        for line in (day_item.get("data") or []):
+            parts = str(line).split()
+            if len(parts) < 3:
+                continue
+            hm = parts[0]
+            if len(hm) != 4 or not hm.isdigit():
+                continue
+            if not ("0930" <= hm <= "1130" or "1300" <= hm <= "1500"):
+                continue
+            try:
+                price = float(parts[1])
+                cum_lots = float(parts[2])
+                cum_amt = float(parts[3]) if len(parts) >= 4 else None
+            except (ValueError, TypeError):
+                continue
+            if price <= 0:
+                continue
+            cum_shares = cum_lots * 100.0
+            delta_shares = max(0.0, cum_shares - prev_cum_vol)
+            prev_cum_vol = max(prev_cum_vol, cum_shares)
+            if cum_amt is not None and cum_amt > 0 and cum_shares > 0 and code != "sh.000001":
+                avg_px = cum_amt / cum_shares
+                if not (price * 0.7 <= avg_px <= price * 1.3):
+                    avg_px = price
+            else:
+                cum_pv += price * delta_shares
+                cum_v_fallback += delta_shares
+                avg_px = (cum_pv / cum_v_fallback) if cum_v_fallback > 0 else price
+            hhmm = f"{hm[:2]}:{hm[2:]}"
+            points.append({
+                "idx": len(points),
+                "date": trade_date,
+                "time": hhmm,
+                "label": f"{trade_date[5:]} {hhmm}",
+                "price": round(price, 3),
+                "avg": round(avg_px, 3),
+                "volume": round(delta_shares, 0),
+            })
+            day_count += 1
+        if day_count > 0:
+            days_meta.append({
+                "date": trade_date,
+                "prev_close": round(day_prec, 3) if day_prec and day_prec > 0 else None,
+                "start_idx": start_idx,
+                "count": day_count,
+            })
+
+    if not points or not days_meta:
+        return None
+
+    base_prev_close = days_meta[0]["prev_close"] or points[0]["price"]
+    qt_node = node.get("qt")
+    qt = qt_node.get(sym) if isinstance(qt_node, dict) else []
+    name = str(qt[1]).strip() if isinstance(qt, list) and len(qt) > 1 and qt[1] else ""
+    result = {
+        "code": code,
+        "name": name,
+        "date": days_meta[-1]["date"],
+        "prev_close": round(base_prev_close, 3),
+        "days": days_meta,
+        "points": points,
+        "source": "腾讯五日分时",
+    }
+    with _FIVEDAY_LOCK:
+        _FIVEDAY_CACHE[code] = (time.monotonic(), result)
+        while len(_FIVEDAY_CACHE) > 64:
+            _FIVEDAY_CACHE.popitem(last=False)
+    return result
+
+
 def fetch_intraday_minute(code, include_auction=True):
     """Show dated auction quotes until the first continuous-session minute arrives."""
     if not isinstance(code, str) or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
@@ -1825,6 +2086,20 @@ def fetch_index_quote(code="sh.000001"):
             return cached[1]
         if now < _INDEX_OFFLINE_UNTIL:
             return None
+
+    # 同花顺官方指数快照优先，额度耗尽或未配置自动切腾讯/新浪兜底
+    if hithink.is_available():
+        try:
+            ht_idx = hithink.fetch_index_snapshot(code)
+            if ht_idx:
+                with _INDEX_LOCK:
+                    _INDEX_CACHE[code] = (time.monotonic(), ht_idx)
+                    _INDEX_CACHE.move_to_end(code)
+                    while len(_INDEX_CACHE) > 32:
+                        _INDEX_CACHE.popitem(last=False)
+                return ht_idx
+        except Exception:
+            pass
 
     try:
         resp = _http_session().get(f"https://qt.gtimg.cn/q={sym}", timeout=4)
@@ -3051,6 +3326,14 @@ def update_cache(codes, start, end, progress):
 
         def _fetch_history(task):
             code, name, fetch_start = task
+            # 0. 同花顺官方前复权日线优先（自带真实成交额 turnover）；额度耗尽自动熔断并秒切下方兜底链
+            if hithink.is_available():
+                try:
+                    raw_ht = hithink.fetch_daily_history_df(code, fetch_start, effective_end, name=name)
+                    if raw_ht is not None and not raw_ht.empty:
+                        return _checked_history(code, fetch_start, raw_ht)
+                except Exception:
+                    pass
             with em_lock:
                 skip_em = em_fail_streak[0] >= 12
                 skip_tx = tx_fail_streak[0] >= 12
@@ -6043,7 +6326,14 @@ def _fmt_hot_heat(val):
 
 
 def _fetch_ths_hot(limit=100):
-    """拉取同花顺实时人气热榜（含概念标签、人气亮点与异动原因）。"""
+    """拉取同花顺实时人气热榜（优先走同花顺官方 Financial-API，额度用尽或未配置切原公开接口兜底）。"""
+    if hithink.is_available():
+        try:
+            ht_rows = hithink.fetch_hot_stock_list(limit=limit, period="hour")
+            if ht_rows:
+                return ht_rows
+        except Exception:
+            pass
     payload = _https_json(
         "https://dq.10jqka.com.cn/fuyao/hot_list_data/out/hot_list/v1/stock",
         {"stock_type": "a", "type": "hour", "list_type": "normal"},
@@ -6418,6 +6708,21 @@ def fetch_auction_amount(code, trade_date, opening, previous_close):
             return None
     market = 1 if code.startswith("sh.") else 0
     amount = None
+    # 优先走同花顺官方集合竞价快照（严格校验开盘价/昨收价与日期），额度耗尽切东财 trends2 兜底
+    if hithink.is_available():
+        try:
+            ht_map = hithink.fetch_auction_amounts_batch([(code, opening, previous_close)], trade_date)
+            if code in ht_map:
+                amount = ht_map[code]
+        except Exception:
+            amount = None
+    if amount is not None:
+        with _AUCTION_LOCK:
+            _AUCTION_AMOUNT_CACHE[key] = (time.monotonic(), amount)
+            _AUCTION_AMOUNT_CACHE.move_to_end(key)
+            while len(_AUCTION_AMOUNT_CACHE) > 2048:
+                _AUCTION_AMOUNT_CACHE.popitem(last=False)
+        return amount
     try:
         payload = _https_json(
             "https://push2his.eastmoney.com/api/qt/stock/trends2/get",
@@ -6784,6 +7089,18 @@ def scan_call_auction(min_amt_wan=1500, min_ratio_pct=5.0, exclude_st=True, excl
             exact_auc_amt[code] = amount
             log_codes.add(code)
     missing = [item for item in candidates if item[0] not in exact_auc_amt]
+    if missing and hithink.is_available():
+        try:
+            ht_auc = hithink.fetch_auction_amounts_batch(
+                [(item[0], item[5], item[6]) for item in missing],
+                trade_date,
+            )
+            for code, amount in ht_auc.items():
+                exact_auc_amt[code] = amount
+                trends_codes.add(code)
+            missing = [item for item in missing if item[0] not in exact_auc_amt]
+        except Exception:
+            pass
     if missing:
         def _recover_auction(item):
             amount = fetch_auction_amount(item[0], trade_date, item[5], item[6])
@@ -7013,18 +7330,36 @@ def _fetch_sentiment_pools(day_s, today_s, force=False):
         except (OSError, ValueError, TypeError, requests.RequestException):
             return None
 
+    # 优先走同花顺官方炸板池/跌停池（各 1 次 size=1 轻请求），缺失项或额度耗尽自动走东财兜底
+    ht_zb = ht_dt = None
+    if hithink.is_available():
+        try:
+            ht_sent = hithink.fetch_sentiment_counts(day_s)
+            if isinstance(ht_sent, dict):
+                ht_zb = ht_sent.get("zb_count")
+                ht_dt = ht_sent.get("dt_count")
+        except Exception:
+            ht_zb = ht_dt = None
+    if ht_zb is not None and ht_dt is not None:
+        out = {"zb_count": ht_zb, "dt_count": ht_dt}
+        with _LEADERS_LOCK:
+            _SENTIMENT_POOL_CACHE[day_s] = (time.monotonic(), dict(out))
+            while len(_SENTIMENT_POOL_CACHE) > 25:
+                _SENTIMENT_POOL_CACHE.pop(next(iter(_SENTIMENT_POOL_CACHE)))
+        return out
+
     # Dedicated 2-worker pool avoids nested submission into _IO_POOL (which can starve/deadlock when 10-day leaders runs).
     with ThreadPoolExecutor(max_workers=2) as pool:
-        f_zb = pool.submit(_count, _ZB_POOL_URL, "fbt:asc")
-        f_dt = pool.submit(_count, _DT_POOL_URL, "fund:asc")
+        f_zb = None if ht_zb is not None else pool.submit(_count, _ZB_POOL_URL, "fbt:asc")
+        f_dt = None if ht_dt is not None else pool.submit(_count, _DT_POOL_URL, "fund:asc")
         try:
-            zb_cnt = f_zb.result(timeout=3.2)
+            zb_cnt = ht_zb if f_zb is None else f_zb.result(timeout=3.2)
         except Exception:
-            zb_cnt = None
+            zb_cnt = ht_zb
         try:
-            dt_cnt = f_dt.result(timeout=3.2)
+            dt_cnt = ht_dt if f_dt is None else f_dt.result(timeout=3.2)
         except Exception:
-            dt_cnt = None
+            dt_cnt = ht_dt
     out = {"zb_count": zb_cnt, "dt_count": dt_cnt}
     if out["zb_count"] is not None or out["dt_count"] is not None:
         with _LEADERS_LOCK:
@@ -7397,18 +7732,30 @@ def _leader_theme_members(themes):
     import review
     if not themes:
         return {}
+    members = {}
+    remaining = list(themes)
+    # 优先走同花顺官方概念/行业成分股，未命中或额度耗尽的题材自动走 review.fetch 兜底
+    if hithink.is_available():
+        try:
+            ht_members = hithink.fetch_theme_members(remaining, ls.family)
+            if ht_members:
+                members.update(ht_members)
+                remaining = [t for t in remaining if t not in members]
+        except Exception:
+            pass
+    if not remaining:
+        return members
     deadline = time.monotonic() + 5
     catalog = _IO_POOL.submit(review.fetch, 'themes')
     try:
         entries = catalog.result(timeout=3)['data']['items']
     except (TimeoutError, review.SourceError, KeyError, TypeError):
         catalog.cancel()
-        return {}
-    by_theme = {t: [e for e in entries if ls.family(e['name']) == t] for t in themes}
+        return members
+    by_theme = {t: [e for e in entries if ls.family(e['name']) == t] for t in remaining}
     jobs = {str(e['id']): _IO_POOL.submit(review.fetch, 'theme', id=str(e['id']))
             for entries in by_theme.values() for e in entries}
     wait(jobs.values(), timeout=max(0, deadline - time.monotonic()))
-    members = {}
     for name, entries in by_theme.items():
         combined = set()
         for item in entries:
@@ -7556,6 +7903,53 @@ def _fetch_zt_pool_day(day_s, today_s, force=False):
                     return rows
             except (OSError, ValueError, TypeError, requests.RequestException):
                 break
+    # 东财涨停池不可用时，走同花顺官方涨停池兜底（保留缺失字段为 None，绝不伪造开板次数或成交额）
+    if hithink.is_available():
+        try:
+            ht_pool = hithink.fetch_limit_up_pool(day_s)
+            if ht_pool:
+                with db.connect(timeout=5) as conn:
+                    ind_map = _leader_industries(conn)
+                converted = []
+                for it in ht_pool:
+                    code = hithink.from_thscode(it.get("thscode"))
+                    if not code:
+                        continue
+                    mkt_s, sym = code.split(".", 1)
+                    px = _num_or_none(it.get("last_price"), 2)
+                    pct = _num_or_none(it.get("price_change_ratio_pct"), 2)
+                    lbc = it.get("continue_day_cnt")
+                    if px is None or px <= 0 or pct is None or pct <= 0 or isinstance(lbc, bool) or not isinstance(lbc, int) or lbc < 1:
+                        continue
+                    t_str = str(it.get("limit_up_time") or "").strip()
+                    fbt_int = 0
+                    if re.fullmatch(r"\d{2}:\d{2}", t_str):
+                        fbt_int = int(t_str.replace(":", "") + "00")
+                    converted.append({
+                        "m": 1 if mkt_s == "sh" else 0,
+                        "c": sym,
+                        "n": str(it.get("name") or "").strip(),
+                        "p": int(round(px * 1000)),
+                        "zdp": pct,
+                        "lbc": lbc,
+                        "fund": _num_or_none(it.get("seal_money"), 2),
+                        "fbt": fbt_int or None,
+                        "lbt": None,
+                        "zbc": None,
+                        "amount": None,
+                        "ltsz": None,
+                        "hs": None,
+                        "hybk": ind_map.get(code, ""),
+                    })
+                if converted:
+                    with _LEADERS_LOCK:
+                        if day_s < today_s:
+                            _ZT_DAY_CACHE[day_s] = (time.monotonic(), converted)
+                            while len(_ZT_DAY_CACHE) > 25:
+                                _ZT_DAY_CACHE.pop(next(iter(_ZT_DAY_CACHE)))
+                    return converted
+        except Exception:
+            pass
     return None
 
 
@@ -7700,7 +8094,34 @@ def _fetch_leader_themes(day_s, today_s, force=False):
                         _LEADER_THEME_CACHE.pop(next(iter(_LEADER_THEME_CACHE)))
                 return records
         except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
-            return None
+            break
+    # 原同花顺网页接口不可用时，走同花顺官方涨停池提取涨停题材原因作为兜底
+    if hithink.is_available():
+        try:
+            ht_pool = hithink.fetch_limit_up_pool(day_s)
+            if ht_pool:
+                fb_records = {}
+                for it in ht_pool:
+                    code = hithink.from_thscode(it.get("thscode"))
+                    if not code or code in fb_records:
+                        continue
+                    reason = str(it.get("limit_up_reason") or "").strip()
+                    px = _num_or_none(it.get("last_price"), 4)
+                    fb_records[code] = {
+                        "reason": reason,
+                        "themes": list(dict.fromkeys(part.strip() for part in reason.split("+") if part.strip())),
+                        "board_type": "",
+                        "source_date": day_s,
+                        "price": px,
+                    }
+                if fb_records:
+                    with _LEADERS_LOCK:
+                        _LEADER_THEME_CACHE[day_s] = (time.monotonic(), fb_records)
+                        while len(_LEADER_THEME_CACHE) > 25:
+                            _LEADER_THEME_CACHE.pop(next(iter(_LEADER_THEME_CACHE)))
+                    return fb_records
+        except Exception:
+            pass
     return None
 
 

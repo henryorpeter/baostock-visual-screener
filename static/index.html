@@ -4,24 +4,34 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=250" />
-  <link rel="stylesheet" href="/static/review-toolbox.css?v=172" />
+  <link rel="stylesheet" href="/static/app.css?v=258" />
+  <link rel="stylesheet" href="/static/review-toolbox.css?v=175" />
   <link rel="stylesheet" href="/static/system-health.css?v=3" />
-  <link rel="stylesheet" href="/static/board-desk.css?v=5" />
+  <link rel="stylesheet" href="/static/board-desk.css?v=6" />
+  <link rel="stylesheet" href="/static/news-desk.css?v=4" />
+  <link rel="stylesheet" href="/static/chip-peak.css?v=4" />
   <script src="/static/access.js?v=1" defer></script>
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=246" defer></script>
-  <script src="/static/review-toolbox.js?v=168" defer></script>
+  <script src="/static/app.js?v=252" defer></script>
+  <script src="/static/review-toolbox.js?v=172" defer></script>
   <script src="/static/market-live.js?v=4" defer></script>
-  <script src="/static/system-health.js?v=4" defer></script>
+  <script src="/static/system-health.js?v=6" defer></script>
   <script src="/static/board-desk.js?v=12" defer></script>
+  <script src="/static/news-desk.js?v=4" defer></script>
+  <script src="/static/chip-peak.js?v=7" defer></script>
 </head>
 <body>
   <!-- ==================== TOP BAR ==================== -->
   <header class="topbar">
     <div class="topbar-left">
+      <button class="sidebar-toggle-btn" id="btnSidebarToggle" type="button" title="收起 / 展开导航栏" aria-label="收起或展开导航栏" aria-expanded="true">
+        <svg viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true">
+          <path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+        </svg>
+      </button>
+
       <div class="brand" id="brandLogo" title="KLineRadar">
         <svg class="brand-icon" viewBox="0 0 18 18" width="17" height="17" aria-hidden="true">
           <rect x="2.5" y="7" width="3" height="6.5" rx="0.6" fill="var(--down)" />
@@ -33,17 +43,6 @@
         </svg>
         <span class="brand-name">KLineRadar</span>
       </div>
-
-      <nav class="nav-tabs" id="navTabs">
-        <button class="nav-tab active" data-view="terminal" type="button">行情终端</button>
-        <span class="nav-market-control popover-anchor"><button class="nav-tab" id="navMarketButton" type="button" aria-expanded="false" aria-controls="navMarketMenu">盘面监控</button></span>
-        <button class="nav-tab" data-view="leaders" type="button" title="沪深 A 股涨停池、行业聚类与龙头候选依据">主线龙头</button>
-        <button class="nav-tab" data-view="auction" type="button" title="09:25 集合竞价爆量抢筹与弱转强选股">竞价选股</button>
-        <button class="nav-tab" data-view="paper" type="button" title="模拟持仓、策略巡检、打板仓、爱坤战法与龙头主线">实盘交易</button>
-        <button class="nav-tab" data-view="hot" type="button">人气热榜</button>
-        <button class="nav-tab" data-view="strategies" type="button">策略矩阵</button>
-        <button class="nav-tab" data-view="cache" type="button">设置</button>
-      </nav>
 
       <button class="index-ticker hidden" id="shIndexBtn" type="button" title="点击查看上证指数分时 / K线">
         <span class="index-dot hidden" id="shIndexDot" aria-hidden="true"></span>
@@ -94,6 +93,72 @@
     </div>
   </header>
   <nav class="popover popover-anchor nav-market-menu hidden" id="navMarketMenu" aria-label="盘面监控子导航"><button id="navMarketLive" type="button">大盘直播</button></nav>
+
+  <!-- ==================== APP SHELL (LEFT SIDEBAR + VIEWS) ==================== -->
+  <div class="app-shell" id="appShell">
+    <div class="sidebar-backdrop hidden" id="sidebarBackdrop" aria-hidden="true"></div>
+    <aside class="app-sidebar" id="appSidebar" aria-label="主导航">
+      <div class="sidebar-mobile-head">
+        <span class="sidebar-mobile-title">导航菜单</span>
+        <button class="sidebar-mobile-close" id="btnSidebarMobileClose" type="button" aria-label="关闭导航">✕</button>
+      </div>
+      <nav class="nav-tabs" id="navTabs">
+        <button class="nav-tab active" data-view="terminal" type="button" title="行情终端">
+          <svg class="nav-ico" viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><path d="M2.5 13.5V4.5M2.5 13.5h13M5.5 10.5l2.5-3 2.5 2 3.5-4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="nav-label">行情终端</span>
+        </button>
+        <span class="nav-market-control popover-anchor" id="navMarketGroup">
+          <button class="nav-tab" id="navMarketButton" type="button" title="盘面监控 / 大盘直播" aria-expanded="false" aria-controls="navMarketSub">
+            <svg class="nav-ico" viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><rect x="2.5" y="3" width="13" height="9" rx="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M6 15h6M9 12v3M5.5 8.5l2-2 2 1.5 3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span class="nav-label">盘面监控</span>
+            <svg class="nav-chevron" viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M4.5 6.25L8 9.75l3.5-3.5" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <div class="nav-sub-wrap" id="navMarketSub" role="group" aria-label="盘面监控子菜单">
+            <div class="nav-sub-list">
+              <button class="nav-sub-tab" id="navMarketLiveInline" data-view="live" type="button" title="大盘直播">
+                <svg class="nav-sub-ico" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="1.7" fill="currentColor"/><path d="M5.2 5.2a4 4 0 0 0 0 5.6M10.8 5.2a4 4 0 0 1 0 5.6M3.1 3.1a7 7 0 0 0 0 9.8M12.9 3.1a7 7 0 0 1 0 9.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+                <span class="nav-label">大盘直播</span>
+              </button>
+            </div>
+          </div>
+        </span>
+        <button class="nav-tab" data-view="leaders" type="button" title="主线龙头：涨停池、行业聚类与龙头候选">
+          <svg class="nav-ico" viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><path d="M3 13.5l1.5-7 3.5 3 1-5 1 5 3.5-3 1.5 7H3z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/></svg>
+          <span class="nav-label">主线龙头</span>
+        </button>
+        <button class="nav-tab" data-view="auction" type="button" title="竞价选股：09:25 集合竞价爆量抢筹">
+          <svg class="nav-ico" viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><circle cx="9" cy="9.5" r="6" stroke="currentColor" stroke-width="1.5"/><path d="M9 6.5v3.2l2.2 1.3M7 2.5h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          <span class="nav-label">竞价选股</span>
+        </button>
+        <button class="nav-tab" data-view="paper" type="button" title="实盘交易：模拟持仓、打板、爱坤战法与龙头主线">
+          <svg class="nav-ico" viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><rect x="2.5" y="4" width="13" height="10.5" rx="1.8" stroke="currentColor" stroke-width="1.5"/><path d="M2.5 7.5h13M11.5 11h2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          <span class="nav-label">实盘交易</span>
+        </button>
+        <button class="nav-tab" data-view="hot" type="button" title="人气热榜">
+          <svg class="nav-ico" viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><path d="M9.5 2.5c.8 2.4-1.2 3.8-1.2 5.4 0 1 .7 1.6 1.5 1.6 1.1 0 1.8-1 1.7-2.4 1.6 1.2 2.5 2.9 2.5 4.8a5 5 0 1 1-10 0c0-2.7 1.9-5.2 5.5-9.4z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/></svg>
+          <span class="nav-label">人气热榜</span>
+        </button>
+        <button class="nav-tab" data-view="news" type="button" title="资讯情报：热门专题、7×24快讯与公告AI解读">
+          <svg class="nav-ico" viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><rect x="3" y="3" width="12" height="12" rx="1.6" stroke="currentColor" stroke-width="1.5"/><path d="M6 6.5h6M6 9.5h6M6 12.2h3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          <span class="nav-label">资讯情报</span>
+        </button>
+        <button class="nav-tab" data-view="strategies" type="button" title="策略矩阵">
+          <svg class="nav-ico" viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><rect x="2.8" y="2.8" width="5.2" height="5.2" rx="1" stroke="currentColor" stroke-width="1.45"/><rect x="10" y="2.8" width="5.2" height="5.2" rx="1" stroke="currentColor" stroke-width="1.45"/><rect x="2.8" y="10" width="5.2" height="5.2" rx="1" stroke="currentColor" stroke-width="1.45"/><rect x="10" y="10" width="5.2" height="5.2" rx="1" stroke="currentColor" stroke-width="1.45"/></svg>
+          <span class="nav-label">策略矩阵</span>
+        </button>
+        <button class="nav-tab" data-view="cache" type="button" title="设置">
+          <svg class="nav-ico" viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="2.6" stroke="currentColor" stroke-width="1.5"/><path d="M9 2.5v1.6M9 13.9v1.6M2.5 9h1.6M13.9 9h1.6M4.4 4.4l1.1 1.1M12.5 12.5l1.1 1.1M13.6 4.4l-1.1 1.1M5.5 12.5l-1.1 1.1" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>
+          <span class="nav-label">设置</span>
+        </button>
+      </nav>
+      <div class="sidebar-footer">
+        <button class="sidebar-collapse-btn" id="btnSidebarCollapse" type="button" title="收起 / 展开导航栏">
+          <svg class="sidebar-collapse-ico" viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true"><path d="M10.5 3.5L6 8l4.5 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="nav-label">收起导航</span>
+        </button>
+      </div>
+    </aside>
+    <div class="app-views" id="appViews">
 
   <!-- ==================== VIEW 1: TERMINAL ==================== -->
   <main class="view active" id="view-terminal">
@@ -294,6 +359,21 @@
               <button class="tb-btn active" data-interval="日线" type="button">日线</button>
               <button class="tb-btn" data-interval="周线" type="button">周线</button>
               <button class="tb-btn" data-interval="月线" type="button">月线</button>
+              <button class="tb-btn" data-interval="五日" type="button">五日</button>
+              <div class="interval-more-wrap" id="intervalMoreWrap">
+                <button class="tb-btn interval-more-btn" id="intervalMoreBtn" type="button" aria-expanded="false">
+                  <span id="intervalMoreLabel">更多</span><span class="caret" aria-hidden="true">▾</span>
+                </button>
+                <div class="interval-more-pop hidden" id="intervalMorePop" role="menu">
+                  <button class="tb-more-opt" data-interval="120分" type="button">120分</button>
+                  <button class="tb-more-opt" data-interval="60分" type="button">60分</button>
+                  <button class="tb-more-opt" data-interval="30分" type="button">30分</button>
+                  <button class="tb-more-opt" data-interval="15分" type="button">15分</button>
+                  <button class="tb-more-opt" data-interval="5分" type="button">5分</button>
+                  <button class="tb-more-opt" data-interval="1分" type="button">1分</button>
+                  <button class="tb-more-opt" data-interval="年K" type="button">年K</button>
+                </div>
+              </div>
             </div>
 
             <div class="tb-kline-inds" id="klineIndWrap">
@@ -349,6 +429,7 @@
             </div>
 
             <button class="ind-chip toolbar-action tf-toggle-btn active" id="btnToggleTermFlow" type="button" title="定位或展开/收起底部个股实时资金流向面板"><span>资金流</span></button>
+            <button class="ind-chip toolbar-action" id="btnToggleChipPeak" type="button" title="显示或隐藏右侧 CYQ 筹码峰分布（日/周/月，鼠标滑过 K 线实时回放）"><span>筹码峰</span></button>
             </div>
 
             <div class="tb-intraday-meta hidden" id="intradayToolbarMeta">
@@ -369,13 +450,29 @@
           <!-- Live Crosshair OHLCV + Main Overlay Legend -->
           <div class="crosshair-legend" id="crosshairLegend"></div>
 
-          <!-- Multi-pane LightweightCharts Canvas + Scrollable Bottom Capital Flow Section -->
+          <!-- Multi-pane LightweightCharts Canvas + Optional Right CYQ Chip Peak Panel + Scrollable Bottom Capital Flow Section -->
           <div class="chart-scroll-wrap" id="chartScrollWrap">
-            <div class="chart-canvas-host" id="chartMount"></div>
-            <div class="subpane-legends" id="subpaneLegends"></div>
-            <div class="chart-zoom-controls hidden" id="klineZoomControls" role="group" aria-label="K线缩放">
-              <button id="btnZoomOut" type="button" title="缩小K线，查看更多历史" aria-label="缩小K线" disabled>−</button>
-              <button id="btnZoomIn" type="button" title="放大K线，查看细节" aria-label="放大K线" disabled>+</button>
+            <div class="chart-main-row" id="chartMainRow">
+              <div class="chart-canvas-stage">
+                <div class="chart-canvas-host" id="chartMount"></div>
+                <div class="subpane-legends" id="subpaneLegends"></div>
+                <div class="chart-zoom-controls hidden" id="klineZoomControls" role="group" aria-label="K线缩放">
+                  <button id="btnZoomOut" type="button" title="缩小K线，查看更多历史" aria-label="缩小K线" disabled>−</button>
+                  <button id="btnZoomIn" type="button" title="放大K线，查看细节" aria-label="放大K线" disabled>+</button>
+                </div>
+              </div>
+              <aside class="chip-panel hidden" id="chipPeakPanel" aria-label="CYQ 筹码峰分布">
+                <div class="chip-canvas-wrap" id="chipCanvasWrap">
+                  <canvas id="chipCanvas" role="img" aria-label="筹码峰直方图"></canvas>
+                  <div class="chip-canvas-head">
+                    <span class="chip-canvas-date mono" id="chipDateLabel">--</span>
+                    <span class="chip-basis-pill hidden" id="chipBasisBadge"></span>
+                  </div>
+                </div>
+                <div class="chip-stats" id="chipStatsBody">
+                  <div class="chip-empty">开启筹码峰后展示 CYQ 成本分布</div>
+                </div>
+              </aside>
             </div>
             <div class="chart-loading hidden" id="chartLoading">加载行情中...</div>
 
@@ -1259,158 +1356,283 @@
     </div>
   </main>
 
+  <!-- ==================== VIEW: NEWS INTELLIGENCE ==================== -->
+  <main class="view" id="view-news">
+    <div class="news-shell">
+      <div class="news-topbar">
+        <div class="news-topbar-left">
+          <div class="news-mode-tabs" id="newsModeTabs" role="tablist" aria-label="资讯栏目">
+            <button class="news-mode-btn active" type="button" role="tab" aria-selected="true" data-news-mode="topics">热门专题</button>
+            <button class="news-mode-btn" type="button" role="tab" aria-selected="false" data-news-mode="flash">7×24 快讯</button>
+            <button class="news-mode-btn" type="button" role="tab" aria-selected="false" data-news-mode="stock">个股资讯与公告</button>
+          </div>
+          <div class="news-subbar" id="newsSubbar"></div>
+        </div>
+        <div class="news-topbar-right">
+          <input type="search" id="newsFilterInput" class="news-search-input" placeholder="筛选专题标题或传导链…" aria-label="筛选资讯" />
+          <span class="news-meta-stamp mono" id="newsUpdatedStamp"></span>
+          <button class="news-auto-btn active" id="btnNewsAutoRefresh" type="button" aria-pressed="true"><span class="news-auto-dot" aria-hidden="true"></span><span>自动更新</span></button>
+          <button class="btn-ghost" id="btnNewsRefresh" type="button">刷新</button>
+        </div>
+      </div>
+
+      <div class="news-workspace">
+        <section class="news-pane" aria-label="资讯列表">
+          <div class="news-pane-head">
+            <div class="news-pane-title">
+              <span id="newsLeftTitle">热门深度专题</span>
+              <span class="news-pane-count mono" id="newsLeftCount">0</span>
+            </div>
+          </div>
+          <div class="news-pane-scroll" id="newsLeftList">
+            <div class="news-empty">正在加载资讯…</div>
+          </div>
+        </section>
+
+        <section class="news-pane" aria-label="资讯详情">
+          <div class="news-pane-head">
+            <div class="news-pane-title">
+              <span id="newsRightTitle">专题脉络与关联证据</span>
+            </div>
+          </div>
+          <div class="news-detail-scroll" id="newsRightBody">
+            <div class="news-empty">点选左侧条目查看完整内容与逻辑传导链</div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
   <!-- ==================== VIEW 3: CACHE & SYNC ==================== -->
   <main class="view" id="view-cache">
-    <div class="page-wrap">
-      <div class="page-head">
+    <div class="page-wrap settings-shell">
+      <div class="page-head settings-head">
         <div>
           <h2 class="page-title">设置</h2>
-          <p class="page-sub">行情数据与自动同步设置。</p>
+          <p class="page-sub">行情同步、官方数据源、消息推送与系统维护</p>
         </div>
         <button class="btn-primary" id="btnManualSync" type="button">立即增量同步</button>
       </div>
 
-      <div class="kpi-strip" id="cacheKpiStrip">
+      <div class="kpi-strip settings-kpi-bar" id="cacheKpiStrip">
         <div class="kpi-cell">
-          <span class="kpi-label">最新日线 / 当前股票池</span>
-          <span class="kpi-val" id="kpiStocks">--</span>
+          <span class="kpi-label">最新日线 / 股票池</span>
+          <span class="kpi-val mono" id="kpiStocks">--</span>
         </div>
         <div class="kpi-cell">
           <span class="kpi-label">日线总记录</span>
-          <span class="kpi-val" id="kpiRows">--</span>
+          <span class="kpi-val mono" id="kpiRows">--</span>
         </div>
         <div class="kpi-cell">
           <span class="kpi-label">最新交易日</span>
-          <span class="kpi-val" id="kpiNewest">--</span>
+          <span class="kpi-val mono" id="kpiNewest">--</span>
         </div>
         <div class="kpi-cell">
           <span class="kpi-label">本地库体积</span>
-          <span class="kpi-val" id="kpiSize">--</span>
+          <span class="kpi-val mono" id="kpiSize">--</span>
         </div>
       </div>
 
-      <div class="sync-panel">
-        <div class="sync-section">
-          <div class="section-title">同步任务状态</div>
-          <div class="sync-progress-wrap" id="syncProgressWrap">
-            <div class="progress-track">
-              <div class="progress-fill" id="syncProgressBar" style="width: 0%"></div>
-            </div>
-            <div class="sync-meta-row">
-              <span id="syncPhaseText">空闲</span>
-              <span class="mono" id="syncProgressText">0%</span>
-            </div>
-          </div>
-          <div class="sync-note" id="autoSyncStatusText">--</div>
-        </div>
+      <div class="settings-workspace">
+        <nav class="settings-nav" id="settingsNav" role="tablist" aria-label="设置分组">
+          <button class="settings-nav-btn active" type="button" role="tab" aria-selected="true" data-settings-tab="data">
+            <span class="settings-nav-title">行情与数据源</span>
+            <span class="settings-nav-desc">自动同步、同花顺官方源</span>
+          </button>
+          <button class="settings-nav-btn" type="button" role="tab" aria-selected="false" data-settings-tab="notify">
+            <span class="settings-nav-title">推送通知</span>
+            <span class="settings-nav-desc">急拉冲板、交易台实时推送</span>
+          </button>
+          <button class="settings-nav-btn" type="button" role="tab" aria-selected="false" data-settings-tab="system">
+            <span class="settings-nav-title">备份与自诊</span>
+            <span class="settings-nav-desc">数据备份、缓存压缩、日志</span>
+          </button>
+        </nav>
 
-        <div class="sync-section">
-          <div class="section-title">收盘后自动增量同步</div>
-          <div class="sync-form-row">
-            <label class="switch-row">
-              <input type="checkbox" id="autoSyncEnabled" checked />
-              <span>启用每日收盘后自动同步</span>
-            </label>
-            <label class="inline-field">
-              <span>触发时间</span>
-              <select class="dock-select" id="autoSyncTime"></select>
-            </label>
-            <button class="btn-ghost" id="btnSaveSyncConfig" type="button">保存设置</button>
-          </div>
-          <div class="sync-note mono" id="cacheDbPath"></div>
-        </div>
+        <div class="settings-content">
+          <!-- 分组 1：行情与数据源 -->
+          <section class="settings-pane active" data-settings-pane="data" role="tabpanel">
+            <div class="sync-section">
+              <div class="settings-card-head">
+                <div>
+                  <div class="section-title">本地行情同步</div>
+                  <div class="settings-card-sub">收盘后自动增量补齐日线与缺失成交额</div>
+                </div>
+              </div>
+              <div class="sync-progress-wrap" id="syncProgressWrap">
+                <div class="progress-track">
+                  <div class="progress-fill" id="syncProgressBar" style="width: 0%"></div>
+                </div>
+                <div class="sync-meta-row">
+                  <span id="syncPhaseText">空闲</span>
+                  <span class="mono" id="syncProgressText">0%</span>
+                </div>
+              </div>
+              <div class="sync-note" id="autoSyncStatusText">--</div>
+              <div class="settings-divider"></div>
+              <div class="sync-form-row">
+                <label class="switch-row">
+                  <input type="checkbox" id="autoSyncEnabled" checked />
+                  <span>启用每日收盘后自动同步</span>
+                </label>
+                <label class="inline-field">
+                  <span>触发时间</span>
+                  <select class="dock-select" id="autoSyncTime"></select>
+                </label>
+                <button class="btn-ghost" id="btnSaveSyncConfig" type="button">保存设置</button>
+              </div>
+              <div class="sync-note mono" id="cacheDbPath"></div>
+            </div>
 
-        <div class="sync-section">
-          <div class="section-title">飞书推送（急拉 / 冲板）</div>
-          <div class="radar-feishu-box settings-feishu-box">
-            <div class="sync-form-row">
-              <label class="switch-row" title="出现「急速拉升」或「冲板扫货」且冲板指数达标时推送（单股 10 分钟冷却）">
-                <input type="checkbox" id="radarFeishuEnabled" />
-                <span>启用飞书推送</span>
-              </label>
-              <label class="inline-field" title="最低冲板指数（1–99）">
-                <span>冲板指数≥</span>
-                <input id="radarFeishuMinScore" type="number" min="1" max="99" value="60" />
-              </label>
-              <span class="radar-feishu-state" id="radarFeishuState">未配置 Webhook</span>
-            </div>
-            <div class="settings-feishu-fields">
-              <input id="radarFeishuWebhook" type="password" autocomplete="off" placeholder="飞书自定义群机器人 Webhook URL" />
-              <input id="radarFeishuSecret" type="password" autocomplete="off" placeholder="签名校验 Secret（未开启可留空）" />
-            </div>
-            <div class="radar-feishu-actions">
-              <span class="sync-note" style="margin:0">触发规则：出现「急速拉升」或「冲板扫货」且冲板指数达标即推送（单股 10 分钟冷却）；点击卡片按钮可打开同花顺个股页。</span>
-              <div class="radar-actions">
-                <button class="btn-ghost" id="btnRadarFeishuTest" type="button">发送测试</button>
-                <button class="btn-primary" id="btnRadarFeishuSave" type="button">保存设置</button>
+            <div class="sync-section">
+              <div class="settings-card-head">
+                <div>
+                  <div class="section-title">同花顺官方数据源（Financial-API）</div>
+                  <div class="settings-card-sub">K 线、指数、热榜、竞价、情绪池优先使用；当日额度耗尽自动切回免费兜底源</div>
+                </div>
+              </div>
+              <div class="radar-feishu-box settings-feishu-box">
+                <div class="sync-form-row">
+                  <label class="switch-row">
+                    <input type="checkbox" id="htEnabled" checked />
+                    <span>优先使用同花顺官方数据</span>
+                  </label>
+                </div>
+                <div class="settings-feishu-fields settings-feishu-fields-single">
+                  <input type="password" id="htApiKey" autocomplete="off" placeholder="HITHINK_FINANCE_API_KEY（在 fuyao.aicubes.cn/admin 获取，留空保持不变）" />
+                </div>
+                <div class="radar-feishu-actions">
+                  <span class="sync-note" id="htStatusNote" style="margin:0" role="status" aria-live="polite">未配置（当前自动使用免费兜底源）。当日额度用完会自动熔断至次日 00:00 并秒切兜底。</span>
+                  <div class="radar-actions">
+                    <button class="btn-ghost" id="btnHtClear" type="button">清除密钥</button>
+                    <button class="btn-ghost" id="btnHtTest" type="button">测试连通性</button>
+                    <button class="btn-primary" id="btnHtSave" type="button">保存配置</button>
+                  </div>
+                </div>
               </div>
             </div>
-          </div>
-        </div>
+          </section>
 
-        <div class="sync-section">
-          <div class="section-title">交易台买卖实时推送（普通交易 / 打板 / 爱坤战法 / 龙头主线共用）</div>
-          <div class="radar-feishu-box settings-feishu-box">
-            <div class="sync-form-row">
-              <label class="switch-row">
-                <input type="checkbox" id="ptNotifyEnabled" />
-                <span>实时模拟买卖触发时自动推送</span>
-              </label>
-              <label class="inline-field">
-                <span>推送通道</span>
-                <select class="dock-select" id="ptNotifyChannel">
-                  <option value="pushplus">PushPlus 推送加（微信服务号）</option>
-                  <option value="serverchan">Server酱 Turbo（SendKey）</option>
-                  <option value="wecom">企业微信群机器人（Webhook）</option>
-                  <option value="feishu">飞书群机器人（Webhook）</option>
-                </select>
-              </label>
-              <span class="radar-feishu-state" id="ptNotifyState">读取中…</span>
-            </div>
-            <div class="settings-feishu-fields">
-              <input type="password" id="ptNotifyToken" autocomplete="off" placeholder="Token / SendKey / Webhook URL（留空保持不变）" />
-              <div id="ptNotifySecretWrap" class="hidden pt-notify-secret-wrap">
-                <input type="password" id="ptNotifySecret" autocomplete="off" placeholder="飞书签名 Secret（未开启可留空）" />
+          <!-- 分组 2：推送通知 -->
+          <section class="settings-pane" data-settings-pane="notify" role="tabpanel">
+            <div class="sync-section">
+              <div class="settings-card-head">
+                <div>
+                  <div class="section-title">飞书推送（急拉 / 冲板）</div>
+                  <div class="settings-card-sub">盘中异动雷达命中急速拉升或冲板扫货时推送（单股 10 分钟冷却）</div>
+                </div>
+                <span class="radar-feishu-state" id="radarFeishuState">未配置 Webhook</span>
+              </div>
+              <div class="radar-feishu-box settings-feishu-box">
+                <div class="sync-form-row">
+                  <label class="switch-row" title="出现「急速拉升」或「冲板扫货」且冲板指数达标时推送（单股 10 分钟冷却）">
+                    <input type="checkbox" id="radarFeishuEnabled" />
+                    <span>启用飞书推送</span>
+                  </label>
+                  <label class="inline-field" title="最低冲板指数（1–99）">
+                    <span>冲板指数≥</span>
+                    <input id="radarFeishuMinScore" type="number" min="1" max="99" value="60" />
+                  </label>
+                </div>
+                <div class="settings-feishu-fields">
+                  <input id="radarFeishuWebhook" type="password" autocomplete="off" placeholder="飞书自定义群机器人 Webhook URL" />
+                  <input id="radarFeishuSecret" type="password" autocomplete="off" placeholder="签名校验 Secret（未开启可留空）" />
+                </div>
+                <div class="radar-feishu-actions">
+                  <span class="sync-note" style="margin:0">点击推送卡片按钮可直接打开同花顺个股页；密钥仅存本机。</span>
+                  <div class="radar-actions">
+                    <button class="btn-ghost" id="btnRadarFeishuTest" type="button">发送测试</button>
+                    <button class="btn-primary" id="btnRadarFeishuSave" type="button">保存设置</button>
+                  </div>
+                </div>
               </div>
             </div>
-            <div class="radar-feishu-actions">
-              <span class="sync-note" id="ptNotifyHint" style="margin:0">PushPlus 使用大字价格卡片；飞书支持卡片长按复制与一键唤起同花顺 App。密钥仅存本机，历史回放不推送。</span>
-              <div class="radar-actions">
-                <button class="btn-ghost" id="btnPtTestNotify" type="button">发送测试消息</button>
-                <button class="btn-primary" id="btnPtSaveNotify" type="button">保存推送设置</button>
+
+            <div class="sync-section">
+              <div class="settings-card-head">
+                <div>
+                  <div class="section-title">交易台买卖实时推送</div>
+                  <div class="settings-card-sub">普通交易 / 打板 / 爱坤战法 / 龙头主线 4 个交易台共用</div>
+                </div>
+                <span class="radar-feishu-state" id="ptNotifyState">读取中…</span>
+              </div>
+              <div class="radar-feishu-box settings-feishu-box">
+                <div class="sync-form-row">
+                  <label class="switch-row">
+                    <input type="checkbox" id="ptNotifyEnabled" />
+                    <span>实时模拟买卖触发时自动推送</span>
+                  </label>
+                  <label class="inline-field">
+                    <span>推送通道</span>
+                    <select class="dock-select" id="ptNotifyChannel">
+                      <option value="pushplus">PushPlus 推送加（微信服务号）</option>
+                      <option value="serverchan">Server酱 Turbo（SendKey）</option>
+                      <option value="wecom">企业微信群机器人（Webhook）</option>
+                      <option value="feishu">飞书群机器人（Webhook）</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="settings-feishu-fields">
+                  <input type="password" id="ptNotifyToken" autocomplete="off" placeholder="Token / SendKey / Webhook URL（留空保持不变）" />
+                  <div id="ptNotifySecretWrap" class="hidden pt-notify-secret-wrap">
+                    <input type="password" id="ptNotifySecret" autocomplete="off" placeholder="飞书签名 Secret（未开启可留空）" />
+                  </div>
+                </div>
+                <div class="radar-feishu-actions">
+                  <span class="sync-note" id="ptNotifyHint" style="margin:0">PushPlus 使用大字价格卡片；飞书支持卡片长按复制与一键唤起同花顺 App。历史回放不推送。</span>
+                  <div class="radar-actions">
+                    <button class="btn-ghost" id="btnPtTestNotify" type="button">发送测试消息</button>
+                    <button class="btn-primary" id="btnPtSaveNotify" type="button">保存推送设置</button>
+                  </div>
+                </div>
               </div>
             </div>
-          </div>
-        </div>
+          </section>
 
-        <div class="sync-section">
-          <div class="section-title">个人数据备份与缓存维护</div>
-          <div class="sync-form-row sys-ops-actions">
-            <button class="btn-primary" id="btnSysBackupExport" type="button">导出个人数据备份</button>
-            <button class="btn-ghost" id="btnSysBackupImport" type="button">导入备份恢复</button>
-            <input type="file" id="sysBackupFileInput" accept="application/json,.json" class="hidden" />
-            <button class="btn-ghost" id="btnSysPruneCache" type="button" title="仅清理30天前可重建的雷达、档案、竞价缓存并压缩库，不动日线、自选股与模拟账本">清理过期缓存并压缩库</button>
-            <label class="switch-row" title="默认脱敏微信/飞书推送密钥，仅本地迁移时按需勾选">
-              <input type="checkbox" id="sysBackupIncludeSecrets" />
-              <span>备份包含推送密钥</span>
-            </label>
-          </div>
-          <div class="sync-note" id="sysOpsFeedback" role="status" aria-live="polite">备份涵盖自选股、模拟持仓、历史交割单、净值曲线与策略配置（不含日线缓存，换机或防坏库建议定期导出）。</div>
-        </div>
-
-        <div class="sync-section">
-          <div class="section-title">系统自诊与实时日志</div>
-          <div class="sync-form-row sys-summary-bar">
-            <div class="sys-summary-pill" id="sysSummaryPill">
-              <span class="sys-summary-dot" aria-hidden="true"></span>
-              <span id="sysSummaryText">正在读取运行状态…</span>
+          <!-- 分组 3：备份与自诊 -->
+          <section class="settings-pane" data-settings-pane="system" role="tabpanel">
+            <div class="sync-section">
+              <div class="settings-card-head">
+                <div>
+                  <div class="section-title">个人数据备份与缓存维护</div>
+                  <div class="settings-card-sub">已开启每日自动外部备份至文档目录（Documents\KLineRadar_Backups，保留近 7 天）</div>
+                </div>
+              </div>
+              <div class="sync-form-row sys-ops-actions">
+                <button class="btn-primary" id="btnSysBackupExport" type="button">导出个人数据备份</button>
+                <button class="btn-ghost" id="btnSysBackupImport" type="button">导入备份恢复</button>
+                <input type="file" id="sysBackupFileInput" accept="application/json,.json" class="hidden" />
+                <button class="btn-ghost" id="btnSysPruneCache" type="button" title="仅清理30天前可重建的雷达、档案、竞价缓存并压缩库，不动日线、自选股与模拟账本">清理过期缓存并压缩库</button>
+                <label class="switch-row" title="默认脱敏微信/飞书推送密钥与同花顺密钥，仅本地迁移时按需勾选">
+                  <input type="checkbox" id="sysBackupIncludeSecrets" />
+                  <span>备份包含密钥</span>
+                </label>
+              </div>
+              <div class="sync-note" id="sysOpsFeedback" role="status" aria-live="polite">备份涵盖自选股、模拟持仓、历史交割单、净值曲线与策略配置（不含日线缓存）。</div>
             </div>
-            <button class="btn-ghost" id="btnSysOpenHealth" type="button" aria-haspopup="dialog" aria-controls="sysHealthDialog">打开全息自诊舱</button>
-          </div>
+
+            <div class="sync-section">
+              <div class="settings-card-head">
+                <div>
+                  <div class="section-title">系统自诊与实时日志</div>
+                  <div class="settings-card-sub">查看各行情数据源实时延迟、熔断状态与最近告警日志</div>
+                </div>
+              </div>
+              <div class="sync-form-row sys-summary-bar">
+                <div class="sys-summary-pill" id="sysSummaryPill">
+                  <span class="sys-summary-dot" aria-hidden="true"></span>
+                  <span id="sysSummaryText">正在读取运行状态…</span>
+                </div>
+                <button class="btn-ghost" id="btnSysOpenHealth" type="button" aria-haspopup="dialog" aria-controls="sysHealthDialog">打开全息自诊舱</button>
+              </div>
+            </div>
+          </section>
         </div>
       </div>
     </div>
   </main>
+    </div>
+  </div>
 
   <div class="sm-overlay hidden" id="starMapOverlay" role="dialog" aria-label="大盘星图全屏">
     <div class="sm-topbar">

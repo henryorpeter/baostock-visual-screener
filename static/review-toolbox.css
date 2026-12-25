@@ -568,3 +568,239 @@
   .market-live-controls label { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
   .market-live-surface .market-live-controls input { width:100%; font-size:16px; }
 }
+
+/* ==================== 异动计算器左右分栏（与题材库 / 龙虎榜统一） ==================== */
+.review-abn-layout {
+  grid-template-columns: 316px minmax(0, 1fr);
+}
+
+.review-abn-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px;
+}
+
+.review-abn-workspace .review-calculator {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.review-abn-seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 3px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  gap: 3px;
+}
+
+.review-dialog .review-abn-seg button {
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.review-dialog .review-abn-seg button.active {
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  font-weight: 600;
+}
+
+.review-dialog .review-abn-row {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 5px;
+  padding: 10px 11px;
+}
+
+.review-abn-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.review-abn-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.review-abn-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.review-abn-badge {
+  margin-left: auto;
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.review-abn-badge.is-severe {
+  color: #fb7185;
+  background: rgba(244, 63, 94, 0.14);
+  border: 1px solid rgba(244, 63, 94, 0.32);
+}
+
+.review-abn-badge.is-focus {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+}
+
+.review-abn-row-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.review-abn-dir {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--review-accent);
+}
+
+.review-abn-dir.up { color: var(--up); }
+.review-abn-dir.down { color: var(--down); }
+
+.review-abn-row-kw {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.review-abn-empty {
+  padding: 24px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.review-abn-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.review-dialog .review-abn-pager button {
+  min-height: 28px;
+  padding: 3px 10px;
+  font-size: 12px;
+}
+
+.review-abn-kws {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.review-abn-tag {
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--review-accent);
+  background: var(--review-accent-soft);
+  border: 1px solid var(--review-accent-border);
+}
+
+.review-abn-kw {
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.review-anomaly-detail-card {
+  margin-bottom: 14px;
+  padding: 16px 18px;
+  border-left: 3px solid var(--review-accent);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.review-anomaly-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.review-anomaly-detail-head h4 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.review-anomaly-detail-head h4 small {
+  margin-left: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.review-anomaly-detail-body {
+  font-size: 13px;
+  line-height: 1.8;
+  color: var(--text-secondary);
+  white-space: pre-line;
+}
+
+[data-theme="light"] .review-abn-badge.is-severe {
+  color: #be123c;
+  background: rgba(244, 63, 94, 0.1);
+}
+
+[data-theme="light"] .review-abn-badge.is-focus {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.12);
+}
+
+@media (max-width: 900px) {
+  .review-abn-layout {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+  }
+  .review-abn-sidebar {
+    max-height: 260px;
+  }
+}
