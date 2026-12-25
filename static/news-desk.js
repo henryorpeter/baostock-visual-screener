@@ -159,6 +159,10 @@
         filterInp.value = st.flashFilter;
       }
     }
+    updateStamp();
+  }
+
+  function updateStamp() {
     const stamp = $("newsUpdatedStamp");
     if (stamp) stamp.textContent = st.updatedAt ? `更新 ${st.updatedAt}` : "";
   }
@@ -891,6 +895,7 @@
       if (e.detail?.view === "news") onShow();
       else stopPolling();
     });
+    if (isViewVisible()) onShow();
   }
 
   return { bind, onShow, switchMode, refreshCurrent, pollLatest };
