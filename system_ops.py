@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 import math
+import os
+from pathlib import Path
 import re
 import threading
 import time
@@ -16,6 +18,8 @@ import resident
 
 _CHINA_TZ = timezone(timedelta(hours=8))
 BACKUP_SCHEMA = "klineradar-backup-v1"
+AUTO_BACKUP_DIR = Path.home() / "Documents" / "KLineRadar_Backups"
+_AUTO_BACKUP_RE = re.compile(r"^klineradar-backup-\d{4}-\d{2}-\d{2}\.json$")
 _CODE_RE = re.compile(r"^(?:sh|sz|bj)\.\d{6}$")
 _SECRET_QUERY_RE = re.compile(r"((?:key|token|secret|sendkey|sign)=)[^&\s\"']+", re.IGNORECASE)
 _FEISHU_HOOK_RE = re.compile(r"(https?://open\.feishu\.cn/open-apis/bot/v2/hook/)[A-Za-z0-9_-]+", re.IGNORECASE)
@@ -349,6 +353,41 @@ def export_user_backup(*, include_secrets=False):
         "desk_equity": desk_equity,
         "settings": settings,
     }
+
+
+def auto_backup_personal_data(*, backup_dir=None, keep_days=7, include_secrets=False, overwrite_today=False):
+    """每日将自选股、模拟账本与配置自动备份到项目目录外的用户文档目录，保留最近 keep_days 天。"""
+    if backup_dir is None and Path(db.CACHE_DB) != (db.DATA_DIR / "stock_cache.sqlite3"):
+        return None
+    target_dir = Path(backup_dir) if backup_dir is not None else AUTO_BACKUP_DIR
+    day_str = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d")
+    target = target_dir / f"klineradar-backup-{day_str}.json"
+    if not overwrite_today and target.exists() and target.stat().st_size > 0:
+        return str(target)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    payload = export_user_backup(include_secrets=include_secrets)
+    tmp = target_dir / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    keep = max(1, int(keep_days))
+    files = sorted(
+        (p for p in target_dir.iterdir() if p.is_file() and _AUTO_BACKUP_RE.match(p.name)),
+        key=lambda p: p.name,
+        reverse=True,
+    )
+    for old in files[keep:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return str(target)
 
 
 def _finite_num(v, allow_none=False):

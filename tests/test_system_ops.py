@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from pathlib import Path
 
 import pytest
 
@@ -247,3 +248,38 @@ def test_eastmoney_push2_auto_failover_and_cooldown(monkeypatch):
     ]
     with sync._EM_PUSH_COOLDOWN_LOCK:
         sync._EM_PUSH_COOLDOWN.clear()
+
+
+def test_auto_backup_personal_data_daily_rotation_and_isolation(isolated_ops_db, tmp_path):
+    # Isolated test DB with default backup_dir=None must NOT touch user's Documents directory.
+    assert system_ops.auto_backup_personal_data() is None
+
+    db.watchlist_add("sh.600519", "贵州茅台")
+    bdir = tmp_path / "backups"
+    bdir.mkdir()
+    # Pre-seed 8 older daily backups + 1 unrelated file that must never be deleted.
+    for day in range(1, 9):
+        (bdir / f"klineradar-backup-2026-01-{day:02d}.json").write_text("{}", encoding="utf-8")
+    unrelated = bdir / "my-notes.json"
+    unrelated.write_text("keep", encoding="utf-8")
+
+    out = system_ops.auto_backup_personal_data(backup_dir=bdir, keep_days=7, overwrite_today=False)
+    assert out is not None
+    p = Path(out)
+    assert p.exists()
+    data = json.loads(p.read_text(encoding="utf-8"))
+    assert data["schema"] == system_ops.BACKUP_SCHEMA
+    assert data["secrets_included"] is False
+    assert [w["code"] for w in data["watchlist"]] == ["sh.600519"]
+
+    # Rotation keeps newest 7 daily files and never deletes unrelated files.
+    daily_files = sorted(f.name for f in bdir.iterdir() if f.name.startswith("klineradar-backup-"))
+    assert len(daily_files) == 7 and p.name in daily_files
+    assert unrelated.exists()
+
+    # overwrite_today=False skips rewriting existing file; overwrite_today=True refreshes it.
+    db.watchlist_add("sz.000001", "平安银行")
+    system_ops.auto_backup_personal_data(backup_dir=bdir, keep_days=7, overwrite_today=False)
+    assert len(json.loads(p.read_text(encoding="utf-8"))["watchlist"]) == 1
+    system_ops.auto_backup_personal_data(backup_dir=bdir, keep_days=7, overwrite_today=True)
+    assert len(json.loads(p.read_text(encoding="utf-8"))["watchlist"]) == 2

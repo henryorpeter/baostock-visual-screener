@@ -1,5 +1,6 @@
 """Unit tests for EastMoney K-line and Sina real-time quote fallbacks in sync.py."""
 from datetime import datetime, timedelta, timezone
+import pytest
 import sync
 
 
@@ -191,3 +192,69 @@ def test_patch_missing_amounts_sohu_verifies_volume_before_updating(monkeypatch,
         r23 = conn.execute("SELECT amount, turn FROM daily WHERE code='sz.000158' AND date='2026-12-23'").fetchone()
     assert r24 == (6368151900.0, 20.74)
     assert r23 == (None, None)
+
+
+def test_push2his_direct_cooldown_without_failover_to_push2test(monkeypatch):
+    with sync._EM_PUSH_COOLDOWN_LOCK:
+        sync._EM_DIRECT_COOLDOWN.clear()
+        sync._EM_DIRECT_FAILS.clear()
+    seen = []
+
+    def fake_direct(url, params, referer, timeout=12, retries=3):
+        seen.append(url)
+        raise RuntimeError("remote closed")
+
+    monkeypatch.setattr(sync, "_https_json_direct", fake_direct)
+    url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+    for _ in range(sync._EM_DIRECT_FAIL_THRESHOLD):
+        with pytest.raises(RuntimeError):
+            sync._https_json(url, {}, "https://quote.eastmoney.com/", timeout=2, retries=1, allow_failover=False)
+    assert len(seen) == sync._EM_DIRECT_FAIL_THRESHOLD
+    assert all("push2test" not in u for u in seen)
+
+    # Next call during cooldown fails fast without hitting _https_json_direct.
+    with pytest.raises(RuntimeError, match="限流冷却中"):
+        sync._https_json(url, {}, "https://quote.eastmoney.com/", timeout=2, retries=1, allow_failover=False)
+    assert len(seen) == sync._EM_DIRECT_FAIL_THRESHOLD
+
+    with sync._EM_PUSH_COOLDOWN_LOCK:
+        sync._EM_DIRECT_COOLDOWN.clear()
+        sync._EM_DIRECT_FAILS.clear()
+
+
+def test_update_cache_catches_up_lingering_null_amounts_on_snapshot_sync(monkeypatch, tmp_path):
+    import db
+    import pandas as pd
+
+    monkeypatch.setattr(db, "CACHE_DB", tmp_path / "catchup.sqlite3")
+    monkeypatch.setattr(db, "_CACHE_INIT_PATH", None)
+    db._invalidate_status_cache()
+    db._init_cache()
+    db._cache_write(pd.DataFrame([
+        {"code": "sz.000158", "date": "2026-12-23", "open": 18.28, "high": 20.31, "low": 18.01, "close": 19.41, "volume": 411560400.0, "amount": None, "turn": None, "pctChg": 0.47, "isST": "0"},
+    ]))
+    with db.connect() as conn:
+        conn.execute("INSERT OR REPLACE INTO sync_meta(code, start_date, through_date) VALUES ('sz.000158', '2026-12-01', '2026-12-23')")
+
+    monkeypatch.setattr(sync, "_recent_trade_days", lambda end: ("2026-12-24", "2026-12-23"))
+    monkeypatch.setattr(sync, "_probe_snapshot_date", lambda: "2026-12-24")
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda candidates, **kw: {
+        "sz.000158": {
+            "code": "sz.000158", "date": "2026-12-24", "quote_ts": "20261224150000", "status": "",
+            "open": 19.40, "high": 20.24, "low": 18.43, "close": 18.43,
+            "prev_close": 19.41, "volume": 329881700.0, "amount": 6368151900.0, "turn": 20.74, "pctChg": -5.05, "name": "常山北明",
+        }
+    })
+    monkeypatch.setattr(sync, "_baostock_allowed", lambda: False)
+    seen_patch = {}
+
+    def fake_patch(codes, start, end, **kw):
+        seen_patch["codes"] = set(codes)
+        seen_patch["start"] = start
+        seen_patch["end"] = end
+        return 1
+
+    monkeypatch.setattr(sync, "_patch_missing_amounts_sohu", fake_patch)
+    sync.update_cache([("sz.000158", "常山北明")], "2026-12-01", "2026-12-24", None)
+    assert seen_patch["codes"] == {"sz.000158"}
+    assert seen_patch["end"] == "2026-12-24"

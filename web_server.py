@@ -13,6 +13,7 @@ import errno
 import hashlib
 import hmac
 import json
+import logging
 import math
 import ipaddress
 from pathlib import Path
@@ -2461,7 +2462,14 @@ def run_server(host="127.0.0.1", port=8506, open_browser=False, allowed_hosts=No
         paper_trader.get_manager().ensure_background()
         for _did in board_trader.VALID_DESKS:
             board_trader.get_manager(_did).ensure_background()
-        warm_timer = threading.Timer(1.5, engine.warm_market_cache)
+        def _startup_warm():
+            engine.warm_market_cache()
+            try:
+                system_ops.auto_backup_personal_data(overwrite_today=False)
+            except Exception:
+                logging.warning("启动自动备份个人数据失败", exc_info=True)
+
+        warm_timer = threading.Timer(1.5, _startup_warm)
         warm_timer.daemon = True
         warm_timer.start()
         if open_browser:

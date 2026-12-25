@@ -343,6 +343,10 @@ _EM_PUSH_BACKUP_HOST = "push2test.eastmoney.com"
 _EM_PUSH_COOLDOWN = {}
 _EM_PUSH_COOLDOWN_LOCK = threading.Lock()
 _EM_PUSH_COOLDOWN_SEC = 300.0
+_EM_DIRECT_COOLDOWN = {}
+_EM_DIRECT_FAILS = {}
+_EM_DIRECT_COOLDOWN_SEC = 60.0
+_EM_DIRECT_FAIL_THRESHOLD = 3
 
 
 def _https_json_direct(url, params, referer, timeout=12, retries=3):
@@ -421,6 +425,29 @@ def _https_json(url, params, referer, timeout=12, retries=3, *, allow_failover=T
                 system_ops.record_source_result(url, False, error=str(primary_exc))
                 system_ops.record_source_result(backup_url, False, error=str(backup_exc))
                 raise primary_exc
+    elif host in _EM_PUSH_FAILOVER_HOSTS:
+        # 禁止切 push2test 的历史行情调用在连续限流后短时冷却，避免并发重复撞墙
+        now = time.monotonic()
+        with _EM_PUSH_COOLDOWN_LOCK:
+            in_direct_cooldown = now < _EM_DIRECT_COOLDOWN.get(host, 0.0)
+        if in_direct_cooldown:
+            raise RuntimeError(f"{host} 限流冷却中，已跳过直连")
+        try:
+            data_out = _https_json_direct(url, params, referer, timeout=timeout, retries=retries)
+            with _EM_PUSH_COOLDOWN_LOCK:
+                _EM_DIRECT_FAILS.pop(host, None)
+                _EM_DIRECT_COOLDOWN.pop(host, None)
+            return data_out
+        except Exception as exc:
+            with _EM_PUSH_COOLDOWN_LOCK:
+                streak = _EM_DIRECT_FAILS.get(host, 0) + 1
+                if streak >= _EM_DIRECT_FAIL_THRESHOLD:
+                    _EM_DIRECT_COOLDOWN[host] = time.monotonic() + _EM_DIRECT_COOLDOWN_SEC
+                    _EM_DIRECT_FAILS[host] = 0
+                else:
+                    _EM_DIRECT_FAILS[host] = streak
+            system_ops.record_source_result(url, False, error=str(exc))
+            raise
     try:
         return _https_json_direct(url, params, referer, timeout=timeout, retries=retries)
     except Exception as exc:
@@ -3235,10 +3262,29 @@ def update_cache(codes, start, end, progress):
                 failures.pop(c_ok, None)
             failures.update(bs_fail)
 
-    # 5. 若因东财限流降级腾讯/新浪历史线留下 amount=NULL，自动走搜狐批量接口交叉核验成交量后补齐真实成交额
-    if backfill_tasks and changed:
+    # 5. 若因东财限流降级腾讯/新浪历史线留下 amount=NULL，自动走搜狐批量接口交叉核验成交量后补齐真实成交额；
+    #    每次同步顺带巡检近 30 日遗留缺失（如上次搜狐 503 漏补），上限 500 只避免拖慢日常同步。
+    patch_codes = set(changed) if (backfill_tasks and changed) else set()
+    patch_start = start
+    if used_snapshot or backfill_tasks:
         try:
-            _patch_missing_amounts_sohu(changed, start, effective_end)
+            recent_start = max(start, (date.fromisoformat(effective_end) - timedelta(days=30)).isoformat())
+            with db.connect(timeout=10) as conn:
+                lingering = [
+                    r[0] for r in conn.execute(
+                        "SELECT DISTINCT code FROM daily WHERE amount IS NULL AND volume > 0 AND date BETWEEN ? AND ? LIMIT 500",
+                        (recent_start, effective_end),
+                    )
+                ]
+            if lingering:
+                if not patch_codes:
+                    patch_start = recent_start
+                patch_codes.update(lingering)
+        except Exception:
+            pass
+    if patch_codes:
+        try:
+            _patch_missing_amounts_sohu(patch_codes, patch_start, effective_end, max_batches=220 if backfill_tasks else 20)
         except Exception:
             pass
 
@@ -3410,6 +3456,10 @@ class AutoSyncManager:
             else:
                 self._set_state(retry_after=time.monotonic() + 900)
             db._setting_set("auto_sync_last_info", json.dumps(info, ensure_ascii=False))
+            try:
+                system_ops.auto_backup_personal_data(overwrite_today=True)
+            except Exception:
+                logging.warning("收盘同步后自动备份个人数据失败", exc_info=True)
             self._set_state(ratio=1.0, text=f"{trigger_label}完成：更新 {info['updated']} 只，跳过 {info['skipped']} 只")
         except Exception as exc:
             self._set_state(error=str(exc), retry_after=time.monotonic() + 1800)
@@ -8332,7 +8382,8 @@ def _build_market_leaders(days, force, *, after_sync=False):
     result['leader_memory'] = None
     if memory_job and result['complete']:
         try:
-            memory = memory_job.result(timeout=1.5)
+            # 380天热库冷启动全表扫描约需 2~3 秒（后续命中 LRU 缓存毫秒级返回），给足首查余量
+            memory = memory_job.result(timeout=5.0)
             if memory is not None and market['quotes']:
                 result['leader_memory'] = ls.watchlist(market, tuple(map(fmt, calendar)), memory, result,
                                                        *_cached_hot_code_sets(fmt(latest)))
