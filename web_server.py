@@ -8,6 +8,7 @@ import asyncio
 import base64
 from bisect import bisect_left, bisect_right
 import binascii
+from collections import OrderedDict
 from datetime import date, datetime, timedelta
 import errno
 import hashlib
@@ -356,16 +357,26 @@ async def api_capabilities(_request):
                          "live_analysis": engine.LIVE_ANALYSIS_VERSION})
 
 
+_DIST_CACHE = {"key": None, "val": None}
+_DIST_CACHE_LOCK = threading.Lock()
+
+
 def _closed_pct_distribution():
-    """只读最近一个已收盘日的本地股票池样本，缺失值不计作平盘。"""
+    """只读最近一个已收盘日的本地股票池样本，缺失值不计作平盘（按库版本缓存，免重复全表统计）。"""
     now = datetime.now(sync._CHINA_TZ)
     cutoff = now.date() if (now.hour, now.minute) >= (15, 15) else now.date() - timedelta(days=1)
     through = cutoff.isoformat()
+    cache_key = (through, db._cache_version())
+    with _DIST_CACHE_LOCK:
+        if _DIST_CACHE["key"] == cache_key:
+            return _DIST_CACHE["val"]
     with db.connect(timeout=1) as conn:
         conn.execute("BEGIN")
         dates = conn.execute("SELECT DISTINCT date FROM daily WHERE date <= ? ORDER BY date DESC", (through,))
         day = next((d for (d,) in dates if sync._valid_market_date(d, through)), None)
         if not day:
+            with _DIST_CACHE_LOCK:
+                _DIST_CACHE["key"], _DIST_CACHE["val"] = cache_key, None
             return None
         rows = conn.execute(
             "SELECT d.code, d.pctChg FROM daily d JOIN stock_names s ON s.code=d.code "
@@ -384,7 +395,10 @@ def _closed_pct_distribution():
                 bins[6 + bisect_right((1, 3, 5, 7), pct)] += 1
             else:
                 bins[5] += 1
-    return {"trade_date": day, "bins": bins} if any(bins) else None
+    res = {"trade_date": day, "bins": bins} if any(bins) else None
+    with _DIST_CACHE_LOCK:
+        _DIST_CACHE["key"], _DIST_CACHE["val"] = cache_key, res
+    return res
 
 
 def _local_sync_status():
@@ -871,9 +885,39 @@ def _cache_analysis_get(code, interval, end_str):
     return None
 
 
+_KLINE_BUILD_CACHE = OrderedDict()
+_KLINE_BUILD_LOCK = threading.Lock()
+_KLINE_BUILD_MAX = 64
+
+
 def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info):
     if use_live_ticker and live_info is not None:
         base_kline = _merge_live_bar_into_kline(base_kline, live_info["quote"], interval, already_resampled=use_ext)
+    # 按输入 DataFrame 指纹做确定性 LRU 缓存，切周期/切股复用 14 项指标与缠论形态计算（绝不返回脏数据）
+    cache_key = None
+    if base_kline is not None and not base_kline.empty:
+        n_in = len(base_kline)
+        first_row = base_kline.iloc[0]
+        last_row = base_kline.iloc[-1]
+        cache_key = (
+            interval,
+            bool(use_ext),
+            n_in,
+            str(first_row.get("date", "")),
+            str(last_row.get("date", "")),
+            _clean_num(first_row.get("close"), 4),
+            _clean_num(last_row.get("open"), 4),
+            _clean_num(last_row.get("high"), 4),
+            _clean_num(last_row.get("low"), 4),
+            _clean_num(last_row.get("close"), 4),
+            _clean_num(last_row.get("volume"), 0),
+        )
+        with _KLINE_BUILD_LOCK:
+            hit = _KLINE_BUILD_CACHE.get(cache_key)
+            if hit is not None:
+                _KLINE_BUILD_CACHE.move_to_end(cache_key)
+                return [dict(b) for b in hit[0]], hit[1]
+
     kdf = charts._resample_kline(base_kline, interval, already_resampled=use_ext)
     analysis = {} if interval in charts.MINUTE_INTERVALS else patterns.analyze_kline(kdf, interval=interval)
     times = kdf["time"].tolist()
@@ -895,6 +939,11 @@ def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info)
         bars = [{"time": times[i], "time_label": time_labels[i], **{col: col_data[col][i] for col in cols}} for i in range(n)]
     else:
         bars = [{"time": times[i], **{col: col_data[col][i] for col in cols}} for i in range(n)]
+    if cache_key is not None and bars:
+        with _KLINE_BUILD_LOCK:
+            _KLINE_BUILD_CACHE[cache_key] = (tuple(dict(b) for b in bars), analysis)
+            while len(_KLINE_BUILD_CACHE) > _KLINE_BUILD_MAX:
+                _KLINE_BUILD_CACHE.popitem(last=False)
     return bars, analysis
 
 
@@ -2459,34 +2508,37 @@ async def _handle_unexpected_error(_request, exc):
     return JSONResponse({"error": "服务器内部错误，请稍后重试"}, status_code=500)
 
 
+_GZIP_FAST = [Middleware(GZipMiddleware, minimum_size=1024, compresslevel=2)]
+_GZIP_STATIC = [Middleware(GZipMiddleware, minimum_size=1024, compresslevel=3)]
+
 routes = [
-    Route("/", api_index, middleware=[Middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)]),
+    Route("/", api_index, middleware=_GZIP_STATIC),
     Route("/login", api_access_page),
     Route("/api/access/login", api_access_login, methods=["POST"]),
     Route("/api/access/logout", api_access_logout, methods=["POST"]),
     Route("/api/access/session", api_access_session),
     Route("/api/health", api_health),
     Route("/api/capabilities", api_capabilities),
-    Route("/api/bootstrap", api_bootstrap),
+    Route("/api/bootstrap", api_bootstrap, middleware=_GZIP_FAST),
     Route("/api/search", api_search),
-    Route("/api/screen", api_screen, methods=["POST"]),
+    Route("/api/screen", api_screen, methods=["POST"], middleware=_GZIP_FAST),
     Route("/api/screen/stream", api_screen_stream, methods=["POST"]),
-    Route("/api/kline/{code:path}", api_kline),
-    Route("/api/fiveday/{code:path}", api_fiveday),
-    Route("/api/intraday/mini", api_intraday_mini, methods=["POST"]),
-    Route("/api/intraday/{code:path}", api_intraday),
+    Route("/api/kline/{code:path}", api_kline, middleware=_GZIP_FAST),
+    Route("/api/fiveday/{code:path}", api_fiveday, middleware=_GZIP_FAST),
+    Route("/api/intraday/mini", api_intraday_mini, methods=["POST"], middleware=_GZIP_FAST),
+    Route("/api/intraday/{code:path}", api_intraday, middleware=_GZIP_FAST),
     Route("/api/orderbook/{code:path}", api_orderbook),
     Route("/api/profile/{code:path}", api_profile),
     Route("/api/diagnosis/{code:path}", api_diagnosis),
-    Route("/api/hot", api_hot),
-    Route("/api/review/{kind}", api_review),
-    Route("/api/auction", api_auction),
+    Route("/api/hot", api_hot, middleware=_GZIP_FAST),
+    Route("/api/review/{kind}", api_review, middleware=_GZIP_FAST),
+    Route("/api/auction", api_auction, middleware=_GZIP_FAST),
     Route("/api/auction/stats", api_auction_stats),
-    Route("/api/leaders", api_leaders, middleware=[Middleware(GZipMiddleware, minimum_size=1024, compresslevel=2)]),
+    Route("/api/leaders", api_leaders, middleware=_GZIP_FAST),
     Route("/api/leaders/evidence", api_leader_evidence),
-    Route("/api/market/flow", api_market_flow),
-    Route("/api/market/hotmap", api_market_hotmap),
-    Route("/api/market/stock-flow/{code:path}", api_stock_flow),
+    Route("/api/market/flow", api_market_flow, middleware=_GZIP_FAST),
+    Route("/api/market/hotmap", api_market_hotmap, middleware=_GZIP_FAST),
+    Route("/api/market/stock-flow/{code:path}", api_stock_flow, middleware=_GZIP_FAST),
     Route("/api/index", api_market_index),
     Route("/api/watchlist", api_watchlist_list, methods=["GET"]),
     Route("/api/watchlist", api_watchlist_add, methods=["POST"]),
@@ -2499,7 +2551,7 @@ routes = [
     Route("/api/radar/config", api_radar_config, methods=["POST"]),
     Route("/api/radar/feishu/test", api_radar_feishu_test, methods=["POST"]),
     Route("/api/radar/clear", api_radar_clear, methods=["POST"]),
-    Route("/api/paper/state", api_paper_state, methods=["GET"]),
+    Route("/api/paper/state", api_paper_state, methods=["GET"], middleware=_GZIP_FAST),
     Route("/api/paper/config", api_paper_config, methods=["POST"]),
     Route("/api/paper/picks", api_paper_picks, methods=["POST"]),
     Route("/api/paper/run", api_paper_run, methods=["POST"]),
@@ -2513,15 +2565,15 @@ routes = [
     Route("/api/system/hithink", api_system_hithink_get, methods=["GET"]),
     Route("/api/system/hithink", api_system_hithink_post, methods=["POST"]),
     Route("/api/system/hithink/test", api_system_hithink_test, methods=["POST"]),
-    Route("/api/news/topics", api_news_topics, methods=["GET"]),
-    Route("/api/news/flash", api_news_flash, methods=["GET"]),
-    Route("/api/news/article", api_news_article, methods=["GET"]),
-    Route("/api/news/stock", api_news_stock, methods=["GET"]),
+    Route("/api/news/topics", api_news_topics, methods=["GET"], middleware=_GZIP_FAST),
+    Route("/api/news/flash", api_news_flash, methods=["GET"], middleware=_GZIP_FAST),
+    Route("/api/news/article", api_news_article, methods=["GET"], middleware=_GZIP_FAST),
+    Route("/api/news/stock", api_news_stock, methods=["GET"], middleware=_GZIP_FAST),
     Route("/api/news/notice-detail", api_news_notice_detail, methods=["GET"]),
     Route("/api/system/backup", api_system_backup, methods=["GET"]),
     Route("/api/system/restore", api_system_restore, methods=["POST"]),
     Route("/api/system/prune-cache", api_system_prune_cache, methods=["POST"]),
-    Route("/api/desk/{desk_id}/state", api_desk_state, methods=["GET"]),
+    Route("/api/desk/{desk_id}/state", api_desk_state, methods=["GET"], middleware=_GZIP_FAST),
     Route("/api/desk/{desk_id}/config", api_desk_config, methods=["POST"]),
     Route("/api/desk/{desk_id}/picks", api_desk_picks, methods=["POST"]),
     Route("/api/desk/{desk_id}/run", api_desk_run, methods=["POST"]),
@@ -2530,7 +2582,7 @@ routes = [
     Route("/api/desk/{desk_id}/reset", api_desk_reset, methods=["POST"]),
     Route("/api/export", api_export, methods=["POST"]),
     Mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static",
-          middleware=[Middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)]),
+          middleware=_GZIP_STATIC),
 ]
 
 class _SecurityMiddleware:
@@ -2558,8 +2610,13 @@ class _SecurityMiddleware:
                 for hk, hv in self._SEC_HEADERS:
                     if hk not in present:
                         raw_hdrs.append((hk, hv))
-                if scope.get("path", "").startswith("/api/") and b"cache-control" not in present:
+                req_path = scope.get("path", "")
+                if req_path.startswith("/api/") and b"cache-control" not in present:
                     raw_hdrs.append((b"cache-control", b"no-store"))
+                elif req_path.startswith("/static/") and b"cache-control" not in present:
+                    qs = scope.get("query_string", b"")
+                    if b"v=" in qs or "lightweight-charts" in req_path:
+                        raw_hdrs.append((b"cache-control", b"public, max-age=31536000, immutable"))
                 message = {**message, "headers": raw_hdrs}
             await send(message)
 

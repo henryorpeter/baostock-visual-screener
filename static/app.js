@@ -55,6 +55,7 @@
     klineData: null,
     intradayData: null,
     fivedayData: null,
+    klineMemCache: new Map(), // LRU 客户端瞬切缓存（盘中 15s / 盘后 120s，最多 24 条）
     intradayCtx: null,
     intradayTimer: null,
     intradayInFlight: false,
@@ -5261,12 +5262,44 @@
     state.fitTimer = setTimeout(fitStandardDay, 80);
   }
 
+  function putKlineMemCache(key, data) {
+    if (!key || !data) return;
+    if (state.klineMemCache.has(key)) state.klineMemCache.delete(key);
+    state.klineMemCache.set(key, { ts: Date.now(), data });
+    if (state.klineMemCache.size > 24) {
+      const oldest = state.klineMemCache.keys().next().value;
+      if (oldest) state.klineMemCache.delete(oldest);
+    }
+  }
+
+  function getKlineMemCache(key) {
+    const entry = state.klineMemCache.get(key);
+    if (!entry) return null;
+    const ttl = entry.data?.ticker?.is_live ? 15000 : 120000;
+    if (Date.now() - entry.ts > ttl) {
+      state.klineMemCache.delete(key);
+      return null;
+    }
+    state.klineMemCache.delete(key);
+    state.klineMemCache.set(key, entry);
+    return entry.data;
+  }
+
   async function loadFiveday(code, name) {
     const seq = ++state.klineReqSeq;
     state.klineData = null;
     state.intradayData = null;
     state.fivedayData = null;
     state.lastLiveOb = null;
+    const memKey = `${code}|五日`;
+    const cached = getKlineMemCache(memKey);
+    if (cached) {
+      state.fivedayData = cached;
+      state.currentName = cached.name || name || code;
+      renderTickerStrip(cached);
+      renderFivedayChart(cached);
+      return;
+    }
     clearPriceChart("正在加载五日分时…");
     renderTickerStrip({ code, name, ticker: {} });
     setChartLoading(true);
@@ -5274,6 +5307,7 @@
       const data = await apiJson(`/api/fiveday/${encodeURIComponent(code)}`, { signal: state.stockAbortCtrl?.signal }, 12000);
       if (seq !== state.klineReqSeq || state.interval !== "五日" || code !== state.currentCode) return;
       if (data.code !== code || !Array.isArray(data.points)) throw new Error("五日分时返回数据无效");
+      putKlineMemCache(memKey, data);
       state.fivedayData = data;
       state.currentName = data.name || name || code;
       renderTickerStrip(data);
@@ -5486,18 +5520,32 @@
     state.klineData = null;
     state.intradayData = null;
     state.lastLiveOb = null;
+
+    const start = state.klineRange?.start || state.startDate;
+    const end = state.klineRange?.end || marketToday();
+    const memKey = `${code}|${interval}|${start}|${end}`;
+    const cached = getKlineMemCache(memKey);
+    if (cached) {
+      state.klineData = cached;
+      state.currentName = cached.name || name || code;
+      renderTickerStrip(cached);
+      renderChart(cached);
+      const diagInterval = (interval === "日线" || interval === "周线" || interval === "月线") ? interval : (interval === "年K" ? "月线" : "日线");
+      loadDiagnosis(code, diagInterval, false);
+      return;
+    }
+
     clearPriceChart("正在加载 K 线行情…");
     renderTickerStrip({ code, name, ticker: {} });
     setChartLoading(true);
 
-    const start = state.klineRange?.start || state.startDate;
-    const end = state.klineRange?.end || marketToday();
     const qs = new URLSearchParams({ interval: state.interval, start, end });
 
     try {
       const data = await apiJson(`/api/kline/${encodeURIComponent(code)}?${qs.toString()}`, { signal: state.stockAbortCtrl?.signal }, 15000);
       if (seq !== state.klineReqSeq || interval !== state.interval || code !== state.currentCode) return;
       if (data.code !== code || !Array.isArray(data.bars)) throw new Error("K 线行情返回数据无效");
+      putKlineMemCache(memKey, data);
       state.klineData = data;
       state.currentName = data.name || name || code;
       renderTickerStrip(data);
@@ -7536,6 +7584,7 @@
         if (data && data.auto_sync && !data.auto_sync.running) {
           clearInterval(state.syncTimer);
           state.syncTimer = null;
+          state.klineMemCache.clear();
           showToast(formatLastSyncSummary(data.auto_sync), Boolean(data.auto_sync.error));
           const previous = state.watchlist;
           if (previous.length) {

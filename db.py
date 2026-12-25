@@ -39,6 +39,10 @@ def connect(timeout=30):
         conn.execute(f"PRAGMA busy_timeout={int(max(1, timeout) * 1000)}")
         # 强制临时表与排序全走内存，避免 Windows %TEMP% 权限/杀软拦截导致 unable to open database file
         conn.execute("PRAGMA temp_store=MEMORY")
+        # WAL 模式下启用 NORMAL 同步 + 64MB 页缓存 + 256MB 内存映射，显著加速 130 万行读写
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA cache_size=-65536")
+        conn.execute("PRAGMA mmap_size=268435456")
         with conn:
             yield conn
     finally:

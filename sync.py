@@ -2318,22 +2318,21 @@ def _em_turnover(code, start, end, cache_bucket):
         if now < _EM_TURNOVER_OFFLINE_UNTIL:
             return {}
     try:
-        frame = _history_eastmoney(code, start, end, timeout=3, retries=1)
+        frame = _history_eastmoney(code, start, end, timeout=1.6, retries=0)
         result = {
             row.date.strftime("%Y-%m-%d"): (float(row.turn), "东方财富", row.volume, _num_or_none(row.amount, 2))
             for row in frame.itertuples(index=False) if np.isfinite(row.turn) and row.turn >= 0
         }
         with _EM_TURNOVER_LOCK:
             _EM_TURNOVER_FAIL_STREAK = 0
-            if result:
-                _EM_TURNOVER_CACHE[key] = (time.monotonic() + 120.0, result)
-                while len(_EM_TURNOVER_CACHE) > 128:
-                    _EM_TURNOVER_CACHE.pop(next(iter(_EM_TURNOVER_CACHE)))
+            _EM_TURNOVER_CACHE[key] = (time.monotonic() + (120.0 if result else 30.0), result)
+            while len(_EM_TURNOVER_CACHE) > 128:
+                _EM_TURNOVER_CACHE.pop(next(iter(_EM_TURNOVER_CACHE)))
         return result
-    except RuntimeError:
+    except (RuntimeError, OSError, TimeoutError):
         with _EM_TURNOVER_LOCK:
             _EM_TURNOVER_FAIL_STREAK += 1
-            if _EM_TURNOVER_FAIL_STREAK >= 3:
+            if _EM_TURNOVER_FAIL_STREAK >= 2:
                 _EM_TURNOVER_OFFLINE_UNTIL = time.monotonic() + 60.0
         return {}
     except (ValueError, TypeError, KeyError):
@@ -2350,6 +2349,8 @@ def _em_turnover_quote(code, cache_bucket):
         hit = _EM_TURNOVER_QUOTE_CACHE.get(key)
         if hit is not None and now < hit[0]:
             return hit[1]
+        if now < _EM_TURNOVER_OFFLINE_UNTIL:
+            return None
     market, symbol = code.split(".")
     secid = f"{'1' if market == 'sh' else '0'}.{symbol}"
     for host in ("push2", "push2test"):

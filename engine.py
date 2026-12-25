@@ -363,16 +363,32 @@ def _load_market_arrays_raw(start, end):
     db._init_cache()
     with db.connect(timeout=30) as conn:
         # +date 抑制 idx_daily_date，直接按主键 (code, date) 顺序扫描：零临时盘排序，速度快 3 倍且规避 Windows %TEMP% 报错
-        rows = conn.execute(
+        cur = conn.execute(
             f"SELECT code,date,open,high,low,close,volume,{db.DAILY_AMOUNT_SQL},"
             "CASE WHEN TRIM(turn_source)<>'' THEN turn END,pctChg "
             "FROM daily WHERE +date BETWEEN ? AND ? AND close IS NOT NULL AND volume>0 ORDER BY code,date",
             (start, end),
         )
         market = {}
-        for code, group in groupby(rows, key=itemgetter(0)):
-            columns = tuple(zip(*group))
-            market[code] = (columns[1], *(_to_float64_arr(col) for col in columns[2:]))
+        cur_code = None
+        buf = []
+        while True:
+            chunk = cur.fetchmany(65536)
+            if not chunk:
+                break
+            for row in chunk:
+                code = row[0]
+                if code != cur_code:
+                    if cur_code is not None:
+                        columns = tuple(zip(*buf))
+                        market[cur_code] = (columns[1], *(_to_float64_arr(col) for col in columns[2:]))
+                    cur_code = code
+                    buf = [row]
+                else:
+                    buf.append(row)
+        if cur_code is not None:
+            columns = tuple(zip(*buf))
+            market[cur_code] = (columns[1], *(_to_float64_arr(col) for col in columns[2:]))
     return market
 
 
