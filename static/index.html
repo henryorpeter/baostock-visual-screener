@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=258" />
+  <link rel="stylesheet" href="/static/app.css?v=260" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=175" />
   <link rel="stylesheet" href="/static/system-health.css?v=3" />
   <link rel="stylesheet" href="/static/board-desk.css?v=6" />
@@ -14,7 +14,7 @@
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=253" defer></script>
+  <script src="/static/app.js?v=255" defer></script>
   <script src="/static/review-toolbox.js?v=172" defer></script>
   <script src="/static/market-live.js?v=4" defer></script>
   <script src="/static/system-health.js?v=6" defer></script>
@@ -830,15 +830,17 @@
             <button class="seg-btn active" data-board="dual" type="button">双榜共振 <span class="mono" id="hotCntDual">0</span></button>
             <button class="seg-btn" data-board="ths" type="button">热度榜 <span class="mono" id="hotCntThs">0</span></button>
             <button class="seg-btn" data-board="em" type="button">人气榜 <span class="mono" id="hotCntEm">0</span></button>
+            <button class="seg-btn" data-board="plate_concept" type="button">概念热榜 <span class="mono" id="hotCntPlateC">0</span></button>
+            <button class="seg-btn" data-board="plate_industry" type="button">行业热榜 <span class="mono" id="hotCntPlateI">0</span></button>
           </div>
-          <input class="dock-search hot-search" id="hotSearchInput" type="text" placeholder="过滤代码 / 名称 / 行业" aria-label="过滤人气热榜" />
+          <input class="dock-search hot-search" id="hotSearchInput" type="text" placeholder="过滤代码 / 名称 / 板块" aria-label="过滤人气热榜" />
           <button class="btn-secondary" id="btnHotRefresh" type="button">刷新</button>
         </div>
       </div>
 
       <div class="hot-table-wrap">
         <table class="hot-table">
-          <thead>
+          <thead id="hotTableHead">
             <tr>
               <th class="col-rk">#</th>
               <th>股票</th>

@@ -6503,13 +6503,94 @@ def fetch_hot_ranks(force=False):
         return result
 
 
+def _fmt_hot_heat(raw_rate):
+    try:
+        v = float(raw_rate)
+    except (TypeError, ValueError):
+        return str(raw_rate or "").strip()
+    if not np.isfinite(v) or v <= 0:
+        return ""
+    if v >= 1e8:
+        return f"{v / 1e8:.2f}亿"
+    if v >= 1e4:
+        return f"{v / 1e4:.1f}万"
+    return f"{v:.0f}"
+
+
+def _fetch_ths_hot_plates(plate_type="concept", limit=20):
+    """拉取同花顺实时板块热榜（concept 概念热榜 / industry 行业热榜，零 Key 额度消耗）。"""
+    if plate_type not in ("concept", "industry"):
+        return []
+    url = "https://dq.10jqka.com.cn/fuyao/hot_list_data/out/hot_list/v1/plate"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+        "Referer": "https://eq.10jqka.com.cn/",
+    }
+    try:
+        resp = _http_session().get(url, params={"type": plate_type}, headers=headers, timeout=4.5)
+        resp.raise_for_status()
+        payload = resp.json()
+    except Exception:
+        return []
+    raw_list = (payload.get("data") or {}).get("plate_list") if isinstance(payload, dict) else None
+    if not isinstance(raw_list, list):
+        return []
+    out = []
+    seen = set()
+    for idx, row in enumerate(raw_list, 1):
+        if not isinstance(row, dict):
+            continue
+        code = str(row.get("code") or "").strip()
+        name = str(row.get("name") or "").strip()
+        if not name or code in seen:
+            continue
+        seen.add(code or name)
+        try:
+            rk = int(row.get("order") or idx)
+        except (TypeError, ValueError):
+            rk = idx
+        try:
+            rk_chg = int(row.get("hot_rank_chg") or 0)
+        except (TypeError, ValueError):
+            rk_chg = 0
+        pct = _num_or_none(row.get("rise_and_fall"), 2)
+        etf_pct = _num_or_none(row.get("etf_rise_and_fall"), 2)
+        etf_code = str(row.get("etf_product_id") or "").strip()
+        etf_name = str(row.get("etf_name") or "").strip()
+        etf_full = ""
+        if len(etf_code) == 6 and etf_code.isdigit():
+            etf_full = f"{'sh' if etf_code.startswith(('5', '6')) else 'sz'}.{etf_code}"
+        out.append({
+            "rank": rk,
+            "code": code,
+            "name": name,
+            "plate_type": plate_type,
+            "pctChg": pct,
+            "rank_chg": rk_chg,
+            "hot_val": _fmt_hot_heat(row.get("rate")),
+            "hot_raw": _num_or_none(row.get("rate"), 1),
+            "hot_tag": str(row.get("hot_tag") or "").strip(),
+            "limit_tag": str(row.get("tag") or "").strip(),
+            "etf_name": etf_name,
+            "etf_code": etf_full,
+            "etf_pct": etf_pct,
+            "hot_stocks": [],
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
 def _refresh_hot_ranks():
-    """并发拉取双榜，逐只核对行情，再补齐行业和概念资料。"""
+    """并发拉取双榜与概念/行业板块热榜，逐只核对行情，再补齐行业和概念资料。"""
 
     ths_list, em_list = [], []
+    plate_concept, plate_industry = [], []
     ths_ok = em_ok = False
     f_ths = _LIVE_POOL.submit(_fetch_ths_hot, 100)
     f_em = _LIVE_POOL.submit(_fetch_em_hot, 100)
+    f_plate_c = _LIVE_POOL.submit(_fetch_ths_hot_plates, "concept", 20)
+    f_plate_i = _LIVE_POOL.submit(_fetch_ths_hot_plates, "industry", 20)
     deadline = time.monotonic() + 8
     source_errors = {}
     try:
@@ -6614,6 +6695,51 @@ def _refresh_hot_ranks():
     for i, item in enumerate(dual_out, 1):
         item["rank"] = i
 
+    # 收集并发拉取的概念/行业板块热榜，并反查今日榜内关联热股（零额外行情请求）
+    for fut, target in ((f_plate_c, plate_concept), (f_plate_i, plate_industry)):
+        try:
+            rows = fut.result(timeout=max(0.2, deadline - time.monotonic()))
+            if rows:
+                target.extend(rows)
+        except Exception:
+            fut.cancel()
+
+    if plate_concept or plate_industry:
+        uniq_stocks = {}
+        for row in ths_out + em_out:
+            c = row.get("code")
+            if c and c not in uniq_stocks:
+                uniq_stocks[c] = row
+        all_hot_stocks = list(uniq_stocks.values())
+
+        def _attach_hot_stocks(plates, is_industry):
+            for pl in plates:
+                pname = pl["name"]
+                if not pname:
+                    continue
+                matched = []
+                for s in all_hot_stocks:
+                    tags = (s.get("industries") or []) if is_industry else ((s.get("concepts") or []) + (s.get("industries") or []))
+                    if any(pname == t or (len(pname) >= 2 and (pname in t or t in pname)) for t in tags):
+                        matched.append(s)
+                matched.sort(key=lambda s: (
+                    0 if s.get("is_limit_up") else 1,
+                    -(s.get("pctChg") if s.get("pctChg") is not None else -999.0),
+                    s.get("rank") or 999,
+                ))
+                pl["hot_stocks"] = [
+                    {
+                        "code": s["code"],
+                        "name": s["name"],
+                        "pctChg": s.get("pctChg"),
+                        "is_limit_up": bool(s.get("is_limit_up")),
+                    }
+                    for s in matched[:4]
+                ]
+
+        _attach_hot_stocks(plate_concept, False)
+        _attach_hot_stocks(plate_industry, True)
+
     quote_count = sum(row["quote_status"] in ("live", "snapshot", "auction") for row in ths_out + em_out)
     available = bool((ths_ok or em_ok) and trade_date and quote_count)
     res = {
@@ -6628,6 +6754,8 @@ def _refresh_hot_ranks():
         "ths": ths_out,
         "em": em_out,
         "dual": dual_out,
+        "plate_concept": plate_concept,
+        "plate_industry": plate_industry,
         "sources": {"ths_ok": ths_ok, "em_ok": em_ok},
         "source_errors": source_errors,
     }
