@@ -28,6 +28,7 @@ def no_background_schedulers(monkeypatch):
     monkeypatch.setattr(sync, "_fetch_leader_themes", lambda *a, **kw: None)
     monkeypatch.setattr(sync, "_hot_stock_profiles", lambda codes: {})
     monkeypatch.setattr(sync, "_fetch_ths_hot_plates", lambda *a, **kw: [])
+    monkeypatch.setattr(sync, "_fetch_ths_stock_funds", lambda sym: None)
     monkeypatch.setattr(sync.AutoSyncManager, "start", lambda self: None)
     monkeypatch.setattr(sync.IntradayRadar, "_ensure_thread", lambda self: None)
     monkeypatch.setattr(paper_trader.PaperTradingManager, "ensure_background", lambda self: None)

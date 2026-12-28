@@ -5377,6 +5377,89 @@ _SFLOW_LOCK = threading.Lock()
 _SFLOW_CACHE = OrderedDict()
 _SFLOW_TTL_LIVE = 10.0
 _SFLOW_TTL_IDLE = 25.0
+_THS_FUNDS_LOCK = threading.Lock()
+_THS_FUNDS_CACHE = OrderedDict()  # sym -> (ts_mono, payload)
+
+
+def _fetch_ths_stock_funds(sym):
+    """同花顺个股当日资金分档与同行业资金排行（60 秒缓存 + 熔断，免 Key）。"""
+    s = str(sym or "").strip()
+    if not re.fullmatch(r"\d{6}", s):
+        return None
+    now = time.monotonic()
+    with _THS_FUNDS_LOCK:
+        hit = _THS_FUNDS_CACHE.get(s)
+        if hit and (now - hit[0]) <= 60.0:
+            _THS_FUNDS_CACHE.move_to_end(s)
+            return hit[1]
+    if _news_fb_is_cooled("ths_real_funds"):
+        return None
+    try:
+        resp = _http_session().get(
+            f"https://stockpage.10jqka.com.cn/spService/{s}/Funds/realFunds",
+            headers={"User-Agent": _NEWS_FB_UA, "Referer": "https://stockpage.10jqka.com.cn/"},
+            timeout=2.5,
+        )
+        if resp.status_code != 200 or not resp.text.strip():
+            return None
+        j = resp.json()
+        if not isinstance(j, dict):
+            return None
+        title = j.get("title") if isinstance(j.get("title"), dict) else {}
+        field = j.get("field") if isinstance(j.get("field"), dict) else {}
+        flash = j.get("flash") if isinstance(j.get("flash"), list) else []
+
+        def _f(v):
+            try:
+                val = float(str(v).strip())
+                return round(val, 2) if math.isfinite(val) else None
+            except (TypeError, ValueError):
+                return None
+
+        tier_map = {}
+        for row in flash:
+            if isinstance(row, dict) and row.get("name"):
+                tier_map[str(row["name"]).strip()] = _f(row.get("sr"))
+        peers = []
+        for row in (field.get("hyzdf") or []):
+            if not isinstance(row, dict):
+                continue
+            pcode = _norm_ashare_code(str(row.get("stockcode") or "").strip())
+            pname = str(row.get("stockname") or "").strip()
+            if not pcode or not pname:
+                continue
+            peers.append({
+                "code": pcode,
+                "name": pname,
+                "net_wan": _f(row.get("je")),
+                "pctChg": _f(row.get("zdf")),
+            })
+        out = {
+            "source": "同花顺资金",
+            "total_in": _f(title.get("zlr")),
+            "total_out": _f(title.get("zlc")),
+            "net_wan": _f(title.get("je")),
+            "tiers": {
+                "big_in": tier_map.get("大单流入"),
+                "big_out": tier_map.get("大单流出"),
+                "mid_in": tier_map.get("中单流入"),
+                "mid_out": tier_map.get("中单流出"),
+                "retail_in": tier_map.get("小单流入"),
+                "retail_out": tier_map.get("小单流出"),
+            },
+            "sector_name": str(field.get("hyname") or "").strip(),
+            "sector_net_wan": _f(field.get("hyje")),
+            "peers": peers[:10],
+        }
+        with _THS_FUNDS_LOCK:
+            _THS_FUNDS_CACHE[s] = (time.monotonic(), out)
+            _THS_FUNDS_CACHE.move_to_end(s)
+            while len(_THS_FUNDS_CACHE) > 64:
+                _THS_FUNDS_CACHE.popitem(last=False)
+        return out
+    except Exception:
+        _news_fb_mark_failed("ths_real_funds")
+        return None
 
 
 def _is_mflow_trading_time(now=None):
@@ -5668,6 +5751,7 @@ def fetch_stock_intraday_flow(code, force=False, detail=False):
         return "", {"latest": None, "points": []}
 
     f_day = _LIVE_POOL.submit(_fetch_em_day_flow, secid, None, 1e4) if detail else None
+    f_ths = _LIVE_POOL.submit(_fetch_ths_stock_funds, num) if detail else None
     stock_name, parsed = _get_intraday()
     status = "available" if parsed["points"] else "unavailable"
     if not parsed["points"] and prev_good and (prev_good["trade_date"] == today or
@@ -5685,16 +5769,22 @@ def fetch_stock_intraday_flow(code, force=False, detail=False):
         if f_day is not None:
             f_day.cancel()
         em_day = {}
+    try:
+        ths_sector = f_ths.result(timeout=3.0) if f_ths else None
+    except Exception:
+        if f_ths is not None:
+            f_ths.cancel()
+        ths_sector = None
     daily_points = [point for point in (em_day.get("points") or [])
                     if point["date"] < today or (point["date"] == today and china_now.hour >= 15)]
     if dist and ((dist.get("date") or "") > today or (trading and dist.get("date") != today)):
         dist = None
     res = empty | {
-        "available": bool(parsed["points"] or dist or daily_points),
+        "available": bool(parsed["points"] or dist or daily_points or ths_sector),
         "name": stock_name or (dist or {}).get("name") or em_day.get("name") or (prev_good or {}).get("name", ""),
         "latest": parsed["latest"], "points": parsed["points"],
         "trade_date": (parsed["latest"] or {}).get("date"), "intraday_status": status,
-        "dist": dist, "daily_points": daily_points,
+        "dist": dist, "daily_points": daily_points, "ths_sector": ths_sector,
         "intraday_error": error,
         "updated_at": (prev_good or {}).get("updated_at") if status in ("cached", "last_session") and error else china_now.isoformat(),
     }

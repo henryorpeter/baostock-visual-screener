@@ -8063,13 +8063,15 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
 }
 
 .tf-head {
-  height: 36px;
+  min-height: 38px;
+  height: auto;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 0 14px;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 5px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-elevated);
 }
@@ -8093,7 +8095,8 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
 .tf-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  flex-shrink: 0;
+  gap: 3px;
 }
 
 .tf-tab {
@@ -8102,14 +8105,22 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   color: var(--text-muted);
   font-size: 12px;
   font-weight: 600;
-  padding: 4px 10px;
-  border-radius: 5px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  line-height: 1.25;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.tf-tab:hover {
+  color: var(--text-primary);
 }
 
 .tf-tab.active {
   background: var(--bg-panel);
-  border-color: var(--border);
+  border-color: var(--accent-border);
   color: var(--text-primary);
   font-weight: 700;
 }
@@ -8117,14 +8128,24 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
 .tf-head-actions {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 6px;
+  white-space: nowrap;
+}
+
+.tf-head-actions .btn-mini {
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 3px 9px;
+  line-height: 1.25;
 }
 
 .tf-readout-bar {
   flex-shrink: 0;
   text-align: center;
-  padding: 6px 12px 2px;
+  padding: 7px 12px 3px;
   font-size: 11.5px;
+  line-height: 1.4;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
@@ -8144,13 +8165,170 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
 }
 
 .tf-dist-cols {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px 10px;
-  padding: 10px 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px 12px;
   border-top: 1px solid var(--border);
   background: var(--bg-elevated);
   font-size: 11px;
+}
+
+.tf-bidir-totals {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  color: var(--text-secondary);
+  padding-bottom: 4px;
+  border-bottom: 1px dashed var(--border);
+}
+
+.tf-bidir-row {
+  display: grid;
+  grid-template-columns: 1fr 40px 1fr;
+  align-items: center;
+  gap: 6px;
+}
+
+.tf-bidir-side {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.tf-bidir-side.in {
+  justify-content: flex-end;
+}
+
+.tf-bidir-side.out {
+  justify-content: flex-start;
+}
+
+.tf-bidir-track {
+  flex: 1;
+  height: 7px;
+  border-radius: 4px;
+  background: var(--bg-input);
+  overflow: hidden;
+  display: flex;
+}
+
+.tf-bidir-side.in .tf-bidir-track {
+  justify-content: flex-end;
+}
+
+.tf-bidir-fill {
+  height: 100%;
+  border-radius: 4px;
+  min-width: 2px;
+}
+
+.tf-bidir-val {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  font-size: 10.5px;
+}
+
+.tf-bidir-lbl {
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.tf-days-seg {
+  flex-shrink: 0;
+}
+
+.tf-days-seg .seg-btn {
+  padding: 3px 7px;
+  font-size: 11px;
+  line-height: 1.25;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tf-sector-wrap {
+  height: 192px;
+  overflow-y: auto;
+  padding: 4px 12px 10px;
+}
+
+.tf-peer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tf-peer-row {
+  display: grid;
+  grid-template-columns: 118px 1fr 78px 60px;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.tf-peer-row:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.tf-peer-row.is-current {
+  border-color: rgba(232, 93, 112, 0.55);
+}
+
+.tf-peer-name {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.tf-peer-name small {
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.tf-peer-bar-track {
+  position: relative;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+
+.tf-peer-bar-mid {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--border);
+}
+
+.tf-peer-bar-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 3px;
+}
+
+.tf-peer-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .tf-dist-hdr {
@@ -10368,12 +10546,8 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   .tf-left .tf-title { flex-shrink: 0; font-size: 12px; }
   .tf-left .tf-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tf-pie-wrap { height: 112px; padding: 6px; }
-  .tf-dist-cols { min-width: 0; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 8px; padding: 6px 8px 6px 0; border-top: 0; background: transparent; font-size: 12px; }
-  .tf-dist-cols > div { min-width: 0; }
-  .tf-dist-hdr { text-align: right; margin-bottom: 2px; }
-  .tf-dist-row { gap: 3px; line-height: 1.8; }
-  .tf-dist-row i { display: none; }
-  .tf-dist-cols > div:last-child .tf-dist-row > span:not(.v) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .tf-dist-cols { min-width: 0; display: flex; flex-direction: column; gap: 4px; padding: 6px 8px 6px 0; border-top: 0; background: transparent; font-size: 11px; }
+  .tf-peer-row { grid-template-columns: 98px 1fr 68px 54px; gap: 6px; font-size: 11px; }
 
   .tf-summary-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 4px; padding: 6px 8px; }
   .tf-sum-item { min-width: 0; flex-direction: row; flex-wrap: wrap; align-content: center; gap: 1px 4px; }

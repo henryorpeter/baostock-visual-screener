@@ -104,7 +104,8 @@
     smDrag: null,
     tfOpen: true,
     tfInFlight: false,
-    tfMode: "intraday",
+    tfMode: "daily",
+    tfDailySpan: 20,
     tfData: null,
     tfHoverIdx: null,
     tfReqSeq: 0,
@@ -9108,7 +9109,11 @@
 
   function getTermFlowPoints() {
     if (!state.tfData) return [];
-    if (state.tfMode === "daily") return state.tfData.daily_points || [];
+    if (state.tfMode === "daily") {
+      const all = state.tfData.daily_points || [];
+      const n = state.tfDailySpan || 20;
+      return all.length > n ? all.slice(-n) : all;
+    }
     // 实时页签只画当日 1 分钟曲线，绝不把 20 日日线当分时画（否则折线乱成一团）
     return state.tfData.period === "intraday" ? (state.tfData.points || []) : [];
   }
@@ -9253,29 +9258,48 @@
 
   function renderTermFlowMeta(data) {
     const dist = data?.dist;
+    const ths = data?.ths_sector;
     const colsEl = $("tfDistCols");
     const sumEl = $("tfSummaryGrid");
     if (colsEl) {
-      if (!dist) {
+      let rows = [];
+      let totalIn = null, totalOut = null;
+      if (dist) {
+        rows = [
+          ["超大", dist.super_in, dist.super_out, "#b91c1c", "#15803d"],
+          ["大单", dist.big_in, dist.big_out, "#ef4444", "#22c55e"],
+          ["中单", dist.mid_in, dist.mid_out, "#f87171", "#4ade80"],
+          ["小单", dist.retail_in, dist.retail_out, "#fca5a5", "#86efac"],
+        ];
+        const ins = rows.map((r) => finiteNumber(r[1])).filter((v) => v !== null);
+        const outs = rows.map((r) => finiteNumber(r[2])).filter((v) => v !== null);
+        if (ins.length) totalIn = ins.reduce((a, b) => a + b, 0);
+        if (outs.length) totalOut = outs.reduce((a, b) => a + b, 0);
+      } else if (ths?.tiers) {
+        const t = ths.tiers;
+        rows = [
+          ["大单", t.big_in, t.big_out, "#ef4444", "#22c55e"],
+          ["中单", t.mid_in, t.mid_out, "#f87171", "#4ade80"],
+          ["小单", t.retail_in, t.retail_out, "#fca5a5", "#86efac"],
+        ];
+        totalIn = finiteNumber(ths.total_in);
+        totalOut = finiteNumber(ths.total_out);
+      }
+      if (!rows.length) {
         colsEl.innerHTML = `<div class="tf-sub">暂无成交分布数据</div>`;
       } else {
-        const inRows = [
-          ["超大单", dist.super_in, "#7f0000"],
-          ["大单", dist.big_in, "#c00000"],
-          ["中单", dist.mid_in, "#ef3b3b"],
-          ["小单", dist.retail_in, "#ff7a7a"],
-        ];
-        const outRows = [
-          ["超大单", dist.super_out, "#004d1a"],
-          ["大单", dist.big_out, "#0a7e2f"],
-          ["中单", dist.mid_out, "#22b14c"],
-          ["小单", dist.retail_out, "#6fe085"],
-        ];
-        const mk = (hdr, list, cls) =>
-          `<div><div class="tf-dist-hdr">${hdr}</div>${list
-            .map(([k, v, c]) => `<div class="tf-dist-row"><i style="background:${c}"></i><span>${k}</span><span class="v ${cls}">${fmtWanAuto(v)}</span></div>`)
-            .join("")}</div>`;
-        colsEl.innerHTML = mk("流入", inRows, "up") + mk("流出", outRows, "down");
+        const maxVal = Math.max(1, ...rows.flatMap((r) => [Math.abs(finiteNumber(r[1]) || 0), Math.abs(finiteNumber(r[2]) || 0)]));
+        const hdr = `<div class="tf-bidir-totals mono"><span>流入 <strong class="up">${fmtWanAuto(totalIn)}</strong></span><span>流出 <strong class="down">${fmtWanAuto(totalOut)}</strong></span></div>`;
+        const body = rows.map(([k, vin, vout, cin, cout]) => {
+          const pin = Math.min(100, Math.round((Math.max(0, finiteNumber(vin) || 0) / maxVal) * 100));
+          const pout = Math.min(100, Math.round((Math.max(0, finiteNumber(vout) || 0) / maxVal) * 100));
+          return `<div class="tf-bidir-row">
+            <div class="tf-bidir-side in"><span class="tf-bidir-val up mono">${fmtWanAuto(vin)}</span><div class="tf-bidir-track"><div class="tf-bidir-fill" style="width:${pin}%;background:${cin}"></div></div></div>
+            <span class="tf-bidir-lbl">${k}</span>
+            <div class="tf-bidir-side out"><div class="tf-bidir-track"><div class="tf-bidir-fill" style="width:${pout}%;background:${cout}"></div></div><span class="tf-bidir-val down mono">${fmtWanAuto(vout)}</span></div>
+          </div>`;
+        }).join("");
+        colsEl.innerHTML = hdr + body;
       }
     }
     if (sumEl) {
@@ -9380,7 +9404,189 @@
     }
   }
 
+  function renderTermFlowSector() {
+    const wrap = $("tfSectorWrap");
+    if (!wrap) return;
+    const ths = state.tfData?.ths_sector;
+    const peers = ths?.peers || [];
+    if (!ths || !peers.length) {
+      if ($("tfReadout")) $("tfReadout").textContent = "暂无同行业资金排行数据（仅支持沪深个股）";
+      wrap.innerHTML = `<div class="tf-sub" style="padding:24px 0;text-align:center">暂无同行业资金对比数据</div>`;
+      return;
+    }
+    if ($("tfReadout")) {
+      const sNet = ths.sector_net_wan !== null && ths.sector_net_wan !== undefined ? `行业资金净额 ${fmtWanAuto(ths.sector_net_wan, true)}` : "";
+      $("tfReadout").textContent = `所属行业：${ths.sector_name || "--"}${sNet ? " · " + sNet : ""} · 同花顺口径（点击个股看图）`;
+    }
+    const maxAbs = Math.max(1, ...peers.map((p) => Math.abs(finiteNumber(p.net_wan) || 0)));
+    wrap.innerHTML = `<div class="tf-peer-list">${peers
+      .map((p) => {
+        const net = finiteNumber(p.net_wan);
+        const pct = finiteNumber(p.pctChg);
+        const w = net === null ? 0 : Math.min(50, Math.max(2, Math.round((Math.abs(net) / maxAbs) * 50)));
+        const barStyle = net !== null && net >= 0
+          ? `left:50%;width:${w}%;background:#ef4444`
+          : `left:${50 - w}%;width:${w}%;background:#22c55e`;
+        const isCur = p.code === state.currentCode;
+        return `<button type="button" class="tf-peer-row${isCur ? " is-current" : ""}" data-peer-code="${escHtml(p.code)}" data-peer-name="${escHtml(p.name)}">
+          <span class="tf-peer-name"><strong>${escHtml(p.name)}</strong><small class="mono">${escHtml(shortCode(p.code))}</small></span>
+          <span class="tf-peer-bar-track"><span class="tf-peer-bar-mid"></span><span class="tf-peer-bar-fill" style="${barStyle}"></span></span>
+          <span class="tf-peer-num mono ${net === null ? "" : net >= 0 ? "up" : "down"}">${fmtWanAuto(net, true)}</span>
+          <span class="tf-peer-num mono ${pctClass(pct)}">${fmtPct(pct)}</span>
+        </button>`;
+      })
+      .join("")}</div>`;
+    wrap.onclick = (e) => {
+      const btn = e.target.closest("[data-peer-code]");
+      if (!btn) return;
+      openStock(btn.dataset.peerCode, btn.dataset.peerName, { useScanRange: false });
+    };
+  }
+
+  function drawTermFlowDailyBars(g, W, H, pts, dark, gridCol, textCol) {
+    const padL = 58, padR = 16, padT = 14, padB = 22;
+    const cw = W - padL - padR;
+    const ch = H - padT - padB;
+    let maxAbs = 50;
+    for (const p of pts) {
+      const v = Math.abs(Number(p.main) || 0);
+      if (v > maxAbs) maxAbs = v;
+    }
+    const stepRaw = (maxAbs * 1.15) / 2;
+    const mag = Math.pow(10, Math.floor(Math.log10(Math.max(1, stepRaw))));
+    const niceStep = Math.ceil(stepRaw / mag) * mag;
+    const maxV = niceStep * 2;
+    const yOf = (v) => padT + ((maxV - v) / (2 * maxV)) * ch;
+    const zeroY = Math.round(yOf(0)) + 0.5;
+
+    g.strokeStyle = gridCol;
+    g.lineWidth = 1;
+    g.strokeRect(padL + 0.5, padT + 0.5, cw, ch);
+    g.font = "10.5px ui-monospace, Consolas, monospace";
+    g.textAlign = "right";
+    g.textBaseline = "middle";
+    for (let s = -2; s <= 2; s++) {
+      const v = niceStep * s;
+      const y = Math.round(yOf(v)) + 0.5;
+      if (s > -2 && s < 2) {
+        g.save();
+        g.strokeStyle = s === 0 ? (dark ? "rgba(226,232,240,0.4)" : "rgba(15,23,42,0.32)") : gridCol;
+        if (s !== 0) g.setLineDash([3, 3]);
+        g.beginPath();
+        g.moveTo(padL, y);
+        g.lineTo(W - padR, y);
+        g.stroke();
+        g.restore();
+      }
+      g.fillStyle = textCol;
+      const lbl = s === 0 ? "0" : (Math.abs(v) >= 10000 ? `${(v / 10000).toFixed(1)}亿` : `${Math.round(v)}`);
+      g.fillText(lbl, padL - 6, y);
+    }
+
+    const slotW = cw / Math.max(1, pts.length);
+    const barW = Math.max(4, Math.min(24, slotW * 0.62));
+    const xCenter = (i) => padL + slotW * (i + 0.5);
+
+    pts.forEach((p, i) => {
+      const v = Number(p.main) || 0;
+      const cx = xCenter(i);
+      const y = yOf(v);
+      const bh = Math.max(1.5, Math.abs(y - zeroY));
+      const topY = v >= 0 ? zeroY - bh : zeroY;
+      const isHover = state.tfHoverIdx === i;
+      g.fillStyle = v >= 0
+        ? (isHover ? "#f87171" : "#ef4444")
+        : (isHover ? "#4ade80" : "#22c55e");
+      g.beginPath();
+      drawRoundRect(g, cx - barW / 2, topY, barW, bh, 2.5);
+      g.fill();
+    });
+
+    // X 轴日期刻度
+    g.fillStyle = textCol;
+    g.textAlign = "center";
+    g.textBaseline = "top";
+    const stepLbl = Math.max(1, Math.ceil(pts.length / 6));
+    for (let i = 0; i < pts.length; i += stepLbl) {
+      g.fillText(pts[i].t, xCenter(i), H - padB + 5);
+    }
+    if ((pts.length - 1) % stepLbl !== 0 && pts.length > 1) {
+      g.fillText(pts[pts.length - 1].t, xCenter(pts.length - 1), H - padB + 5);
+    }
+
+    // 悬停提示卡
+    const hi = state.tfHoverIdx !== null && pts[state.tfHoverIdx] ? state.tfHoverIdx : null;
+    if (hi !== null) {
+      const hp = pts[hi];
+      const hx = Math.round(xCenter(hi)) + 0.5;
+      g.save();
+      g.strokeStyle = dark ? "rgba(226,232,240,0.4)" : "rgba(15,23,42,0.35)";
+      g.setLineDash([2, 2]);
+      g.beginPath();
+      g.moveTo(hx, padT);
+      g.lineTo(hx, H - padB);
+      g.stroke();
+      g.setLineDash([]);
+      const boxW = 176, boxH = 112;
+      const boxX = hx + 12 + boxW <= W - padR ? hx + 12 : Math.max(padL + 6, hx - boxW - 12);
+      const boxY = Math.max(padT + 4, Math.min(H - padB - boxH - 4, padT + (ch - boxH) / 2));
+      g.fillStyle = "rgba(24, 28, 36, 0.92)";
+      g.beginPath();
+      drawRoundRect(g, boxX, boxY, boxW, boxH, 6);
+      g.fill();
+      g.fillStyle = "#f8fafc";
+      g.font = "600 11.5px ui-monospace, Consolas, monospace";
+      g.textAlign = "left";
+      g.textBaseline = "top";
+      g.fillText(String(hp.date || hp.t || ""), boxX + 10, boxY + 8);
+      g.font = "11px 'PingFang SC','Microsoft YaHei',sans-serif";
+      [["main", "主力"], ["super", "超大单"], ["big", "大单"], ["mid", "中单"], ["retail", "小单"]].forEach(([k, lbl], idx) => {
+        const val = finiteNumber(hp[k]);
+        g.fillStyle = "#cbd5e1";
+        g.fillText(lbl, boxX + 10, boxY + 27 + idx * 16);
+        g.fillStyle = val === null ? "#94a3b8" : val >= 0 ? "#f87171" : "#4ade80";
+        g.textAlign = "right";
+        g.fillText(fmtWanAuto(val, true), boxX + boxW - 10, boxY + 27 + idx * 16);
+        g.textAlign = "left";
+      });
+      g.restore();
+      if ($("tfReadout")) {
+        $("tfReadout").textContent = `${hp.date} · 主力 ${fmtWanAuto(hp.main, true)} · 超大 ${fmtWanAuto(hp.super, true)} · 大单 ${fmtWanAuto(hp.big, true)} · 中单 ${fmtWanAuto(hp.mid, true)} · 小单 ${fmtWanAuto(hp.retail, true)}`;
+      }
+      return;
+    }
+
+    // 默认阶段汇总：累计净额 + 连续流入/流出天数
+    if ($("tfReadout")) {
+      const sumMain = pts.reduce((a, p) => a + (Number(p.main) || 0), 0);
+      let streak = 0;
+      const lastSign = (Number(pts[pts.length - 1]?.main) || 0) >= 0 ? 1 : -1;
+      for (let i = pts.length - 1; i >= 0; i--) {
+        const sgn = (Number(pts[i]?.main) || 0) >= 0 ? 1 : -1;
+        if (sgn === lastSign) streak += 1;
+        else break;
+      }
+      const sTxt = lastSign > 0 ? `连红 ${streak} 日` : `连绿 ${streak} 日`;
+      const lastP = pts[pts.length - 1];
+      $("tfReadout").textContent = `近 ${pts.length} 日主力累计 ${fmtWanAuto(sumMain, true)} · ${sTxt} · 最新(${lastP.t}) ${fmtWanAuto(lastP.main, true)}`;
+    }
+  }
+
   function drawTermFlowLine() {
+    const lineWrap = $("tfLineWrap");
+    const sectorWrap = $("tfSectorWrap");
+    const daysSeg = $("tfDaysSeg");
+    const legend = $("tfLegend");
+    const isSector = state.tfMode === "sector";
+    const isDaily = state.tfMode === "daily";
+    if (daysSeg) daysSeg.classList.toggle("hidden", !isDaily);
+    if (lineWrap) lineWrap.classList.toggle("hidden", isSector);
+    if (sectorWrap) sectorWrap.classList.toggle("hidden", !isSector);
+    if (isSector) {
+      if (legend) legend.classList.add("hidden");
+      renderTermFlowSector();
+      return;
+    }
     const canvas = $("tfLineCanvas");
     if (!canvas) return;
     const pts = getTermFlowPoints();
@@ -9400,12 +9606,16 @@
     const dark = state.theme !== "light";
     const gridCol = dark ? "rgba(148,163,184,0.14)" : "rgba(15,23,42,0.1)";
     const textCol = dark ? "#94a3b8" : "#64748b";
-    $("tfLegend").classList.toggle("hidden", !pts.length);
+    if (legend) legend.classList.toggle("hidden", isDaily || !pts.length);
     if (!pts.length) {
       $("tfReadout").textContent = state.currentCode === "sh.000001"
         ? "大盘指数无个股分档资金流向，请点击任意沪深个股查看"
-        : state.tfMode === "daily" ? "暂无盘后资金流向数据" :
-        "分时资金流暂未取得，请点击刷新重试";
+        : isDaily ? "暂无多日资金流向数据" :
+        "分时资金流源暂限流，可切「多日资金趋势」或「同行业资金」查看";
+      return;
+    }
+    if (isDaily) {
+      drawTermFlowDailyBars(g, W, H, pts, dark, gridCol, textCol);
       return;
     }
 
@@ -10864,6 +11074,16 @@
       $("tfModeSeg").querySelectorAll(".tf-tab").forEach((b) => b.classList.toggle("active", b === btn));
       drawTermFlowLine();
     });
+    $("tfDaysSeg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-days]");
+      if (!btn) return;
+      const d = parseInt(btn.dataset.days, 10);
+      if (!d || d === state.tfDailySpan) return;
+      state.tfDailySpan = d;
+      state.tfHoverIdx = null;
+      $("tfDaysSeg").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      drawTermFlowLine();
+    });
     const tfLine = $("tfLineCanvas");
     if (tfLine) {
       tfLine.addEventListener("mousemove", (e) => {
@@ -10875,7 +11095,7 @@
         const slot = ratio * 240;
         const idx = state.tfMode === "intraday"
           ? pts.reduce((best, pt, i) => Math.abs(flowMinuteSlot(pt.t) - slot) < Math.abs(flowMinuteSlot(pts[best].t) - slot) ? i : best, 0)
-          : Math.round(ratio * (pts.length - 1));
+          : Math.min(pts.length - 1, Math.floor(ratio * pts.length));
         if (idx !== state.tfHoverIdx) {
           state.tfHoverIdx = idx;
           drawTermFlowLine();
