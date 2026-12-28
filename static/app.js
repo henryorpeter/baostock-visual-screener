@@ -9260,7 +9260,6 @@
     const dist = data?.dist;
     const ths = data?.ths_sector;
     const colsEl = $("tfDistCols");
-    const sumEl = $("tfSummaryGrid");
     if (colsEl) {
       let rows = [];
       let totalIn = null, totalOut = null;
@@ -9302,24 +9301,75 @@
         colsEl.innerHTML = hdr + body;
       }
     }
-    if (sumEl) {
-      if (!dist) {
+    renderTermFlowSummary(data);
+  }
+
+  function renderTermFlowSummary(data = state.tfData) {
+    const sumEl = $("tfSummaryGrid");
+    if (!sumEl) return;
+    const mode = state.tfMode;
+    if (mode === "daily") {
+      const pts = getTermFlowPoints();
+      if (!pts.length) {
         sumEl.innerHTML = "";
-      } else {
-        const values = [
-          ["主力", dist.main_net, dist.main_pct], ["超大单", dist.super_net, dist.super_pct],
-          ["大单", dist.big_net, dist.big_pct], ["中单", dist.mid_net, dist.mid_pct],
-          ["小单", dist.retail_net, dist.retail_pct],
-        ];
-        sumEl.innerHTML = values.map(([label, value, pct]) => {
-          const valNum = finiteNumber(value);
-          const pctNum = finiteNumber(pct);
-          const cls = valNum === null ? "" : valNum >= 0 ? "up" : "down";
-          const ratio = pctNum === null ? "--" : `${pctNum.toFixed(2)}%`;
-          return `<div class="tf-sum-item"><span class="tf-sum-k">${label}净流入</span><span class="tf-sum-v ${cls}">${fmtWanAuto(valNum, true)}</span><span class="tf-sum-k"><span class="tf-sum-ratio-label">净占比 </span><span class="${cls}">${ratio}</span></span></div>`;
-        }).join("");
+        return;
       }
+      const n = pts.length;
+      const defs = [["main", "主力"], ["super", "超大单"], ["big", "大单"], ["mid", "中单"], ["retail", "小单"]];
+      sumEl.innerHTML = defs.map(([k, label]) => {
+        let sum = 0, valid = 0, pos = 0;
+        for (const p of pts) {
+          const v = finiteNumber(p[k]);
+          if (v !== null) {
+            sum += v;
+            valid += 1;
+            if (v > 0) pos += 1;
+          }
+        }
+        const valNum = valid ? sum : null;
+        const cls = valNum === null ? "" : valNum >= 0 ? "up" : "down";
+        return `<div class="tf-sum-item"><span class="tf-sum-k">${n}日${label}</span><span class="tf-sum-v ${cls}">${fmtWanAuto(valNum, true)}</span><span class="tf-sum-k"><span class="tf-sum-ratio-label">净流入 </span><span>${pos}/${n}日</span></span></div>`;
+      }).join("");
+      return;
     }
+    if (mode === "sector") {
+      const ths = data?.ths_sector;
+      if (!ths) {
+        sumEl.innerHTML = "";
+        return;
+      }
+      const mkCard = (k, vTxt, cls, sub) =>
+        `<div class="tf-sum-item"><span class="tf-sum-k">${k}</span><span class="tf-sum-v ${cls}">${escHtml(vTxt)}</span><span class="tf-sum-k">${escHtml(sub)}</span></div>`;
+      const sNet = finiteNumber(ths.sector_net_wan);
+      const tIn = finiteNumber(ths.total_in);
+      const tOut = finiteNumber(ths.total_out);
+      const net = finiteNumber(ths.net_wan);
+      sumEl.innerHTML = [
+        mkCard("所属行业", ths.sector_name || "--", "", `排行 ${(ths.peers || []).length} 只`),
+        mkCard("行业净流入", fmtWanAuto(sNet, true), sNet === null ? "" : sNet >= 0 ? "up" : "down", "同花顺口径"),
+        mkCard("本股总流入", fmtWanAuto(tIn), "up", "当日累计"),
+        mkCard("本股总流出", fmtWanAuto(tOut), "down", "当日累计"),
+        mkCard("本股资金净额", fmtWanAuto(net, true), net === null ? "" : net >= 0 ? "up" : "down", "同花顺口径"),
+      ].join("");
+      return;
+    }
+    const dist = data?.dist;
+    if (!dist) {
+      sumEl.innerHTML = "";
+      return;
+    }
+    const values = [
+      ["当日主力", dist.main_net, dist.main_pct], ["当日超大单", dist.super_net, dist.super_pct],
+      ["当日大单", dist.big_net, dist.big_pct], ["当日中单", dist.mid_net, dist.mid_pct],
+      ["当日小单", dist.retail_net, dist.retail_pct],
+    ];
+    sumEl.innerHTML = values.map(([label, value, pct]) => {
+      const valNum = finiteNumber(value);
+      const pctNum = finiteNumber(pct);
+      const cls = valNum === null ? "" : valNum >= 0 ? "up" : "down";
+      const ratio = pctNum === null ? "--" : `${pctNum.toFixed(2)}%`;
+      return `<div class="tf-sum-item"><span class="tf-sum-k">${label}</span><span class="tf-sum-v ${cls}">${fmtWanAuto(valNum, true)}</span><span class="tf-sum-k"><span class="tf-sum-ratio-label">净占比 </span><span class="${cls}">${ratio}</span></span></div>`;
+    }).join("");
   }
 
   function drawTermFlowPie() {
@@ -11072,6 +11122,7 @@
       state.tfMode = btn.dataset.mode;
       state.tfHoverIdx = null;
       $("tfModeSeg").querySelectorAll(".tf-tab").forEach((b) => b.classList.toggle("active", b === btn));
+      renderTermFlowSummary();
       drawTermFlowLine();
     });
     $("tfDaysSeg")?.addEventListener("click", (e) => {
@@ -11082,6 +11133,7 @@
       state.tfDailySpan = d;
       state.tfHoverIdx = null;
       $("tfDaysSeg").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      renderTermFlowSummary();
       drawTermFlowLine();
     });
     const tfLine = $("tfLineCanvas");
