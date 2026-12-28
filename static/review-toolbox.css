@@ -173,8 +173,10 @@
 .review-flow-row > :not(:first-child) { text-align: right; }
 .review-live-nodes { position: absolute; inset: 0; z-index: 3; pointer-events: none; }
 .review-live-nodes svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: hidden; }
-.review-live-nodes path { stroke: var(--review-accent-border); stroke-dasharray: 3 3; fill: none; }
-.review-dialog .review-live-node { position: absolute; height: auto; min-height: 32px; padding: 5px 7px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 4px; text-align: left; font-size: calc(var(--review-size) * 0.7857); line-height: 1.4; pointer-events: auto; display: block; white-space: normal; overflow-wrap: anywhere; }
+.review-live-nodes path { stroke: var(--text-muted); stroke-width: 1; opacity: 0.36; stroke-dasharray: 2 3; stroke-linecap: round; fill: none; transition: opacity 0.15s ease, stroke 0.15s ease, stroke-width 0.15s ease; }
+.review-live-nodes path.is-active { stroke: var(--red, #e05263); stroke-width: 1.5; opacity: 0.92; stroke-dasharray: none; }
+.review-dialog .review-live-node { position: absolute; width: max-content; max-width: 196px; height: auto; min-height: 24px; padding: 3px 9px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 999px; text-align: left; font-size: 11.5px; line-height: 1.35; pointer-events: auto; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16); transition: border-color 0.15s ease, background 0.15s ease; }
+.review-dialog .review-live-node:hover, .review-dialog .review-live-node:focus-visible { border-color: var(--review-accent-border); background: var(--bg-input); }
 .review-live-node b { color: var(--red, #e05263); }
 .review-dialog .review-live-node[hidden] { display: none; }
 .review-live-item[tabindex] { cursor: pointer; }
@@ -516,7 +518,7 @@
 .market-live-content .review-live-layout { height:100%; min-height:0; grid-template-columns:clamp(320px, 34vw, 640px) minmax(0, 1fr); grid-template-rows:minmax(0, 1fr); align-items:stretch; gap:18px; }
 .market-live-content .review-sidebar { max-height:none; grid-column:1; grid-row:1; }
 .market-live-content .review-sidebar-tools { flex-shrink:0; }
-.market-live-content .review-detail { grid-column:2; grid-row:1; overflow:auto; padding:18px; }
+.market-live-content .review-detail { grid-column:2; grid-row:1; overflow:auto; scrollbar-gutter:stable; padding:18px; }
 .market-live-content .review-live-item { padding:16px; }
 .market-live-content .review-live-item:focus-visible { outline:2px solid var(--review-accent); outline-offset:-3px; }
 .market-live-content .review-related button { min-height:36px; }

@@ -130,12 +130,14 @@
     const pointMap = new Map(points.map(p => [stamp(p.minute_time), p]));
     const change = p => number(p.index_value) !== null && number(d.previous_close) !== null && d.previous_close > 0 ? (p.index_value / d.previous_close - 1) * 100 : null;
     const eventText = indexes => indexes.map(i => `<p><b>${esc(clock(items[i].published_at).split(" ").at(-1))}</b> ${esc(items[i].comment)}</p>`).join("");
-    const focusEvent = (time, scroll = false) => {
+    const focusEvent = (time, scroll = false, showDetail = true) => {
       const indexes = events.get(time) || [];
       document.querySelectorAll(".review-event-focus").forEach(el => el.classList.remove("review-event-focus"));
-      $("marketLiveEventDetail").hidden = !indexes.length;
+      if (showDetail) {
+        $("marketLiveEventDetail").hidden = !indexes.length;
+        if (indexes.length) $("marketLiveEventDetail").innerHTML = eventText(indexes);
+      }
       if (!indexes.length) return;
-      $("marketLiveEventDetail").innerHTML = eventText(indexes);
       indexes.forEach(i => $("marketLiveEvent" + i).classList.add("review-event-focus"));
       if (scroll && !mobile.matches) $("marketLiveEvent" + indexes[0]).scrollIntoView({ block: "nearest", behavior: "smooth" });
     };
@@ -167,7 +169,7 @@
       if (mobile.matches) return;
       if (!param.point || param.point.x < 0 || param.point.y < 0 || param.point.x > host.clientWidth || param.point.y > host.clientHeight) { tooltip.hidden = true; return; }
       showPoint(param.time, param.point);
-      focusEvent(param.time);
+      focusEvent(param.time, false, false);
     });
     chart.subscribeClick(param => {
       const markerTime = Number(param.hoveredObjectId);
@@ -182,35 +184,89 @@
       el.addEventListener("click", e => { if (!mobile.matches && !e.target.closest("button, summary")) select(); });
       el.addEventListener("keydown", e => { if (e.target === el && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); select(); } });
     });
-    // One representative live record per time segment, with room for its full text.
+    // Pick genuinely important intraday moments with time separation, displayed as compact 1-line pills.
     const times = Array.from(events.keys()).sort((a, b) => a - b);
-    const selectedTimes = Array.from({ length: Math.min(4, times.length) }, (_, i) => times[Math.min(times.length - 1, Math.floor((i + .5) * times.length / Math.min(4, times.length)))]);
+    const strongRe = /三大指数|上证|深证|创业板|沪指|涨停|跌停|直线拉升|跳水|翻红|翻绿|新高|重磅/;
+    const normalRe = /异动|拉升|回落|回流|突破|爆发|走强|走弱|领涨|领跌|大涨|大跌|午评|收评|活跃|封板/;
+    const scoreTime = t => {
+      const idxs = events.get(t) || [];
+      let best = 0;
+      idxs.forEach(idx => {
+        const it = items[idx] || {}, txt = String(it.comment || "");
+        let sc = 1;
+        if (strongRe.test(txt)) sc += 5;
+        if (normalRe.test(txt)) sc += 3;
+        const stocks = it.related_stocks || [];
+        if (stocks.length) sc += 1;
+        if (stocks.some(s => Math.abs(number(s.change_percent) ?? 0) >= 8)) sc += 3;
+        else if (stocks.some(s => Math.abs(number(s.change_percent) ?? 0) >= 4)) sc += 1;
+        if (sc > best) best = sc;
+      });
+      return best;
+    };
+    const briefLabel = text => {
+      const raw = String(text || "").replace(/\s+/g, " ").trim();
+      const bracket = raw.match(/^【([^】]{2,18})】/);
+      let head = bracket ? bracket[1] : raw.split(/[，。；！!\n]/)[0];
+      head = head.replace(/[：:、]+$/, "").trim();
+      return head.length > 14 ? head.slice(0, 13) + "…" : head;
+    };
+    const maxPills = times.length >= 12 ? 5 : Math.min(4, times.length);
+    const minGap = times.length > 1 ? Math.max(900, (times.at(-1) - times[0]) / (maxPills + 1.4)) : 0;
+    const picked = [];
+    for (const t of [...times].sort((a, b) => scoreTime(b) - scoreTime(a) || a - b)) {
+      if (picked.length >= maxPills) break;
+      if (picked.every(p => Math.abs(p - t) >= minGap)) picked.push(t);
+    }
+    const selectedTimes = picked.sort((a, b) => a - b);
     const connectors = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     connectors.setAttribute("aria-hidden", "true"); nodes.append(connectors);
     const annotations = [];
     selectedTimes.forEach((time, i) => {
+      const comment = items[events.get(time)[0]].comment;
       const button = document.createElement("button");
       button.type = "button"; button.className = "review-live-node";
-      button.innerHTML = `<b>${esc(pointMap.get(time).minute_time.slice(0, 5))}</b> ${esc(items[events.get(time)[0]].comment)}`;
-      button.title = items[events.get(time)[0]].comment;
-      button.style.left = `${(i % 2) * 50 + 2}%`; button.style.top = i % 2 === 0 ? "8px" : "55%";
+      button.innerHTML = `<b>${esc(pointMap.get(time).minute_time.slice(0, 5))}</b> ${esc(briefLabel(comment))}`;
+      button.title = `${pointMap.get(time).minute_time.slice(0, 5)} ${comment}`;
+      button.style.left = "4px"; button.style.top = i % 2 === 0 ? "8px" : "55%";
       button.addEventListener("click", () => { focusEvent(time, true); chart.setCrosshairPosition(pointMap.get(time).index_value, time, line); showPoint(time, { x: chart.timeScale().timeToCoordinate(time) ?? 10, y: 100 }); });
       nodes.append(button);
       const path = document.createElementNS("http://www.w3.org/2000/svg", "path"); connectors.append(path);
+      const setHot = on => path.classList.toggle("is-active", on);
+      button.addEventListener("mouseenter", () => setHot(true));
+      button.addEventListener("mouseleave", () => setHot(false));
+      button.addEventListener("focus", () => setHot(true));
+      button.addEventListener("blur", () => setHot(false));
       annotations.push({ time, button, path, i });
     });
     const positionNodes = () => {
       if (mobile.matches) return;
+      const compact = host.clientWidth < 500;
+      const maxRight = Math.max(120, host.clientWidth - 62);
+      const rowRight = [4, 4];
       annotations.forEach(({ time, button, path, i }) => {
         const x = chart.timeScale().timeToCoordinate(time), y = line.priceToCoordinate(pointMap.get(time).index_value);
-        const compact = host.clientWidth < 500;
-        const visible = x !== null && y !== null && x >= 0 && x <= host.clientWidth - 55 && (!compact || i === 0 || i === annotations.length - 1);
+        const row = i % 2;
+        const visible = x !== null && y !== null && x >= 0 && x <= maxRight && (!compact || i === 0 || i === annotations.length - 1);
         button.hidden = !visible;
         if (!visible) { path.setAttribute("d", ""); return; }
-        const left = compact || i < 2 ? 4 : (host.clientWidth - 60) / 2 + 4;
-        button.style.left = `${left}px`;
-        const edge = button.offsetTop + (i % 2 === 0 ? button.offsetHeight : 0);
-        path.setAttribute("d", `M${left + button.offsetWidth / 2},${edge} L${x},${edge} L${x},${y}`);
+        const w = Math.max(40, button.offsetWidth);
+        let left = Math.max(4, Math.min(maxRight - w, x - w / 2));
+        if (left < rowRight[row]) left = rowRight[row];
+        if (left + w > maxRight) {
+          button.hidden = true;
+          path.setAttribute("d", "");
+          return;
+        }
+        rowRight[row] = left + w + 8;
+        button.style.left = `${left.toFixed(1)}px`;
+        const edge = button.offsetTop + (row === 0 ? button.offsetHeight : 0);
+        const anchorX = Math.max(left + 10, Math.min(left + w - 10, x));
+        const dy = y - edge;
+        const dPath = Math.abs(anchorX - x) < 1.5
+          ? `M${x.toFixed(1)},${edge.toFixed(1)} L${x.toFixed(1)},${y.toFixed(1)}`
+          : `M${anchorX.toFixed(1)},${edge.toFixed(1)} C${anchorX.toFixed(1)},${(edge + dy * 0.45).toFixed(1)} ${x.toFixed(1)},${(edge + dy * 0.55).toFixed(1)} ${x.toFixed(1)},${y.toFixed(1)}`;
+        path.setAttribute("d", dPath);
       });
     };
     let nodeFrame;
@@ -228,23 +284,27 @@
       const compact = host.clientWidth < 500;
       annotations.forEach(({button, i}) => {
         button.hidden = compact && i !== 0 && i !== annotations.length - 1;
-        button.style.width = `${compact ? host.clientWidth - 65 : (host.clientWidth - 70) / 2 - 8}px`;
+        button.style.maxWidth = `${compact ? 156 : 196}px`;
       });
       const height = parity => Math.max(0, ...annotations.filter(a => !a.button.hidden && a.i % 2 === parity).map(a => a.button.offsetHeight));
-      const top = height(0) + 20, bottom = height(1) + 20;
-      host.style.minHeight = `${top + bottom + 260 + 90 + 32}px`;
+      const top = height(0) + 16, bottom = height(1) + 16;
+      const nextMinH = `${top + bottom + 260 + 90 + 32}px`;
+      if (host.style.minHeight !== nextMinH) host.style.minHeight = nextMinH;
       chart.panes()[1].setHeight(90);
       cancelAnimationFrame(nodeFrame);
       nodeFrame = requestAnimationFrame(() => {
         const paneHeight = chart.panes()[0].getHeight();
         if (paneHeight > top + bottom + 100) chart.priceScale("right").applyOptions({ autoScale: true, scaleMargins: { top: top / paneHeight, bottom: bottom / paneHeight } });
-        annotations.forEach(({button, i}) => { button.style.top = `${i % 2 === 0 ? 8 : paneHeight - bottom + 12}px`; });
+        annotations.forEach(({button, i}) => { button.style.top = `${i % 2 === 0 ? 6 : paneHeight - bottom + 10}px`; });
         positionNodes();
       });
     };
     chart.timeScale().subscribeVisibleLogicalRangeChange(positionNodes);
-    let layoutFrame;
+    let layoutFrame, lastW = 0, lastH = 0;
     const observer = new ResizeObserver(() => {
+      const w = host.clientWidth, h = host.clientHeight;
+      if (!w || !h || (w === lastW && h === lastH)) return;
+      lastW = w; lastH = h;
       cancelAnimationFrame(layoutFrame);
       layoutFrame = requestAnimationFrame(() => { chart.timeScale().fitContent(); layoutNodes(); });
     }); observer.observe(host);
