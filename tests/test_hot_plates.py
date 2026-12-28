@@ -7,6 +7,9 @@ import sync
 import web_server
 
 
+PLATE_FETCHER = sync._fetch_ths_hot_plates
+
+
 def _asgi_get(path, query_string=""):
     sent = {"done": False}
     out = {"status": 0, "body": bytearray()}
@@ -62,12 +65,12 @@ def test_fetch_ths_hot_plates_parses_concept_and_industry(monkeypatch):
         def get(self, url, **kwargs): return _FakeResp()
 
     monkeypatch.setattr(sync, "_http_session", lambda: _FakeSess())
-    rows = sync._fetch_ths_hot_plates("concept", limit=20)
+    rows = PLATE_FETCHER("concept", limit=20)
     assert len(rows) == 2
     assert rows[0]["name"] == "网络安全" and rows[0]["rank"] == 1 and rows[0]["rank_chg"] == 3
     assert rows[0]["pctChg"] == 1.23 and rows[0]["hot_val"] == "40.8万"
     assert rows[0]["etf_code"] == "sh.516510" and rows[1]["etf_code"] == "sz.159755"
-    assert sync._fetch_ths_hot_plates("invalid") == []
+    assert PLATE_FETCHER("invalid") == []
 
 
 def test_api_hot_exposes_plate_concept_and_industry(monkeypatch):
@@ -82,4 +85,3 @@ def test_api_hot_exposes_plate_concept_and_industry(monkeypatch):
     assert st == 200
     assert data["plate_concept"][0]["name"] == "网络安全"
     assert data["plate_industry"][0]["name"] == "电池"
-

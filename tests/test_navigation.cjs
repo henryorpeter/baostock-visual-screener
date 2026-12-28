@@ -27,8 +27,9 @@ for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) {
     },
     querySelector(selector) { return selector === ".page-wrap" ? this.wrap : null; },
     querySelectorAll() { return []; },
+    contains() { return false; },
     focus(options) { this.focusOptions = options; document.activeElement = this; },
-    getBoundingClientRect() { return {left:70, bottom:80, width:94}; },
+    getBoundingClientRect() { return {left:70, right:164, top:80, bottom:80, width:94}; },
     click() { this.fire("click", {detail:0, stopPropagation() {}}); },
     blur() { document.activeElement = { tagName: "BODY" }; },
   }));
@@ -64,6 +65,7 @@ const context = vm.createContext({
 for (const name of ["refreshSyncStatus", "stopMarketFlowPolling", "loadMarketFlow", "startMarketFlowPolling", "renderHotTable", "loadHotRanks", "loadLeaders", "renderLeaders", "loadCallAuction", "loadPaperState", "runScreen", "toggleCurrentWatchlist", "triggerSync", "saveSyncConfig", "stopIntradayPolling", "startIntradayPolling", "stopTermFlowPolling", "startTermFlowPolling", "syncDiagSummaryBadges", "renderProfileStrip", "syncToolbarModeUI", "updateWatchlistStarUI", "loadStockProfile", "loadDiagnosis"]) context[name] = () => {};
 context.loadKline = async () => {};
 context.loadIntraday = async () => {};
+context.loadFiveday = async () => {};
 context.savePrefs = () => {};
 context.stopPaperPolling = () => {};
 context.stopLeadersPolling = () => {};
@@ -75,6 +77,7 @@ context.activeMiniIntradayRoot = () => null;
 context.toggleMfFullscreen = next => { context.state.mfFullscreen = next; };
 const load = (start, end) => vm.runInContext(source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start))), context);
 load("  const $ =", "  const PREFS_KEY");
+load("  const MORE_INTERVALS =", "  function applyTheme(");
 load("  // ==================== NAVIGATION & POPOVERS", "  // ==================== STRATEGY UI");
 load("  async function openStock(", "  function positionPopoverInViewport(");
 load("  async function fetchGlobalSearch(", "  // ==================== SCREENING");
@@ -100,21 +103,32 @@ async function detail(origin, code = "sh.600519") {
   get(`view-${origin}`).wrap.scrollTop = 0;
 }
 (async () => {
-  const marketNav = html.match(/<span class="nav-market-control popover-anchor">(.*?)<\/span>/)[1];
-  assert.equal((marketNav.match(/<button/g) || []).length, 1, "文字和箭头是同一个按钮");
-  assert.match(marketNav, />盘面监控<\/button>/);
+  const marketNav = html.match(/<span class="nav-market-control popover-anchor"[^>]*>([\s\S]*?)<\/span>\s*<button/)[1];
+  assert.match(marketNav, /id="navMarketButton"/, "盘面监控主入口按钮存在");
+  assert.match(marketNav, />盘面监控<\/span>/);
+  assert.match(marketNav, /id="navMarketLiveInline"[\s\S]*?>大盘直播<\/span>/, "展开侧栏时大盘直播作为子菜单嵌入盘面监控下");
   const menuHtml = html.match(/id="navMarketMenu"[^>]*>(.*?)<\/nav>/)[1];
   assert.equal((menuHtml.match(/<button/g) || []).length, 1);
   assert.match(menuHtml, />大盘直播<\/button>/);
   assert.doesNotMatch(menuHtml, /盘面监控|资金监控/);
-  const marketButton = get("navMarketButton"), marketMenu = get("navMarketMenu");
+  const marketButton = get("navMarketButton"), marketMenu = get("navMarketMenu"), marketGroup = get("navMarketGroup");
+  // 1) 展开侧栏模式：点击盘面监控直接展开内嵌子菜单，不弹浮层遮挡内容
+  marketButton.fire("click", {stopPropagation() {}});
+  assert.equal(context.state.view, "market", "点击主入口返回盘面监控");
+  assert.equal(marketGroup.classList.contains("is-open"), true);
+  assert.equal(marketMenu.classList.contains("hidden"), true);
+  assert.equal(marketButton["aria-expanded"], "true");
+  marketButton.fire("click", {stopPropagation() {}});
+  assert.equal(marketGroup.classList.contains("is-open"), false, "再次点击盘面监控收起内嵌子菜单");
+  assert.equal(marketButton["aria-expanded"], "false");
+  // 2) 收起为 52px 图标栏模式：点击盘面监控向右侧弹出浮层菜单
+  get("appShell").classList.add("sidebar-collapsed");
   for (let i = 0; i < 2; i++) {
     marketButton.fire("click", {stopPropagation() {}});
     assert.equal(context.state.view, "market", "点击主入口返回盘面监控");
     assert.equal(marketMenu.classList.contains("hidden"), false);
     assert.equal(marketButton["aria-expanded"], "true");
-    assert.equal(marketMenu.style.width, "94px", "菜单宽度跟随入口，避免空白过大");
-    assert.equal(marketMenu.style.top, "80px", "菜单紧贴入口底边，不留接缝");
+    assert.equal(marketMenu.style.width, "128px", "收起图标栏时浮层菜单宽度紧凑");
     document.activeElement = get("navMarketLive");
     get("navMarketLive").fire("click");
     assert.equal(context.state.view, "live", "菜单唯一一项打开大盘直播");
@@ -141,6 +155,7 @@ async function detail(origin, code = "sh.600519") {
   assert.equal(marketButton["aria-expanded"], "false");
   assert.equal(document.activeElement, marketButton);
   assert.equal(marketButton.focusOptions.preventScroll, true, "收起菜单时不能把已下滑的页面拉回顶部");
+  get("appShell").classList.remove("sidebar-collapsed");
   get("drawPickerPopover").classList.remove("hidden");
   document.fire("scroll");
   assert.equal(get("drawPickerPopover").classList.contains("hidden"), false, "导航菜单未打开时滚动不影响其他工具弹窗");

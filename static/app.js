@@ -149,6 +149,7 @@
     hotData: null,
     hotBoard: "dual",
     hotQuery: "",
+    hotPlateFilter: "",
     hotLoading: false,
     hotReqSeq: 0,
     hotLoadedAt: 0,
@@ -687,7 +688,8 @@
     });
     if (["market", "live"].includes(view)) {
       $("navMarketGroup")?.classList.add("is-open");
-      $("navMarketButton")?.setAttribute("aria-expanded", "true");
+      const collapsedDesktop = $("appShell")?.classList.contains("sidebar-collapsed") && !window.matchMedia?.("(max-width: 960px)")?.matches;
+      if (!collapsedDesktop) $("navMarketButton")?.setAttribute("aria-expanded", "true");
     }
     document.querySelectorAll(".view").forEach((el) => {
       el.classList.toggle("active", el.id === `view-${view}`);
@@ -1196,23 +1198,20 @@
     };
 
     $("intervalGroup").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-interval]");
+      if (btn) {
+        selectInterval(btn.dataset.interval);
+        return;
+      }
       const moreBtn = e.target.closest("#intervalMoreBtn");
       if (moreBtn) {
-        e.stopPropagation();
+        e.stopPropagation?.();
         const pop = $("intervalMorePop");
         if (!pop) return;
         const willOpen = pop.classList.contains("hidden");
         pop.classList.toggle("hidden", !willOpen);
         moreBtn.setAttribute("aria-expanded", willOpen ? "true" : "false");
-        return;
       }
-      const opt = e.target.closest(".tb-more-opt[data-interval]");
-      if (opt) {
-        selectInterval(opt.dataset.interval);
-        return;
-      }
-      const btn = e.target.closest(".tb-btn[data-interval]");
-      if (btn) selectInterval(btn.dataset.interval);
     });
 
     document.addEventListener("click", (e) => {
@@ -1564,6 +1563,7 @@
       if (state.dockTab === "signals" && state.dockMode === "hot_fuse") renderDockList();
     });
     $("hotSearchInput").addEventListener("input", (e) => {
+      state.hotPlateFilter = "";
       state.hotQuery = e.target.value.trim().toLowerCase();
       renderHotTable();
     });
@@ -5530,7 +5530,7 @@
     const start = state.klineRange?.start || state.startDate;
     const end = state.klineRange?.end || marketToday();
     const memKey = `${code}|${interval}|${start}|${end}`;
-    const cached = getKlineMemCache(memKey);
+    const cached = typeof getKlineMemCache === "function" ? getKlineMemCache(memKey) : null;
     if (cached) {
       state.klineData = cached;
       state.currentName = cached.name || name || code;
@@ -5551,7 +5551,7 @@
       const data = await apiJson(`/api/kline/${encodeURIComponent(code)}?${qs.toString()}`, { signal: state.stockAbortCtrl?.signal }, 15000);
       if (seq !== state.klineReqSeq || interval !== state.interval || code !== state.currentCode) return;
       if (data.code !== code || !Array.isArray(data.bars)) throw new Error("K 线行情返回数据无效");
-      putKlineMemCache(memKey, data);
+      if (data.bars.length && typeof putKlineMemCache === "function") putKlineMemCache(memKey, data);
       state.klineData = data;
       state.currentName = data.name || name || code;
       renderTickerStrip(data);
@@ -7070,7 +7070,8 @@
   }
 
   function visibleHotDockRows() {
-    return (state.hotData && state.hotData[stockHotBoard()]) || [];
+    const b = state.hotBoard === "plate_concept" || state.hotBoard === "plate_industry" ? "dual" : state.hotBoard;
+    return (state.hotData && state.hotData[b]) || [];
   }
 
   function renderHotDock() {
@@ -7490,6 +7491,7 @@
       const pname = tr.dataset.plateName;
       state.hotBoard = "ths";
       state.hotQuery = pname.toLowerCase();
+      state.hotPlateFilter = state.hotQuery;
       const inp = $("hotSearchInput");
       if (inp) inp.value = pname;
       syncHotBoardButtons();
@@ -7501,7 +7503,7 @@
     const tbody = $("hotTableBody");
     const thead = $("hotTableHead");
     if (!tbody || !state.hotData) return;
-    if (isPlateHotBoard()) {
+    if (state.hotBoard === "plate_concept" || state.hotBoard === "plate_industry") {
       renderHotPlateTable(tbody, thead);
       return;
     }
@@ -7520,12 +7522,13 @@
     let rows = state.hotData[state.hotBoard] || [];
     if (state.hotQuery) {
       const q = state.hotQuery;
+      const matchPlateConcept = Boolean(state.hotPlateFilter && state.hotPlateFilter === q);
       rows = rows.filter(
         (r) =>
           (r.name || "").toLowerCase().includes(q) ||
           (r.code || "").toLowerCase().includes(q) ||
           (r.industries || []).some((c) => c.toLowerCase().includes(q)) ||
-          (r.concepts || []).some((c) => c.toLowerCase().includes(q)) ||
+          (matchPlateConcept && (r.concepts || []).some((c) => c.toLowerCase().includes(q))) ||
           (r.pop_tag || "").toLowerCase().includes(q)
       );
     }
