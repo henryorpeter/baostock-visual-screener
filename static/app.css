@@ -11959,6 +11959,7 @@ body:has(dialog[open], .sm-overlay:not(.hidden)) :is(.topbar, .view, .hot-back-t
   justify-content: flex-start;
   gap: 10px;
   font-size: 13px;
+  line-height: 1.45;
   font-weight: 500;
   color: var(--text-secondary);
   transition: background 0.14s ease, color 0.14s ease;
@@ -12003,6 +12004,8 @@ body:has(dialog[open], .sm-overlay:not(.hidden)) :is(.topbar, .view, .hot-back-t
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  line-height: 1.45;
+  padding: 1px 0;
 }
 
 /* 彻底清除旧顶栏下拉箭头与硬框残留 */
