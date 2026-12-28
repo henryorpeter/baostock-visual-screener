@@ -1694,6 +1694,26 @@ async def api_hot(request):
     return JSONResponse(data)
 
 
+async def api_hot_plate(request):
+    """获取指定概念/行业板块的实时成分股（同花顺精确口径主源 + 东财自动兜底）。"""
+    code = str(request.query_params.get("code") or "").strip()
+    if not re.fullmatch(r"\d{6}", code):
+        return JSONResponse({"error": "无效的板块代码"}, status_code=400)
+    name = str(request.query_params.get("name") or "").strip()[:40]
+    plate_type = str(request.query_params.get("type") or "concept").strip().lower()
+    if plate_type not in ("concept", "industry"):
+        plate_type = "concept"
+    sort_by = str(request.query_params.get("sort") or "pct").strip().lower()
+    if sort_by not in ("pct", "amount", "turn", "net"):
+        sort_by = "pct"
+    force = str(request.query_params.get("force") or "").strip().lower() in ("1", "true", "yes")
+    data = await asyncio.to_thread(
+        sync.fetch_hot_plate_stocks, code,
+        name=name, plate_type=plate_type, sort_by=sort_by, force=force,
+    )
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
 async def api_auction(request):
     """09:25 集合竞价选股，盘后可补取带日期的竞价原始成交额。"""
     auto_filter = not any(key in request.query_params for key in ("min_amt", "min_ratio"))
@@ -2142,13 +2162,17 @@ async def api_news_topics(request):
 
 
 async def api_news_flash(request):
-    """同花顺 7×24 实时快讯（支持 6 个公开栏目与游标翻历史）。"""
+    """同花顺 7×24 实时快讯（支持 6 个公开栏目；HiThink 不可用时自动降级免 Key 公开源）。"""
     tag_id, err = _parse_bounded_int(request.query_params.get("tag_id"), 21103, 1, 999999, "tag_id", clamp=False)
     if err:
         return JSONResponse({"error": err}, status_code=400)
     seq = str(request.query_params.get("seq", "0")).strip() or "0"
     force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
     res = await asyncio.to_thread(hithink.fetch_news_flash, tag_id=tag_id, seq=seq, force=force)
+    if not res.get("available") and seq == "0":
+        fb = await asyncio.to_thread(sync.fetch_news_flash_fallback, tag_id=tag_id, seq=seq, force=force)
+        if fb.get("available"):
+            res = fb
     return JSONResponse(res, headers={"Cache-Control": "no-store"})
 
 
@@ -2160,7 +2184,7 @@ async def api_news_article(request):
 
 
 async def api_news_stock(request):
-    """单只个股的分时新闻与公告列表。"""
+    """单只个股的分时新闻与公告列表（HiThink 不可用时自动降级东财公开公告）。"""
     code = str(request.query_params.get("code", "")).strip()
     news_offset = str(request.query_params.get("news_offset", "first")).strip() or "first"
     notice_ctime = str(request.query_params.get("notice_ctime", "0")).strip() or "0"
@@ -2170,6 +2194,10 @@ async def api_news_stock(request):
         hithink.fetch_stock_news_bundle, code,
         news_offset=news_offset, notice_ctime=notice_ctime, classify=classify, force=force,
     )
+    if not res.get("available") and news_offset == "first" and notice_ctime == "0":
+        fb = await asyncio.to_thread(sync.fetch_stock_news_fallback, code, force=force)
+        if fb.get("available"):
+            res = fb
     return JSONResponse(res, headers={"Cache-Control": "no-store"})
 
 
@@ -2531,6 +2559,7 @@ routes = [
     Route("/api/profile/{code:path}", api_profile),
     Route("/api/diagnosis/{code:path}", api_diagnosis),
     Route("/api/hot", api_hot, middleware=_GZIP_FAST),
+    Route("/api/hot/plate", api_hot_plate, middleware=_GZIP_FAST),
     Route("/api/review/{kind}", api_review, middleware=_GZIP_FAST),
     Route("/api/auction", api_auction, middleware=_GZIP_FAST),
     Route("/api/auction/stats", api_auction_stats),

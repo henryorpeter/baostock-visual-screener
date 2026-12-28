@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=260" />
+  <link rel="stylesheet" href="/static/app.css?v=261" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=175" />
   <link rel="stylesheet" href="/static/system-health.css?v=3" />
   <link rel="stylesheet" href="/static/board-desk.css?v=6" />
@@ -14,12 +14,12 @@
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=256" defer></script>
+  <script src="/static/app.js?v=257" defer></script>
   <script src="/static/review-toolbox.js?v=172" defer></script>
   <script src="/static/market-live.js?v=4" defer></script>
   <script src="/static/system-health.js?v=6" defer></script>
   <script src="/static/board-desk.js?v=12" defer></script>
-  <script src="/static/news-desk.js?v=5" defer></script>
+  <script src="/static/news-desk.js?v=6" defer></script>
   <script src="/static/chip-peak.js?v=7" defer></script>
 </head>
 <body>
@@ -822,7 +822,7 @@
     <div class="page-wrap">
       <div class="page-head">
         <div>
-          <h2 class="page-title">人气热榜</h2>
+          <h2 class="page-title" id="hotViewTitle">双榜共振</h2>
           <p class="page-sub" id="hotMetaSub">点击股票查看分时</p>
         </div>
         <div class="hot-head-actions">
@@ -838,6 +838,7 @@
         </div>
       </div>
 
+      <div class="hot-plate-bar hidden" id="hotPlateBar"></div>
       <div class="hot-table-wrap">
         <table class="hot-table">
           <thead id="hotTableHead">

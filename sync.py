@@ -9185,3 +9185,717 @@ def fetch_leader_candidate_evidence(code, day):
                                       expected_previous_date=expected_previous)
     result["fetched_at"] = datetime.now(_CHINA_TZ).isoformat(timespec="seconds")
     return result
+
+
+# ==================== 公开免 Key 实时资讯兜底（高频缓存 + 单飞去重 + 失败熔断） ====================
+_NEWS_FB_LOCK = threading.Lock()
+_NEWS_FB_CACHE = OrderedDict()  # key -> (ts_mono, ttl, payload)
+_NEWS_FB_INFLIGHT = {}          # key -> threading.Event
+_NEWS_FB_COOL_UNTIL = {}        # source_name -> mono_ts
+_NEWS_FB_MAX_CACHE = 64
+_NEWS_FB_TIMEOUT = 2.8
+_NEWS_FB_COOLDOWN_SEC = 120.0
+_NEWS_FB_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_NEWS_FB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+
+def _news_fb_safe_url(url):
+    s = str(url or "").strip()
+    return s if s.startswith(("https://", "http://")) else ""
+
+
+def _news_fb_cache_get(key, *, min_ttl=None):
+    now = time.monotonic()
+    with _NEWS_FB_LOCK:
+        entry = _NEWS_FB_CACHE.get(key)
+        if not entry:
+            return None
+        ts, ttl, val = entry
+        eff = ttl if min_ttl is None else min(ttl, min_ttl)
+        if now - ts <= eff:
+            _NEWS_FB_CACHE.move_to_end(key)
+            return val
+    return None
+
+
+def _news_fb_cache_set(key, ttl, val):
+    with _NEWS_FB_LOCK:
+        _NEWS_FB_CACHE[key] = (time.monotonic(), float(ttl), val)
+        _NEWS_FB_CACHE.move_to_end(key)
+        while len(_NEWS_FB_CACHE) > _NEWS_FB_MAX_CACHE:
+            _NEWS_FB_CACHE.popitem(last=False)
+
+
+def _news_fb_is_cooled(src_key):
+    with _NEWS_FB_LOCK:
+        return time.monotonic() < _NEWS_FB_COOL_UNTIL.get(src_key, 0.0)
+
+
+def _news_fb_mark_failed(src_key):
+    with _NEWS_FB_LOCK:
+        _NEWS_FB_COOL_UNTIL[src_key] = time.monotonic() + _NEWS_FB_COOLDOWN_SEC
+
+
+def _news_fb_reset_state():
+    with _NEWS_FB_LOCK:
+        _NEWS_FB_CACHE.clear()
+        _NEWS_FB_COOL_UNTIL.clear()
+
+
+def _news_fb_run_singleflight(key, loader, *, ttl=30.0, force=False, min_force_ttl=8.0):
+    """TTL 缓存 + 单飞合并：同一 key 并发请求只发一次外网 HTTP。"""
+    hit = _news_fb_cache_get(key, min_ttl=(min_force_ttl if force else None))
+    if hit is not None:
+        return hit
+    wait_ev = None
+    with _NEWS_FB_LOCK:
+        ev = _NEWS_FB_INFLIGHT.get(key)
+        if ev is not None:
+            wait_ev = ev
+        else:
+            ev = threading.Event()
+            _NEWS_FB_INFLIGHT[key] = ev
+    if wait_ev is not None:
+        wait_ev.wait(timeout=4.0)
+        hit = _news_fb_cache_get(key)
+        if hit is not None:
+            return hit
+    try:
+        res = loader()
+        if isinstance(res, dict) and res.get("available"):
+            _news_fb_cache_set(key, ttl, res)
+        return res
+    finally:
+        if wait_ev is None:
+            with _NEWS_FB_LOCK:
+                done_ev = _NEWS_FB_INFLIGHT.pop(key, None)
+            if done_ev is not None:
+                done_ev.set()
+
+
+def _fetch_ths_public_flash(tag_id, limit=30):
+    """同花顺公开 7×24 实时快讯（免 Key，含原文链接与关联个股）。"""
+    tag_param = str(tag_id) if tag_id in (21103, 21111, 34843) else ""
+    resp = _http_session().get(
+        "https://news.10jqka.com.cn/tapp/news/push/stock/",
+        params={"page": 1, "tag": tag_param, "track": "website", "pagesize": limit},
+        headers={"User-Agent": _NEWS_FB_UA, "Referer": "https://news.10jqka.com.cn/realtimenews.html"},
+        timeout=_NEWS_FB_TIMEOUT,
+    )
+    resp.raise_for_status()
+    rows = ((resp.json() or {}).get("data") or {}).get("list") or []
+    items = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        ts = row.get("ctime") or row.get("rtime")
+        dt = None
+        try:
+            if ts is not None:
+                dt = datetime.fromtimestamp(float(ts), tz=_CHINA_TZ)
+        except (TypeError, ValueError, OSError):
+            dt = None
+        raw_tags = []
+        for t in (row.get("tags") or []):
+            if isinstance(t, dict) and t.get("name"):
+                raw_tags.append(str(t["name"]).strip())
+        mentions = []
+        seen_sym = set()
+        for sk in (row.get("stock") or []):
+            if not isinstance(sk, dict):
+                continue
+            sym = str(sk.get("stockCode") or "").strip()
+            nm = str(sk.get("name") or "").strip()
+            if re.fullmatch(r"\d{6}", sym) and nm and sym not in seen_sym:
+                seen_sym.add(sym)
+                mentions.append({"symbol": sym, "name": nm})
+        imp_raw = str(row.get("import") or "").strip()
+        important = imp_raw in ("2", "3", "4", "5") or str(row.get("color") or "").lower() == "red"
+        items.append({
+            "id": str(row.get("id") or ""),
+            "seq": str(row.get("seq") or row.get("id") or ""),
+            "encoded_seq": "",
+            "title": str(row.get("title") or "").strip(),
+            "summary": str(row.get("digest") or "").strip(),
+            "url": _news_fb_safe_url(row.get("url") or row.get("shareUrl")),
+            "tags": raw_tags[:4],
+            "mentions": mentions[:8],
+            "important": important,
+            "source": "同花顺公开快讯",
+            "time_str": dt.strftime("%H:%M") if dt else "",
+            "datetime_str": dt.strftime("%Y-%m-%d %H:%M:%S") if dt else "",
+            "date_str": dt.strftime("%m-%d") if dt else "",
+        })
+    return items
+
+
+def _fetch_em_public_flash(fast_col, limit=30):
+    """东方财富公开 7×24 实时快讯（免 Key，保留加红重点标记）。"""
+    resp = _http_session().get(
+        "https://np-listapi.eastmoney.com/comm/web/getFastNewsList",
+        params={
+            "client": "web", "biz": "web_724", "fastColumn": str(fast_col),
+            "sortEnd": "", "pageSize": limit, "req_trace": str(int(time.time() * 1000)),
+        },
+        headers={"User-Agent": _NEWS_FB_UA, "Referer": "https://kuaixun.eastmoney.com/"},
+        timeout=_NEWS_FB_TIMEOUT,
+    )
+    resp.raise_for_status()
+    rows = ((resp.json() or {}).get("data") or {}).get("fastNewsList") or []
+    items = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        code_id = str(row.get("code") or "").strip()
+        show_t = str(row.get("showTime") or "").strip()
+        date_str = show_t[5:10] if len(show_t) >= 16 else ""
+        time_str = show_t[11:16] if len(show_t) >= 16 else ""
+        important = bool(row.get("titleColor"))
+        url = _news_fb_safe_url(row.get("url")) or (f"https://finance.eastmoney.com/a/{code_id}.html" if re.fullmatch(r"\d{10,24}", code_id) else "")
+        items.append({
+            "id": code_id,
+            "seq": code_id,
+            "encoded_seq": "",
+            "title": str(row.get("title") or "").strip(),
+            "summary": str(row.get("summary") or "").strip(),
+            "url": url,
+            "tags": ["重点"] if important else [],
+            "mentions": [],
+            "important": important,
+            "source": "东方财富7×24",
+            "time_str": time_str,
+            "datetime_str": show_t,
+            "date_str": date_str,
+        })
+    return items
+
+
+def _fetch_wscn_public_flash(channel, limit=25):
+    """华尔街见闻公开快讯（港股/美股/期货及宏观兜底）。"""
+    resp = _http_session().get(
+        "https://api-one-wscn.awtmt.com/apiv1/content/lives",
+        params={"channel": channel, "client": "pc", "limit": limit, "first_page": "true"},
+        timeout=_NEWS_FB_TIMEOUT,
+    )
+    resp.raise_for_status()
+    rows = ((resp.json() or {}).get("data") or {}).get("items") or []
+    items = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        ts = row.get("display_time")
+        dt = None
+        try:
+            if ts is not None:
+                dt = datetime.fromtimestamp(float(ts), tz=_CHINA_TZ)
+        except (TypeError, ValueError, OSError):
+            dt = None
+        body = str(row.get("content_text") or "").strip()
+        if not body and row.get("content"):
+            body = re.sub(r"\s+", " ", _NEWS_FB_HTML_TAG_RE.sub(" ", str(row.get("content")))).strip()
+        title = str(row.get("title") or "").strip() or body[:52]
+        score = int(row.get("score") or 0) if str(row.get("score") or "").isdigit() else 0
+        items.append({
+            "id": str(row.get("id") or ""),
+            "seq": str(row.get("id") or ""),
+            "encoded_seq": "",
+            "title": title,
+            "summary": body,
+            "url": _news_fb_safe_url(row.get("uri")),
+            "tags": [],
+            "mentions": [],
+            "important": score >= 2,
+            "source": "华尔街见闻",
+            "time_str": dt.strftime("%H:%M") if dt else "",
+            "datetime_str": dt.strftime("%Y-%m-%d %H:%M:%S") if dt else "",
+            "date_str": dt.strftime("%m-%d") if dt else "",
+        })
+    return items
+
+
+def _fetch_sina_public_flash(limit=25):
+    """新浪财经 7×24 直播流（末级公开兜底）。"""
+    resp = _http_session().get(
+        "https://zhibo.sina.com.cn/api/zhibo/feed",
+        params={"page": 1, "page_size": limit, "zhibo_id": 152, "tag_id": 0, "dire": "f", "dpc": 1},
+        headers={"User-Agent": _NEWS_FB_UA, "Referer": "https://finance.sina.com.cn/7x24/"},
+        timeout=_NEWS_FB_TIMEOUT,
+    )
+    resp.raise_for_status()
+    rows = ((((resp.json() or {}).get("result") or {}).get("data") or {}).get("feed") or {}).get("list") or []
+    items = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        text = re.sub(r"\s+", " ", _NEWS_FB_HTML_TAG_RE.sub(" ", str(row.get("rich_text") or ""))).strip()
+        if not text:
+            continue
+        m_title = re.match(r"【([^】]{2,60})】", text)
+        title = m_title.group(1).strip() if m_title else text[:52]
+        ct = str(row.get("create_time") or "").strip()
+        raw_tags = [str(t.get("name") or "").strip() for t in (row.get("tag") or []) if isinstance(t, dict) and t.get("name")]
+        items.append({
+            "id": str(row.get("id") or ""),
+            "seq": str(row.get("id") or ""),
+            "encoded_seq": "",
+            "title": title,
+            "summary": text,
+            "url": _news_fb_safe_url(row.get("docurl")),
+            "tags": raw_tags[:3],
+            "mentions": [],
+            "important": "焦点" in raw_tags,
+            "source": "新浪财经7×24",
+            "time_str": ct[11:16] if len(ct) >= 16 else "",
+            "datetime_str": ct,
+            "date_str": ct[5:10] if len(ct) >= 16 else "",
+        })
+    return items
+
+
+_FLASH_FALLBACK_ROUTES = {
+    21103: (("ths", "同花顺公开快讯 · 兜底", 21103), ("em", "东方财富7×24 · 兜底", "102"), ("sina", "新浪财经7×24 · 兜底", None)),
+    21111: (("ths", "同花顺公开快讯 · 兜底", 21111), ("em", "东方财富7×24 · 兜底", "103"), ("sina", "新浪财经7×24 · 兜底", None)),
+    34843: (("ths", "同花顺公开快讯 · 兜底", 34843), ("em", "东方财富7×24 · 兜底", "103"), ("sina", "新浪财经7×24 · 兜底", None)),
+    21105: (("em", "东方财富港股快讯 · 兜底", "106"), ("wscn", "华尔街见闻 · 兜底", "hk-stock-channel"), ("sina", "新浪财经7×24 · 兜底", None)),
+    21107: (("em", "东方财富全球快讯 · 兜底", "105"), ("wscn", "华尔街见闻 · 兜底", "us-stock-channel"), ("sina", "新浪财经7×24 · 兜底", None)),
+    33775: (("em", "东方财富商品快讯 · 兜底", "107"), ("wscn", "华尔街见闻 · 兜底", "commodity-channel"), ("sina", "新浪财经7×24 · 兜底", None)),
+}
+
+
+def fetch_news_flash_fallback(*, tag_id=21103, seq="0", force=False):
+    """HiThink 不可用时的免 Key 公开 7×24 快讯多级兜底（带 TTL 缓存、单飞去重与失败熔断）。"""
+    tid = int(tag_id or 21103)
+    if tid not in _FLASH_FALLBACK_ROUTES:
+        tid = 21103
+    routes = _FLASH_FALLBACK_ROUTES[tid]
+
+    def _load():
+        for kind, label, arg in routes:
+            cool_key = f"flash:{kind}:{arg}"
+            if _news_fb_is_cooled(cool_key):
+                continue
+            try:
+                if kind == "ths":
+                    items = _fetch_ths_public_flash(arg, limit=30)
+                elif kind == "em":
+                    items = _fetch_em_public_flash(arg, limit=30)
+                elif kind == "wscn":
+                    items = _fetch_wscn_public_flash(arg, limit=25)
+                else:
+                    items = _fetch_sina_public_flash(limit=25)
+                if items:
+                    return {
+                        "available": True,
+                        "fallback": True,
+                        "source": label,
+                        "updated_at": datetime.now(_CHINA_TZ).strftime("%H:%M:%S"),
+                        "tag_id": tid,
+                        "tags": list(hithink.NEWS_FLASH_TAGS),
+                        "items": items,
+                        "next_seq": "",
+                    }
+            except Exception:
+                _news_fb_mark_failed(cool_key)
+                continue
+        return {
+            "available": False,
+            "fallback": True,
+            "reason": "公开快讯兜底源暂时不可用，请稍后重试",
+            "tag_id": tid,
+            "tags": list(hithink.NEWS_FLASH_TAGS),
+            "items": [],
+            "next_seq": "",
+        }
+
+    return _news_fb_run_singleflight(("flash_fb", tid), _load, ttl=30.0, force=force, min_force_ttl=8.0)
+
+
+def fetch_stock_news_fallback(code_or_ths, *, force=False):
+    """HiThink 不可用时的个股公告与关联快讯免 Key 兜底（东方财富公告 + 同花顺公开快讯匹配）。"""
+    raw = str(code_or_ths or "").strip().upper()
+    if re.fullmatch(r"(?:SH|SZ|BJ)\.\d{6}", raw):
+        mkt, sym = raw.split(".", 1)
+    elif re.fullmatch(r"\d{6}\.(?:SH|SZ|BJ)", raw):
+        sym, mkt = raw.split(".", 1)
+    elif re.fullmatch(r"\d{6}", raw):
+        sym = raw
+        mkt = "SH" if raw.startswith(("6", "9")) and not raw.startswith("92") else ("BJ" if raw.startswith(("43", "83", "87", "88", "92")) else "SZ")
+    else:
+        return {"available": False, "fallback": True, "reason": "请输入有效的 6 位 A 股代码", "thscode": "", "news": [], "notices": []}
+
+    ths = f"{sym}.{mkt}"
+    std_code = f"{mkt.lower()}.{sym}"
+
+    def _load():
+        notices = []
+        cool_key = "stock:em_notice"
+        if not _news_fb_is_cooled(cool_key):
+            try:
+                resp = _http_session().get(
+                    "https://np-anotice-stock.eastmoney.com/api/security/ann",
+                    params={"page_size": 20, "page_index": 1, "ann_type": "A", "client_source": "web", "stock_list": sym},
+                    headers={"User-Agent": _NEWS_FB_UA, "Referer": "https://data.eastmoney.com/"},
+                    timeout=_NEWS_FB_TIMEOUT + 0.5,
+                )
+                resp.raise_for_status()
+                for row in (((resp.json() or {}).get("data") or {}).get("list") or []):
+                    if not isinstance(row, dict):
+                        continue
+                    art_code = str(row.get("art_code") or "").strip()
+                    title = str(row.get("title") or row.get("title_ch") or "").strip()
+                    dt_s = str(row.get("notice_date") or row.get("display_time") or "").strip()[:10]
+                    url = f"https://data.eastmoney.com/notices/detail/{sym}/{art_code}.html" if re.fullmatch(r"[A-Za-z0-9_-]{6,40}", art_code) else ""
+                    if title:
+                        notices.append({"seq": "", "title": title, "date": dt_s, "url": url})
+            except Exception:
+                _news_fb_mark_failed(cool_key)
+
+        # 复用已缓存的同花顺公开快讯，零额外耗时提取提及该股的实时新闻
+        news = []
+        cached_flash = _news_fb_cache_get(("flash_fb", 21103))
+        for item in ((cached_flash or {}).get("items") or []):
+            if any(m.get("symbol") == sym for m in (item.get("mentions") or [])):
+                news.append({
+                    "id": item.get("id") or "",
+                    "title": item.get("title") or "",
+                    "source": item.get("source") or "公开快讯",
+                    "summary": item.get("summary") or "",
+                    "url": item.get("url") or "",
+                    "time_str": f"{item.get('date_str', '')} {item.get('time_str', '')}".strip(),
+                    "datetime_str": item.get("datetime_str") or "",
+                })
+        if not notices and not news:
+            return {
+                "available": False, "fallback": True, "reason": "公开个股公告兜底源暂不可用",
+                "thscode": ths, "code": std_code, "news": [], "notices": [],
+            }
+        return {
+            "available": True,
+            "fallback": True,
+            "source": "东方财富公告 · 兜底",
+            "reason": "",
+            "thscode": ths,
+            "code": std_code,
+            "updated_at": datetime.now(_CHINA_TZ).strftime("%H:%M:%S"),
+            "news": news,
+            "news_has_more": False,
+            "news_next_offset": "",
+            "notices": notices,
+            "notice_types": [],
+            "notice_next_ctime": "",
+        }
+
+    return _news_fb_run_singleflight(("stock_news_fb", sym), _load, ttl=120.0, force=force, min_force_ttl=15.0)
+
+
+# ==================== 热门板块实时成分股（同花顺精确口径主源 + 东财板块兜底 + 缓存单飞） ====================
+_PLATE_STOCKS_LOCK = threading.Lock()
+_PLATE_STOCKS_CACHE = OrderedDict()  # code -> (ts_mono, payload)
+_PLATE_STOCKS_INFLIGHT = {}          # code -> threading.Event
+_PLATE_STOCKS_MAX = 48
+_EM_BOARD_DICT = {"ts": 0.0, "map": {}}  # name -> BKxxxx (10 分钟缓存)
+
+_EM_BOARD_ALIASES = {
+    "白酒": ("酿酒行业", "白酒概念"),
+    "共封装光学(CPO)": ("CPO概念",),
+    "证券": ("证券", "券商概念"),
+    "软件开发": ("软件开发",),
+    "IT服务": ("互联网服务", "信创"),
+    "文化传媒": ("文化传媒",),
+    "汽车零部件": ("汽车零部件",),
+    "猪肉": ("猪肉概念",),
+    "ST板块": ("ST股",),
+    "旅游及酒店": ("旅游酒店",),
+    "煤炭开采加工": ("煤炭行业",),
+    "半导体设备": ("半导体", "半导体概念"),
+    "零售": ("商业百货",),
+    "机器人概念": ("机器人概念", "人形机器人"),
+    "光纤概念": ("光通信模块", "CPO概念"),
+}
+
+
+def _plate_stock_limit_flags(code, name, pct):
+    if pct is None:
+        return False, False
+    nm = str(name or "").upper()
+    if code.startswith("bj."):
+        lim = 29.5
+    elif "ST" in nm:
+        lim = 4.85
+    elif code.startswith(("sz.30", "sh.68")):
+        lim = 19.7
+    else:
+        lim = 9.85
+    return pct >= lim, pct <= -lim
+
+
+def _parse_ths_blockrank_payload(code, name, plate_type, raw_text):
+    m = re.search(r"\((\{.*\})\)", raw_text or "", re.S)
+    if not m:
+        return None
+    j = json.loads(m.group(1))
+    blk = j.get("block") if isinstance(j.get("block"), dict) else {}
+    rows = j.get("items") if isinstance(j.get("items"), list) else []
+    if not rows:
+        return None
+
+    def _f(v):
+        try:
+            s = str(v).strip()
+            if not s or s == "-":
+                return None
+            val = float(s)
+            return val if math.isfinite(val) else None
+        except (TypeError, ValueError):
+            return None
+
+    items = []
+    up_cnt = down_cnt = lu_cnt = 0
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        sym = str(r.get("5") or "").strip()
+        std = _norm_ashare_code(sym)
+        if not std:
+            continue
+        sname = str(r.get("55") or "").strip()
+        if not sname:
+            continue
+        price = _f(r.get("10"))
+        pct = _f(r.get("199112"))
+        turn = _f(r.get("1968584"))
+        amt = _f(r.get("19"))
+        fcap = _f(r.get("3475914"))
+        b_big, s_big = _f(r.get("223")), _f(r.get("224"))
+        b_mid, s_mid = _f(r.get("225")), _f(r.get("226"))
+        main_net_wan = None
+        if None not in (b_big, s_big, b_mid, s_mid):
+            main_net_wan = round(((b_big + b_mid) - (s_big + s_mid)) / 1e4, 1)
+        is_lu, is_ld = _plate_stock_limit_flags(std, sname, pct)
+        if pct is not None:
+            if pct > 0:
+                up_cnt += 1
+            elif pct < 0:
+                down_cnt += 1
+        if is_lu:
+            lu_cnt += 1
+        items.append({
+            "code": std,
+            "name": sname,
+            "price": round(price, 2) if price is not None else None,
+            "pctChg": round(pct, 2) if pct is not None else None,
+            "turn": round(turn, 2) if turn is not None else None,
+            "amount_yi": round(amt / 1e8, 2) if amt is not None else None,
+            "cap_yi": round(fcap / 1e8, 1) if fcap is not None and fcap > 0 else None,
+            "main_net_wan": main_net_wan,
+            "is_limit_up": is_lu,
+            "is_limit_down": is_ld,
+        })
+    if not items:
+        return None
+    blk_pct = _f(blk.get("199112"))
+    total_cnt = int(blk.get("subcodeCount") or len(items))
+    return {
+        "available": True,
+        "code": str(code),
+        "name": str(blk.get("name") or name or code).strip(),
+        "plate_type": plate_type,
+        "pctChg": round(blk_pct, 2) if blk_pct is not None else None,
+        "total_count": total_cnt,
+        "up_count": up_cnt,
+        "down_count": down_cnt,
+        "limit_up_count": lu_cnt,
+        "source": "同花顺板块",
+        "updated_at": datetime.now(_CHINA_TZ).strftime("%H:%M:%S"),
+        "items": items,
+    }
+
+
+def _lookup_em_board_code(name, plate_type="concept"):
+    nm = str(name or "").strip()
+    if not nm:
+        return ""
+    now = time.monotonic()
+    bmap = _EM_BOARD_DICT["map"]
+    if not bmap or (now - _EM_BOARD_DICT["ts"]) > 600.0:
+        fresh = {}
+        for fs, pz in (("m:90+t:2+f:!50", 200), ("m:90+t:3+f:!50", 500)):
+            try:
+                p = _https_json(
+                    "https://push2.eastmoney.com/api/qt/clist/get",
+                    {"pn": 1, "pz": pz, "po": 1, "np": 1, "ut": "bd1d9ddb04089700cf9c27f6f7426281", "fltt": 2, "invt": 2, "fid": "f3", "fs": fs, "fields": "f12,f14"},
+                    "https://data.eastmoney.com/",
+                    timeout=3.5,
+                    retries=1,
+                )
+                for r in (((p or {}).get("data") or {}).get("diff") or []):
+                    if isinstance(r, dict) and r.get("f12") and r.get("f14"):
+                        fresh[str(r["f14"]).strip()] = str(r["f12"]).strip()
+            except Exception:
+                pass
+        if fresh:
+            _EM_BOARD_DICT["map"] = fresh
+            _EM_BOARD_DICT["ts"] = now
+            bmap = fresh
+    if not bmap:
+        return ""
+    if nm in bmap:
+        return bmap[nm]
+    for alias in _EM_BOARD_ALIASES.get(nm, ()):
+        if alias in bmap:
+            return bmap[alias]
+    core = nm.replace("概念", "").replace("板块", "").split("(")[0].strip()
+    if core:
+        if core in bmap:
+            return bmap[core]
+        for cand_name, cand_bk in bmap.items():
+            if core in cand_name or (len(cand_name) >= 2 and cand_name.replace("概念", "") in nm):
+                return cand_bk
+    return ""
+
+
+def _fetch_em_plate_stocks(code, name, plate_type):
+    bk = _lookup_em_board_code(name, plate_type)
+    if not bk:
+        return None
+    p = _https_json(
+        "https://push2.eastmoney.com/api/qt/clist/get",
+        {
+            "pn": 1, "pz": 100, "po": 1, "np": 1,
+            "ut": "bd1d9ddb04089700cf9c27f6f7426281",
+            "fltt": 2, "invt": 2, "fid": "f3",
+            "fs": f"b:{bk}+f:!50",
+            "fields": "f12,f14,f2,f3,f6,f8,f62,f21",
+        },
+        "https://quote.eastmoney.com/",
+        timeout=3.5,
+        retries=1,
+    )
+    data = (p or {}).get("data") or {}
+    diff = data.get("diff") or []
+    if not diff:
+        return None
+    items = []
+    up_cnt = down_cnt = lu_cnt = 0
+    for r in diff:
+        if not isinstance(r, dict):
+            continue
+        std = _norm_ashare_code(str(r.get("f12") or "").strip())
+        sname = str(r.get("f14") or "").replace(" ", "").strip()
+        if not std or not sname:
+            continue
+        price = _num_or_none(r.get("f2"), 2)
+        pct = _num_or_none(r.get("f3"), 2)
+        amt = _num_or_none(r.get("f6"), 2)
+        turn = _num_or_none(r.get("f8"), 2)
+        net = _num_or_none(r.get("f62"), 2)
+        fcap = _num_or_none(r.get("f21"), 2)
+        is_lu, is_ld = _plate_stock_limit_flags(std, sname, pct)
+        if pct is not None:
+            if pct > 0:
+                up_cnt += 1
+            elif pct < 0:
+                down_cnt += 1
+        if is_lu:
+            lu_cnt += 1
+        items.append({
+            "code": std,
+            "name": sname,
+            "price": price,
+            "pctChg": pct,
+            "turn": turn,
+            "amount_yi": round(amt / 1e8, 2) if amt is not None else None,
+            "cap_yi": round(fcap / 1e8, 1) if fcap is not None and fcap > 0 else None,
+            "main_net_wan": round(net / 1e4, 1) if net is not None else None,
+            "is_limit_up": is_lu,
+            "is_limit_down": is_ld,
+        })
+    if not items:
+        return None
+    return {
+        "available": True,
+        "code": str(code),
+        "name": str(name or code).strip(),
+        "plate_type": plate_type,
+        "pctChg": None,
+        "total_count": int(data.get("total") or len(items)),
+        "up_count": up_cnt,
+        "down_count": down_cnt,
+        "limit_up_count": lu_cnt,
+        "source": "东方财富板块 · 兜底",
+        "updated_at": datetime.now(_CHINA_TZ).strftime("%H:%M:%S"),
+        "items": items,
+    }
+
+
+def _sort_plate_payload(payload, sort_by):
+    sb = sort_by if sort_by in ("pct", "amount", "turn", "net") else "pct"
+    key_map = {"pct": "pctChg", "amount": "amount_yi", "turn": "turn", "net": "main_net_wan"}
+    fld = key_map[sb]
+    rows = list(payload.get("items") or [])
+    rows.sort(key=lambda r: (r.get(fld) is not None, r.get(fld) if r.get(fld) is not None else -1e18), reverse=True)
+    return {**payload, "sort_by": sb, "items": rows}
+
+
+def fetch_hot_plate_stocks(code, *, name="", plate_type="concept", sort_by="pct", force=False):
+    """按板块代码拉取实时成分股：同花顺精确口径主源 + 东财同板块自动兜底（30 秒缓存 + 单飞去重）。"""
+    c = str(code or "").strip()
+    if not re.fullmatch(r"\d{6}", c):
+        return {"available": False, "reason": "无效的板块代码", "code": c, "name": name, "items": []}
+    pt = "industry" if str(plate_type or "").strip().lower() == "industry" else "concept"
+    sb = sort_by if sort_by in ("pct", "amount", "turn", "net") else "pct"
+
+    ttl = 8.0 if force else 30.0
+    now = time.monotonic()
+    with _PLATE_STOCKS_LOCK:
+        hit = _PLATE_STOCKS_CACHE.get(c)
+        if hit and (now - hit[0]) <= ttl:
+            _PLATE_STOCKS_CACHE.move_to_end(c)
+            return _sort_plate_payload(hit[1], sb)
+        ev = _PLATE_STOCKS_INFLIGHT.get(c)
+        wait_ev = ev
+        if ev is None:
+            ev = threading.Event()
+            _PLATE_STOCKS_INFLIGHT[c] = ev
+
+    if wait_ev is not None:
+        wait_ev.wait(timeout=4.5)
+        with _PLATE_STOCKS_LOCK:
+            hit = _PLATE_STOCKS_CACHE.get(c)
+            if hit:
+                return _sort_plate_payload(hit[1], sb)
+
+    try:
+        res = None
+        if not _news_fb_is_cooled(f"plate_ths:{c}"):
+            try:
+                resp = _http_session().get(
+                    f"https://d.10jqka.com.cn/v2/blockrank/{c}/199112/d100.js",
+                    headers={"User-Agent": _NEWS_FB_UA, "Referer": "https://q.10jqka.com.cn/"},
+                    timeout=_NEWS_FB_TIMEOUT,
+                )
+                if resp.status_code == 200:
+                    res = _parse_ths_blockrank_payload(c, name, pt, resp.text)
+                elif resp.status_code == 403:
+                    _news_fb_mark_failed(f"plate_ths:{c}")
+            except Exception:
+                pass
+        if res is None and name:
+            try:
+                res = _fetch_em_plate_stocks(c, name, pt)
+            except Exception:
+                res = None
+        if res is None:
+            return {"available": False, "reason": "暂未拉取到该板块实时成分股，请稍后重试", "code": c, "name": name or c, "plate_type": pt, "sort_by": sb, "items": []}
+        with _PLATE_STOCKS_LOCK:
+            _PLATE_STOCKS_CACHE[c] = (time.monotonic(), res)
+            _PLATE_STOCKS_CACHE.move_to_end(c)
+            while len(_PLATE_STOCKS_CACHE) > _PLATE_STOCKS_MAX:
+                _PLATE_STOCKS_CACHE.popitem(last=False)
+        return _sort_plate_payload(res, sb)
+    finally:
+        if wait_ev is None:
+            with _PLATE_STOCKS_LOCK:
+                done = _PLATE_STOCKS_INFLIGHT.pop(c, None)
+            if done is not None:
+                done.set()

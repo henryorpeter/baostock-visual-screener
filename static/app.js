@@ -150,6 +150,11 @@
     hotBoard: "dual",
     hotQuery: "",
     hotPlateFilter: "",
+    hotActivePlate: null,
+    hotPlateData: null,
+    hotPlateSort: "pct",
+    hotPlateLoading: false,
+    hotPlateReqSeq: 0,
     hotLoading: false,
     hotReqSeq: 0,
     hotLoadedAt: 0,
@@ -1556,7 +1561,17 @@
     $("hotBoardSeg").addEventListener("click", (e) => {
       const btn = e.target.closest(".seg-btn");
       if (!btn || !btn.dataset.board) return;
+      state.hotActivePlate = null;
+      state.hotPlateData = null;
       state.hotBoard = btn.dataset.board;
+      const inp = $("hotSearchInput");
+      if (inp) {
+        inp.value = "";
+        inp.placeholder = "过滤代码 / 名称 / 板块";
+      }
+      state.hotQuery = "";
+      state.hotPlateFilter = "";
+      $("hotPlateBar")?.classList.add("hidden");
       syncHotBoardButtons();
       renderHotTable();
       renderHotDock();
@@ -1567,7 +1582,10 @@
       state.hotQuery = e.target.value.trim().toLowerCase();
       renderHotTable();
     });
-    $("btnHotRefresh").addEventListener("click", () => loadHotRanks(true));
+    $("btnHotRefresh").addEventListener("click", () => {
+      if (state.hotActivePlate) loadHotPlate(true);
+      else loadHotRanks(true);
+    });
     const hotScrollEl = () => {
       const tblWrap = document.querySelector("#view-hot .hot-table-wrap");
       if (tblWrap && tblWrap.scrollHeight > tblWrap.clientHeight + 2) return tblWrap;
@@ -7042,6 +7060,14 @@
     return isPlateHotBoard() ? "dual" : state.hotBoard;
   }
 
+  const HOT_BOARD_TITLES = {
+    dual: "双榜共振",
+    ths: "热度榜",
+    em: "人气榜",
+    plate_concept: "概念热榜",
+    plate_industry: "行业热榜",
+  };
+
   function syncHotBoardButtons() {
     const dockBoard = stockHotBoard();
     for (const id of ["hotBoardSeg", "hotDockSeg"]) {
@@ -7051,6 +7077,10 @@
       el.querySelectorAll(".seg-btn").forEach((b) => {
         b.classList.toggle("active", b.dataset.board === target);
       });
+    }
+    const titleEl = $("hotViewTitle");
+    if (titleEl) {
+      titleEl.textContent = state.hotActivePlate?.name || HOT_BOARD_TITLES[state.hotBoard] || "人气热榜";
     }
     const badge = $("badgeHot");
     if (badge) badge.textContent = String((state.hotData?.[dockBoard] || []).length);
@@ -7440,9 +7470,9 @@
                 return `<button type="button" class="hot-plate-stock-chip" data-stock-code="${escHtml(s.code)}" data-stock-name="${escHtml(s.name)}">${lim}<span>${escHtml(s.name)}</span><span class="mono ${sCls}">${fmtPct(s.pctChg)}</span></button>`;
               })
               .join("")}</div>`
-          : `<span class="hot-plate-none">点击在个股热榜中筛选「${escHtml(r.name)}」</span>`;
+          : `<span class="hot-plate-none">点击查看「${escHtml(r.name)}」板块实时成分股</span>`;
         return `
-          <tr class="hot-row hot-plate-row" data-plate-name="${escHtml(r.name)}">
+          <tr class="hot-row hot-plate-row" data-plate-code="${escHtml(r.code || "")}" data-plate-name="${escHtml(r.name)}">
             <td class="col-rk"><span class="hot-rk-num mono ${rkCls}">${escHtml(String(r.rank ?? ""))}</span>${chgHtml}</td>
             <td>
               <div class="hot-stock-cell">
@@ -7486,23 +7516,252 @@
         return;
       }
       const tr = e.target.closest(".hot-plate-row");
-      if (!tr || !tr.dataset.plateName) return;
-      // 点击板块行：切回热度榜并按该板块名称筛选关联热股
-      const pname = tr.dataset.plateName;
-      state.hotBoard = "ths";
-      state.hotQuery = pname.toLowerCase();
-      state.hotPlateFilter = state.hotQuery;
-      const inp = $("hotSearchInput");
-      if (inp) inp.value = pname;
-      syncHotBoardButtons();
-      renderHotTable();
+      if (!tr || !tr.dataset.plateCode) return;
+      const pcode = tr.dataset.plateCode;
+      const plateObj = (state.hotData?.[state.hotBoard] || []).find((x) => x.code === pcode) || {
+        code: pcode,
+        name: tr.dataset.plateName || pcode,
+        plate_type: state.hotBoard === "plate_industry" ? "industry" : "concept",
+      };
+      openHotPlate(plateObj);
+    };
+  }
+
+  function closeHotPlate() {
+    state.hotActivePlate = null;
+    state.hotPlateData = null;
+    state.hotPlateLoading = false;
+    state.hotQuery = "";
+    state.hotPlateFilter = "";
+    const inp = $("hotSearchInput");
+    if (inp) {
+      inp.value = "";
+      inp.placeholder = "过滤代码 / 名称 / 板块";
+    }
+    $("hotPlateBar")?.classList.add("hidden");
+    syncHotBoardButtons();
+    renderHotTable();
+  }
+
+  function openHotPlate(plateObj) {
+    if (!plateObj || !plateObj.code) return;
+    state.hotActivePlate = { ...plateObj, fromBoard: state.hotBoard };
+    state.hotPlateData = null;
+    state.hotPlateSort = "pct";
+    state.hotQuery = "";
+    state.hotPlateFilter = "";
+    const inp = $("hotSearchInput");
+    if (inp) {
+      inp.value = "";
+      inp.placeholder = `筛选「${plateObj.name}」成分股…`;
+    }
+    syncHotBoardButtons();
+    loadHotPlate(false);
+  }
+
+  async function loadHotPlate(force = false) {
+    const p = state.hotActivePlate;
+    if (!p || !p.code) return;
+    const seq = ++state.hotPlateReqSeq;
+    state.hotPlateLoading = true;
+    renderHotTable();
+    try {
+      const qs = new URLSearchParams({
+        code: p.code,
+        name: p.name || "",
+        type: p.plate_type || "concept",
+        sort: state.hotPlateSort || "pct",
+        ...(force ? { force: "1" } : {}),
+      });
+      const data = await apiJson(`/api/hot/plate?${qs.toString()}`, {}, 8000);
+      if (seq !== state.hotPlateReqSeq || !state.hotActivePlate || state.hotActivePlate.code !== p.code) return;
+      state.hotPlateData = data;
+    } catch (err) {
+      if (seq !== state.hotPlateReqSeq) return;
+      state.hotPlateData = { available: false, reason: `加载板块成分股失败：${err.message}`, items: [] };
+    } finally {
+      if (seq === state.hotPlateReqSeq) {
+        state.hotPlateLoading = false;
+        renderHotTable();
+      }
+    }
+  }
+
+  function renderHotPlateDetail(tbody, thead) {
+    const p = state.hotActivePlate;
+    if (!p) return;
+    if (state.miniIntraRoot === tbody) stopHotMiniObserver();
+    const bar = $("hotPlateBar");
+    const d = state.hotPlateData;
+    const backLabel = p.fromBoard === "plate_industry" ? "返回行业热榜" : "返回概念热榜";
+    const pctVal = d?.pctChg ?? p.pctChg;
+    const pctCls = pctClass(pctVal);
+    const statHtml = d?.available
+      ? `<span class="hot-plate-stat mono">成分 ${d.total_count ?? d.items.length} 只 · <span class="up">涨 ${d.up_count ?? 0}</span> / <span class="down">跌 ${d.down_count ?? 0}</span>${d.limit_up_count ? ` · <span class="up">涨停 ${d.limit_up_count}</span>` : ""}</span>`
+      : "";
+    const etfBtn = p.etf_name && p.etf_code
+      ? `<button type="button" class="hot-plate-etf-btn" id="btnHotPlateEtf"><span>ETF</span><strong>${escHtml(p.etf_name)}</strong><span class="mono">${escHtml(shortCode(p.etf_code))}</span>${p.etf_pct !== null && p.etf_pct !== undefined ? `<span class="mono ${pctClass(p.etf_pct)}">${fmtPct(p.etf_pct)}</span>` : ""}</button>`
+      : "";
+    const srcTxt = d?.source ? `<span class="hot-plate-stat">${escHtml(d.source)} · ${escHtml(d.updated_at || "")}</span>` : "";
+    const sortBtns = [
+      ["pct", "按涨幅"],
+      ["amount", "按成交额"],
+      ["turn", "按换手"],
+      ["net", "按主力净额"],
+    ]
+      .map(([k, lbl]) => `<button class="seg-btn${state.hotPlateSort === k ? " active" : ""}" data-plate-sort="${k}" type="button">${lbl}</button>`)
+      .join("");
+
+    if (bar) {
+      bar.classList.remove("hidden");
+      bar.innerHTML = `
+        <div class="hot-plate-bar-left">
+          <button type="button" class="hot-plate-back-btn" id="btnHotPlateBack">← ${backLabel}</button>
+          <span class="hot-plate-kind">${p.plate_type === "industry" ? "行业板块" : "概念板块"}</span>
+          <span class="mono hot-plate-stat">${escHtml(p.code)}</span>
+          ${pctVal !== null && pctVal !== undefined ? `<strong class="mono ${pctCls}">${fmtPct(pctVal)}</strong>` : ""}
+          ${p.hot_val ? `<span class="hot-plate-stat">热度 ${escHtml(p.hot_val)}</span>` : ""}
+          ${statHtml}
+          ${etfBtn}
+        </div>
+        <div class="hot-plate-bar-right">
+          ${srcTxt}
+          <div class="seg-mini" id="hotPlateSortSeg">${sortBtns}</div>
+        </div>`;
+      $("btnHotPlateBack")?.addEventListener("click", closeHotPlate);
+      $("btnHotPlateEtf")?.addEventListener("click", () => {
+        switchView("terminal");
+        if (state.interval !== "分时") {
+          state.interval = "分时";
+          syncIntervalButtonsUI();
+          syncToolbarModeUI();
+        }
+        openStock(p.etf_code, p.etf_name, { useScanRange: false, fromHot: true });
+      });
+      $("hotPlateSortSeg")?.addEventListener("click", (e) => {
+        const b = e.target.closest("[data-plate-sort]");
+        if (!b || b.dataset.plateSort === state.hotPlateSort) return;
+        state.hotPlateSort = b.dataset.plateSort;
+        loadHotPlate(false);
+      });
+    }
+
+    if (thead) {
+      thead.innerHTML = `<tr>
+        <th class="col-rk">#</th>
+        <th>成分股</th>
+        <th class="num">现价</th>
+        <th class="num">涨跌幅</th>
+        <th class="num">换手 / 额</th>
+        <th class="num">主力净额 / 流通市值</th>
+        <th class="col-act">自选</th>
+      </tr>`;
+    }
+
+    if (state.hotPlateLoading && !d) {
+      tbody.innerHTML = `<tr><td colspan="7" class="hot-empty">正在加载「${escHtml(p.name)}」实时成分股…</td></tr>`;
+      return;
+    }
+    if (!d || !d.available) {
+      tbody.innerHTML = `<tr><td colspan="7" class="hot-empty">${escHtml(d?.reason || "暂未拉取到该板块成分股")}</td></tr>`;
+      return;
+    }
+
+    let rows = d.items || [];
+    if (state.hotQuery) {
+      const q = state.hotQuery;
+      rows = rows.filter((r) => (r.name || "").toLowerCase().includes(q) || (r.code || "").toLowerCase().includes(q));
+    }
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="hot-empty">${state.hotQuery ? "未匹配到符合条件的成分股" : "暂无成分股数据"}</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = rows
+      .map((r, idx) => {
+        const rk = idx + 1;
+        const rkCls = rk === 1 ? "rk-1" : rk === 2 ? "rk-2" : rk === 3 ? "rk-3" : "";
+        const cls = pctClass(r.pctChg);
+        const limBadge = r.is_limit_up
+          ? '<span class="limit-pill limit-up">涨停</span>'
+          : r.is_limit_down
+            ? '<span class="limit-pill limit-down">跌停</span>'
+            : "";
+        const turnTxt = r.turn !== null && r.turn !== undefined ? `${fmtNum(r.turn, 2)}%` : "--";
+        const amtTxt = r.amount_yi !== null && r.amount_yi !== undefined ? `${fmtNum(r.amount_yi, 2)}亿` : "--";
+        const netVal = r.main_net_wan;
+        const netCls = netVal > 0 ? "up" : netVal < 0 ? "down" : "";
+        const netTxt = netVal === null || netVal === undefined
+          ? "--"
+          : Math.abs(netVal) >= 10000
+            ? `${netVal > 0 ? "+" : ""}${fmtNum(netVal / 10000, 2)}亿`
+            : `${netVal > 0 ? "+" : ""}${fmtNum(netVal, 0)}万`;
+        const capTxt = r.cap_yi !== null && r.cap_yi !== undefined ? `${fmtNum(r.cap_yi, 1)}亿` : "--";
+        const starred = state.watchlistCodes.has(r.code);
+        return `
+          <tr class="hot-row" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}">
+            <td class="col-rk"><span class="hot-rk-num mono ${rkCls}">${rk}</span></td>
+            <td>
+              <div class="hot-stock-cell">
+                <div class="hot-stock-top">
+                  <span class="hot-stock-name">${escHtml(r.name)}</span>
+                  ${limBadge}
+                </div>
+                <div class="hot-stock-sub mono"><span>${escHtml(shortCode(r.code))}</span></div>
+              </div>
+            </td>
+            <td class="num mono ${cls}"><strong>${fmtNum(r.price, 2)}</strong></td>
+            <td class="num mono ${cls}"><strong>${fmtPct(r.pctChg)}</strong></td>
+            <td class="num mono">
+              <div>${escHtml(turnTxt)}</div>
+              <div class="hot-stock-sub" style="justify-content:flex-end">${escHtml(amtTxt)}</div>
+            </td>
+            <td class="num mono">
+              <div class="${netCls}">${escHtml(netTxt)}</div>
+              <div class="hot-stock-sub" style="justify-content:flex-end">${escHtml(capTxt)}</div>
+            </td>
+            <td class="col-act">
+              <button class="hot-star-btn${starred ? " starred" : ""}" data-star-code="${escHtml(r.code)}" data-star-name="${escHtml(r.name)}" type="button" title="${starred ? "移出自选池" : "加入自选池"}">${starred ? "★" : "☆"}</button>
+            </td>
+          </tr>`;
+      })
+      .join("");
+
+    tbody.onclick = async (e) => {
+      const starBtn = e.target.closest(".hot-star-btn");
+      if (starBtn) {
+        e.stopPropagation();
+        await toggleWatchlist(starBtn.dataset.starCode, starBtn.dataset.starName);
+        return;
+      }
+      const tr = e.target.closest(".hot-row");
+      if (!tr || !tr.dataset.code) return;
+      const wrap = document.querySelector("#view-hot .hot-table-wrap");
+      const pageWrap = $("view-hot")?.querySelector(".page-wrap");
+      state.hotScrollTop = (wrap && wrap.scrollHeight > wrap.clientHeight + 2 ? wrap.scrollTop : pageWrap?.scrollTop) || 0;
+      state.dockTab = "hot";
+      updateDockTabsUI();
+      renderHotDock();
+      switchView("terminal");
+      if (state.interval !== "分时") {
+        state.interval = "分时";
+        syncIntervalButtonsUI();
+        syncToolbarModeUI();
+      }
+      openStock(tr.dataset.code, tr.dataset.name, { useScanRange: false, fromHot: true });
     };
   }
 
   function renderHotTable() {
     const tbody = $("hotTableBody");
     const thead = $("hotTableHead");
-    if (!tbody || !state.hotData) return;
+    if (!tbody) return;
+    if (state.hotActivePlate && typeof renderHotPlateDetail === "function") {
+      renderHotPlateDetail(tbody, thead);
+      return;
+    }
+    $("hotPlateBar")?.classList.add("hidden");
+    if (!state.hotData) return;
     if (state.hotBoard === "plate_concept" || state.hotBoard === "plate_industry") {
       renderHotPlateTable(tbody, thead);
       return;

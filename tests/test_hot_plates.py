@@ -85,3 +85,72 @@ def test_api_hot_exposes_plate_concept_and_industry(monkeypatch):
     assert st == 200
     assert data["plate_concept"][0]["name"] == "网络安全"
     assert data["plate_industry"][0]["name"] == "电池"
+
+
+def test_fetch_hot_plate_stocks_ths_primary_and_sort_cache(monkeypatch):
+    with sync._PLATE_STOCKS_LOCK:
+        sync._PLATE_STOCKS_CACHE.clear()
+    sync._news_fb_reset_state()
+    calls = []
+    payload = (
+        'quotebridge_v2_blockrank_885459_199112_d100({'
+        '"block":{"10":"4894.76","199112":"-0.438","name":"网络安全","subcodeCount":195},'
+        '"items":['
+        '{"5":"002212","55":"天融信","10":"9.32","199112":"10.035","1968584":"21.62","19":"2333845300","3475914":"10875034400","223":"300000000","224":"100000000","225":"50000000","226":"50000000"},'
+        '{"5":"688152","55":"麒麟信安","10":"37.69","199112":"14.281","1968584":"11.77","19":"443946630","3475914":"3840538500","223":"70000000","224":"40000000","225":"40000000","226":"30000000"}'
+        ']})'
+    )
+
+    class _Resp:
+        status_code = 200
+        text = payload
+
+    class _Sess:
+        def get(self, url, **kw):
+            calls.append(url)
+            return _Resp()
+
+    monkeypatch.setattr(sync, "_http_session", lambda: _Sess())
+    res_pct = sync.fetch_hot_plate_stocks("885459", name="网络安全", plate_type="concept", sort_by="pct", force=True)
+    assert res_pct["available"] is True and res_pct["source"] == "同花顺板块"
+    assert res_pct["total_count"] == 195 and res_pct["limit_up_count"] == 1
+    assert res_pct["items"][0]["name"] == "麒麟信安" and res_pct["items"][1]["is_limit_up"] is True
+    assert len(calls) == 1
+
+    # Re-sorting hits memory cache with 0 extra HTTP requests
+    res_amt = sync.fetch_hot_plate_stocks("885459", name="网络安全", plate_type="concept", sort_by="amount", force=False)
+    assert res_amt["items"][0]["name"] == "天融信" and len(calls) == 1
+
+
+def test_api_hot_plate_falls_back_to_eastmoney_on_ths_403(monkeypatch):
+    with sync._PLATE_STOCKS_LOCK:
+        sync._PLATE_STOCKS_CACHE.clear()
+    sync._news_fb_reset_state()
+    sync._EM_BOARD_DICT.update(ts=0.0, map={})
+
+    class _Resp403:
+        status_code = 403
+        text = "forbidden"
+
+    class _Sess:
+        def get(self, url, **kw):
+            return _Resp403()
+
+    monkeypatch.setattr(sync, "_http_session", lambda: _Sess())
+
+    def _fake_https(url, params, ref, **kw):
+        fs = params.get("fs", "")
+        if fs.startswith("m:90+t:2"):
+            return {"data": {"diff": [{"f12": "BK0477", "f14": "酿酒行业"}]}}
+        if fs.startswith("m:90+t:3"):
+            return {"data": {"diff": []}}
+        if fs.startswith("b:BK0477"):
+            return {"data": {"total": 35, "diff": [{"f12": "600519", "f14": "贵州茅台", "f2": 1520.0, "f3": 2.35, "f6": 5200000000.0, "f8": 0.45, "f62": 320000000.0, "f21": 1900000000000.0}]}}
+        return {}
+
+    monkeypatch.setattr(sync, "_https_json", _fake_https)
+    st, data = _asgi_get("/api/hot/plate", "code=881273&name=%E7%99%BD%E9%85%92&type=industry&sort=pct")
+    assert st == 200 and data["available"] is True and data["source"] == "东方财富板块 · 兜底"
+    assert data["total_count"] == 35 and data["items"][0]["code"] == "sh.600519"
+    st_bad, _ = _asgi_get("/api/hot/plate", "code=bad")
+    assert st_bad == 400

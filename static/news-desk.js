@@ -48,6 +48,7 @@
     loadingMore: false,
     unavailableReason: "",
     updatedAt: "",
+    sourceLabel: "",
     // 自动更新
     autoRefresh: true,
     pollTimer: null,
@@ -164,7 +165,11 @@
 
   function updateStamp() {
     const stamp = $("newsUpdatedStamp");
-    if (stamp) stamp.textContent = st.updatedAt ? `更新 ${st.updatedAt}` : "";
+    if (!stamp) return;
+    const parts = [];
+    if (st.sourceLabel) parts.push(st.sourceLabel);
+    if (st.updatedAt) parts.push(`更新 ${st.updatedAt}`);
+    stamp.textContent = parts.join(" · ");
   }
 
   function updateModeButtons() {
@@ -208,6 +213,7 @@
         return;
       }
       st.unavailableReason = "";
+      st.sourceLabel = "";
       st.updatedAt = data.updated_at || "";
       st.topicsLoadedAt = Date.now();
       const incoming = Array.isArray(data.items) ? data.items : [];
@@ -255,7 +261,8 @@
     const leftCount = $("newsLeftCount");
     if (!left) return;
     if (st.unavailableReason) {
-      left.innerHTML = `<div class="news-empty">${esc(st.unavailableReason)}<br>可在顶部「设置 → 同花顺官方数据源」检查 API Key 或等待次日额度恢复。</div>`;
+      left.innerHTML = `<div class="news-empty">${esc(st.unavailableReason)}<br>可在顶部「设置 → 同花顺官方数据源」检查 API Key 或等待次日额度恢复。<div style="margin-top:12px"><button type="button" class="news-chip-btn active" id="btnNewsJumpFlash">切换到 7×24 实时快讯（免 Key 兜底）</button></div></div>`;
+      $("btnNewsJumpFlash")?.addEventListener("click", () => switchMode("flash"));
       return;
     }
     const q = (st.flashFilter || "").trim().toLowerCase();
@@ -383,6 +390,7 @@
         return;
       }
       st.unavailableReason = "";
+      st.sourceLabel = data.fallback ? (data.source || "公开快讯 · 兜底") : "";
       st.updatedAt = data.updated_at || "";
       st.flashLoadedAt = Date.now();
       const incoming = Array.isArray(data.items) ? data.items : [];
@@ -441,8 +449,9 @@
       const active = k === st.selectedFlashSeq;
       const isNew = st.newIds.has(k);
       const newTag = isNew ? '<span class="news-badge is-new">新</span>' : "";
-      const tags = (f.tags || []).slice(0, 3).map((t) => `<span class="news-badge is-tag">${esc(t)}</span>`).join("");
-      return `<button type="button" class="news-item${active ? " active" : ""}${isNew ? " is-fresh" : ""}" data-flash-key="${esc(k)}"><div class="news-item-top"><span class="mono">${esc(f.date_str)} ${esc(f.time_str)}</span><div class="news-item-badges">${newTag}${tags}</div></div><div class="news-item-title">${esc(f.title || f.summary.slice(0, 48))}</div>${f.summary ? `<p class="news-item-summary">${esc(f.summary)}</p>` : ""}</button>`;
+      const impTag = f.important ? '<span class="news-badge is-imp">重点</span>' : "";
+      const tags = (f.tags || []).filter((t) => t !== "重点").slice(0, 3).map((t) => `<span class="news-badge is-tag">${esc(t)}</span>`).join("");
+      return `<button type="button" class="news-item${active ? " active" : ""}${isNew ? " is-fresh" : ""}" data-flash-key="${esc(k)}"><div class="news-item-top"><span class="mono">${esc(f.date_str)} ${esc(f.time_str)}</span><div class="news-item-badges">${newTag}${impTag}${tags}</div></div><div class="news-item-title">${esc(f.title || f.summary.slice(0, 48))}</div>${f.summary ? `<p class="news-item-summary">${esc(f.summary)}</p>` : ""}</button>`;
     }).join("");
     const moreBtn = st.flashNextSeq && !q ? '<button type="button" class="news-load-more" id="btnNewsFlashMore">加载更早快讯</button>' : "";
     left.innerHTML = `${html}${moreBtn}`;
@@ -503,7 +512,10 @@
 
     const encSeq = item.encoded_seq;
     if (!encSeq) {
-      renderBody(null, false);
+      const fbArt = (item.mentions && item.mentions.length) || item.source
+        ? { title: item.title, source: item.source || "", publish_time: item.datetime_str || "", paragraphs: item.summary ? [item.summary] : [], mentions: item.mentions || [] }
+        : null;
+      renderBody(fbArt, false);
       return;
     }
     if (st.articleCache.has(encSeq)) {
@@ -567,6 +579,7 @@
       });
       const data = await fetchJson(`/api/news/stock?${qs.toString()}`);
       st.stockBundle = data;
+      st.sourceLabel = data.fallback ? (data.source || "公开公告 · 兜底") : "";
       st.updatedAt = data.updated_at || "";
       renderSubbar();
       renderStockColumns();
@@ -760,6 +773,7 @@
         const qs = new URLSearchParams({ tag_id: String(st.flashTagId), seq: "0", force: "1" });
         const data = await fetchJson(`/api/news/flash?${qs.toString()}`);
         if (!data.available) return;
+        st.sourceLabel = data.fallback ? (data.source || "公开快讯 · 兜底") : "";
         st.updatedAt = data.updated_at || st.updatedAt;
         st.flashLoadedAt = Date.now();
         updateStamp();
@@ -803,14 +817,16 @@
           }
         }
       } else if (st.mode === "stock" && st.stockCode) {
-        const data = await fetchJson(`/api/news/stock/${encodeURIComponent(st.stockCode)}?force=1`);
+        const sqs = new URLSearchParams({ code: st.stockCode, classify: st.noticeClassify || "all", force: "1" });
+        const data = await fetchJson(`/api/news/stock?${sqs.toString()}`);
         if (!data.available) return;
+        st.sourceLabel = data.fallback ? (data.source || "公开公告 · 兜底") : "";
         st.updatedAt = data.updated_at || st.updatedAt;
         updateStamp();
         const prevNews = st.stockBundle?.news?.length || 0;
         const prevNotices = st.stockBundle?.notices?.length || 0;
-        const prevTopKey = `${st.stockBundle?.news?.[0]?.seq || ""}|${st.stockBundle?.notices?.[0]?.seq || ""}`;
-        const nextTopKey = `${data.news?.[0]?.seq || ""}|${data.notices?.[0]?.seq || ""}`;
+        const prevTopKey = `${st.stockBundle?.news?.[0]?.id || ""}|${st.stockBundle?.notices?.[0]?.title || ""}`;
+        const nextTopKey = `${data.news?.[0]?.id || ""}|${data.notices?.[0]?.title || ""}`;
         if ((data.news?.length || 0) !== prevNews || (data.notices?.length || 0) !== prevNotices || prevTopKey !== nextTopKey) {
           st.stockBundle = data;
           renderStockColumns();
