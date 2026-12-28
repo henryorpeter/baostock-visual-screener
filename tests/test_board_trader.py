@@ -599,30 +599,30 @@ def test_leader_book_and_cash_reconcile_to_cent(leader_market):
     assert mgr.manual_buy(code, score=999, strategy="伪造")[0]
     pos, = db.desk_positions_load("leader")
     assert pos["buy_strategy"] == "趋势大票" and pos["score"] < 100
-    # 10.41 + 5bps = 10.42，1% 风险最多 900 股。费用 5 + 0.09378。
-    assert (pos["shares"], pos["cost_price"], pos["buy_fee"]) == (900, 10.42, 5.09)
-    assert db.desk_account_get("leader")["cash"] == 40616.91
+    # 10.41 + 5bps = 10.42，单票上限 33% (¥16,500) 最多 1500 股，费用 5 + 0.16。
+    assert (pos["shares"], pos["cost_price"], pos["buy_fee"]) == (1500, 10.42, 5.16)
+    assert db.desk_account_get("leader")["cash"] == 34364.84
     assert "T+1" in mgr.manual_sell(code)[1]
     before = db.desk_equity_load("leader")
-    assert before[-1]["total_equity"] == 49976.91
-    tick(86400, price=10.9, pctChg=9., high=10.91, best_bid=10.89, best_ask=10.91, best_bid_shares=899)
+    assert before[-1]["total_equity"] == 49964.84
+    tick(86400, price=10.9, pctChg=9., high=10.91, best_bid=10.89, best_ask=10.91, best_bid_shares=1499)
     assert "挂单不足" in mgr.manual_sell(code)[1]
-    # 买一 10.89 扣滑点后 10.88，卖出 9792 元，费用 9.99 元。
+    # 买一 10.89 扣滑点后 10.88，卖出 16320 元，费用 13.32 元。
     trade = dict(code=code, name=pos["name"], trade_date=ctx["quote"]["date"], trade_time="10:00:10",
-                 shares=900, price=10.88, amount=9792., fee=9.99, pnl=398.92, pnl_pct=4.25)
-    for change, cash in [({}, 50398.91), ({"amount": 9792.01}, 50398.92), ({"pnl": 398.93}, 50398.92),
-                         ({"shares": 800}, 50398.92), ({"fee": float("nan")}, 50398.92),
-                         ({"fee": 9.98, "pnl": 398.93}, 50398.93)]:
+                 shares=1500, price=10.88, amount=16320., fee=13.32, pnl=671.52, pnl_pct=4.29)
+    for change, cash in [({}, 50671.51), ({"amount": 16320.01}, 50671.52), ({"pnl": 671.53}, 50671.52),
+                         ({"shares": 1400}, 50671.52), ({"fee": float("nan")}, 50671.52),
+                         ({"fee": 13.31, "pnl": 671.53}, 50671.52)]:
         with pytest.raises(ValueError):
             db.desk_execute_sell("leader", code, dict(trade, **change), cash)
         assert db.desk_positions_load("leader") == [pos]
-        assert db.desk_account_get("leader")["cash"] == 40616.91
+        assert db.desk_account_get("leader")["cash"] == 34364.84
         assert len(db.desk_trades_load("leader")) == 1
-    tick(best_bid_shares=900)
+    tick(best_bid_shares=1500)
     assert mgr.manual_sell(code)[0]
     sold, bought = db.desk_trades_load("leader")
-    assert (sold["fee"], sold["amount"], sold["pnl"]) == (9.99, 9792., 398.92)
-    assert db.desk_account_get("leader")["cash"] == db.desk_equity_load("leader")[-1]["total_equity"] == 50398.92
+    assert (sold["fee"], sold["amount"], sold["pnl"]) == (13.32, 16320., 671.52)
+    assert db.desk_account_get("leader")["cash"] == db.desk_equity_load("leader")[-1]["total_equity"] == 50671.52
     assert not db.desk_positions_load("leader")
     assert not mgr.manual_sell(code)[0] and len(db.desk_trades_load("leader")) == 2
 
@@ -709,7 +709,7 @@ def test_leader_live_drawdown_reduces_or_pauses_after_loss(leader_market):
     tick()
     mgr.run_cycle()
     pos, = db.desk_positions_load("leader")
-    assert pos["shares"] == 400  # 上笔亏损，风险预算降至净值 0.5%。
+    assert pos["shares"] == 1500  # 不再按单笔计划风险缩仓，直接按单票上限 33% 买满。
     tick(86400, price=9.7, low=9.6, best_bid=9.69, best_ask=9.71, pctChg=-3.)
     assert mgr.manual_sell(ctx["code"])[0]
     ctx["code"] = "sz.001236"

@@ -436,11 +436,10 @@
           <div class="sd-panel-title">${escHtml(data.label)} · 独立参数配置</div>
           ${settingsFieldsHtml}
           ${isLeader ? `<details>
-            <summary class="sd-panel-title">开仓保护 · ${escHtml(cfg.confirm_rounds)} 轮确认 · 每笔计划风险 ${escHtml(cfg.risk_per_trade_pct)}%</summary>
-            <p class="sd-sub">按净值和止损距离计算股数，包含费用和滑点。分歧、高潮或上笔亏损时风险预算减半。实际亏损可能超过计划。</p>
+            <summary class="sd-panel-title">开仓保护 · ${escHtml(cfg.confirm_rounds)} 轮确认</summary>
+            <p class="sd-sub">单笔仓位直接按上方「单票上限(%)」执行；以下参数用于过滤追高、假突破与连亏回撤期暂停开仓。</p>
             <div class="sd-form-grid">${[
-              ["risk_per_trade_pct", "单笔计划风险(%)", 0.1, 2, 0.1, "按「以损定仓」反推买入股数：假设触发硬止损时，这笔交易最多亏总资产的该比例（默认 1%，5万本金即单笔最多亏 500 元；分歧/高潮或上笔刚亏会自动减半）。", "l"],
-              ["confirm_rounds", "确认轮数", 2, 3, 1, "连续几轮有效新报价（间隔 ≥5 秒且成交量递增）都满足条件才真正买入，默认 2 轮，过滤脉冲毛刺与假突破。", ""],
+              ["confirm_rounds", "确认轮数", 2, 3, 1, "连续几轮有效新报价（间隔 ≥5 秒且成交量递增）都满足条件才真正买入，默认 2 轮，过滤脉冲毛刺与假突破。", "l"],
               ["max_vwap_gap_pct", "高于均价上限(%)", 0.5, 8, 0.1, "现价或预计成交价高出当日分时均价（VWAP）超过该幅度（默认 3%）时暂停追买，等回踩均价附近再承接。", ""],
               ["max_intraday_pullback_pct", "日内回落上限(%)", 0.5, 8, 0.1, "如果标的从当日盘中最高点已经回落超过该幅度（默认 3%），说明冲高遇阻出货，跳过不接盘。", ""],
               ["loss_streak_limit", "连亏停买(笔)", 1, 5, 1, "最近连续止损/亏损达到该笔数（默认 2 笔）时自动进入冷静期暂停开仓，防止逆势连续亏钱。", ""],

@@ -133,7 +133,7 @@ desk.renderSubDesk(leaderHost, "leader", { tab: "positions", settingsOpen: true 
     enabled: false, initial_cash: 50000, max_positions: 3, max_pos_pct: 33,
     buy_start_time: "09:40", buy_end_time: "14:45", min_buy_pct: -3, max_buy_pct: 7.5,
     stop_loss_pct: 5, profit_activate_pct: 8, profit_drawdown_pct: 3, max_hold_days: 5,
-    risk_per_trade_pct: 1, confirm_rounds: 2, max_vwap_gap_pct: 3, max_intraday_pullback_pct: 3,
+    confirm_rounds: 2, max_vwap_gap_pct: 3, max_intraday_pullback_pct: 3,
     loss_streak_limit: 2, cooldown_days: 2, week_drawdown_limit: 3,
     slippage_bps: 5, use_core_leaders: true, use_capacity_leaders: true, use_trend_midcaps: true,
     only_mainline_trend: false, pause_on_ice_phase: true, trend_only_on_divergence: true,
@@ -160,12 +160,13 @@ assert.ok(leaderHost.innerHTML.includes("刷新龙头") && leaderHost.innerHTML.
 assert.ok(leaderHost.innerHTML.includes("冰点防御停买") && leaderHost.innerHTML.includes("尾盘跌破 5 日线(MA5)离场"), "should render leader settings controls");
 assert.ok(leaderHost.innerHTML.includes("龙头跟踪（二波龙 / 龙头反包 / 强势人气龙）"), "should render memory leader toggle");
 assert.ok(leaderHost.innerHTML.includes("最大开板次数") && leaderHost.innerHTML.includes('data-f="max_open_times"'), "should render configurable max_open_times");
-assert.ok(leaderHost.innerHTML.includes("以损定仓") && leaderHost.innerHTML.includes("近 5 个交易日内账户净值"), "should render help tooltips on risk protection fields");
+assert.ok(leaderHost.innerHTML.includes("过滤脉冲毛刺") && leaderHost.innerHTML.includes("近 5 个交易日内账户净值"), "should render help tooltips on risk protection fields");
+assert.ok(!leaderHost.innerHTML.includes("单笔计划风险"), "should not render removed risk_per_trade_pct input");
 assert.ok(leaderHost.innerHTML.includes("主线观察 · 未达买入条件") && leaderHost.innerHTML.includes("MA5 未上穿 MA10 · 仅观察"), "should render watch_candidates with reason");
 assert.ok(leaderHost.innerHTML.includes("5连板") && leaderHost.innerHTML.includes("主线共振"), "should render core lbc & mainline trend badges");
 
 assert.match(leaderHost.innerHTML, /disabled>仅观察/);
-assert.ok(leaderHost.innerHTML.includes("复核 1/2") && leaderHost.innerHTML.includes("每笔计划风险 1%"));
+assert.ok(leaderHost.innerHTML.includes("复核 1/2") && leaderHost.innerHTML.includes("开仓保护 · 2 轮确认"));
 desk.renderSubDesk(leaderHost, "leader", { tab: "positions" }, {
   config: {}, metrics: { valuation_ok: false, total_equity: null, position_pct: null, unrealized_pnl: null },
   leader_issue: "刷新失败，暂停买入", positions: [{ code: "sz.000573", current_price: null, unrealized_pnl: null }],

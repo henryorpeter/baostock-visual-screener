@@ -85,7 +85,6 @@ DEFAULT_DESK_CONFIGS = {
         "pause_on_ice_phase": True,
         "trend_only_on_divergence": True,
         "require_vwap_above": True,
-        "risk_per_trade_pct": 1.0,
         "loss_streak_limit": 2,
         "week_drawdown_limit": 3.0,
         "cooldown_days": 2,
@@ -154,7 +153,7 @@ def _normalize_config(desk_id, raw):
         cfg["buy_end_time"] = _normalize_time(raw.get("buy_end_time"), cfg["buy_end_time"], "09:35", "14:55")
         cfg["exit_time"] = _normalize_time(raw.get("exit_time"), cfg["exit_time"], "09:35", "14:56")
     elif desk_id == "leader":
-        for key, lo, hi in (("risk_per_trade_pct", 0.1, 2.0), ("week_drawdown_limit", 0.5, 10.0),
+        for key, lo, hi in (("week_drawdown_limit", 0.5, 10.0),
                             ("max_vwap_gap_pct", 0.5, 8.0), ("max_intraday_pullback_pct", 0.5, 8.0)):
             cfg[key] = pt._clamp_float(raw.get(key), cfg[key], lo, hi)
         for key, lo, hi in (("confirm_rounds", 2, 3), ("loss_streak_limit", 1, 5), ("cooldown_days", 1, 5)):
@@ -279,8 +278,6 @@ def _leader_risk(cfg, acct, remaining, quotes, now, phase):
     equity = round(acct["cash"] + sum(p["shares"] * px for p, px in remaining), 2)
     history.append({"total_equity": equity})
     error = pt._check_account_cooldown(cfg, sells, history, today)
-    if not error and (phase in ("分歧加剧", "高潮防分化", "冰点防御") or (sells and sells[0]["pnl"] < 0)):
-        cfg = dict(cfg, risk_per_trade_pct=cfg["risk_per_trade_pct"] * .5)
     return error, cfg
 
 
@@ -297,12 +294,9 @@ def _size_desk_buy(code, price, cfg, cash, remaining, limit_up, limit_down, *, b
     if (_finite(best_ask) and float(best_ask) > 0
             and float(limit_down) - 1e-6 <= float(best_ask) <= float(limit_up) + 1e-6):
         base_px = float(best_ask)
-    if "risk_per_trade_pct" in cfg:
-        sized = pt._size_buy(base_px, dict(cfg, atr_sizing_enabled=True), cash, remaining,
-                             limit_up=limit_up, limit_down=limit_down, code=code)
-        return dict(sized, reason="；".join(sized["reasons"]))
     entry = min(pt._slippage_price(base_px, cfg["slippage_bps"]), float(limit_up))
-    budget = min(cash, equity * float(cfg["max_pos_pct"]) / 100.0)
+    spendable = min(cash, float(cfg["_spendable_cash"])) if _finite(cfg.get("_spendable_cash")) else cash
+    budget = min(spendable, equity * float(cfg["max_pos_pct"]) / 100.0)
     minimum = 200 if str(code).startswith(("sh.688", "sh.689")) else 100
     shares = min(int(budget // (entry * 100)) * 100, 100000)
     while shares >= minimum:
