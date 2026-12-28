@@ -1509,17 +1509,23 @@ button.watch-preview > span:last-child { color: var(--text-secondary); font-size
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-  min-width: 0;
-  max-width: 42%;
 }
 
 .ticker-tags {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 4px;
-  flex-wrap: nowrap;
+  gap: 5px;
+  flex-wrap: wrap;
   min-width: 0;
-  overflow: hidden;
+}
+
+.ticker-tags:empty {
+  display: none;
+}
+
+.ticker-tags > * {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .hit-tag {
@@ -2787,6 +2793,14 @@ button.watch-preview > span:last-child { color: var(--text-secondary); font-size
   align-items: center;
   gap: 7px;
   flex-wrap: wrap;
+}
+
+.tb-kline-inds {
+  flex-basis: 100%;
+}
+
+.tb-lead-sep {
+  display: none;
 }
 
 .tb-intraday-meta {
@@ -10566,32 +10580,35 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
 
 /* Touch chart controls: keep indicators in separate, swipeable rows. */
 @media (max-width: 600px), (max-width: 1366px) and (any-pointer: coarse) {
-  #view-terminal .chart-toolbar { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:8px; padding:8px 10px; }
-  #view-terminal #intervalGroup { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:4px; width:100%; min-width:0; padding:3px; border-radius:6px; background:var(--bg-base); }
-  #view-terminal #intervalGroup .tb-btn { min-width:0; height:40px; padding:0 4px; font-size:13px; }
+  #view-terminal .chart-toolbar { display:grid; grid-template-columns:1.25fr 1fr; gap:6px 8px; padding:8px 10px; }
+  #view-terminal #intervalGroup { display:grid; grid-template-columns:repeat(6, minmax(0, 1fr)); gap:3px; width:100%; min-width:0; padding:3px; border-radius:6px; background:var(--bg-base); }
+  #view-terminal #intervalGroup .interval-more-wrap { display:flex; min-width:0; }
+  #view-terminal #intervalGroup .tb-btn { width:100%; min-width:0; height:34px; padding:0 2px; font-size:12px; justify-content:center; }
   #view-terminal #intervalGroup .tb-btn.active { background:var(--bg-active); color:var(--text-primary); }
   #view-terminal #klineIndWrap { display:grid; grid-column:1 / -1; grid-template-columns:minmax(0, 1fr); gap:6px; width:100%; min-width:0; }
   #view-terminal #klineIndWrap > .v-sep { display:none; }
   #view-terminal #klineIndWrap > .tb-group { display:grid; grid-template-columns:30px minmax(0, 1fr); gap:6px; min-width:0; }
   #view-terminal #klineIndWrap .tb-label { margin:0; font-size:12px; }
   #view-terminal #klineIndWrap .tb-chips { display:flex; flex-wrap:nowrap; gap:6px; min-width:0; overflow-x:auto; padding:2px; scroll-snap-type:x proximity; }
-  #view-terminal #klineIndWrap .ind-chip { flex:0 0 auto; min-width:46px; height:38px; padding:0 8px; font-size:12px; border-radius:5px; scroll-snap-align:start; }
+  #view-terminal #klineIndWrap .ind-chip { flex:0 0 auto; min-width:44px; height:34px; padding:0 8px; font-size:12px; border-radius:5px; scroll-snap-align:start; }
   #view-terminal #klineIndWrap .ind-chip.active { border-color:var(--border-strong); }
-  #view-terminal .chart-toolbar .toolbar-actions { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px; width:100%; min-width:0; }
+  #view-terminal .chart-toolbar .toolbar-actions { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:6px; width:100%; min-width:0; }
   #view-terminal .chart-toolbar .toolbar-actions:has(#drawPickerWrap.hidden) { grid-template-columns:repeat(2, minmax(0, 1fr)); }
-  #view-terminal .chart-toolbar .toolbar-action { width:100%; min-width:0; height:40px; padding:0 6px; }
+  #view-terminal .chart-toolbar .toolbar-action { width:100%; min-width:0; height:36px; padding:0 4px; font-size:12px; gap:3px; }
   #view-terminal .chart-toolbar .toolbar-actions > .popover-anchor { min-width:0; }
-  #view-terminal .chart-toolbar :is(.tb-intraday-meta, .tb-end) { grid-column:1 / -1; width:100%; min-width:0; }
+  #view-terminal .chart-toolbar :is(.tb-intraday-meta, .tb-end, .ticker-tags) { grid-column:1 / -1; width:100%; min-width:0; }
+  #view-terminal .chart-toolbar .ticker-tags { display:flex; flex-wrap:nowrap; overflow-x:auto; gap:6px; padding:1px 0; }
+  #view-terminal .chart-toolbar .tb-scroll-hint { display:none; }
   #view-terminal .chart-toolbar :is(.tb-btn, .ind-chip):focus-visible { outline:2px solid var(--text-secondary); outline-offset:-2px; }
 }
 
-@media (min-width: 601px) and (max-width: 1366px) and (any-pointer: coarse) {
+@media (min-width: 901px) and (max-width: 1366px) and (any-pointer: coarse) {
   #view-terminal #intervalGroup { grid-area:1 / 1; }
   #view-terminal .chart-toolbar .toolbar-actions { grid-area:1 / 2; }
-  #view-terminal #klineIndWrap .ind-chip { height:40px; min-width:50px; }
+  #view-terminal #klineIndWrap .ind-chip { height:36px; min-width:48px; }
 }
 
-@media (max-width: 600px) {
+@media (max-width: 600px), (max-width: 900px) and (any-pointer: coarse) {
   #view-terminal .chart-toolbar #intervalGroup { grid-area:1 / 1 / 2 / -1; }
   #view-terminal .chart-toolbar .toolbar-actions { grid-column:1 / -1; }
 }
@@ -11159,7 +11176,6 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
     width: 0;
     height: 0;
   }
-  .nav-tabs,
   #view-terminal #klineIndWrap .tb-chips {
     -webkit-mask-image: linear-gradient(to right, #000 88%, transparent 100%);
     mask-image: linear-gradient(to right, #000 88%, transparent 100%);
@@ -11926,6 +11942,8 @@ body:has(dialog[open], .sm-overlay:not(.hidden)) :is(.topbar, .view, .hot-back-t
   padding: 10px 8px;
   overflow-y: auto;
   overflow-x: hidden;
+  -webkit-mask-image: none;
+  mask-image: none;
 }
 
 .app-sidebar .nav-market-control {
@@ -12049,9 +12067,14 @@ body:has(dialog[open], .sm-overlay:not(.hidden)) :is(.topbar, .view, .hot-back-t
   display: flex;
   flex-direction: column;
   gap: 2px;
-  margin: 4px 0 4px 17px;
+  margin: 0 0 0 17px;
   padding-left: 10px;
   border-left: 1px solid var(--border);
+  transition: margin 0.18s ease;
+}
+
+.nav-market-control.is-open .nav-sub-list {
+  margin: 4px 0 4px 17px;
 }
 
 .nav-sub-tab {
