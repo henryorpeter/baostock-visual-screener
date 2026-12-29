@@ -248,5 +248,64 @@ for (const overrides of [{date:"2026-12-10"},{code:"sh.600519"},{quote_time:"25:
   await oldRequest;
   assert.equal(timers.size,0);
   assert.equal(chartCount,1);
+
+  // Intraday T+0 detection: high/low anchors, buy/sell signals, non-repainting, limit-seal silence, and fast live alert
+  const slots = context.slots.list;
+  const makeWave = (vals, avgVal = 10.0) => vals.map((price, idx) => ({
+    hhmm: slots[idx].hhmm, price, avg: avgVal, vol: 1000, pct: (price / 10 - 1) * 100,
+  }));
+  // Dip sharply below VWAP then rebound, then surge sharply above VWAP then pull back
+  const waveVals = [
+    10.0, 9.98, 9.95, 9.92, 9.88, 9.82, 9.76, 9.70, 9.65, 9.72, 9.80, 9.88,
+    9.96, 10.04, 10.12, 10.22, 10.30, 10.38, 10.45, 10.36, 10.28, 10.22,
+  ];
+  const waveData = {
+    code: "sz.000001", date: "2026-12-29", is_live: true, prev_close: 10.0,
+    limit_up: 11.0, limit_down: 9.0, ticker: { high: 10.48, low: 9.63 },
+    points: makeWave(waveVals, 10.0),
+    ticks: Array.from({ length: 12 }, () => ({ bs: 1, amt_wan: 80, lots: 80 })),
+  };
+  const tFull = context.analyzeIntradayT(waveData, { price: 10.40, high: 10.48, low: 9.63, ticks: waveData.ticks, orderbook: { weibi: -25, bid_total_wan: 120, ask_total_wan: 200 } });
+  assert.equal(tFull.highAnchor.officialPrice, 10.48, "极值高点必须对齐盘口官方最高价");
+  assert.equal(tFull.lowAnchor.officialPrice, 9.63, "极值低点必须对齐盘口官方最低价");
+  assert.ok(tFull.signals.some(s => s.dir === "buy" && s.label === "低吸"), "超跌回升必须产出低吸信号");
+  assert.ok(tFull.signals.some(s => s.dir === "sell" && s.label === "高抛"), "冲高回落必须产出高抛信号");
+  assert.ok(tFull.bands.length >= 10 && tFull.bands.every(b => b.upper > b.lower), "必须生成有效自适应上下轨");
+  assert.ok(tFull.tSpreadPct > 5, "低吸→高抛配对应产出合理正参考T空间");
+  assert.equal(tFull.fastAlert?.kind, "sell", "距高回落且卖盘占优必须产出秒级高抛窗口预警");
+  assert.match(tFull.fastAlert.detail, /委比 -25%/, "快警报应展示五档委比共振信息");
+
+  // O(1) split base+live must match analyzeIntradayT identically
+  const baseCached = context.computeIntradayTBase(waveData);
+  const liveObTest = { price: 10.40, high: 10.48, low: 9.63, ticks: waveData.ticks, orderbook: { weibi: -25, bid_total_wan: 120, ask_total_wan: 200 } };
+  assert.deepEqual(context.applyIntradayTLive(baseCached, waveData, liveObTest), tFull, "O(1) 增量叠加结果必须与全量分析完全一致");
+
+  // Orderbook resonance guard: strong bid wall + big-order buy suppresses false sell alert
+  const tGuardedSell = context.applyIntradayTLive(baseCached, waveData, {
+    price: 10.40, high: 10.48, low: 9.63,
+    ticks: [
+      { bs: 2, amt_wan: 180, lots: 180 },
+      ...Array.from({ length: 12 }, () => ({ bs: 1, amt_wan: 20, lots: 20 })),
+    ],
+    orderbook: { weibi: 58, bid_total_wan: 600, ask_total_wan: 150 },
+  });
+  assert.equal(tGuardedSell.fastAlert, null, "强买盘大单托盘且委比≥45%时必须抑制假高抛预警");
+
+  // Non-repainting invariant: prefix up to k must emit identical signals & bands for indices <= k-2
+  const k = 12;
+  const tPrefix = context.analyzeIntradayT({ ...waveData, points: waveData.points.slice(0, k) });
+  const prefixFromFull = tFull.signals.filter(s => s.idx <= k - 2);
+  assert.deepEqual(tPrefix.signals, prefixFromFull, "已确认的低吸/高抛点不得因后续新分钟数据而漂移或消失");
+  assert.deepEqual(tPrefix.bands, tFull.bands.slice(0, tPrefix.bands.length), "自适应通道必须严格因果、不得重绘历史轨道");
+
+  // Limit-up sealed stock must not emit fake high-sell signals
+  const sealedVals = Array.from({ length: 24 }, (_, i) => (i < 6 ? 10.2 + i * 0.13 : 11.0));
+  const tSealed = context.analyzeIntradayT({
+    code: "sz.000001", date: "2026-12-29", is_live: true, prev_close: 10.0,
+    limit_up: 11.0, limit_down: 9.0, points: makeWave(sealedVals, 10.7),
+  });
+  assert.equal(tSealed.signals.length, 0, "涨停封死期间不得产出假高抛信号");
+  assert.equal(tSealed.fastAlert, null, "涨停封死期间不得触发快警报");
+
   console.log("Intraday quote day, monotonic time, minute alignment and missing-data checks passed");
 })().catch(error=>{console.error(error);process.exitCode=1;});

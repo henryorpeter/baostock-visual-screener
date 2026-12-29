@@ -2036,10 +2036,11 @@ def test_multi_day_leaders_and_orderbook_live_resilience(monkeypatch):
     res_dup = sync.fetch_market_leaders(force=True, days=5)
     assert res_dup["days"] == 5 and res_dup["items"][0]["zt_days"] == 5
 
-    # 2. 当逐笔成交接口超时/报错时，fetch_live_orderbook 仍须秒返回有效五档盘口
+    # 2. 当逐笔成交接口超时/报错时，fetch_live_orderbook 仍须秒返回有效五档盘口与完整极值字段
     sync._OB_CACHE.clear()
     qt_parts = [""] * 50
-    qt_parts[1], qt_parts[3], qt_parts[4], qt_parts[30], qt_parts[32] = "神剑股份", "8.40", "8.30", "20261204101530", "1.20"
+    qt_parts[1], qt_parts[3], qt_parts[4], qt_parts[5], qt_parts[6] = "神剑股份", "8.40", "8.30", "8.32", "12500"
+    qt_parts[30], qt_parts[32], qt_parts[33], qt_parts[34], qt_parts[37], qt_parts[38] = "20261204101530", "1.20", "8.52", "8.25", "1050", "1.85"
     qt_parts[9], qt_parts[10], qt_parts[19], qt_parts[20] = "8.39", "100", "8.40", "200"
 
     class _MockQtResp:
@@ -2053,6 +2054,8 @@ def test_multi_day_leaders_and_orderbook_live_resilience(monkeypatch):
     monkeypatch.setattr(sync, "fetch_intraday_ticks", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("em timeout")))
     ob_res = sync.fetch_live_orderbook("sz.002361")
     assert ob_res is not None and ob_res["price"] == 8.4 and ob_res["orderbook"]["bids"][0]["price"] == 8.39 and ob_res["ticks"] == []
+    assert ob_res["open"] == 8.32 and ob_res["high"] == 8.52 and ob_res["low"] == 8.25 and ob_res["turn"] == 1.85
+    assert ob_res["amount"] == 10500000.0 and ob_res["volume"] == 1250000.0 and ob_res["amp"] == 3.25
 
 
 # ==================== 7. Auto-drawing, Patterns & Chanlun tests ====================

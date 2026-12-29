@@ -1070,6 +1070,12 @@ _TICKS_TTL = 1.5
 _OB_LOCK = threading.Lock()
 _OB_CACHE = OrderedDict()  # code -> (mono, payload)
 _OB_TTL = 0.6
+
+
+def _intraday_cache_ttl(live_ttl, closed_ttl=60.0):
+    now_dt = _quote_now()
+    hm = now_dt.strftime("%H:%M")
+    return live_ttl if (now_dt.weekday() < 5 and "09:14" <= hm <= "15:06") else closed_ttl
 _LIVE_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="live-io")
 # Dedicated fast pool so interactive intraday/orderbook requests never queue behind slow market-flow/radar/turnover jobs.
 _QUOTE_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="quote-io")
@@ -1123,13 +1129,14 @@ def fetch_intraday_ticks(code, limit=120):
     today_s = datetime.now(_CHINA_TZ).date().isoformat()
     now = time.monotonic()
     prev_ticks = None
+    ticks_ttl = _intraday_cache_ttl(_TICKS_TTL)
     with _TICKS_LOCK:
         cached = _TICKS_CACHE.get(code)
         if cached is not None:
             meta = _TICKS_DAYS.get(code)
             same_day = meta is not None and meta[0] == today_s
             covered = meta is not None and meta[1] >= limit
-            if same_day and covered and (now - cached[0]) < _TICKS_TTL:
+            if same_day and covered and (now - cached[0]) < ticks_ttl:
                 _TICKS_CACHE.move_to_end(code)
                 return cached[1][:limit]
             if same_day and covered and (now - cached[0]) < 60.0 and cached[1]:
@@ -1240,14 +1247,22 @@ def fetch_live_orderbook(code):
     if not isinstance(code, str) or code == "sh.000001" or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
         return None
     now = time.monotonic()
+    ob_ttl = _intraday_cache_ttl(_OB_TTL)
     with _OB_LOCK:
         cached = _OB_CACHE.get(code)
-        if cached is not None and (now - cached[0]) < _OB_TTL:
+        if cached is not None and (now - cached[0]) < ob_ttl:
             _OB_CACHE.move_to_end(code)
             return cached[1]
 
     market, symbol = code.split(".", 1)
     sym = f"{market}{symbol}"
+    today_s = datetime.now(_CHINA_TZ).date().isoformat()
+    recent_ticks = None
+    with _TICKS_LOCK:
+        tc = _TICKS_CACHE.get(code)
+        tm = _TICKS_DAYS.get(code)
+        if tc is not None and tm is not None and tm[0] == today_s and (now - tc[0]) < 10.0 and tc[1]:
+            recent_ticks = tc[1][:120]
 
     def _get_qt():
         url = f"https://qt.gtimg.cn/q={sym}"
@@ -1270,7 +1285,10 @@ def fetch_live_orderbook(code):
     except Exception:
         qt = []
     try:
-        ticks = f_tk.result(timeout=1.0) or []
+        # 已有近 10 秒逐笔缓存时限等 0.15s，防东财抖动拖慢 1 秒盘口；后台任务照常回填缓存供下秒使用
+        ticks = f_tk.result(timeout=0.15 if recent_ticks else 1.0) or []
+    except TimeoutError:
+        ticks = recent_ticks or []
     except Exception:
         ticks = []
 
@@ -1290,6 +1308,15 @@ def fetch_live_orderbook(code):
     pct_chg = _qf(32)
     if price is None or price <= 0 or prev_close is None or prev_close <= 0 or pct_chg is None:
         return None
+    open_p = _qf(5)
+    high_p = _qf(33)
+    low_p = _qf(34)
+    amt_wan = _qf(37)
+    turn_v = _qf(38)
+    vol_raw = _qf(6)
+    amp_v = round((high_p - low_p) / prev_close * 100.0, 2) if (high_p is not None and low_p is not None and high_p > 0 and low_p > 0) else None
+    amount_yuan = round(amt_wan * 10000.0, 0) if (amt_wan is not None and amt_wan >= 0) else None
+    volume_shares = round(vol_raw * _tx_vol_mult(symbol), 0) if (vol_raw is not None and vol_raw >= 0) else None
     limit_up, limit_down, no_price_limit = _qt_price_limits(qt)
     raw_ts = str(qt[30]).strip() if len(qt) > 30 else ""
     stamp = _quote_stamp(raw_ts)
@@ -1303,8 +1330,15 @@ def fetch_live_orderbook(code):
         "quote_ts": raw_ts,
         "quote_time": q_time,
         "price": round(price, 2),
+        "open": round(open_p, 2) if (open_p is not None and open_p > 0) else None,
+        "high": round(high_p, 2) if (high_p is not None and high_p > 0) else None,
+        "low": round(low_p, 2) if (low_p is not None and low_p > 0) else None,
         "prev_close": round(prev_close, 2),
         "pctChg": round(pct_chg, 2),
+        "amp": amp_v,
+        "turn": round(turn_v, 2) if (turn_v is not None and turn_v >= 0) else None,
+        "amount": amount_yuan,
+        "volume": volume_shares,
         "no_price_limit": no_price_limit,
         "limit_up": limit_up,
         "limit_down": limit_down,
@@ -1786,10 +1820,11 @@ def _fetch_continuous_intraday(code, include_auction=True):
     sym = f"{market}{symbol}"
 
     now = time.monotonic()
+    intra_ttl = _intraday_cache_ttl(_INTRADAY_TTL)
     cache_key = (code, bool(include_auction))
     with _INTRADAY_LOCK:
         cached = _INTRADAY_CACHE.get(cache_key)
-        if cached is not None and (now - cached[0]) < _INTRADAY_TTL:
+        if cached is not None and (now - cached[0]) < intra_ttl:
             _INTRADAY_CACHE.move_to_end(cache_key)
             return cached[1]
         if now < _INTRADAY_OFFLINE_UNTIL:

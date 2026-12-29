@@ -2651,7 +2651,7 @@ routes = [
     Route("/api/fiveday/{code:path}", api_fiveday, middleware=_GZIP_FAST),
     Route("/api/intraday/mini", api_intraday_mini, methods=["POST"], middleware=_GZIP_FAST),
     Route("/api/intraday/{code:path}", api_intraday, middleware=_GZIP_FAST),
-    Route("/api/orderbook/{code:path}", api_orderbook),
+    Route("/api/orderbook/{code:path}", api_orderbook, middleware=_GZIP_FAST),
     Route("/api/profile/{code:path}", api_profile),
     Route("/api/diagnosis/{code:path}", api_diagnosis),
     Route("/api/hot", api_hot, middleware=_GZIP_FAST),
