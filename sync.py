@@ -6381,6 +6381,7 @@ def _refresh_market_hotmap():
 _HOT_LOCK = threading.Lock()
 _HOT_FETCH_LOCK = threading.Lock()
 _HOT_CACHE = {"ts": 0.0, "day": "", "data": None}
+_HOT_BG_REFRESHING = False
 _HOT_TTL = 30.0
 
 
@@ -6549,9 +6550,35 @@ def _hot_stock_profiles(codes):
     return {code: value for code, value in profiles.items() if value and value.get("available")}
 
 
+def _bg_refresh_hot_ranks():
+    global _HOT_BG_REFRESHING
+    try:
+        fetch_hot_ranks(force=True)
+    except Exception:
+        logging.debug("后台刷新人气热榜失败", exc_info=True)
+    finally:
+        with _HOT_LOCK:
+            _HOT_BG_REFRESHING = False
+
+
 def fetch_hot_ranks(force=False):
     """Coalesce viewers and preserve explicitly stale ranks when both providers fail."""
+    global _HOT_BG_REFRESHING
     requested_at = time.monotonic()
+    if not force:
+        now0 = _quote_now()
+        today0, phase0 = now0.date().isoformat(), _market_phase(now0)
+        with _HOT_LOCK:
+            cached0 = _HOT_CACHE["data"]
+            if (cached0 is not None and not cached0.get("stale")
+                    and _HOT_CACHE.get("day") == today0
+                    and _HOT_CACHE.get("phase", phase0) == phase0):
+                if requested_at - _HOT_CACHE["ts"] < _HOT_TTL:
+                    return cached0
+                if not _HOT_BG_REFRESHING:
+                    _HOT_BG_REFRESHING = True
+                    threading.Thread(target=_bg_refresh_hot_ranks, daemon=True, name="hot-ranks-bg").start()
+                return cached0
     # Clock readings can repeat; only a new result proves another request refreshed the cache.
     with _HOT_LOCK:
         observed = _HOT_CACHE["data"]

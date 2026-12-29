@@ -162,3 +162,32 @@ def test_api_kline_exposes_float_shares_and_weekly_turns(tmp_path, monkeypatch):
     st_idx, payload_idx = _asgi_get("/api/kline/sh.000001", "interval=%E6%97%A5%E7%BA%BF&end=2026-12-22")
     assert st_idx == 200
     assert payload_idx["float_shares"] is None
+
+
+def test_api_kline_limit_truncates_payload_preserving_total_count(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "CACHE_DB", tmp_path / "kline_limit.sqlite3")
+    monkeypatch.setattr(db, "_CACHE_INIT_PATH", None)
+    db._invalidate_status_cache()
+    db._init_cache()
+    dates = pd.bdate_range("2026-09-01", periods=70)
+    db._cache_write(pd.DataFrame([
+        {"code": "sh.600519", "date": d.strftime("%Y-%m-%d"), "open": 100.0, "high": 102.0, "low": 99.0,
+         "close": 101.0, "volume": 1000000.0, "amount": 101000000.0, "turn": 1.0, "pctChg": 0.5, "isST": "0",
+         "turn_source": "腾讯行情"}
+        for d in dates
+    ]))
+    monkeypatch.setattr(sync, "fetch_kline_history", lambda *a, **k: None)
+    monkeypatch.setattr(sync, "fetch_intraday_minute", lambda *a, **k: None)
+    monkeypatch.setattr(sync, "fetch_kline_daily_stats", lambda *a, **k: {})
+    monkeypatch.setattr(web_server, "_verified_daily_close", lambda *a, **k: None)
+    end = dates[-1].strftime("%Y-%m-%d")
+
+    st, payload = _asgi_get("/api/kline/sh.600519", f"interval=%E6%97%A5%E7%BA%BF&end={end}&limit=60")
+    assert st == 200
+    assert payload["bar_count"] == 60
+    assert payload["total_bar_count"] == 70
+    assert payload["truncated"] is True
+    assert payload["bars"][-1]["time"] == end
+
+    st_bad, _ = _asgi_get("/api/kline/sh.600519", f"interval=%E6%97%A5%E7%BA%BF&end={end}&limit=10")
+    assert st_bad == 400

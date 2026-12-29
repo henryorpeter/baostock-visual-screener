@@ -20,6 +20,7 @@ def hot_env(monkeypatch, tmp_path):
     monkeypatch.setattr(db, "CACHE_DB", tmp_path / "hot.sqlite3")
     monkeypatch.setattr(db, "_CACHE_INIT_PATH", None)
     monkeypatch.setattr(sync, "_HOT_CACHE", {"ts": 0., "day": "", "data": None})
+    monkeypatch.setattr(sync, "_HOT_BG_REFRESHING", False)
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -149,3 +150,24 @@ def test_simultaneous_refreshes_share_one_upstream_scan(hot_env, monkeypatch, fo
         assert first.result() is second.result()
     assert sync.fetch_hot_ranks() is first.result()
     assert len(calls) == 1
+
+
+def test_expired_warm_cache_returns_immediately_and_refreshes_in_background(hot_env, monkeypatch):
+    now_t = [100.0]
+    monkeypatch.setattr(sync.time, "monotonic", lambda: now_t[0])
+    initial = sync.fetch_hot_ranks(force=True)
+    refreshed = threading.Event()
+    def next_ths(*args):
+        refreshed.set()
+        return [{"rank": 5, "code": CODE, "name": "常山北明", "concepts": ["华为概念"]}]
+    monkeypatch.setattr(sync, "_fetch_ths_hot", next_ths)
+    now_t[0] = 200.0  # past _HOT_TTL
+    fast = sync.fetch_hot_ranks(force=False)
+    assert fast is initial
+    assert refreshed.wait(3)
+    for _ in range(50):
+        if sync._HOT_CACHE["data"] is not initial:
+            break
+        threading.Event().wait(0.02)
+    assert sync._HOT_CACHE["data"] is not initial
+    assert sync._HOT_CACHE["data"]["ths"][0]["rank"] == 5

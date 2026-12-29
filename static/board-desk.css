@@ -253,6 +253,39 @@
   overflow-y: auto;
 }
 
+@media (min-width: 961px) {
+  #view-paper .pt-wrap:has(.pt-subdesk:not(.hidden)):not(:has(.pt-subdesk:not(.hidden) .sd-settings)) {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    padding-bottom: 14px;
+  }
+
+  #view-paper .pt-wrap:has(.pt-subdesk:not(.hidden)):not(:has(.pt-subdesk:not(.hidden) .sd-settings)) .pt-subdesk:not(.hidden) {
+    flex: 1;
+    min-height: 0;
+  }
+
+  #view-paper .pt-wrap:has(.pt-subdesk:not(.hidden)):not(:has(.pt-subdesk:not(.hidden) .sd-settings)) .sd-grid {
+    flex: 1;
+    min-height: 0;
+    align-items: stretch;
+  }
+
+  #view-paper .pt-wrap:has(.pt-subdesk:not(.hidden)):not(:has(.pt-subdesk:not(.hidden) .sd-settings)) .sd-panel {
+    min-height: 0;
+    height: 100%;
+  }
+
+  #view-paper .pt-wrap:has(.pt-subdesk:not(.hidden)):not(:has(.pt-subdesk:not(.hidden) .sd-settings)) .sd-table-wrap,
+  #view-paper .pt-wrap:has(.pt-subdesk:not(.hidden)):not(:has(.pt-subdesk:not(.hidden) .sd-settings)) .sd-cand-list {
+    flex: 1;
+    min-height: 0;
+    max-height: none;
+  }
+}
+
 .sd-cand-card {
   padding: 10px 12px;
   border-radius: 8px;

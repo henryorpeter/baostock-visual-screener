@@ -10217,8 +10217,6 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
 /* Paper desk: restrained surfaces, clear numerical hierarchy. */
 .pt-workspace-head { display:flex; align-items:center; justify-content:space-between; gap:20px; padding:0 2px 2px; }
 .pt-workspace-head h1 { margin:0; font-size:22px; font-weight:650; letter-spacing:-.025em; }
-.pt-workspace-mark { display:flex; align-items:center; gap:8px; font-size:12px; color:var(--text-secondary); padding:8px 12px; border:1px solid var(--border); border-radius:8px; background:var(--bg-panel); white-space:nowrap; }
-.pt-workspace-mark svg { width:16px; height:16px; color:var(--accent); }
 .pt-command-bar { overflow:hidden; }
 .pt-picks-panel > .pt-panel-head .pt-panel-title-group { flex-direction:column; align-items:flex-start; }
 .pt-pick-source { font-size:12px; line-height:1.7; color:var(--text-secondary); overflow-wrap:anywhere; }
@@ -10265,8 +10263,6 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   .pt-wrap { padding:16px 12px 80px; gap:8px; }
   .pt-workspace-head { align-items:flex-start; }
   .pt-workspace-head h1 { font-size:23px; }
-  .pt-workspace-mark { padding:7px; font-size:11px; }
-  .pt-workspace-mark svg { display:none; }
   .pt-cmd-hero { padding:22px 20px; }
   .pt-equity-big { font-size:34px; }
   .pt-cmd-stats { grid-template-columns:repeat(2,minmax(0,1fr)); padding:16px; gap:16px; }

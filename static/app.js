@@ -1270,6 +1270,10 @@
       const bars = state.klineData?.bars || [];
       const defaultSpan = state.interval === "月线" ? 140 : 110;
       if (!state.isFullZoom) {
+        if (state.klineData?.truncated && state.currentCode) {
+          loadKline(state.currentCode, state.currentName, { fullHistory: true, fitAll: true });
+          return;
+        }
         state.chart.timeScale().fitContent();
         if (hasProjectionDraw()) state.chart.timeScale().scrollToPosition(14, false);
         state.isFullZoom = true;
@@ -5539,7 +5543,7 @@
     state.chartResizeObs.observe(mount);
   }
 
-  async function loadKline(code, name) {
+  async function loadKline(code, name, opts = {}) {
     const seq = ++state.klineReqSeq;
     const interval = state.interval;
     state.klineData = null;
@@ -5548,13 +5552,23 @@
 
     const start = state.klineRange?.start || state.startDate;
     const end = state.klineRange?.end || marketToday();
-    const memKey = `${code}|${interval}|${start}|${end}`;
-    const cached = typeof getKlineMemCache === "function" ? getKlineMemCache(memKey) : null;
+    const wantLimit = (!opts.fullHistory && !state.isFullZoom && (interval === "日线" || interval === "周线")) ? 600 : 0;
+    const fullKey = `${code}|${interval}|${start}|${end}|all`;
+    const memKey = wantLimit ? `${code}|${interval}|${start}|${end}|${wantLimit}` : fullKey;
+    const cached = typeof getKlineMemCache === "function" ? (getKlineMemCache(fullKey) || (wantLimit ? getKlineMemCache(memKey) : null)) : null;
+    const applyFitAll = () => {
+      if (!opts.fitAll || !state.chart) return;
+      state.chart.timeScale().fitContent();
+      if (hasProjectionDraw()) state.chart.timeScale().scrollToPosition(14, false);
+      state.isFullZoom = true;
+      syncKlineZoomUI();
+    };
     if (cached) {
       state.klineData = cached;
       state.currentName = cached.name || name || code;
       renderTickerStrip(cached);
       renderChart(cached);
+      applyFitAll();
       const diagInterval = (interval === "日线" || interval === "周线" || interval === "月线") ? interval : (interval === "年K" ? "月线" : "日线");
       loadDiagnosis(code, diagInterval, false);
       return;
@@ -5565,16 +5579,20 @@
     setChartLoading(true);
 
     const qs = new URLSearchParams({ interval: state.interval, start, end });
+    if (wantLimit) qs.set("limit", String(wantLimit));
 
     try {
       const data = await apiJson(`/api/kline/${encodeURIComponent(code)}?${qs.toString()}`, { signal: state.stockAbortCtrl?.signal }, 15000);
       if (seq !== state.klineReqSeq || interval !== state.interval || code !== state.currentCode) return;
       if (data.code !== code || !Array.isArray(data.bars)) throw new Error("K 线行情返回数据无效");
-      if (data.bars.length && typeof putKlineMemCache === "function") putKlineMemCache(memKey, data);
+      if (data.bars.length && typeof putKlineMemCache === "function") {
+        putKlineMemCache(data.truncated ? memKey : fullKey, data);
+      }
       state.klineData = data;
       state.currentName = data.name || name || code;
       renderTickerStrip(data);
       renderChart(data);
+      applyFitAll();
       const warning = data.data_warnings?.find(item => !item.includes("采用已取得的周期快照"));
       if (warning) showToast(dataNotice(warning) || "部分行情暂不可用，当前展示可用数据。", true);
       const diagInterval = (interval === "日线" || interval === "周线" || interval === "月线") ? interval : (interval === "年K" ? "月线" : "日线");
@@ -5725,7 +5743,10 @@
       if (bars.length > 0) {
         const d0 = isMinK ? String(bars[0].time_label || "").slice(5, 16) : String(bars[0].time).slice(0, 7);
         const d1 = isMinK ? String(bars[bars.length - 1].time_label || "").slice(5, 16) : String(bars[bars.length - 1].time).slice(0, 7);
-        metaEl.textContent = `${bars.length} 根 · ${d0}~${d1}`;
+        const countText = (data.truncated && data.total_bar_count > bars.length)
+          ? `${bars.length}/${data.total_bar_count} 根`
+          : `${bars.length} 根`;
+        metaEl.textContent = `${countText} · ${d0}~${d1}`;
       } else {
         metaEl.textContent = "";
       }

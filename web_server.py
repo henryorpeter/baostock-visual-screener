@@ -1032,6 +1032,11 @@ async def api_kline(request):
     end_str = (request.query_params.get("end") or today_str).strip()
     if not _valid_date_str(end_str):
         return JSONResponse({"error": "截止日期格式无效，请使用 YYYY-MM-DD"}, status_code=400)
+    bar_limit, limit_err = _parse_bounded_int(
+        request.query_params.get("limit"), None, 60, 20000, "limit", clamp=False,
+    )
+    if limit_err:
+        return JSONResponse({"error": limit_err}, status_code=400)
 
     data_warnings = []
 
@@ -1320,6 +1325,9 @@ async def api_kline(request):
         "quote_time": quote_time,
     }
     _cache_analysis_put(code, interval, end_str, name, ticker_payload, analysis, version)
+    total_bar_count = len(bars)
+    if bar_limit is not None and total_bar_count > bar_limit:
+        bars = bars[-bar_limit:]
     return JSONResponse({
         "code": code,
         "name": name,
@@ -1328,6 +1336,8 @@ async def api_kline(request):
         "history_source_label": history_source_label,
         "data_warnings": data_warnings,
         "bar_count": len(bars),
+        "total_bar_count": total_bar_count,
+        "truncated": len(bars) < total_bar_count,
         "float_shares": float_shares,
         "in_watchlist": code in wl_codes,
         "ticker": ticker_payload,
@@ -2536,8 +2546,8 @@ async def _handle_unexpected_error(_request, exc):
     return JSONResponse({"error": "服务器内部错误，请稍后重试"}, status_code=500)
 
 
-_GZIP_FAST = [Middleware(GZipMiddleware, minimum_size=1024, compresslevel=2)]
-_GZIP_STATIC = [Middleware(GZipMiddleware, minimum_size=1024, compresslevel=3)]
+_GZIP_FAST = [Middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)]
+_GZIP_STATIC = [Middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)]
 
 routes = [
     Route("/", api_index, middleware=_GZIP_STATIC),
@@ -2644,7 +2654,7 @@ class _SecurityMiddleware:
                     raw_hdrs.append((b"cache-control", b"no-store"))
                 elif req_path.startswith("/static/") and b"cache-control" not in present:
                     qs = scope.get("query_string", b"")
-                    if b"v=" in qs or "lightweight-charts" in req_path:
+                    if b"v=" in qs or "lightweight-charts" in req_path or "/vendor/" in req_path:
                         raw_hdrs.append((b"cache-control", b"public, max-age=31536000, immutable"))
                 message = {**message, "headers": raw_hdrs}
             await send(message)
