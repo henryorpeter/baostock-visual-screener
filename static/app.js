@@ -617,7 +617,7 @@
   }
 
   function syncBackButton() {
-    const labels = { auction: "竞价", leaders: "龙头", market: "盘面", live: "直播", paper: "交易台", hot: "热榜" };
+    const labels = { auction: "竞价", arbitrage: "套利", leaders: "龙头", market: "盘面", live: "直播", paper: "交易台", hot: "热榜" };
     const backBtn = $("btnBackHot");
     if (!backBtn) return;
     backBtn.classList.toggle("hidden", !labels[state.openedFromView]);

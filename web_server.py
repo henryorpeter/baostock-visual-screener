@@ -40,6 +40,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 import uvicorn
 
+import arbitrage
 import board_trader
 import charts
 import db
@@ -1689,6 +1690,46 @@ async def api_stock_flow(request):
     return JSONResponse(data)
 
 
+async def api_arbitrage_tail_buy(request):
+    """14:30 尾盘精选雷达（隔夜套利候选池）。"""
+    mode = str(request.query_params.get("mode", "standard")).strip().lower()
+    if mode not in ("standard", "relaxed"):
+        mode = "standard"
+    exclude_kcb = str(request.query_params.get("exclude_kcb", "0")).strip().lower() in ("1", "true", "yes")
+    force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
+    data = await system_ops.COALESCER.run(
+        ("arb_tail_buy", mode, exclude_kcb),
+        lambda: asyncio.to_thread(arbitrage.fetch_tail_buy_radar, mode=mode, exclude_kcb=exclude_kcb, force=force),
+        ttl_seconds=0.0,
+        bypass=force,
+    )
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+async def api_arbitrage_catchup(request):
+    """龙头涨停 → 同题材弹性补涨扫描器。"""
+    force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
+    data = await system_ops.COALESCER.run(
+        ("arb_catchup",),
+        lambda: asyncio.to_thread(arbitrage.fetch_limit_catchup, force=force),
+        ttl_seconds=0.0,
+        bypass=force,
+    )
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+async def api_arbitrage_cbond(request):
+    """可转债债股联动 T+0 + 双低轮动榜。"""
+    force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
+    data = await system_ops.COALESCER.run(
+        ("arb_cbond",),
+        lambda: asyncio.to_thread(arbitrage.fetch_cbond_arbitrage, force=force),
+        ttl_seconds=0.0,
+        bypass=force,
+    )
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
 async def api_review(request):
     kind = request.path_params["kind"]
     if kind == "ipo-calendar":
@@ -2690,6 +2731,9 @@ routes = [
     Route("/api/system/hithink", api_system_hithink_get, methods=["GET"]),
     Route("/api/system/hithink", api_system_hithink_post, methods=["POST"]),
     Route("/api/system/hithink/test", api_system_hithink_test, methods=["POST"]),
+    Route("/api/arbitrage/tail-buy", api_arbitrage_tail_buy, methods=["GET"], middleware=_GZIP_FAST),
+    Route("/api/arbitrage/catchup", api_arbitrage_catchup, methods=["GET"], middleware=_GZIP_FAST),
+    Route("/api/arbitrage/cbond", api_arbitrage_cbond, methods=["GET"], middleware=_GZIP_FAST),
     Route("/api/news/topics", api_news_topics, methods=["GET"], middleware=_GZIP_FAST),
     Route("/api/news/flash", api_news_flash, methods=["GET"], middleware=_GZIP_FAST),
     Route("/api/news/article", api_news_article, methods=["GET"], middleware=_GZIP_FAST),
