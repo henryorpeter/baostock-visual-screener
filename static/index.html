@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=272" />
+  <link rel="stylesheet" href="/static/app.css?v=274" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=182" />
   <link rel="stylesheet" href="/static/system-health.css?v=3" />
   <link rel="stylesheet" href="/static/board-desk.css?v=7" />
@@ -14,7 +14,7 @@
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=265" defer></script>
+  <script src="/static/app.js?v=266" defer></script>
   <script src="/static/review-toolbox.js?v=176" defer></script>
   <script src="/static/market-live.js?v=7" defer></script>
   <script src="/static/system-health.js?v=6" defer></script>
@@ -376,11 +376,13 @@
             </div>
 
             <div class="tb-intraday-meta hidden" id="intradayToolbarMeta">
+              <div class="tb-intraday-btns" role="group" aria-label="分时显示开关">
+                <button class="tb-reset active" id="btnToggleIntradayT" type="button" title="显示或隐藏分时做T低吸/高抛点、日内极值与秒级盘口预警">做T</button>
+                <button class="tb-reset active" id="btnToggleAuction" type="button" title="显示或隐藏左侧 09:15~09:25 集合竞价子图">隐藏竞价</button>
+                <button class="tb-reset active" id="btnToggleBook" type="button" title="显示或隐藏右侧五档买卖盘口与成交明细">隐藏盘口</button>
+                <button class="tb-reset" id="btnRefreshIntraday" type="button" title="立即刷新实时分时">刷新</button>
+              </div>
               <span class="tb-range-meta mono" id="intradayInfoText">当日实时分时 · 蓝线现价 / 黄线均价</span>
-              <button class="tb-reset active" id="btnToggleIntradayT" type="button" title="显示或隐藏分时做T低吸/高抛点、日内极值与秒级盘口预警">做T</button>
-              <button class="tb-reset active" id="btnToggleAuction" type="button" title="显示或隐藏左侧 09:15~09:25 集合竞价子图">隐藏竞价</button>
-              <button class="tb-reset active" id="btnToggleBook" type="button" title="显示或隐藏右侧五档买卖盘口与成交明细">隐藏盘口</button>
-              <button class="tb-reset" id="btnRefreshIntraday" type="button" title="立即刷新实时分时">刷新</button>
             </div>
 
             <div class="tb-end" id="klineEndWrap">

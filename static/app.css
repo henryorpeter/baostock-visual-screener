@@ -2807,6 +2807,84 @@ button.watch-preview > span:last-child { color: var(--text-secondary); font-size
   margin-left: auto;
 }
 
+.tb-intraday-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* 分时模式桌面工具栏：Flex 双行独立排版（第1行周期+操作按钮，第2行信息吃满剩余宽度+右标签），零截断零留白 */
+.chart-toolbar.is-intraday {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  row-gap: 0;
+  column-gap: 10px;
+  padding: 6px 12px;
+}
+
+.chart-toolbar.is-intraday::after {
+  content: "";
+  order: 5;
+  flex: 0 0 100%;
+  height: 0;
+}
+
+.chart-toolbar.is-intraday > #intervalGroup {
+  order: 1;
+  flex: 0 0 auto;
+}
+
+.chart-toolbar.is-intraday > .tb-intraday-meta:not(.hidden) {
+  display: contents;
+}
+
+.chart-toolbar.is-intraday .tb-intraday-btns {
+  order: 2;
+  margin-left: auto;
+  padding-right: 10px;
+  border-right: 1px solid var(--border);
+}
+
+.chart-toolbar.is-intraday .tb-intraday-btns .tb-reset {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 5px;
+  font-size: 11.5px;
+}
+
+.chart-toolbar.is-intraday > .toolbar-actions {
+  order: 3;
+  flex: 0 0 auto;
+}
+
+.chart-toolbar.is-intraday #intradayInfoText {
+  order: 10;
+  flex: 1 1 0%;
+  min-width: 240px;
+  margin-top: 6px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  white-space: normal;
+}
+
+.chart-toolbar.is-intraday > .ticker-tags {
+  order: 11;
+  flex: 0 0 auto;
+  margin-left: auto;
+  margin-top: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+.chart-toolbar.is-intraday > .ticker-tags:empty {
+  display: none;
+}
+
 .tb-end {
   margin-left: auto;
   display: inline-flex;
@@ -10565,8 +10643,9 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   .tf-sum-item > .tf-sum-k:last-child { white-space: nowrap; font-size: 10px; }
   .tf-sum-ratio-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-  .tb-intraday-meta { width: 100%; margin-left: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
-  .tb-intraday-meta .tb-range-meta { grid-column: 1 / -1; font-size: 11px; line-height: 1.6; }
+  .tb-intraday-meta { width: 100%; margin-left: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .tb-intraday-btns { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; width: 100%; }
+  .tb-intraday-meta .tb-range-meta { grid-column: 1 / -1; font-size: 11px; line-height: 1.6; white-space: normal; }
   .chart-toolbar .tb-reset { min-height: 32px; }
   .tb-end { width: 100%; flex-wrap: wrap; }
   .tb-end .tb-range-meta { flex: 1; min-width: 0; }
@@ -10593,6 +10672,14 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
   #view-terminal .chart-toolbar .toolbar-action { width:100%; min-width:0; height:36px; padding:0 4px; font-size:12px; gap:3px; }
   #view-terminal .chart-toolbar .toolbar-actions > .popover-anchor { min-width:0; }
   #view-terminal .chart-toolbar :is(.tb-intraday-meta, .tb-end, .ticker-tags) { grid-column:1 / -1; width:100%; min-width:0; }
+  .chart-toolbar.is-intraday { display:grid; grid-template-columns:1.25fr 1fr; row-gap:6px; column-gap:8px; }
+  .chart-toolbar.is-intraday::after { content:none; display:none; }
+  .chart-toolbar.is-intraday > #intervalGroup,
+  .chart-toolbar.is-intraday > .toolbar-actions { order:0; }
+  #view-terminal .chart-toolbar.is-intraday > .tb-intraday-meta:not(.hidden) { display:grid; grid-template-columns:minmax(0, 1fr); gap:6px; grid-column:1 / -1; }
+  #view-terminal .chart-toolbar.is-intraday .tb-intraday-btns { order:0; margin-left:0; display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:6px; width:100%; padding-right:0; border-right:0; }
+  #view-terminal .chart-toolbar.is-intraday #intradayInfoText { order:0; flex:none; min-width:0; margin-top:0; white-space:normal; font-size:11px; line-height:1.5; }
+  #view-terminal .chart-toolbar.is-intraday > .ticker-tags { order:0; margin-left:0; margin-top:0; grid-column:1 / -1; }
   #view-terminal .chart-toolbar .ticker-tags { display:flex; flex-wrap:nowrap; overflow-x:auto; gap:6px; padding:1px 0; }
   #view-terminal .chart-toolbar .tb-scroll-hint { display:none; }
   #view-terminal .chart-toolbar :is(.tb-btn, .ind-chip):focus-visible { outline:2px solid var(--text-secondary); outline-offset:-2px; }

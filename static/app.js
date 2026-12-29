@@ -3509,6 +3509,7 @@
     $("btnToggleChipPeak")?.classList.toggle("hidden", !isCyqInterval());
     $("klineEndWrap").classList.toggle("hidden", isLine || isMinK);
     $("intradayToolbarMeta").classList.toggle("hidden", !isMin);
+    $("chartToolbar")?.classList.toggle("is-intraday", isMin);
     $("klineZoomControls").classList.toggle("hidden", isLine || !state.chart);
   }
 
@@ -4881,28 +4882,35 @@
   }
 
   function formatIntradayInfoLine(data, built, tAnalysis = null) {
-    const liveTxt = data.phase === "auction" ? `集合竞价 ${data.quote_time || "行情更新中"} · 开盘后自动显示分时` : data.is_live ? `盘中实时 ${data.quote_time} · 盘口1秒刷新` : `${data.date} 分时回顾`;
+    const parts = [];
+    if (data.phase === "auction") {
+      parts.push(`集合竞价 ${data.quote_time || "行情更新中"}`);
+    } else if (data.is_live) {
+      parts.push(`盘中 ${(data.quote_time || "").slice(0, 5)} · 1秒刷新`);
+    } else {
+      parts.push("分时回顾");
+    }
     const aucLast = built.aucPts.length ? built.aucPts[built.aucPts.length - 1] : null;
-    const aucAmtTxt =
-      aucLast && aucLast.amt > 0
-        ? ` · 竞价 ${fmtNum(aucLast.price, 2)}(${fmtPct(aucLast.pct)}) ${
-            aucLast.amt >= 1e8 ? (aucLast.amt / 1e8).toFixed(2) + "亿" : Math.round(aucLast.amt / 1e4) + "万"
-          }`
-        : "";
-    const limTxt =
-      built.limitUp && built.limitDown
-        ? ` · 涨停 ${fmtNum(built.limitUp, 2)} / 跌停 ${fmtNum(built.limitDown, 2)}`
-        : "";
-    const tBuyTxt = (state.showIntradayT && tAnalysis?.buyRatio !== null && tAnalysis?.buyRatio !== undefined)
-      ? ` · 主买 ${Math.round(tAnalysis.buyRatio * 100)}%`
-      : "";
-    const tSpreadTxt = (state.showIntradayT && tAnalysis?.tSpreadPct > 0)
-      ? ` · 参考T ${fmtNum(tAnalysis.tSpreadPct, 2)}%`
-      : "";
-    const tTxt = (state.showIntradayT && tAnalysis?.regime)
-      ? ` · ${tAnalysis.regime.label} · 距均线 ${fmtPct(tAnalysis.curBiasPct)} · 振幅 ${fmtNum(tAnalysis.ampPct, 1)}%${tBuyTxt}${tSpreadTxt}`
-      : "";
-    return `${liveTxt}${aucAmtTxt} · 昨收 ${fmtNum(built.prevClose, 2)}${limTxt}${tTxt}`;
+    if (aucLast && aucLast.amt > 0) {
+      const amtTxt = aucLast.amt >= 1e8 ? `${(aucLast.amt / 1e8).toFixed(2)}亿` : `${Math.round(aucLast.amt / 1e4)}万`;
+      parts.push(`竞价 ${fmtNum(aucLast.price, 2)}(${fmtPct(aucLast.pct)}) ${amtTxt}`);
+    }
+    if (built.limitUp && built.limitDown) {
+      parts.push(`涨跌停 ${fmtNum(built.limitUp, 2)} / ${fmtNum(built.limitDown, 2)}`);
+    }
+    if (state.showIntradayT && tAnalysis?.regime) {
+      parts.push(tAnalysis.regime.label);
+      parts.push(`距均线 ${fmtPct(tAnalysis.curBiasPct)}`);
+      const curPx = finiteNumber(data?.ticker?.close);
+      const isSealedNow = curPx !== null && ((built.limitUp > 0 && curPx >= built.limitUp - 0.005) || (built.limitDown > 0 && curPx <= built.limitDown + 0.005));
+      if (!isSealedNow && tAnalysis.buyRatio !== null && tAnalysis.buyRatio !== undefined) {
+        parts.push(`主买 ${Math.round(tAnalysis.buyRatio * 100)}%`);
+      }
+      if (tAnalysis.tSpreadPct > 0) {
+        parts.push(`参考T ${fmtNum(tAnalysis.tSpreadPct, 2)}%`);
+      }
+    }
+    return parts.join(" · ");
   }
 
   function drawAuctionCanvas(ctx) {
@@ -5355,7 +5363,9 @@
     ctx.builtMeta = { aucPts: built.aucPts, prevClose: built.prevClose, limitUp: built.limitUp, limitDown: built.limitDown };
     ctx.tBase = computeIntradayTBase(data);
     ctx.tAnalysis = applyIntradayTLive(ctx.tBase, data, lob);
-    $("intradayInfoText").textContent = formatIntradayInfoLine(data, ctx.builtMeta, ctx.tAnalysis);
+    const infoTxt = formatIntradayInfoLine(data, ctx.builtMeta, ctx.tAnalysis);
+    const infoEl = $("intradayInfoText");
+    if (infoEl) { infoEl.textContent = infoTxt; infoEl.title = infoTxt; }
     updateIntradaySeries(ctx.priceSeries, built.priceData);
     updateIntradaySeries(ctx.avgSeries, built.avgData);
     updateIntradaySeries(ctx.volSeries, built.volData);
@@ -5534,7 +5544,11 @@
     if (recomputeBase || !ctx.tBase) ctx.tBase = computeIntradayTBase(data);
     ctx.tAnalysis = applyIntradayTLive(ctx.tBase, data, liveOb);
     const infoEl = $("intradayInfoText");
-    if (infoEl && ctx.builtMeta) infoEl.textContent = formatIntradayInfoLine(data, ctx.builtMeta, ctx.tAnalysis);
+    if (infoEl && ctx.builtMeta) {
+      const infoTxt = formatIntradayInfoLine(data, ctx.builtMeta, ctx.tAnalysis);
+      infoEl.textContent = infoTxt;
+      infoEl.title = infoTxt;
+    }
     ctx.tPrimitive?.requestUpdate();
   }
 
@@ -5748,7 +5762,9 @@
       ctx.tPrimitive = createIntradayTPrimitive(chart, ctx.priceSeries, ctx);
       ctx.priceSeries.attachPrimitive(ctx.tPrimitive);
     }
-    $("intradayInfoText").textContent = formatIntradayInfoLine(data, ctx.builtMeta, ctx.tAnalysis);
+    const infoTxt = formatIntradayInfoLine(data, ctx.builtMeta, ctx.tAnalysis);
+    const infoEl = $("intradayInfoText");
+    if (infoEl) { infoEl.textContent = infoTxt; infoEl.title = infoTxt; }
     state.intradayCtx = ctx;
 
     // 昨收虚线基准 + 涨停天花板 / 跌停地板红绿硬边界
