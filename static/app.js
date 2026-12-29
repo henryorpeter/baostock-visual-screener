@@ -7209,7 +7209,8 @@
   function scheduleHotRefresh() {
     stopHotPolling();
     if (document.hidden || !hotViewVisible()) return;
-    state.hotTimer = setTimeout(() => loadHotRanks(false), !state.hotData || state.hotData.stale ? 5000 : 30000);
+    const partial = Boolean(Object.keys(state.hotData?.source_errors || {}).length);
+    state.hotTimer = setTimeout(() => loadHotRanks(false), !state.hotData || state.hotData.stale || partial ? 5000 : 30000);
   }
 
   async function loadHotRanks(force = false) {
@@ -7815,9 +7816,13 @@
     }
     if (!rows.length) {
       if (state.miniIntraRoot === tbody) stopHotMiniObserver();
-      tbody.innerHTML = `<tr><td colspan="8" class="hot-empty">${
-        state.hotQuery ? "未匹配到符合条件的热榜股票" : "暂无热榜数据，请稍后刷新"
-      }</td></tr>`;
+      const partialErr = Object.keys(state.hotData?.source_errors || {}).length > 0;
+      const emptyMsg = state.hotQuery
+        ? "未匹配到符合条件的热榜股票"
+        : (state.hotBoard === "dual" && partialErr)
+          ? "部分榜单暂不可用，暂无法计算双榜共振，5 秒后自动重试（可先切到「热度榜」查看）"
+          : "暂无热榜数据，请稍后刷新";
+      tbody.innerHTML = `<tr><td colspan="8" class="hot-empty">${emptyMsg}</td></tr>`;
       return;
     }
 

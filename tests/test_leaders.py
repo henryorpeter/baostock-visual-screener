@@ -738,3 +738,37 @@ def test_radar_reuse_only_fetches_missing_quotes_and_rejects_counter_reset(monke
     radar._last_quotes[code] = q
     radar._quotes_at -= 5
     assert sync._leader_quotes({code}, q['date'], True) == {} and requests[-1] == [code]
+
+
+def test_exchange_role_merges_duplicate_stock_across_mainline_themes(monkeypatch):
+    symbols = ['002212', '000881', '000882', '000991', '000992']
+    pools = {
+        '20261211': [
+            pool_row('002212', n='天融信', lbc=4, hs=19.84, fbt=93500, lbt=93500),
+            pool_row('000881', n='样本A1', lbc=1, hs=12.0),
+            pool_row('000882', n='样本A2', lbc=1, hs=12.0),
+            pool_row('000991', n='样本B1', lbc=1, hs=12.0),
+            pool_row('000992', n='样本B2', lbc=1, hs=12.0),
+        ],
+        '20261210': [
+            pool_row('002212', n='天融信', lbc=3, hs=15.0),
+            pool_row('000881', n='样本A1', lbc=1, hs=12.0),
+            pool_row('000882', n='样本A2', lbc=1, hs=12.0),
+            pool_row('000991', n='样本B1', lbc=1, hs=12.0),
+            pool_row('000992', n='样本B2', lbc=1, hs=12.0),
+        ],
+    }
+    market(monkeypatch, pools, {'sz.' + c: quote(c, volume=75000000, outer_vol=45000000, inner_vol=30000000) for c in symbols})
+    monkeypatch.setattr(sync, '_fetch_leader_themes', lambda ds, *a: {
+        'sz.002212': dict(reason='AI安全+网络安全', themes=['AI安全', '网络安全'], source_date=ds, board_type='换手板'),
+        'sz.000881': dict(reason='AI安全', themes=['AI安全'], source_date=ds, board_type='换手板'),
+        'sz.000882': dict(reason='AI安全', themes=['AI安全'], source_date=ds, board_type='换手板'),
+        'sz.000991': dict(reason='网络安全', themes=['网络安全'], source_date=ds, board_type='换手板'),
+        'sz.000992': dict(reason='网络安全', themes=['网络安全'], source_date=ds, board_type='换手板'),
+    })
+    data = sync._build_market_leaders(2, True)
+    ex_group = next(g for g in data['role_groups'] if g['key'] == 'exchange')
+    assert [c['code'] for c in ex_group['candidates']] == ['sz.002212']
+    cand = ex_group['candidates'][0]
+    assert set(cand['theme'].split(' / ')) == {'AI安全', '网络安全'}
+    assert len(cand['evidence']) == len(set(cand['evidence']))

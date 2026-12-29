@@ -171,3 +171,21 @@ def test_expired_warm_cache_returns_immediately_and_refreshes_in_background(hot_
         threading.Event().wait(0.02)
     assert sync._HOT_CACHE["data"] is not initial
     assert sync._HOT_CACHE["data"]["ths"][0]["rank"] == 5
+
+
+def test_fetch_em_hot_retries_once_on_stale_connection(monkeypatch):
+    import requests
+    calls = []
+    class FakeResp:
+        def raise_for_status(self): pass
+        def json(self): return {"data": [{"sc": "SZ000158", "rk": 1, "hisRc": 2}]}
+    class FakeSession:
+        def post(self, url, **kw):
+            calls.append(kw.get("headers", {}))
+            if len(calls) == 1:
+                raise requests.ConnectionError("RemoteDisconnected")
+            return FakeResp()
+    monkeypatch.setattr(sync, "_http_session", lambda: FakeSession())
+    rows = sync._fetch_em_hot(10)
+    assert len(calls) == 2 and calls[1].get("Connection") == "close"
+    assert rows and rows[0]["code"] == CODE and rows[0]["rank"] == 1

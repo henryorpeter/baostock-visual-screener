@@ -6479,21 +6479,32 @@ def _fetch_ths_hot(limit=100):
 
 
 def _fetch_em_hot(limit=100):
-    """拉取东方财富人气热榜（前 100 名及排名变动）。"""
+    """拉取东方财富人气热榜（前 100 名及排名变动；POST 遇断连自动新连接重试一次）。"""
     session = _http_session()
-    resp = session.post(
-        "https://emappdata.eastmoney.com/stockrank/getAllCurrentList",
-        json={
-            "appId": "appId01",
-            "globalId": "786e4c21-70dc-435a-93bb-38",
-            "marketType": "",
-            "pageNo": 1,
-            "pageSize": max(100, limit),
-        },
-        headers={"Referer": "https://guba.eastmoney.com/rank/"},
-        timeout=6,
-    )
-    resp.raise_for_status()
+    body = {
+        "appId": "appId01",
+        "globalId": "786e4c21-70dc-435a-93bb-38",
+        "marketType": "",
+        "pageNo": 1,
+        "pageSize": max(100, limit),
+    }
+    resp = None
+    for attempt in range(2):
+        hdrs = {"Referer": "https://guba.eastmoney.com/rank/"}
+        if attempt > 0:
+            hdrs["Connection"] = "close"
+        try:
+            resp = session.post(
+                "https://emappdata.eastmoney.com/stockrank/getAllCurrentList",
+                json=body,
+                headers=hdrs,
+                timeout=4,
+            )
+            resp.raise_for_status()
+            break
+        except requests.RequestException:
+            if attempt == 1:
+                raise
     payload = resp.json()
     items = (payload or {}).get("data") or []
     if not isinstance(items, list):
@@ -6570,7 +6581,7 @@ def fetch_hot_ranks(force=False):
         today0, phase0 = now0.date().isoformat(), _market_phase(now0)
         with _HOT_LOCK:
             cached0 = _HOT_CACHE["data"]
-            if (cached0 is not None and not cached0.get("stale")
+            if (cached0 is not None and not cached0.get("stale") and not cached0.get("source_errors")
                     and _HOT_CACHE.get("day") == today0
                     and _HOT_CACHE.get("phase", phase0) == phase0):
                 if requested_at - _HOT_CACHE["ts"] < _HOT_TTL:
@@ -6588,7 +6599,7 @@ def fetch_hot_ranks(force=False):
         phase = _market_phase(now)
         with _HOT_LOCK:
             cached = _HOT_CACHE["data"]
-            ttl = 5 if cached and cached.get("stale") else _HOT_TTL
+            ttl = 5 if cached and (cached.get("stale") or cached.get("source_errors")) else _HOT_TTL
             if (cached is not None and _HOT_CACHE.get("day") == today
                     and _HOT_CACHE.get("phase", phase) == phase
                     and (cached is not observed or (not force and requested_at - _HOT_CACHE["ts"] < ttl))):
@@ -8737,7 +8748,7 @@ def _attach_leader_roles(result, market=None):
                     below_limit = ls.positive(q.get('limit_up')) and q['close'] < q['limit_up'] - .005
                     winner['qualified'] = (theme['active_days'] >= 2 and result['complete']
                                            and (below_limit or row.get('board_verified') is True))
-                    if row:
+                    if row and winner['role'] not in row['role_tags']:
                         row['role_tags'].append(winner['role'])
                     groups['capacity']['candidates'].append(winner)
                 continue
@@ -8757,6 +8768,27 @@ def _attach_leader_roles(result, market=None):
         groups['exchange']['notice'] = ('板型、换手与高度先确定观察对象，再核对封板质量。'
             if groups['exchange']['candidates'] else '没有板型、换手和高度均可核实的题材候选。')
         groups['capacity']['notice'] = '；'.join(capacity_notes) or '按题材库分支和当日封板成员去重，核验后比较。'
+    for key in ("exchange", "capacity"):
+        merged = {}
+        for cand in groups[key]["candidates"]:
+            code = cand.get("code")
+            existing = merged.get(code)
+            if existing is None:
+                merged[code] = dict(cand, evidence=list(cand.get("evidence") or []))
+                continue
+            themes = [t for t in str(existing.get("theme") or "").split(" / ") if t]
+            t_new = str(cand.get("theme") or "").strip()
+            if t_new and t_new not in themes:
+                themes.append(t_new)
+                existing["theme"] = " / ".join(themes)
+            if cand.get("qualified") and not existing.get("qualified"):
+                existing["qualified"] = True
+                if cand.get("role"):
+                    existing["role"] = cand["role"]
+            for ev in (cand.get("evidence") or []):
+                if ev not in existing["evidence"]:
+                    existing["evidence"].append(ev)
+        groups[key]["candidates"] = list(merged.values())
     _th_rank = {"healthy": 0, "low": 1, "hot": 2, "unknown": 3}
     for key, group in groups.items():
         if key == "exchange":
