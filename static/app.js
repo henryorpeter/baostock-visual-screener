@@ -55,7 +55,9 @@
     klineData: null,
     intradayData: null,
     fivedayData: null,
-    klineMemCache: new Map(), // LRU 客户端瞬切缓存（盘中 15s / 盘后 120s，最多 24 条）
+    klineMemCache: new Map(), // LRU 客户端瞬切缓存（盘中 15s / 盘后 10min，最多 80 条）
+    klinePrefetch: new Map(), // 悬停预加载在途 Promise 去重表
+    klinePrefetchTimer: null,
     intradayCtx: null,
     intradayTimer: null,
     intradayInFlight: false,
@@ -491,6 +493,20 @@
     const navigation = window.history.state?.krNavigation;
     applyTheme(state.theme);
     bindStaticEvents();
+    let hoverCode = "";
+    document.addEventListener("mouseover", (e) => {
+      const el = e.target?.closest?.(".stock-row[data-code], .hot-dock-item[data-code], .radar-item[data-code], tr.hot-row[data-code], .leader-stock-open[data-code], .trend-midcap-card[data-code]");
+      const code = el?.dataset?.code || "";
+      if (!code) {
+        hoverCode = "";
+        clearTimeout(state.klinePrefetchTimer);
+        return;
+      }
+      if (code === hoverCode) return;
+      hoverCode = code;
+      clearTimeout(state.klinePrefetchTimer);
+      state.klinePrefetchTimer = setTimeout(() => prefetchKline(code), 90);
+    }, { passive: true });
 
     try {
       const data = await apiJson("/api/bootstrap");
@@ -3701,10 +3717,6 @@
     $("emptyStage").classList.add("hidden");
     if (!$("homeStrategies").classList.contains("hidden")) updateDockTabsUI();
     $("chartStage").classList.remove("hidden");
-    if (state.tfOpen) {
-      if (state.tfTimer) loadTermFlow(code);
-      else toggleTermFlow(true);
-    }
     syncToolbarModeUI();
 
     // Highlight active row & topbar Shanghai Index pill
@@ -3719,16 +3731,26 @@
       el.classList.toggle("active", el.dataset.code === code);
     });
     updateWatchlistStarUI();
-    loadStockProfile(code);
+    // K 线/分时主图绝对优先独占带宽，首图落地后再异步加载板块概念/资金流/诊断
     if (state.interval === "分时") {
       await loadIntraday(code, name, false);
-      if (state.currentCode === code) loadDiagnosis(code, "日线", false);
+      if (state.currentCode !== code) return;
+      loadStockProfile(code);
+      loadDiagnosis(code, "日线", false);
     } else if (state.interval === "五日") {
       await loadFiveday(code, name);
-      if (state.currentCode === code) loadDiagnosis(code, "日线", false);
+      if (state.currentCode !== code) return;
+      loadStockProfile(code);
+      loadDiagnosis(code, "日线", false);
     } else {
       stopIntradayPolling();
       await loadKline(code, name);
+      if (state.currentCode !== code) return;
+      loadStockProfile(code);
+    }
+    if (state.tfOpen && state.currentCode === code) {
+      if (state.tfTimer) loadTermFlow(code);
+      else toggleTermFlow(true);
     }
   }
 
@@ -5295,7 +5317,7 @@
     if (!key || !data) return;
     if (state.klineMemCache.has(key)) state.klineMemCache.delete(key);
     state.klineMemCache.set(key, { ts: Date.now(), data });
-    if (state.klineMemCache.size > 24) {
+    if (state.klineMemCache.size > 80) {
       const oldest = state.klineMemCache.keys().next().value;
       if (oldest) state.klineMemCache.delete(oldest);
     }
@@ -5304,7 +5326,7 @@
   function getKlineMemCache(key) {
     const entry = state.klineMemCache.get(key);
     if (!entry) return null;
-    const ttl = entry.data?.ticker?.is_live ? 15000 : 120000;
+    const ttl = entry.data?.ticker?.is_live ? 15000 : 600000;
     if (Date.now() - entry.ts > ttl) {
       state.klineMemCache.delete(key);
       return null;
@@ -5312,6 +5334,32 @@
     state.klineMemCache.delete(key);
     state.klineMemCache.set(key, entry);
     return entry.data;
+  }
+
+  function prefetchKline(code) {
+    if (!code || document.hidden || code === state.currentCode) return;
+    const interval = state.interval;
+    if (!["日线", "周线", "月线", "年K"].includes(interval)) return;
+    if (state.klinePrefetch.size >= 2) return;
+    const start = state.klineRange?.start || state.startDate;
+    const end = state.klineRange?.end || marketToday();
+    const wantLimit = (!state.isFullZoom && (interval === "日线" || interval === "周线")) ? 600 : 0;
+    const fullKey = `${code}|${interval}|${start}|${end}|all`;
+    const memKey = wantLimit ? `${code}|${interval}|${start}|${end}|${wantLimit}` : fullKey;
+    if (getKlineMemCache(fullKey) || (wantLimit && getKlineMemCache(memKey))) return;
+    if (state.klinePrefetch.has(memKey) || state.klinePrefetch.has(fullKey)) return;
+    const qs = new URLSearchParams({ interval, start, end });
+    if (wantLimit) qs.set("limit", String(wantLimit));
+    const req = apiJson(`/api/kline/${encodeURIComponent(code)}?${qs.toString()}`, {}, 12000)
+      .then((data) => {
+        if (data?.code === code && Array.isArray(data.bars) && data.bars.length) {
+          putKlineMemCache(data.truncated ? memKey : fullKey, data);
+        }
+        return data;
+      })
+      .catch(() => null)
+      .finally(() => state.klinePrefetch.delete(memKey));
+    state.klinePrefetch.set(memKey, req);
   }
 
   async function loadFiveday(code, name) {
@@ -5582,7 +5630,12 @@
     if (wantLimit) qs.set("limit", String(wantLimit));
 
     try {
-      const data = await apiJson(`/api/kline/${encodeURIComponent(code)}?${qs.toString()}`, { signal: state.stockAbortCtrl?.signal }, 15000);
+      const inflight = state.klinePrefetch?.get(fullKey) || (wantLimit ? state.klinePrefetch?.get(memKey) : null);
+      let data = inflight ? await inflight : null;
+      if (seq !== state.klineReqSeq || interval !== state.interval || code !== state.currentCode) return;
+      if (!data) {
+        data = await apiJson(`/api/kline/${encodeURIComponent(code)}?${qs.toString()}`, { signal: state.stockAbortCtrl?.signal }, 15000);
+      }
       if (seq !== state.klineReqSeq || interval !== state.interval || code !== state.currentCode) return;
       if (data.code !== code || !Array.isArray(data.bars)) throw new Error("K 线行情返回数据无效");
       if (data.bars.length && typeof putKlineMemCache === "function") {
@@ -5743,9 +5796,7 @@
       if (bars.length > 0) {
         const d0 = isMinK ? String(bars[0].time_label || "").slice(5, 16) : String(bars[0].time).slice(0, 7);
         const d1 = isMinK ? String(bars[bars.length - 1].time_label || "").slice(5, 16) : String(bars[bars.length - 1].time).slice(0, 7);
-        const countText = (data.truncated && data.total_bar_count > bars.length)
-          ? `${bars.length}/${data.total_bar_count} 根`
-          : `${bars.length} 根`;
+        const countText = data.truncated ? `近 ${bars.length} 根` : `${bars.length} 根`;
         metaEl.textContent = `${countText} · ${d0}~${d1}`;
       } else {
         metaEl.textContent = "";
@@ -7209,8 +7260,7 @@
   function scheduleHotRefresh() {
     stopHotPolling();
     if (document.hidden || !hotViewVisible()) return;
-    const partial = Boolean(Object.keys(state.hotData?.source_errors || {}).length);
-    state.hotTimer = setTimeout(() => loadHotRanks(false), !state.hotData || state.hotData.stale || partial ? 5000 : 30000);
+    state.hotTimer = setTimeout(() => loadHotRanks(false), !state.hotData || state.hotData.stale ? 5000 : 30000);
   }
 
   async function loadHotRanks(force = false) {
@@ -7820,7 +7870,7 @@
       const emptyMsg = state.hotQuery
         ? "未匹配到符合条件的热榜股票"
         : (state.hotBoard === "dual" && partialErr)
-          ? "部分榜单暂不可用，暂无法计算双榜共振，5 秒后自动重试（可先切到「热度榜」查看）"
+          ? "部分榜单暂不可用，暂无法计算双榜共振，可先切到「热度榜」或点右上角刷新重试"
           : "暂无热榜数据，请稍后刷新";
       tbody.innerHTML = `<tr><td colspan="8" class="hot-empty">${emptyMsg}</td></tr>`;
       return;

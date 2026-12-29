@@ -165,16 +165,21 @@ def test_api_kline_exposes_float_shares_and_weekly_turns(tmp_path, monkeypatch):
 
 
 def test_api_kline_limit_truncates_payload_preserving_total_count(tmp_path, monkeypatch):
+    import math
     monkeypatch.setattr(db, "CACHE_DB", tmp_path / "kline_limit.sqlite3")
     monkeypatch.setattr(db, "_CACHE_INIT_PATH", None)
     db._invalidate_status_cache()
     db._init_cache()
-    dates = pd.bdate_range("2026-09-01", periods=70)
+    dates = pd.bdate_range("2026-04-01", periods=150)
     db._cache_write(pd.DataFrame([
-        {"code": "sh.600519", "date": d.strftime("%Y-%m-%d"), "open": 100.0, "high": 102.0, "low": 99.0,
-         "close": 101.0, "volume": 1000000.0, "amount": 101000000.0, "turn": 1.0, "pctChg": 0.5, "isST": "0",
+        {"code": "sh.600519", "date": d.strftime("%Y-%m-%d"),
+         "open": round(100.0 + 12.0 * math.sin(i * 0.25), 2),
+         "high": round(102.0 + 12.0 * math.sin(i * 0.25), 2),
+         "low": round(98.0 + 12.0 * math.sin(i * 0.25), 2),
+         "close": round(100.5 + 12.0 * math.sin(i * 0.25), 2),
+         "volume": 1000000.0 + (i % 7) * 150000.0, "amount": 101000000.0, "turn": 1.0, "pctChg": 0.5, "isST": "0",
          "turn_source": "腾讯行情"}
-        for d in dates
+        for i, d in enumerate(dates)
     ]))
     monkeypatch.setattr(sync, "fetch_kline_history", lambda *a, **k: None)
     monkeypatch.setattr(sync, "fetch_intraday_minute", lambda *a, **k: None)
@@ -185,9 +190,66 @@ def test_api_kline_limit_truncates_payload_preserving_total_count(tmp_path, monk
     st, payload = _asgi_get("/api/kline/sh.600519", f"interval=%E6%97%A5%E7%BA%BF&end={end}&limit=60")
     assert st == 200
     assert payload["bar_count"] == 60
-    assert payload["total_bar_count"] == 70
+    assert payload["total_bar_count"] == 150
     assert payload["truncated"] is True
     assert payload["bars"][-1]["time"] == end
 
+    # Every drawing/chanlun bar index in analysis must be strictly within [0, bar_count - 1]
+    strict_keys = {"idx", "start_idx", "end_idx", "i1", "i2", "low_idx", "high_idx", "pole_start_idx", "pole_end_idx"}
+    checked = [0]
+    def walk(obj):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k in strict_keys and isinstance(v, (int, float)):
+                    assert 0 <= v < 60, f"analysis index out of bounds: {k}={v} for bar_count=60"
+                    checked[0] += 1
+                elif k == "proj_idx" and isinstance(v, (int, float)):
+                    assert 0 <= v < 85, f"proj_idx out of bounds: {v} for bar_count=60"
+                    checked[0] += 1
+                else:
+                    walk(v)
+        elif isinstance(obj, list):
+            for it in obj:
+                walk(it)
+    walk(payload["analysis"])
+    assert checked[0] > 0, "expected oscillating sample to emit analysis coordinates"
+
     st_bad, _ = _asgi_get("/api/kline/sh.600519", f"interval=%E6%97%A5%E7%BA%BF&end={end}&limit=10")
     assert st_bad == 400
+
+
+def test_fetch_kline_history_max_bars_skips_extra_pagination(monkeypatch):
+    pages = []
+    dates = pd.bdate_range("2024-01-02", periods=650)
+    page1 = [[d.strftime("%Y-%m-%d"), "10.0", "10.5", "10.8", "9.9", "1000"] for d in dates]
+    def fake_ifzq(path, params, **kw):
+        pages.append(params)
+        return {"data": {"sh600519": {"qfqday": page1}}}
+    monkeypatch.setattr(sync, "_KLINE_EXT_CACHE", sync.OrderedDict())
+    monkeypatch.setattr(sync, "_KLINE_EXT_OFFLINE_UNTIL", 0.0)
+    monkeypatch.setattr(sync, "_ifzq_json", fake_ifzq)
+    monkeypatch.setattr(sync.hithink, "is_available", lambda: False)
+    df = sync.fetch_kline_history("sh.600519", "日线", "2026-12-22", 600)
+    assert df is not None and len(df) == 650 and len(pages) == 1
+    # Second call hits fast cache with zero network requests
+    df2 = sync.fetch_kline_history("sh.600519", "日线", "2026-12-22", 600)
+    assert df2 is not None and len(pages) == 1
+
+
+def test_fetch_kline_live_quote_exposes_prev_close_for_live_kline_verification(monkeypatch):
+    from datetime import datetime
+    monkeypatch.setattr(sync, "_KLINE_QUOTE_CACHE", sync.OrderedDict())
+    monkeypatch.setattr(sync, "_RADAR_SINGLETON", None)
+    monkeypatch.setattr(sync, "_quote_now", lambda: datetime(2026, 12, 22, 10, 30, tzinfo=sync._CHINA_TZ))
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, **kw: {
+        "sh.600519": {
+            "date": "2026-12-22", "name": "贵州茅台", "open": 1512.0, "high": 1530.0, "low": 1505.0,
+            "close": 1525.0, "prev_close": 1510.0, "pctChg": 0.99, "turn": 2.0, "volume": 2000000.0,
+            "amount": 3040000000.0, "limit_up": 1661.0, "limit_down": 1359.0, "no_price_limit": False,
+            "quote_ts": "20261222103005",
+        }
+    })
+    info = sync.fetch_kline_live_quote("sh.600519")
+    assert info is not None and info["is_live"] is True and info["prev_close"] == 1510.0
+    local = pd.DataFrame([{"date": pd.Timestamp("2026-12-21"), "open": 1500.0, "high": 1520.0, "low": 1490.0, "close": 1510.0, "volume": 1e6}])
+    assert web_server._live_kline_error(local, None, "日线", info) == ""

@@ -316,5 +316,33 @@ assert.match(context.clock("2026/12/10 11:30:00"), /11:30:00/);
   assert.equal(content.scrollWrites, returnWrites + 2, "Escape from seat history also reveals the stock detail");
   assert.equal(detail.scrollTop, 0);
   assert.equal(element("reviewDialog").scrollTop, 0);
+  // IPO desk rendering, market/stage filter and XSS safety
+  context.state.tab = "ipo-calendar";
+  context.state.ipoAvailable = true;
+  context.state.ipoMarket = "all";
+  context.state.ipoStage = "all";
+  context.state.data = {
+    today: "2026-12-29",
+    counts: { subscribable: 1, upcoming: 1, awaiting_listing: 1, total: 3 },
+    items: [
+      { thscode: "920313.BJ", ticker: "920313", name: "九目<img onerror=1>", subscription_code: "920313", subscription_date: "2026-12-29", listing_date: "", issue_price: 7.34, market: "bj", board: "北交所", status: "subscribable" },
+      { thscode: "603295.SH", ticker: "603295", name: "保伦股份", subscription_code: "732295", subscription_date: "2026-12-30", listing_date: "", issue_price: 16.87, market: "sh_sz", board: "沪主板", status: "upcoming" },
+      { thscode: "301698.SZ", ticker: "301698", name: "宇隆科技", subscription_code: "301698", subscription_date: "2026-12-22", listing_date: "", issue_price: 7.23, market: "sh_sz", board: "创业板", status: "awaiting_listing" },
+    ],
+  };
+  context.renderIpoCalendar();
+  assert.match(content.innerHTML, /今日可申购/);
+  assert.match(content.innerHTML, /明日申购/);
+  assert.match(content.innerHTML, /732295/);
+  assert.match(content.innerHTML, /ipo-grid/);
+  assert.doesNotMatch(content.innerHTML, /<img onerror=1>/);
+  context.state.ipoMarket = "bj";
+  context.renderIpoCalendar();
+  assert.doesNotMatch(content.innerHTML, /保伦股份/);
+  context.state.ipoMarket = "all";
+  context.state.ipoStage = "upcoming";
+  context.renderIpoCalendar();
+  assert.match(content.innerHTML, /保伦股份/);
+  assert.doesNotMatch(content.innerHTML, /宇隆科技/);
   console.log("Review drag, keyboard, viewport, storage, safe rendering and historical-bar cutoff checks passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });

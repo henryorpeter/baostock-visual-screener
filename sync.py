@@ -775,7 +775,7 @@ def _fetch_eastmoney_kline_history(code, interval, end_str=None):
     return df if not df.empty else None
 
 
-def fetch_kline_history(code, interval="日线", end_str=None):
+def fetch_kline_history(code, interval="日线", end_str=None, max_bars=None):
     """按需拉取单只股票多年期前复权日线/周线/月线（腾讯 fqkline），断网或失败返回 None 回退本地 SQLite。"""
     global _KLINE_EXT_OFFLINE_UNTIL
     if not isinstance(code, str) or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
@@ -788,28 +788,36 @@ def fetch_kline_history(code, interval="日线", end_str=None):
 
     now = time.monotonic()
     period_key, count, max_pages = _KLINE_PERIOD_MAP[interval]
+    want_bars = int(max_bars) if isinstance(max_bars, int) and max_bars > 0 else None
     # 历史截止日必须传给提供方，不能把最近 N 根简单裁剪后当成历史完整窗口。
-    cache_key = (code, interval, end_str or "")
+    full_key = (code, interval, end_str or "")
+    fast_key = (code, interval, end_str or "", want_bars) if want_bars is not None else full_key
     with _KLINE_EXT_LOCK:
-        cached = _KLINE_EXT_CACHE.get(cache_key)
+        cached = _KLINE_EXT_CACHE.get(full_key)
         if cached is not None and (now - cached[0]) < _KLINE_EXT_TTL:
-            _KLINE_EXT_CACHE.move_to_end(cache_key)
+            _KLINE_EXT_CACHE.move_to_end(full_key)
+            base_df = cached[1]
+        elif fast_key != full_key and (cached := _KLINE_EXT_CACHE.get(fast_key)) is not None and (now - cached[0]) < _KLINE_EXT_TTL:
+            _KLINE_EXT_CACHE.move_to_end(fast_key)
             base_df = cached[1]
         elif now < _KLINE_EXT_OFFLINE_UNTIL:
             return None
         else:
             base_df = None
+    cache_key = full_key
 
     if base_df is None:
         # 同花顺官方前复权 K 线优先（支持日/周/月与上市以来多窗翻页），额度耗尽或未配置时自动切腾讯/东财兜底
         if hithink.is_available():
             try:
-                ht_df = hithink.fetch_kline_history_df(code, interval=interval, end_str=end_str)
+                ht_df = hithink.fetch_kline_history_df(code, interval=interval, end_str=end_str, max_bars=want_bars)
                 if ht_df is not None and not ht_df.empty:
                     ht_df = _sanitize_ohlcv(ht_df)
                     ht_df = ht_df.sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
                     if not ht_df.empty:
                         base_df = ht_df
+                        if want_bars is not None and len(ht_df) >= want_bars:
+                            cache_key = fast_key
             except Exception:
                 base_df = None
     if base_df is None:
@@ -836,32 +844,36 @@ def fetch_kline_history(code, interval="日线", end_str=None):
             rows = _fetch_tx_page(end_str)
             if not rows:
                 raise RuntimeError("tencent empty")
-            # 向前分页衔接更久远前复权历史：每页必须与上页首日精确重叠（OHLC 差 ≤0.005）才拼接，确保口径绝对一致
-            deadline = time.monotonic() + 4.5
-            for _ in range(max_pages - 1):
-                if len(rows) < count - 5 or time.monotonic() >= deadline:
-                    break
-                anchor = rows[0]
-                try:
-                    prev_rows = _fetch_tx_page(anchor[0])
-                except Exception:
-                    break
-                if not prev_rows or prev_rows[0][0] >= anchor[0]:
-                    break
-                overlap = next((r for r in reversed(prev_rows) if r[0] == anchor[0]), None)
-                if overlap is None:
-                    break
-                try:
-                    if not all(abs(float(overlap[i]) - float(anchor[i])) <= 0.0051 for i in (1, 2, 3, 4)):
+            # 按需截断模式（默认 600 根）且首页已满足条数时跳过多年串行翻页，首开耗时从 ~1s 降至 ~120ms
+            if want_bars is not None and len(rows) >= want_bars:
+                cache_key = fast_key
+            else:
+                # 向前分页衔接更久远前复权历史：每页必须与上页首日精确重叠（OHLC 差 ≤0.005）才拼接，确保口径绝对一致
+                deadline = time.monotonic() + 4.5
+                for _ in range(max_pages - 1):
+                    if len(rows) < count - 5 or time.monotonic() >= deadline:
                         break
-                except (TypeError, ValueError):
-                    break
-                earlier = [r for r in prev_rows if r[0] < anchor[0]]
-                if not earlier:
-                    break
-                rows = earlier + rows
-                if len(prev_rows) < count - 5:
-                    break
+                    anchor = rows[0]
+                    try:
+                        prev_rows = _fetch_tx_page(anchor[0])
+                    except Exception:
+                        break
+                    if not prev_rows or prev_rows[0][0] >= anchor[0]:
+                        break
+                    overlap = next((r for r in reversed(prev_rows) if r[0] == anchor[0]), None)
+                    if overlap is None:
+                        break
+                    try:
+                        if not all(abs(float(overlap[i]) - float(anchor[i])) <= 0.0051 for i in (1, 2, 3, 4)):
+                            break
+                    except (TypeError, ValueError):
+                        break
+                    earlier = [r for r in prev_rows if r[0] < anchor[0]]
+                    if not earlier:
+                        break
+                    rows = earlier + rows
+                    if len(prev_rows) < count - 5:
+                        break
             df = pd.DataFrame(rows, columns=["date", "open", "close", "high", "low", "volume"])
             for col in ("open", "high", "low", "close", "volume"):
                 df[col] = pd.to_numeric(df[col], errors="coerce")
@@ -1692,6 +1704,79 @@ def fetch_intraday_minute(code, include_auction=True):
     return result
 
 
+_DEFAULT_FETCH_INTRADAY_MINUTE = fetch_intraday_minute
+_KLINE_QUOTE_LOCK = threading.Lock()
+_KLINE_QUOTE_CACHE = OrderedDict()  # code -> (mono, live_info)
+
+
+def fetch_kline_live_quote(code):
+    """K 线专用极速单股实时快照（跳过 240 分钟分时拉取，复用雷达/3秒内存缓存，耗时 ~35ms）。"""
+    if not isinstance(code, str) or not re.fullmatch(r"(?:sh|sz)\.\d{6}", code):
+        return None
+    now_dt = _quote_now()
+    hm = now_dt.strftime("%H:%M")
+    if now_dt.weekday() < 5 and "09:15" <= hm < "09:31":
+        return fetch_intraday_minute(code, False)
+    now_mono = time.monotonic()
+    with _KLINE_QUOTE_LOCK:
+        hit = _KLINE_QUOTE_CACHE.get(code)
+        if hit is not None and (now_mono - hit[0]) < 3.0:
+            _KLINE_QUOTE_CACHE.move_to_end(code)
+            return hit[1]
+    snap = None
+    radar = _RADAR_SINGLETON
+    if radar is not None and (now_mono - getattr(radar, "_quotes_at", 0.0)) < 5.0:
+        cand = getattr(radar, "_last_quotes", {}).get(code)
+        if isinstance(cand, dict) and cand.get("close"):
+            snap = cand
+    if snap is None:
+        snaps = _fetch_tencent_snapshots([code], timeout=1.5, attempts=1)
+        snap = snaps.get(code)
+    if not isinstance(snap, dict) or not snap.get("date") or not snap.get("close"):
+        return None
+    prev_c = _num_or_none(snap.get("prev_close"))
+    high_v = _num_or_none(snap.get("high"))
+    low_v = _num_or_none(snap.get("low"))
+    amp = round((high_v - low_v) / prev_c * 100.0, 2) if (prev_c and prev_c > 0 and high_v is not None and low_v is not None) else None
+    qts = str(snap.get("quote_ts") or "")
+    qtime = f"{qts[8:10]}:{qts[10:12]}:{qts[12:14]}" if len(qts) >= 14 else ""
+    today_iso = now_dt.date().isoformat()
+    is_live = bool(snap["date"] == today_iso and now_dt.weekday() < 5 and "09:15" <= hm <= "15:05")
+    prev_clean = _num_or_none(prev_c, 2)
+    quote_obj = {
+        "date": snap["date"],
+        "open": _num_or_none(snap.get("open"), 2),
+        "high": _num_or_none(high_v, 2),
+        "low": _num_or_none(low_v, 2),
+        "close": _num_or_none(snap.get("close"), 2),
+        "prev_close": prev_clean,
+        "pctChg": _num_or_none(snap.get("pctChg"), 2),
+        "amp": amp,
+        "turn": _num_or_none(snap.get("turn"), 3),
+        "amount": _num_or_none(snap.get("amount"), 2),
+        "volume": _num_or_none(snap.get("volume"), 0),
+        "no_price_limit": snap.get("no_price_limit") is True,
+        "limit_up": _num_or_none(snap.get("limit_up"), 2),
+        "limit_down": _num_or_none(snap.get("limit_down"), 2),
+        "is_live": is_live,
+        "quote_time": qtime,
+        "quote_ts": qts,
+    }
+    res = {
+        "date": snap["date"],
+        "is_live": is_live,
+        "prev_close": prev_clean,
+        "name": (snap.get("name") or "").strip(),
+        "quote": quote_obj,
+    }
+    with _KLINE_QUOTE_LOCK:
+        _KLINE_QUOTE_CACHE[code] = (time.monotonic(), res)
+        _KLINE_QUOTE_CACHE.move_to_end(code)
+        while len(_KLINE_QUOTE_CACHE) > 256:
+            _KLINE_QUOTE_CACHE.popitem(last=False)
+    return res
+
+
 def _fetch_continuous_intraday(code, include_auction=True):
     """按需拉取单只 A 股当日实时分时（价格/均价VWAP/分时量）与盘口快照（含可选 09:15~09:25 竞价曲线）。"""
     global _INTRADAY_OFFLINE_UNTIL, _INTRADAY_FAIL_STREAK
@@ -2332,8 +2417,8 @@ def _em_turnover(code, start, end, cache_bucket):
     except (RuntimeError, OSError, TimeoutError):
         with _EM_TURNOVER_LOCK:
             _EM_TURNOVER_FAIL_STREAK += 1
-            if _EM_TURNOVER_FAIL_STREAK >= 2:
-                _EM_TURNOVER_OFFLINE_UNTIL = time.monotonic() + 60.0
+            if _EM_TURNOVER_FAIL_STREAK >= 1:
+                _EM_TURNOVER_OFFLINE_UNTIL = time.monotonic() + 120.0
         return {}
     except (ValueError, TypeError, KeyError):
         return {}

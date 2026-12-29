@@ -513,7 +513,7 @@ def fetch_index_snapshot(code="sh.000001"):
 _INTERVAL_MAP = {"日线": "1d", "周线": "1w", "月线": "1mo"}
 
 
-def fetch_kline_history_df(code, interval="日线", end_str=None):
+def fetch_kline_history_df(code, interval="日线", end_str=None, max_bars=None):
     """拉取单只 A 股前复权日/周/月 K 线（按 9.5 年窗口向历史翻页至上市日），返回标准化 DataFrame 或 None。"""
     thscode = to_thscode(code)
     iv = _INTERVAL_MAP.get(interval)
@@ -524,15 +524,24 @@ def fetch_kline_history_df(code, interval="日线", end_str=None):
     if end_d > today:
         end_d = today
 
-    # 单次窗口上限 10 年，每次向前回溯 9.5 年（3460 天），最多翻 4 窗（覆盖约 38 年，全 A 股上市以来）
+    # 按需快速窗口：默认看图（如 max_bars=600）首窗拉约 3.6 年（≈860 根）；若因长期停牌不足目标条数才补翻 1 窗
+    want_bars = int(max_bars) if isinstance(max_bars, int) and max_bars > 0 else None
     all_rows = {}
     cur_end = end_d
     deadline = time.monotonic() + 4.5
-    max_chunks = 4
+    if want_bars is not None and iv == "1d":
+        chunk_days = min(3460, max(1300, int((want_bars + 240) * 1.65)))
+        max_chunks = 2
+    elif want_bars is not None and iv == "1w":
+        chunk_days = 3460
+        max_chunks = 2
+    else:
+        chunk_days = 3460
+        max_chunks = 4
     for _ in range(max_chunks):
         if time.monotonic() >= deadline or not is_available():
             break
-        cur_start = max(date(1990, 12, 1), cur_end - timedelta(days=3460))
+        cur_start = max(date(1990, 12, 1), cur_end - timedelta(days=chunk_days))
         start_ms = day_to_shanghai_ms(cur_start.isoformat())
         end_ms = day_to_shanghai_ms(cur_end.isoformat(), end_of_day=True)
         # historical-batch 支持 1d / 1w / 1mo，单代码也可调用
@@ -576,6 +585,8 @@ def fetch_kline_history_df(code, interval="日线", end_str=None):
                 added_any = True
             if earliest_d is None or d_obj < earliest_d:
                 earliest_d = d_obj
+        if want_bars is not None and len(all_rows) >= want_bars + 120:
+            break
         if not added_any or earliest_d is None or earliest_d > cur_start + timedelta(days=45):
             break
         if cur_start <= date(1990, 12, 1):
@@ -1453,4 +1464,118 @@ def fetch_notice_detail(seq):
         },
     }
     _news_cache_set(ck, 600.0, out)
+    return out
+
+
+_IPO_MARKETS = ("sh_sz", "bj")
+_IPO_STATUSES = ("subscribable", "upcoming", "awaiting_listing")
+_ISO_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _ipo_board_label(ticker, market):
+    s = str(ticker or "").strip()
+    if market == "bj" or s.startswith(("4", "8", "92")):
+        return "北交所"
+    if s.startswith("688"):
+        return "科创板"
+    if s.startswith("30"):
+        return "创业板"
+    if s.startswith("60"):
+        return "沪主板"
+    if s.startswith("00"):
+        return "深主板"
+    return "A股"
+
+
+def _clean_iso_day(val):
+    s = str(val or "").strip()[:10]
+    return s if _ISO_DAY_RE.fullmatch(s) else ""
+
+
+def fetch_ipo_calendar_list(force=False):
+    """并发拉取沪深 + 北交所打新日历（可申购 / 待申购 / 待上市），10 分钟内存缓存。"""
+    today = _bj_today()
+    ck = ("ipo_calendar", today)
+    if not force:
+        hit = _news_cache_get(ck)
+        if hit is not None:
+            return hit
+    empty_counts = {"subscribable": 0, "upcoming": 0, "awaiting_listing": 0, "total": 0}
+    if not is_available():
+        return {
+            "available": False,
+            "reason": status_summary()["state_label"],
+            "fetched_at": _bj_now().strftime("%Y-%m-%d %H:%M:%S"),
+            "data": {"today": today, "items": [], "counts": empty_counts},
+        }
+
+    pairs = [(m, st) for m in _IPO_MARKETS for st in _IPO_STATUSES]
+
+    def _pull(pair):
+        m, st = pair
+        return m, st, request_json("/api/a-share/ipo/calendar-list", {"market": m, "status": st}, timeout=6.0)
+
+    any_ok = False
+    items = []
+    seen = set()
+    with ThreadPoolExecutor(max_workers=len(pairs)) as pool:
+        for m, st, payload in pool.map(_pull, pairs):
+            if not isinstance(payload, dict):
+                continue
+            any_ok = True
+            raw_list = payload.get("item")
+            if not isinstance(raw_list, list):
+                continue
+            for row in raw_list:
+                if not isinstance(row, dict):
+                    continue
+                thscode = str(row.get("thscode") or "").strip().upper()
+                ticker = str(row.get("ticker") or "").strip()
+                if not ticker and "." in thscode:
+                    ticker = thscode.split(".", 1)[0]
+                name = str(row.get("name") or "").strip()
+                if not ticker or not name:
+                    continue
+                dedup_key = (st, thscode or ticker)
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+                sub_code = str(row.get("subscription_code") or "").strip() or ticker
+                sub_date = _clean_iso_day(row.get("subscription_date"))
+                list_date = _clean_iso_day(row.get("listing_date"))
+                price = _finite_pos(row.get("issue_price"))
+                items.append({
+                    "thscode": thscode,
+                    "ticker": ticker,
+                    "name": name,
+                    "subscription_code": sub_code,
+                    "subscription_date": sub_date,
+                    "listing_date": list_date,
+                    "issue_price": round(price, 2) if price is not None else None,
+                    "market": m,
+                    "board": _ipo_board_label(ticker, m),
+                    "status": st,
+                })
+
+    stage_order = {"subscribable": 0, "upcoming": 1, "awaiting_listing": 2}
+    items.sort(key=lambda x: (
+        stage_order.get(x["status"], 9),
+        (x["listing_date"] or "9999-99-99") if x["status"] == "awaiting_listing" else (x["subscription_date"] or "9999-99-99"),
+        0 if x["market"] == "sh_sz" else 1,
+        x["ticker"],
+    ))
+    counts = {
+        "subscribable": sum(1 for x in items if x["status"] == "subscribable"),
+        "upcoming": sum(1 for x in items if x["status"] == "upcoming"),
+        "awaiting_listing": sum(1 for x in items if x["status"] == "awaiting_listing"),
+        "total": len(items),
+    }
+    out = {
+        "available": any_ok,
+        "reason": "" if any_ok else status_summary()["state_label"],
+        "fetched_at": _bj_now().strftime("%Y-%m-%d %H:%M:%S"),
+        "data": {"today": today, "items": items, "counts": counts},
+    }
+    if any_ok:
+        _news_cache_set(ck, 600.0, out)
     return out

@@ -69,7 +69,7 @@
 .review-header h2 { margin: 4px 0 0; font-size: calc(var(--review-size) * 1.643); font-weight: 650; line-height: 1.35; letter-spacing: -.5px; }
 .review-header-actions { display: flex; gap: 8px; align-items: center; font-size: calc(var(--review-size) * 0.8571); }
 .review-header-actions button { background: transparent; }
-.review-tabs { flex-shrink: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; padding: 0 24px 12px; }
+.review-tabs { flex-shrink: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; padding: 0 24px 12px; }
 .review-dialog .review-tabs button { position: relative; justify-content: flex-start; gap: 10px; padding: 10px 16px; min-height: 44px; border-color: transparent; background: transparent; font-size: calc(var(--review-size) * 1); font-weight: 600; }
 .review-tabs button span { margin-left: auto; font-size: calc(var(--review-size) * 0.7857); font-weight: 500; color: var(--text-muted); }
 .review-dialog .review-tabs button:hover { background: var(--bg-elevated); }
@@ -373,7 +373,7 @@
   #reviewDialog .review-header h2 { margin:0; font-size:19px; letter-spacing:0; }
   #reviewDialog #reviewClose { min-width:56px; min-height:44px; padding:6px 10px; }
   #reviewDialog .review-header-actions kbd { display:none; }
-  #reviewDialog .review-tabs { grid-template-columns:repeat(3, minmax(0, 1fr)); gap:5px; padding:0 14px 10px; }
+  #reviewDialog .review-tabs { grid-template-columns:repeat(4, minmax(0, 1fr)); gap:5px; padding:0 14px 10px; }
   #reviewDialog .review-tabs button { min-width:0; min-height:44px; justify-content:center; gap:6px; padding:7px 4px; border:1px solid var(--border); border-radius:6px; font-size:14px; white-space:nowrap; }
   #reviewDialog .review-tabs button span { display:none; }
   #reviewDialog .review-tabs [aria-pressed="true"] { background:var(--bg-elevated); color:var(--text-primary); border-color:var(--border-strong); }
@@ -804,5 +804,224 @@
   }
   .review-abn-sidebar {
     max-height: 260px;
+  }
+}
+
+/* ==================== IPO Desk (04 打新日历 · 简洁自适应网格) ==================== */
+.ipo-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.ipo-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ipo-tabs,
+.ipo-markets {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-panel);
+  flex-wrap: wrap;
+}
+
+.review-dialog .ipo-tabs button,
+.review-dialog .ipo-markets button {
+  min-height: 30px;
+  padding: 4px 12px;
+  border-color: transparent;
+  border-radius: 7px;
+  background: transparent;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.ipo-tabs button span {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.review-dialog .ipo-tabs button[aria-pressed="true"],
+.review-dialog .ipo-markets button[aria-pressed="true"] {
+  background: var(--review-accent-soft);
+  border-color: var(--review-accent-border);
+  color: var(--review-accent);
+}
+
+.ipo-tabs button[aria-pressed="true"] span { color: inherit; }
+
+.ipo-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 14px;
+}
+
+.ipo-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-panel);
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.ipo-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.ipo-card.is-sub {
+  border-color: var(--up-border);
+  background: linear-gradient(155deg, var(--up-soft) 0%, var(--bg-panel) 55%);
+}
+
+.ipo-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ipo-card-name {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ipo-card-name strong {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.ipo-card-ticker {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.ipo-card-board {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+}
+
+.ipo-badge {
+  flex-shrink: 0;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.ipo-badge.is-sub { color: var(--up); background: var(--up-soft); border: 1px solid var(--up-border); }
+.ipo-badge.is-up { color: var(--review-accent); background: var(--review-accent-soft); border: 1px solid var(--review-accent-border); }
+.ipo-badge.is-list { color: var(--gold); background: rgba(239, 195, 107, 0.12); border: 1px solid rgba(239, 195, 107, 0.32); }
+
+.ipo-card-info {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ipo-card-info > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ipo-card-info span {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.ipo-card-info b {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.ipo-card-info b.is-price { color: var(--up); }
+.ipo-card-info b.is-muted { color: var(--text-muted); font-weight: 500; }
+
+.ipo-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.ipo-code-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ipo-code-label code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.review-dialog .ipo-copy-btn {
+  min-height: 28px;
+  padding: 2px 12px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--review-accent);
+  background: var(--review-accent-soft);
+  border-color: var(--review-accent-border);
+}
+
+.review-dialog .ipo-copy-btn.is-copied {
+  color: var(--down);
+  border-color: rgba(78, 214, 164, 0.5);
+  background: rgba(78, 214, 164, 0.14);
+}
+
+.review-ipo-empty {
+  display: grid;
+  place-items: center;
+  gap: 10px;
+  padding: 44px 20px;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+.review-ipo-empty p { margin: 0; }
+
+@media (max-width: 600px) {
+  #reviewDialog .review-tabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ipo-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

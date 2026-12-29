@@ -21,7 +21,7 @@
     const date = new Date(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw) ? raw.replace(" ", "T") + "+08:00" : raw);
     return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
   };
-  const state = { tab: "themes", date: "", data: null, request: 0, detail: 0, controller: null, chart: null, themeQuery: "", themeSort: "changePercent", selected: null, abnormalQuery: "", abnormalMonitorState: "current", abnormalMonitorPage: 1, abnormalMonitorFilter: "", abnormalMonitorItems: [], calc: { code: "", date: "", normal_reset: "", severe_reset: "", index_change: "0", events: "" } };
+  const state = { tab: "themes", date: "", data: null, request: 0, detail: 0, controller: null, chart: null, themeQuery: "", themeSort: "changePercent", selected: null, abnormalQuery: "", abnormalMonitorState: "current", abnormalMonitorPage: 1, abnormalMonitorFilter: "", abnormalMonitorItems: [], calc: { code: "", date: "", normal_reset: "", severe_reset: "", index_change: "0", events: "" }, ipoAvailable: true, ipoReason: "", ipoMarket: "all", ipoStage: "all" };
   const clampPosition = (x, y, width, height, vw, vh) => ({
     x: Math.max(8, Math.min(vw - width - 8, x)),
     y: Math.max(8, Math.min(vh - height - 8, y)),
@@ -114,11 +114,19 @@
   function empty(message, error = false) { return `<div class="review-empty${error ? " review-error" : ""}">${esc(message)}</div>`; }
   function setSource(result, fallbackNotice = "") {
     const d = result.data;
+    if (state.tab === "ipo-calendar") {
+      $("reviewSourceStatus").textContent = [
+        d.today ? `今日 ${d.today}` : "",
+        `共 ${(d.counts?.total ?? 0)} 只新股安排`,
+        `更新 ${clock(result.fetched_at)}`,
+      ].filter(Boolean).join(" · ");
+      return;
+    }
     const previous = fallbackNotice || (state.tab === "dragon" && d.trade_date && d.trade_date < today() && !state.date
       ? `今日龙虎榜尚未公布，已展示上一交易日 ${d.trade_date}` : "");
     $("reviewSourceStatus").textContent = [previous, d.trade_date ? `交易日 ${d.trade_date}` : "", `更新 ${clock(result.fetched_at)}`].filter(Boolean).join(" · ");
   }
-  async function loadTab() {
+  async function loadTab(force = false) {
     resetSeatHistory();
     window.history.replaceState({ ...window.history.state, krReview: {
       open: $("reviewDialog").open, tab: state.tab, date: state.date,
@@ -142,7 +150,8 @@
       let result;
       let fallbackNotice = "";
       try {
-        result = await getData(state.tab, historical && state.date ? { date: state.date } : {}, controller.signal);
+        const reqParams = historical && state.date ? { date: state.date } : (force && state.tab === "ipo-calendar" ? { force: "1" } : {});
+        result = await getData(state.tab, reqParams, controller.signal);
       } catch (err) {
         if (err.name !== "AbortError" && state.tab === "dragon" && state.date === today()) {
           // 今日盘中龙虎榜尚未公布时，自动回退展示上一交易日，待收盘公布后再显示今日。
@@ -157,11 +166,16 @@
       }
       if (request !== state.request || !$("reviewDialog").open) return;
       state.data = result.data;
+      if (state.tab === "ipo-calendar") {
+        state.ipoAvailable = result.available !== false;
+        state.ipoReason = result.reason || "";
+      }
       if (historical) $("reviewDate").value = result.data.trade_date || "";
       setSource(result, fallbackNotice);
       if (state.tab === "themes") renderThemes();
       if (state.tab === "abnormal") renderAbnormal();
       if (state.tab === "dragon") renderDragon();
+      if (state.tab === "ipo-calendar") renderIpoCalendar();
     } catch (error) {
       if (error.name === "AbortError" || request !== state.request) return;
       $("reviewSourceStatus").textContent = "加载失败，未展示旧数据";
@@ -669,7 +683,7 @@
       if (state.tab === button.dataset.reviewTab) return;
       state.tab = button.dataset.reviewTab; state.date = ""; loadTab();
     }));
-    $("reviewRefresh").addEventListener("click", loadTab);
+    $("reviewRefresh").addEventListener("click", () => loadTab(true));
     $("reviewDate").addEventListener("change", e => {
       if (!e.target.value || e.target.value > today() || !e.target.validity.valid) return;
       state.date = e.target.value; loadTab();
@@ -707,6 +721,24 @@
         if (inputEl) inputEl.value = label;
         selectAbnormal(calc.dataset.calcCode);
       }
+      const ipoMkt = e.target.closest("[data-ipo-market]");
+      if (ipoMkt && state.tab === "ipo-calendar") {
+        state.ipoMarket = ipoMkt.dataset.ipoMarket;
+        renderIpoCalendar();
+        return;
+      }
+      const ipoSt = e.target.closest("[data-ipo-stage]");
+      if (ipoSt && state.tab === "ipo-calendar") {
+        const nextSt = ipoSt.dataset.ipoStage;
+        state.ipoStage = state.ipoStage === nextSt && nextSt !== "all" ? "all" : nextSt;
+        renderIpoCalendar();
+        return;
+      }
+      const ipoCopy = e.target.closest("[data-ipo-copy]");
+      if (ipoCopy) {
+        copyIpoCode(ipoCopy.dataset.ipoCopy, ipoCopy);
+        return;
+      }
       const stock = e.target.closest("[data-stock-code]");
       if (stock) {
         const code = stockCode(stock.dataset.stockCode);
@@ -716,11 +748,136 @@
       }
     });
     const saved = window.history.state?.krReview;
-    if (["themes", "abnormal", "dragon"].includes(saved?.tab)) {
+    if (["themes", "abnormal", "dragon", "ipo-calendar"].includes(saved?.tab)) {
       state.tab = saved.tab;
       state.date = /^\d{4}-\d{2}-\d{2}$/.test(saved.date || "") ? saved.date : "";
       if (saved.open) { dialog.showModal(); loadTab(); }
     }
+  }
+
+  function ipoDayDiff(fromIso, toIso) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fromIso || "") || !/^\d{4}-\d{2}-\d{2}$/.test(toIso || "")) return null;
+    const a = Date.UTC(Number(fromIso.slice(0, 4)), Number(fromIso.slice(5, 7)) - 1, Number(fromIso.slice(8, 10)));
+    const b = Date.UTC(Number(toIso.slice(0, 4)), Number(toIso.slice(5, 7)) - 1, Number(toIso.slice(8, 10)));
+    return Math.round((b - a) / 86400000);
+  }
+
+  function copyIpoCode(code, button) {
+    const text = String(code || "").trim();
+    if (!text) return;
+    const markCopied = () => {
+      if (!button) return;
+      const labelEl = button.querySelector("span") || button;
+      const orig = labelEl.dataset.origLabel || labelEl.textContent;
+      labelEl.dataset.origLabel = orig;
+      labelEl.textContent = "已复制 ✓";
+      button.classList.add("is-copied");
+      clearTimeout(button._copyTimer);
+      button._copyTimer = setTimeout(() => {
+        labelEl.textContent = orig;
+        button.classList.remove("is-copied");
+      }, 1500);
+    };
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(markCopied).catch(() => {
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.cssText = "position:fixed;opacity:0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+          markCopied();
+        } catch (_) {}
+      });
+    } else {
+      markCopied();
+    }
+  }
+
+  function ipoStageBadge(item, baseToday) {
+    if (item.status === "subscribable") return { text: "今日可申购", cls: "is-sub" };
+    if (item.status === "upcoming") {
+      const diff = ipoDayDiff(baseToday, item.subscription_date);
+      if (diff === 0) return { text: "今日申购", cls: "is-sub" };
+      if (diff === 1) return { text: "明日申购", cls: "is-up" };
+      if (diff !== null && diff > 1) return { text: `${diff}天后申购`, cls: "is-up" };
+      return { text: item.subscription_date ? `${item.subscription_date.slice(5)} 申购` : "待申购", cls: "is-up" };
+    }
+    if (item.listing_date) {
+      const diff = ipoDayDiff(baseToday, item.listing_date);
+      if (diff === 0) return { text: "今日上市", cls: "is-list" };
+      if (diff === 1) return { text: "明日上市", cls: "is-list" };
+      if (diff !== null && diff > 1) return { text: `${diff}天后上市`, cls: "is-list" };
+      return { text: `${item.listing_date.slice(5)} 上市`, cls: "is-list" };
+    }
+    return { text: "上市日待定", cls: "is-list" };
+  }
+
+  function renderIpoCalendar() {
+    const host = $("reviewContent");
+    if (!host) return;
+    if (!state.ipoAvailable) {
+      host.innerHTML = empty(state.ipoReason || "打新日历暂不可用，请先在设置中配置同花顺 API Key 后重试。", true);
+      return;
+    }
+    const baseToday = state.data?.today || today();
+    const allItems = Array.isArray(state.data?.items) ? state.data.items : [];
+    const mkt = state.ipoMarket || "all";
+    const stage = state.ipoStage || "all";
+    const byMarket = mkt === "all" ? allItems : allItems.filter(it => it.market === mkt);
+    const subCnt = byMarket.filter(x => x.status === "subscribable").length;
+    const upCnt = byMarket.filter(x => x.status === "upcoming").length;
+    const waitCnt = byMarket.filter(x => x.status === "awaiting_listing").length;
+    const list = stage === "all" ? byMarket : byMarket.filter(x => x.status === stage);
+
+    const renderCard = item => {
+      const badge = ipoStageBadge(item, baseToday);
+      const priceText = number(item.issue_price) !== null ? `¥${fixed(item.issue_price)}` : "待定";
+      const subText = item.subscription_date ? item.subscription_date.slice(5) : "待定";
+      const listText = item.listing_date ? item.listing_date.slice(5) : "待定";
+      return `<article class="ipo-card ${badge.cls}">
+        <div class="ipo-card-top">
+          <div class="ipo-card-name">
+            <strong>${esc(item.name)}</strong>
+            <span class="ipo-card-ticker">${esc(item.ticker)}</span>
+            <span class="ipo-card-board">${esc(item.board || "A股")}</span>
+          </div>
+          <span class="ipo-badge ${badge.cls}">${esc(badge.text)}</span>
+        </div>
+        <div class="ipo-card-info">
+          <div><span>发行价</span><b class="${number(item.issue_price) !== null ? "is-price" : "is-muted"}">${esc(priceText)}</b></div>
+          <div><span>申购日</span><b class="${item.subscription_date ? "" : "is-muted"}">${esc(subText)}</b></div>
+          <div><span>上市日</span><b class="${item.listing_date ? "" : "is-muted"}">${esc(listText)}</b></div>
+        </div>
+        <div class="ipo-card-foot">
+          <span class="ipo-code-label">申购码 <code>${esc(item.subscription_code)}</code></span>
+          <button type="button" class="ipo-copy-btn" data-ipo-copy="${esc(item.subscription_code)}" title="复制申购代码 ${esc(item.subscription_code)}"><span>复制</span></button>
+        </div>
+      </article>`;
+    };
+
+    const gridHtml = list.length
+      ? `<div class="ipo-grid">${list.map(renderCard).join("")}</div>`
+      : `<div class="review-ipo-empty"><p>当前筛选条件下暂无新股安排</p>${stage !== "all" || mkt !== "all" ? `<button type="button" data-ipo-stage="all">查看全部</button>` : ""}</div>`;
+
+    host.innerHTML = `<div class="ipo-wrap">
+      <div class="ipo-toolbar">
+        <div class="ipo-tabs" role="group" aria-label="阶段筛选">
+          <button type="button" data-ipo-stage="all" aria-pressed="${String(stage === "all")}">全部 <span>${byMarket.length}</span></button>
+          <button type="button" data-ipo-stage="subscribable" aria-pressed="${String(stage === "subscribable")}">今日可申购 <span>${subCnt}</span></button>
+          <button type="button" data-ipo-stage="upcoming" aria-pressed="${String(stage === "upcoming")}">即将申购 <span>${upCnt}</span></button>
+          <button type="button" data-ipo-stage="awaiting_listing" aria-pressed="${String(stage === "awaiting_listing")}">待上市 <span>${waitCnt}</span></button>
+        </div>
+        <div class="ipo-markets" role="group" aria-label="市场筛选">
+          <button type="button" data-ipo-market="all" aria-pressed="${String(mkt === "all")}">全部市场</button>
+          <button type="button" data-ipo-market="sh_sz" aria-pressed="${String(mkt === "sh_sz")}">沪深</button>
+          <button type="button" data-ipo-market="bj" aria-pressed="${String(mkt === "bj")}">北交所</button>
+        </div>
+      </div>
+      ${gridHtml}
+    </div>`;
   }
   document.addEventListener("DOMContentLoaded", init);
 })();

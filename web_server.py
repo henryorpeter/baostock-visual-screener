@@ -11,6 +11,7 @@ import binascii
 from collections import OrderedDict
 from datetime import date, datetime, timedelta
 import errno
+import gzip
 import hashlib
 import hmac
 import json
@@ -62,6 +63,12 @@ _UNIVERSE_LOCK = threading.Lock()
 _SCREEN_SEM = threading.BoundedSemaphore(2)
 _PAPER_BACKTEST_JOB = None
 _WATCHLIST_LOCK = threading.Lock()
+_WATCHLIST_VER = 0
+_KLINE_RESP_LOCK = threading.Lock()
+_KLINE_RESP_CACHE = OrderedDict()  # key -> (expires_mono, raw_bytes, gz_bytes)
+_KLINE_STATS_LOCK = threading.Lock()
+_KLINE_STATS_CACHE = OrderedDict()  # (code, max_day) -> (expires_mono, stats_dict)
+_KLINE_STATS_INFLIGHT = set()
 _KLINE_SOURCE_TIMEOUT = 6.0
 _CODE_RE = re.compile(r"^(?:sh|sz|bj)\.[0-9]{6}$")
 _DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
@@ -890,7 +897,7 @@ _KLINE_BUILD_LOCK = threading.Lock()
 _KLINE_BUILD_MAX = 64
 
 
-def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info):
+def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info, bar_limit=None):
     if use_live_ticker and live_info is not None:
         base_kline = _merge_live_bar_into_kline(base_kline, live_info["quote"], interval, already_resampled=use_ext)
     # 按输入 DataFrame 指纹做确定性 LRU 缓存，切周期/切股复用 14 项指标与缠论形态计算（绝不返回脏数据）
@@ -902,6 +909,7 @@ def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info)
         cache_key = (
             interval,
             bool(use_ext),
+            bar_limit,
             n_in,
             str(first_row.get("date", "")),
             str(last_row.get("date", "")),
@@ -916,9 +924,13 @@ def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info)
             hit = _KLINE_BUILD_CACHE.get(cache_key)
             if hit is not None:
                 _KLINE_BUILD_CACHE.move_to_end(cache_key)
-                return [dict(b) for b in hit[0]], hit[1]
+                return [dict(b) for b in hit[0]], hit[1], hit[2]
 
     kdf = charts._resample_kline(base_kline, interval, already_resampled=use_ext)
+    total_count = len(kdf)
+    # 先在全量历史完成 14 项指标预热，再按 bar_limit 裁剪后执行形态与缠论分析，保证画线索引与 bars 严格 1:1 对齐
+    if bar_limit is not None and total_count > bar_limit:
+        kdf = kdf.iloc[-bar_limit:].reset_index(drop=True)
     analysis = {} if interval in charts.MINUTE_INTERVALS else patterns.analyze_kline(kdf, interval=interval)
     times = kdf["time"].tolist()
     time_labels = kdf["time_label"].tolist() if "time_label" in kdf.columns else None
@@ -941,10 +953,10 @@ def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info)
         bars = [{"time": times[i], **{col: col_data[col][i] for col in cols}} for i in range(n)]
     if cache_key is not None and bars:
         with _KLINE_BUILD_LOCK:
-            _KLINE_BUILD_CACHE[cache_key] = (tuple(dict(b) for b in bars), analysis)
+            _KLINE_BUILD_CACHE[cache_key] = (tuple(dict(b) for b in bars), analysis, total_count)
             while len(_KLINE_BUILD_CACHE) > _KLINE_BUILD_MAX:
                 _KLINE_BUILD_CACHE.popitem(last=False)
-    return bars, analysis
+    return bars, analysis, total_count
 
 
 def _verified_daily_close(code, day, bar, prior):
@@ -976,7 +988,7 @@ async def api_kline(request):
         )
         if min_df is None or min_df.empty:
             return JSONResponse({"error": f"暂无法获取 {code} 的 {interval} K 线数据，请稍后重试"}, status_code=503)
-        bars, analysis = await asyncio.to_thread(_build_kline_bars, min_df, interval, True, False, None)
+        bars, analysis, _ = await asyncio.to_thread(_build_kline_bars, min_df, interval, True, False, None)
         name_map = dict(await asyncio.to_thread(_get_universe_cached))
         name = (live_info.get("name") if live_info else None) or name_map.get(code, code)
         if name == code and code == "sh.000001":
@@ -1053,14 +1065,33 @@ async def api_kline(request):
 
     # Optional network enrichment has a deadline; the local database remains available during outages.
     version = await asyncio.to_thread(db._cache_version)
+    now_q = sync._quote_now()
+    market_phase = sync._market_phase(now_q)
+    resp_cache_key = None
+    if bar_limit is not None:
+        resp_cache_key = (str(db.CACHE_DB), version, _WATCHLIST_VER, market_phase, code, interval, end_str, bar_limit)
+        now_m = time.monotonic()
+        with _KLINE_RESP_LOCK:
+            hit = _KLINE_RESP_CACHE.get(resp_cache_key)
+            if hit is not None and now_m < hit[0]:
+                _KLINE_RESP_CACHE.move_to_end(resp_cache_key)
+                if "gzip" in request.headers.get("accept-encoding", "").lower():
+                    return Response(hit[2], media_type="application/json",
+                                    headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+                return Response(hit[1], media_type="application/json", headers={"Vary": "Accept-Encoding"})
     local_task = asyncio.to_thread(db._cache_read, code, "1990-01-01", end_str)
     ext_interval = "月线" if interval == "年K" else interval
-    ext_task = _optional_source(sync.fetch_kline_history, code, ext_interval, end_str)
+    ext_args = (code, ext_interval, end_str, bar_limit) if bar_limit is not None else (code, ext_interval, end_str)
+    ext_task = _optional_source(sync.fetch_kline_history, *ext_args)
     if end_str >= today_str:
+        use_fast_quote = (bar_limit is not None and
+                          sync.fetch_intraday_minute is getattr(sync, "_DEFAULT_FETCH_INTRADAY_MINUTE", None))
+        live_task = (_optional_source(sync.fetch_kline_live_quote, code, timeout=2.0)
+                     if use_fast_quote else _optional_source(sync.fetch_intraday_minute, code, False))
         local_frame, ext_frame, live_info = await asyncio.gather(
             local_task,
             ext_task,
-            _optional_source(sync.fetch_intraday_minute, code, False),
+            live_task,
         )
     else:
         local_frame, ext_frame = await asyncio.gather(local_task, ext_task)
@@ -1071,7 +1102,7 @@ async def api_kline(request):
     if ext_frame is not None and not ext_frame.empty:
         if interval in ("周线", "月线", "年K"):
             use_ext = True
-        elif local_frame.empty or len(ext_frame) > len(local_frame):
+        elif local_frame.empty or len(ext_frame) > len(local_frame) or ext_frame["date"].iloc[-1] > local_frame["date"].iloc[-1]:
             use_ext = True
 
     if use_ext and not local_frame.empty:
@@ -1217,12 +1248,44 @@ async def api_kline(request):
         turn_days.discard(ticker_date)
     elif volumes[ticker_date] and (ticker_date not in local_turns or _clean_num(latest_amt) is None):
         turn_days.add(ticker_date)
-    stats_task = (
-        _optional_source(sync.fetch_kline_daily_stats, code, turn_days, volumes, default={}, timeout=1.2)
-        if turn_days else asyncio.sleep(0, result={})
-    )
-    (bars, analysis), wl_rows, daily_stats = await asyncio.gather(
-        asyncio.to_thread(_build_kline_bars, base_kline, interval, use_ext and interval != "年K", use_live_ticker, live_info),
+    has_latest_turn = (ticker_date in local_turns) or (use_live_ticker and _clean_num(q.get("turn"), 3) is not None)
+    has_latest_amt = is_live or (_clean_num(latest_amt) is not None)
+    stats_key = (code, ticker_date)
+    if bar_limit is not None and turn_days and has_latest_turn and has_latest_amt:
+        now_s = time.monotonic()
+        with _KLINE_STATS_LOCK:
+            s_hit = _KLINE_STATS_CACHE.get(stats_key)
+            cached_stats = s_hit[1] if (s_hit is not None and now_s < s_hit[0]) else None
+            need_warm = cached_stats is None and stats_key not in _KLINE_STATS_INFLIGHT
+            if need_warm:
+                _KLINE_STATS_INFLIGHT.add(stats_key)
+        if need_warm:
+            def _bg_warm_stats(c=code, td=set(turn_days), v=dict(volumes), sk=stats_key):
+                try:
+                    res = sync.fetch_kline_daily_stats(c, td, v)
+                    with _KLINE_STATS_LOCK:
+                        _KLINE_STATS_CACHE[sk] = (time.monotonic() + 300.0, res or {})
+                        _KLINE_STATS_CACHE.move_to_end(sk)
+                        while len(_KLINE_STATS_CACHE) > 128:
+                            _KLINE_STATS_CACHE.popitem(last=False)
+                    if res:
+                        with _KLINE_RESP_LOCK:
+                            for rk in [k for k in _KLINE_RESP_CACHE if k[4] == c]:
+                                _KLINE_RESP_CACHE.pop(rk, None)
+                except Exception:
+                    pass
+                finally:
+                    with _KLINE_STATS_LOCK:
+                        _KLINE_STATS_INFLIGHT.discard(sk)
+            threading.Thread(target=_bg_warm_stats, daemon=True, name="kline-stats-bg").start()
+        stats_task = asyncio.sleep(0, result=cached_stats or {})
+    else:
+        stats_task = (
+            _optional_source(sync.fetch_kline_daily_stats, code, turn_days, volumes, default={}, timeout=1.2)
+            if turn_days else asyncio.sleep(0, result={})
+        )
+    (bars, analysis, total_bar_count), wl_rows, daily_stats = await asyncio.gather(
+        asyncio.to_thread(_build_kline_bars, base_kline, interval, use_ext and interval != "年K", use_live_ticker, live_info, bar_limit),
         asyncio.to_thread(db.watchlist_load),
         stats_task,
     )
@@ -1325,10 +1388,7 @@ async def api_kline(request):
         "quote_time": quote_time,
     }
     _cache_analysis_put(code, interval, end_str, name, ticker_payload, analysis, version)
-    total_bar_count = len(bars)
-    if bar_limit is not None and total_bar_count > bar_limit:
-        bars = bars[-bar_limit:]
-    return JSONResponse({
+    payload_obj = {
         "code": code,
         "name": name,
         "interval": interval,
@@ -1343,7 +1403,21 @@ async def api_kline(request):
         "ticker": ticker_payload,
         "bars": bars,
         "analysis": analysis,
-    })
+    }
+    if resp_cache_key is not None:
+        raw_bytes = json.dumps(payload_obj, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        gz_bytes = gzip.compress(raw_bytes, compresslevel=6)
+        ttl_s = 5.0 if (is_live or (now_q.weekday() < 5 and market_phase[1] in (1, 2, 3, 4, 5))) else 60.0
+        with _KLINE_RESP_LOCK:
+            _KLINE_RESP_CACHE[resp_cache_key] = (time.monotonic() + ttl_s, raw_bytes, gz_bytes)
+            _KLINE_RESP_CACHE.move_to_end(resp_cache_key)
+            while len(_KLINE_RESP_CACHE) > 96:
+                _KLINE_RESP_CACHE.popitem(last=False)
+        if "gzip" in request.headers.get("accept-encoding", "").lower():
+            return Response(gz_bytes, media_type="application/json",
+                            headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+        return Response(raw_bytes, media_type="application/json", headers={"Vary": "Accept-Encoding"})
+    return JSONResponse(payload_obj)
 
 
 async def api_diagnosis(request):
@@ -1617,6 +1691,10 @@ async def api_stock_flow(request):
 
 async def api_review(request):
     kind = request.path_params["kind"]
+    if kind == "ipo-calendar":
+        force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
+        res = await asyncio.to_thread(hithink.fetch_ipo_calendar_list, force=force)
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})
     if kind == "abnormal-monitor":
         st = str(request.query_params.get("state", "current")).strip().lower()
         if st not in ("current", "history"):
@@ -1813,12 +1891,14 @@ async def api_watchlist_add(request):
     raw_name = _clean_text(body.get("name"), 40)
 
     def _add():
+        global _WATCHLIST_VER
         name = raw_name or dict(_get_universe_cached()).get(code, code)
         with _WATCHLIST_LOCK:
             existing = db.watchlist_load()
             if len(existing) >= _MAX_WATCHLIST_SIZE and code not in {r[0] for r in existing}:
                 return None
             db.watchlist_add(code, name)
+            _WATCHLIST_VER += 1
         return _watchlist_with_quotes()
 
     items = await asyncio.to_thread(_add)
@@ -1833,8 +1913,10 @@ async def api_watchlist_delete(request):
         return JSONResponse({"error": "股票代码格式无效"}, status_code=400)
 
     def _del():
+        global _WATCHLIST_VER
         with _WATCHLIST_LOCK:
             db.watchlist_remove(code)
+            _WATCHLIST_VER += 1
         return _watchlist_with_quotes()
 
     return JSONResponse({"ok": True, "items": await asyncio.to_thread(_del)})
@@ -2238,9 +2320,13 @@ async def api_system_restore(request):
         return JSONResponse({"error": err[0]}, status_code=err[1])
 
     def _restore():
+        global _WATCHLIST_VER
         mgr = paper_trader.get_manager()
         with mgr._lock, _WATCHLIST_LOCK:
             res = system_ops.restore_user_backup(body)
+            _WATCHLIST_VER += 1
+            with _KLINE_RESP_LOCK:
+                _KLINE_RESP_CACHE.clear()
             mgr._last_picks = mgr._picks_key = None
             mgr._last_tail_picks = None
             mgr._confirm_streaks.clear()

@@ -409,3 +409,45 @@ def test_news_topics_flash_article_sanitization_and_notice(isolated_ht_db, monke
 
     nd = hithink.fetch_notice_detail("60233885")
     assert nd["available"] is True and nd["item"]["summary_items"][0]["title"] == "营收增长"
+
+
+def test_fetch_ipo_calendar_list_merges_markets_and_caches(isolated_ht_db, monkeypatch):
+    assert hithink.fetch_ipo_calendar_list()["available"] is False
+
+    hithink.save_config(api_key="ht_ipo_key_5678", enabled=True)
+    calls = []
+
+    class _IpoSess:
+        def get(self, url, params=None, headers=None, timeout=6.0):
+            calls.append((params.get("market"), params.get("status")))
+            m, st = params.get("market"), params.get("status")
+            if (m, st) == ("bj", "subscribable"):
+                items = [{"thscode": "920313.BJ", "ticker": "920313", "name": "九目化学", "subscription_code": "920313", "subscription_date": "2026-12-29", "listing_date": None, "issue_price": 7.34}]
+            elif (m, st) == ("sh_sz", "upcoming"):
+                items = [
+                    {"thscode": "301685.SZ", "ticker": "301685", "name": "朗高科技", "subscription_code": "301685", "subscription_date": "2026-12-31", "listing_date": None, "issue_price": None},
+                    {"thscode": "603295.SH", "ticker": "603295", "name": "保伦股份", "subscription_code": "732295", "subscription_date": "2026-12-30", "listing_date": None, "issue_price": 16.87},
+                ]
+            elif (m, st) == ("sh_sz", "awaiting_listing"):
+                items = [{"thscode": "688999.SH", "ticker": "688999", "name": "科创样本", "subscription_code": "787999", "subscription_date": "2026-12-22", "listing_date": "2026-12-31", "issue_price": 22.5}]
+            else:
+                items = []
+            return _FakeResp({"code": 0, "message": "success", "data": {"market": m, "status": st, "item": items}})
+
+    monkeypatch.setattr(hithink, "_session", lambda: _IpoSess())
+    res = hithink.fetch_ipo_calendar_list()
+    assert res["available"] is True
+    assert len(calls) == 6
+    data = res["data"]
+    assert data["counts"] == {"subscribable": 1, "upcoming": 2, "awaiting_listing": 1, "total": 4}
+    assert [it["ticker"] for it in data["items"]] == ["920313", "603295", "301685", "688999"]
+    assert [it["board"] for it in data["items"]] == ["北交所", "沪主板", "创业板", "科创板"]
+    assert data["items"][1]["subscription_code"] == "732295"
+    assert data["items"][2]["issue_price"] is None
+
+    # Second call hits 10-minute cache
+    res2 = hithink.fetch_ipo_calendar_list()
+    assert res2 is res and len(calls) == 6
+    # force=True bypasses cache
+    res3 = hithink.fetch_ipo_calendar_list(force=True)
+    assert res3["available"] is True and len(calls) == 12
