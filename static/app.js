@@ -8454,7 +8454,7 @@
           </button>
           <div class="memory-tags"><b>${escHtml(r.stage)}</b>${r.roles.map(role => `<span>${escHtml(role)}</span>`).join("")}</div>
           <div class="trend-midcap-meta"><span>现价 ${fmtNum(r.price,2)}</span><span>成交 ${fmtNum(r.amt_yi,2)}亿</span><span>第${fmtNum(r.rank,0)}名</span></div>
-          <details class="leader-evidence-details" data-leader-key="memory:${escHtml(r.code)}"><summary data-leader-focus="why:${escHtml(r.code)}">入选依据</summary>${r.evidence.map(s => `<p>${escHtml(s)}</p>`).join("")}</details>
+          <details class="leader-evidence-details hidden" data-leader-key="memory:${escHtml(r.code)}"><summary data-leader-focus="why:${escHtml(r.code)}">入选依据</summary>${r.evidence.map(s => `<p>${escHtml(s)}</p>`).join("")}</details>
         </article>`).join("")}
       </div>
       ${pages > 1 ? `<div class="memory-pages"><button type="button" data-step="-1" data-leader-focus="memory-prev" ${page === 1 ? "disabled" : ""}>上一页</button><span>${page} / ${pages}</span><button type="button" data-step="1" data-leader-focus="memory-next" ${page === pages ? "disabled" : ""}>下一页</button></div>` : ""}`);
@@ -8745,10 +8745,10 @@
             <button class="leader-stock-open" type="button" data-code="${escHtml(r.code)}" data-name="${escHtml(r.name)}" data-leader-focus="${escHtml(`role:${group.key}:${r.theme || ""}:${r.code}`)}"><span class="leader-cand-title"><strong>${escHtml(r.name)}</strong><code class="leader-cand-code">${escHtml(shortCode(r.code))}</code></span><span class="leader-lbc-pill${lbcCls}">${r.current_lbc ? `${fmtNum(r.current_lbc, 0)}板` : "未封板"}</span></button>
             <div class="leader-card-meta"><span class="leader-meta-left">${escHtml(group.key === "cycle" ? r.role || "区间核心观察" : r.qualified ? "条件通过" : r.role === "中军局部观察" ? "仅涨停样本 · 观察" : "仅观察")}${thPill}</span><span class="leader-theme-tag">${escHtml(r.theme || r.sector || "归因未核验")}</span></div>
             ${metricsHtml}
-            <details class="leader-evidence-details" data-leader-key="${escHtml(`evidence:${group.key}:${r.theme || ""}:${r.code}`)}"><summary data-leader-focus="${escHtml(`evidence:${group.key}:${r.theme || ""}:${r.code}`)}">候选依据</summary><ul class="leader-evidence-list">${(r.evidence || []).map(item => `<li>${escHtml(item)}</li>`).join("")}</ul><div class="hot-stock-sub">核验报价 ${escHtml(r.quote_asof || "时间未确认")}</div></details>
+            <details class="leader-evidence-details hidden" data-leader-key="${escHtml(`evidence:${group.key}:${r.theme || ""}:${r.code}`)}"><summary data-leader-focus="${escHtml(`evidence:${group.key}:${r.theme || ""}:${r.code}`)}">候选依据</summary><ul class="leader-evidence-list">${(r.evidence || []).map(item => `<li>${escHtml(item)}</li>`).join("")}</ul><div class="hot-stock-sub">核验报价 ${escHtml(r.quote_asof || "时间未确认")}</div></details>
           </article>`;
           }).join("")}</div>` : !rolesVerified ? "" : `<p class="leader-role-empty">${escHtml(!paused && (group.candidates || []).length ? "当前筛选下没有候选。" : noticeText)}</p>`}
-          <details class="leader-evidence-details leader-role-rule" data-leader-key="${escHtml(`rule:${group.key}`)}"><summary data-leader-focus="${escHtml(`rule:${group.key}`)}">判断规则</summary><p>${escHtml(group.scope || "比较范围未提供")}</p><p>${escHtml(group.criteria || "规则未提供，不能确认角色")}</p><p>${escHtml(noticeText)}</p></details>
+          <details class="leader-evidence-details leader-role-rule hidden" data-leader-key="${escHtml(`rule:${group.key}`)}"><summary data-leader-focus="${escHtml(`rule:${group.key}`)}">判断规则</summary><p>${escHtml(group.scope || "比较范围未提供")}</p><p>${escHtml(group.criteria || "规则未提供，不能确认角色")}</p><p>${escHtml(noticeText)}</p></details>
         </section>`;
       }).join(""));
       spot.onclick = e => {
@@ -8836,7 +8836,7 @@
             </button>
           `).join("")}
         </div>
-        <details class="leader-evidence-details leader-role-rule" data-leader-key="trend"><summary data-leader-focus="trend">筛选条件</summary><p>流通市值 ≥ 100 亿、成交 ≥ 20 亿、涨幅 ≥ 3%，未涨停且站上前 5 日均价。条件通过还需 5 日均线上行并高于 10 日线、突破前 5 日高点，成交不低于前 5 日平均且涨幅高于同板块样本中位数。</p></details>
+        <details class="leader-evidence-details leader-role-rule hidden" data-leader-key="trend"><summary data-leader-focus="trend">筛选条件</summary><p>流通市值 ≥ 100 亿、成交 ≥ 20 亿、涨幅 ≥ 3%，未涨停且站上前 5 日均价。条件通过还需 5 日均线上行并高于 10 日线、突破前 5 日高点，成交不低于前 5 日平均且涨幅高于同板块样本中位数。</p></details>
       `);
       trendWrap.onclick = e => {
         const card = e.target.closest(".trend-midcap-card");
