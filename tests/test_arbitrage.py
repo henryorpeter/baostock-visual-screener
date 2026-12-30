@@ -3,6 +3,7 @@ from datetime import date
 import json
 
 import arbitrage
+import db
 import web_server
 
 
@@ -37,7 +38,7 @@ def _asgi_get(path):
     return status_code, json.loads(body.decode("utf-8"))
 
 
-def test_tail_buy_scoring_filters_and_ranks():
+def test_tail_buy_scoring_filters_and_ranks(monkeypatch):
     snaps = {
         # 优质标准尾盘标的：涨幅 +3.8%，站稳 VWAP，收在高位，放量外盘占优
         "sz.002361": {
@@ -80,6 +81,37 @@ def test_tail_buy_scoring_filters_and_ranks():
     assert top["vwap_bias_pct"] > 0 and top["close_pos_pct"] >= 90
     assert top["vol_ratio"] == 1.5 and top["outer_ratio"] == 60.0 and top["score"] >= 75
 
+    day = '2026-12-29'
+    leaders = dict(complete=True, trade_date=day, sectors=[dict(sector='电子', verified_latest_count=2, quote_verified=True)])
+    monkeypatch.setattr(arbitrage.sync, '_LEADERS_CACHE', {5: (arbitrage.time.monotonic(), leaders, arbitrage.sync._market_phase(arbitrage.sync._quote_now()))})
+    hot = arbitrage._cached_hot_sectors(day)
+    assert hot == {'电子'} and not arbitrage._cached_hot_sectors('2026-12-30')
+    hist['sz.002361'].update(high20=None, ma20=None)
+    base, _ = arbitrage._score_tail_candidates(snaps, hist)
+    picked, _ = arbitrage._score_tail_candidates(snaps, hist, hot_sectors=hot, profile_map={'sz.002361': ['电子']})
+    assert picked[0]['industry'] == '电子' and picked[0]['score'] == base[0]['score'] + 5
+    assert not arbitrage._score_tail_candidates(snaps, {})[0]
+    for invalid in [dict(high=10.), dict(pctChg=5.), dict(status='S'), dict(code='sz.000012')]:
+        bad = {'sz.002361': dict(snaps['sz.002361'], **invalid)}
+        assert not arbitrage._score_tail_candidates(bad, hist)[0]
+
+
+def test_tail_stats_never_bridge_missing_days(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, 'CACHE_DB', tmp_path / 'tail.db')
+    db._init_cache()
+    with db.connect() as conn:
+        conn.executemany('INSERT INTO daily(code,date,close,volume,high) VALUES(?,?,10,100,11)',
+                         [(c, f'2026-12-{day:02}',) for c in ('sh.600001', 'sh.600002')
+                          for day in (1, 2, 3, 4, 7, 8) if (c, day) != ('sh.600001', 7)])
+    days = ['20261208', '20261207', '20261204', '20261203', '20261202', '20261201']
+    monkeypatch.setattr(arbitrage.sync, '_leader_sessions', lambda *a: days)
+    stats = arbitrage._tail_history_stats(str(db.CACHE_DB), 'test', '2026-12-09')
+    assert stats['sh.600001']['avg_vol5'] is None and stats['sh.600002']['avg_vol5'] == 100
+    assert stats['sh.600002']['ma20'] is None and stats['sh.600002']['high20'] is None
+    days.insert(0, '20261209')
+    gap = arbitrage._tail_history_stats(str(db.CACHE_DB), 'test', '2026-12-10')
+    assert gap['sh.600002']['avg_vol5'] is None
+
 
 def test_cbond_rankings_exact_math_and_zombie_filter():
     catalog = [
@@ -116,6 +148,8 @@ def test_cbond_rankings_exact_math_and_zombie_filter():
         "sh.600998": {"close": 1.2, "pctChg": 20.0, "limit_up": 1.2, "amount": 1e8, "name": "*ST风险", "is_delisted": False},
         "sh.600999": {"close": 10.0, "pctChg": 0.0, "limit_up": 11.0, "amount": 1e8, "name": "旧正股", "is_delisted": False},
     }
+    for code, stock in stock_snaps.items():
+        stock.update(code=code, date='2026-12-29')
     built = arbitrage._build_cbond_rankings(catalog, bond_snaps, stock_snaps, date(2026, 12, 29))
     assert built["summary"]["total_active"] == 3  # 僵尸债已过滤，风险债在总池中标记但剔除推荐榜
     assert built["summary"]["stock_zt_cnt"] == 2
@@ -130,6 +164,28 @@ def test_cbond_rankings_exact_math_and_zombie_filter():
     assert top_link["signal"] == "正股涨停·T+0联动"
     assert built["double_low"][0]["bond_num"] == "113002"
     assert built["double_low"][0]["double_low"] == 124.0
+    stock_snaps['sz.300001']['date'] = '2026-12-28'
+    bond_snaps['sh.113999']['date'] = '2027-01-01'
+    again = arbitrage._build_cbond_rankings(catalog, bond_snaps, stock_snaps, date(2026, 12, 29))
+    assert again['trade_date'] == '2026-12-29' and again['summary']['total_active'] == 2
+    assert all(r['bond_code'] != 'sz.123001' for r in again['linkage'])
+
+
+def test_session_change_and_failed_refresh_invalidate_prices(monkeypatch):
+    from datetime import datetime
+    now = datetime(2026, 12, 30, 11, 30, 59, tzinfo=arbitrage.sync._CHINA_TZ)
+    monkeypatch.setattr(arbitrage.sync, '_quote_now', lambda: now)
+    monkeypatch.setattr(arbitrage, '_CB_LIVE_CACHE', (0., None, None))
+    calls = []
+    def fetch():
+        calls.append(now)
+        return {'available': len(calls) != 3, 'is_live': arbitrage._is_live_session(now)}
+    monkeypatch.setattr(arbitrage, '_refresh_cbond_live', fetch)
+    assert arbitrage.fetch_cbond_arbitrage()['is_live'] and arbitrage.fetch_cbond_arbitrage()['is_live']
+    now = now.replace(hour=11, minute=31)
+    assert not arbitrage.fetch_cbond_arbitrage()['is_live'] and len(calls) == 2
+    assert not arbitrage.fetch_cbond_arbitrage(force=True)['available']
+    assert arbitrage.fetch_cbond_arbitrage()['available'] and len(calls) == 4
 
 
 def test_arbitrage_api_routes(monkeypatch):

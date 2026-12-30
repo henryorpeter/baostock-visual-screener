@@ -1066,22 +1066,28 @@ def paper_positions_load(*, connection=None):
     ]
 
 
-def _paper_cash_update(conn, trade, new_cash, now_s, *, buy):
-    """Reject stale account balances inside the same transaction as the fill."""
-    cash, amount, fee, price = (float(v) for v in (new_cash, trade["amount"], trade["fee"], trade["price"]))
+def allocated_buy_fee(fee, shares, total):
+    return float((Decimal(str(fee)) * shares / total).quantize(Decimal(".01"), rounding=ROUND_HALF_UP))
+
+
+def _paper_cash_update(conn, trade, new_cash, now_s, *, buy, remaining_fee=0.):
+    """在写入交割单的事务中，按分核对现金、费用和卖出净盈亏。"""
+    price, amount, fee, after = map(_cents, (trade["price"], trade["amount"], trade["fee"], new_cash))
     shares = trade["shares"]
-    if (not all(math.isfinite(v) for v in (cash, amount, fee, price))
-            or cash < 0 or amount <= 0 or fee < 0 or price <= 0
-            or isinstance(shares, bool) or not isinstance(shares, int) or shares <= 0
-            or abs(amount - round(price * shares, 2)) >= .005):
+    if type(shares) is not int or shares <= 0 or price <= 0 or amount != price * shares or fee < 0 or after < 0:
         raise ValueError("成交金额、费用、股数或账户现金无效，取消成交")
-    expected_cash = cash + amount + fee if buy else cash - amount + fee
-    updated = conn.execute(
-        "UPDATE paper_account SET cash=?, updated_at=? WHERE id=1 AND ABS(cash-?) < 0.005",
-        (cash, now_s, expected_cash),
-    )
-    if updated.rowcount != 1:
+    account = conn.execute("SELECT cash FROM paper_account WHERE id=1").fetchone()
+    if not account or _cents(account[0]) != after + fee + (amount if buy else -amount):
         raise ValueError("账户资金已改变或未初始化，请刷新后重试")
+    _verify_trade_fee(conn, "paper_config", trade, buy)
+    if not buy:
+        cost, paid, total = conn.execute("SELECT cost_price,buy_fee,shares FROM paper_positions WHERE code=?",
+                                         (trade["code"],)).fetchone()
+        allocated = _cents(allocated_buy_fee(paid, shares, total))
+        if (_cents(remaining_fee) != _cents(paid) - allocated
+                or _cents(trade["pnl"]) != amount - fee - _cents(round(cost * shares, 2)) - allocated):
+            raise ValueError("卖出净盈亏或剩余买入费用不符，取消成交")
+    conn.execute("UPDATE paper_account SET cash=?, updated_at=? WHERE id=1", (after / 100, now_s))
 
 
 def paper_execute_buy(pos, trade, new_cash):
@@ -1164,7 +1170,7 @@ def paper_execute_partial_sell(code, remain_shares, remain_buy_fee, new_stop_los
             raise ValueError("持仓已改变或已完成分批止盈，取消重复卖出")
         if position[1] >= trade["trade_date"]:
             raise ValueError("A股T+1限制，当日买入不可卖出")
-        _paper_cash_update(conn, trade, new_cash, now_s, buy=False)
+        _paper_cash_update(conn, trade, new_cash, now_s, buy=False, remaining_fee=remain_buy_fee)
         conn.execute(
             "UPDATE paper_positions SET shares=?, buy_fee=?, stop_loss=?, partial_sold=1 WHERE code=?",
             (int(remain_shares), float(remain_buy_fee), float(new_stop_loss) if new_stop_loss is not None else None, code),
@@ -1192,18 +1198,16 @@ def paper_adjust_position(code, new_cost_price, new_shares, new_stop_loss, new_t
         raise ValueError("实盘校准的成交价、股数或现金无效")
     with connect(timeout=30) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT buy_reason, high_water FROM paper_positions WHERE code=?", (code,)).fetchone()
+        row = conn.execute("SELECT buy_reason, high_water, cost_price, shares FROM paper_positions WHERE code=?", (code,)).fetchone()
         if not row:
             raise ValueError("未找到该持仓，无法校准实盘成本")
-        if expected_cash is not None:
-            updated = conn.execute(
-                "UPDATE paper_account SET cash=?, updated_at=? WHERE id=1 AND ABS(cash-?) < 0.005",
-                (cash_f, now_s, float(expected_cash)),
-            )
-            if updated.rowcount != 1:
-                raise ValueError("账户资金已改变，请刷新后重试")
-        else:
-            conn.execute("UPDATE paper_account SET cash=?, updated_at=? WHERE id=1", (cash_f, now_s))
+        current = conn.execute("SELECT cash FROM paper_account WHERE id=1").fetchone()
+        if not current or (expected_cash is not None and _cents(current[0]) != _cents(expected_cash)):
+            raise ValueError("账户资金已改变，请刷新后重试")
+        if (round(cost_f, 4) != cost_f or _cents(current[0]) + _cents(round(row[2] * row[3], 2))
+                != _cents(cash_f) + _cents(round(cost_f * new_shares, 2))):
+            raise ValueError("校准金额与持仓成本不符，已取消")
+        conn.execute("UPDATE paper_account SET cash=?, updated_at=? WHERE id=1", (cash_f, now_s))
         reason = row[0] or ""
         if note:
             reason = f"{reason} · {note}" if reason else note
@@ -1223,9 +1227,9 @@ def paper_adjust_position(code, new_cost_price, new_shares, new_stop_loss, new_t
         conn.execute(
             "UPDATE paper_positions SET cost_price=?, shares=?, stop_loss=?, take_profit=?, high_water=?, buy_reason=? WHERE code=?",
             (
-                round(cost_f, 3), int(new_shares),
+                cost_f, int(new_shares),
                 sl_val, tp_val,
-                round(hw, 3), reason[:1200], code,
+                round(hw, 4), reason[:1200], code,
             ),
         )
 
@@ -1393,6 +1397,13 @@ def _cents(value):
     return int(cents)
 
 
+def _verify_trade_fee(conn, key, trade, buy):
+    row = conn.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
+    settings = json.loads(row[0]) if row else {}
+    if _cents(trade["fee"]) != _cents(trade_fee(trade["amount"], settings, sell=not buy)):
+        raise ValueError("成交费用与账户费率不符，取消成交")
+
+
 def _desk_cash_update(conn, desk_id, trade, new_cash, now_str, *, buy):
     # 在持仓和交割单写入的同一事务内，以分复核原余额及实际收支。
     price, amount, fee, after = map(_cents, (trade["price"], trade["amount"], trade["fee"], new_cash))
@@ -1403,20 +1414,16 @@ def _desk_cash_update(conn, desk_id, trade, new_cash, now_str, *, buy):
     account = conn.execute("SELECT initial_cash, cash FROM desk_account WHERE desk_id=?", (desk_id,)).fetchone()
     if not account or _cents(account[1]) != after + fee + (amount if buy else -amount):
         raise ValueError("账户余额与交割单不符，取消成交")
-    if desk_id == "leader":
-        row = conn.execute("SELECT value FROM app_settings WHERE key='desk_config_leader'").fetchone()
-        settings = json.loads(row[0]) if row else {}
-        if fee != _cents(trade_fee(trade["amount"], settings, sell=not buy)):
-            raise ValueError("成交费用与龙头仓费率不符，取消成交")
-        # 无出入金、无部分卖出：现金 + 在仓含费成本 = 本金 + 累计已实现净盈亏。
-        invested = sum(_cents(px) * qty + _cents(cost) for px, qty, cost in conn.execute(
-            "SELECT cost_price, shares, buy_fee FROM desk_positions WHERE desk_id=?", (desk_id,)))
-        realized, flow = conn.execute(
-            "SELECT COALESCE(SUM(CAST(ROUND(pnl*100) AS INTEGER)),0), "
-            "COALESCE(SUM(CAST(CASE action WHEN 'BUY' THEN -ROUND(amount*100) ELSE ROUND(amount*100) END - ROUND(fee*100) AS INTEGER)),0) "
-            "FROM desk_trades WHERE desk_id=?", (desk_id,)).fetchone()
-        if after != _cents(account[0]) + flow or after + invested != _cents(account[0]) + realized:
-            raise ValueError("独立仓资金与历史交割不平，已撤销本次成交")
+    _verify_trade_fee(conn, f"desk_config_{desk_id}", trade, buy)
+    # 无出入金、无部分卖出：现金 + 在仓含费成本 = 本金 + 累计已实现净盈亏。
+    invested = sum(_cents(px) * qty + _cents(cost) for px, qty, cost in conn.execute(
+        "SELECT cost_price, shares, buy_fee FROM desk_positions WHERE desk_id=?", (desk_id,)))
+    realized, flow = conn.execute(
+        "SELECT COALESCE(SUM(CAST(ROUND(pnl*100) AS INTEGER)),0), "
+        "COALESCE(SUM(CAST(CASE action WHEN 'BUY' THEN -ROUND(amount*100) ELSE ROUND(amount*100) END - ROUND(fee*100) AS INTEGER)),0) "
+        "FROM desk_trades WHERE desk_id=?", (desk_id,)).fetchone()
+    if after != _cents(account[0]) + flow or after + invested != _cents(account[0]) + realized:
+        raise ValueError("独立仓资金与历史交割不平，已撤销本次成交")
     conn.execute("UPDATE desk_account SET cash=?, updated_at=? WHERE desk_id=?", (after / 100, now_str, desk_id))
 
 

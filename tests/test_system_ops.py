@@ -57,14 +57,14 @@ def test_backup_export_restore_atomic_and_secret_preservation(isolated_ops_db):
     db.watchlist_add("sh.600519", "贵州茅台")
     db.paper_account_reset(120000.0)
     db.paper_execute_buy(
-        {"code": "sh.600519", "name": "贵州茅台", "shares": 100, "cost_price": 100.0, "buy_fee": 5.0,
+        {"code": "sh.600519", "name": "贵州茅台", "shares": 100, "cost_price": 100.0, "buy_fee": 5.10,
          "buy_date": "2026-12-10", "buy_strategy": "2560战法", "buy_reason": "测试", "stop_loss": 95.0,
          "take_profit": 115.0, "high_water": 105.0, "score": 88.0, "draw_note": "", "exit_plan": ""},
         {"trade_date": "2026-12-10", "trade_time": "10:00:00", "code": "sh.600519", "name": "贵州茅台",
-         "price": 100.0, "shares": 100, "amount": 10000.0, "fee": 5.0, "strategy": "2560战法", "reason": "买"},
-        109995.0,
+         "price": 100.0, "shares": 100, "amount": 10000.0, "fee": 5.10, "strategy": "2560战法", "reason": "买"},
+        109994.90,
     )
-    db.paper_equity_upsert("2026-12-10", 109995.0, 10000.0, 119995.0, 0.0, 1, 3200.0)
+    db.paper_equity_upsert("2026-12-10", 109994.90, 10000.0, 119994.90, 0.0, 1, 3200.0)
     pt.save_config({"notify_enabled": True, "notify_token": "SECRET_TOKEN_999", "notify_secret": "SIGN_SECRET_888"})
 
     # 1. Default export strips secrets; include_secrets=True preserves them.
@@ -95,7 +95,7 @@ def test_backup_export_restore_atomic_and_secret_preservation(isolated_ops_db):
     res = system_ops.restore_user_backup(redacted)
     assert res["ok"] is True and res["watchlist"] == 1 and res["positions"] == 1 and res["trades"] == 1
     assert db.watchlist_load()[0][0] == "sh.600519"
-    assert db.paper_account_get()["cash"] == 109995.0
+    assert db.paper_account_get()["cash"] == 109994.90
     assert pt.get_config()["notify_token"] == "SECRET_TOKEN_999"
 
 
@@ -108,16 +108,16 @@ def test_backup_and_restore_includes_independent_desks_and_stays_compatible(isol
         "board",
         {
             "code": "sz.002361", "name": "神剑股份", "shares": 1000, "cost_price": 10.0,
-            "buy_fee": 5.0, "buy_date": "2026-12-21", "buy_strategy": "冲板扫货",
+            "buy_fee": 5.1, "buy_date": "2026-12-21", "buy_strategy": "冲板扫货",
             "buy_reason": "冲板扫货", "stop_loss": 9.5, "high_water": 10.0, "score": 82.0,
         },
         {
             "trade_date": "2026-12-21", "trade_time": "10:05:00", "code": "sz.002361", "name": "神剑股份",
-            "price": 10.0, "shares": 1000, "amount": 10000.0, "fee": 5.0, "strategy": "冲板扫货", "reason": "打板",
+            "price": 10.0, "shares": 1000, "amount": 10000.0, "fee": 5.1, "strategy": "冲板扫货", "reason": "打板",
         },
-        69995.0,
+        69994.9,
     )
-    db.desk_equity_upsert("board", "2026-12-21", 69995.0, 10000.0, 79995.0, -0.01, 1)
+    db.desk_equity_upsert("board", "2026-12-21", 69994.9, 10000.0, 79994.9, -0.01, 1)
 
     snap = system_ops.export_user_backup()
     assert len(snap["desk_positions"]) == 1 and len(snap["desk_trades"]) == 1
@@ -128,7 +128,7 @@ def test_backup_and_restore_includes_independent_desks_and_stays_compatible(isol
     bt.save_config("board", {"min_rush_score": 60})
     res = system_ops.restore_user_backup(snap)
     assert res["ok"] is True and res["desk_positions"] == 1 and res["desk_trades"] == 1
-    assert db.desk_account_get("board")["cash"] == 69995.0
+    assert db.desk_account_get("board")["cash"] == 69994.9
     assert db.desk_positions_load("board")[0]["code"] == "sz.002361"
     assert bt.get_config("board")["min_rush_score"] == 78
 

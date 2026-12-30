@@ -2461,7 +2461,7 @@ async def api_desk_buy(request):
     score = body.get("score")
     if score is not None and (isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score)):
         score = None
-    ok, msg = await asyncio.to_thread(mgr.manual_buy, code, name, score, strategy, reason)
+    ok, msg = await asyncio.to_thread(mgr.manual_buy, code, name, score, strategy, reason, candidate_only=True)
     state = await asyncio.to_thread(mgr.get_state, True)
     return JSONResponse({"ok": ok, "message": msg, "state": state}, status_code=200 if ok else 400)
 

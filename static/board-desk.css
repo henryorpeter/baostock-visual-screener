@@ -729,8 +729,31 @@
     font-size: 13px;
   }
 
+  .sd-hero {
+    padding: 12px;
+    gap: 10px;
+  }
   .sd-kpis {
-    grid-template-columns: 1fr;
+    gap: 5px;
+  }
+  .sd-kpi {
+    min-width: 0;
+    gap: 3px;
+    padding: 7px 5px;
+    overflow-wrap: anywhere;
+  }
+  .sd-kpi strong {
+    font-size: clamp(12px, 3.4vw, 15px);
+  }
+  .sd-kpi span {
+    text-wrap: balance;
+  }
+  .sd-hero .sd-actions {
+    gap: 6px;
+  }
+  .sd-hero .sd-actions button {
+    flex: 1 0 auto;
+    min-height: 34px;
   }
 
   .sd-cand-card {

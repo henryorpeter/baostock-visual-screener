@@ -2592,7 +2592,13 @@ def test_stock_flow_preserves_dates_and_does_not_reuse_previous_day(isolated_db,
     from collections import OrderedDict
     from datetime import timedelta
 
-    now = datetime.now(sync._CHINA_TZ)
+    now = datetime(2026, 12, 10, 9, 32, 30, tzinfo=sync._CHINA_TZ)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+    monkeypatch.setattr(sync, "datetime", Clock)
+    monkeypatch.setattr(sync, "_fetch_ths_stock_funds", lambda *a: None)
     today = now.date().isoformat()
     yesterday = (now.date() - timedelta(days=1)).isoformat()
     dist = {"name": "贵州茅台", "date": today, "main_net": 1.5}
@@ -2612,12 +2618,16 @@ def test_stock_flow_preserves_dates_and_does_not_reuse_previous_day(isolated_db,
     assert live["trade_date"] == today and len(live["points"]) == 1
     assert live["latest"]["retail"] is None
     assert live["daily_points"][0]["date"] == yesterday
+    assert live["intraday_status"] == "available"
+    now = now.replace(hour=13, minute=0)
+    live = sync.fetch_stock_intraday_flow("sh.600519", detail=True)
+    assert live["intraday_status"] == "stale" and live["latest"]["t"] == "09:32"
 
     calls["fail"] = True
     cached = sync.fetch_stock_intraday_flow("sh.600519", force=True, detail=True)
     assert cached["intraday_status"] == "cached"
     elapsed, result, _ = sync._SFLOW_CACHE[("sh.600519", True)]
-    sync._SFLOW_CACHE[("sh.600519", True)] = (elapsed, result, yesterday)
+    sync._SFLOW_CACHE[("sh.600519", True)] = (elapsed, result, (now.date() - timedelta(days=1), 5))
     with db.connect() as conn:
         conn.execute("DELETE FROM stock_flow_snapshot")
     unavailable = sync.fetch_stock_intraday_flow("sh.600519", detail=True)

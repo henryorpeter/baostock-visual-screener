@@ -119,6 +119,7 @@ desk.renderSubDesk(preHost, "board", { tab: "positions", settingsOpen: true, sel
   positions: [], trades: [], equity: [], candidates: [preCand], runtime: { running: true, last_run_at: "10:12:00", last_run_msg: "巡检正常" },
 });
 assert.ok(preHost.innerHTML.includes("提前预警 · 备条件单"), "should render prewarn badge");
+assert.match(preHost.innerHTML, /data-act="buy"[^>]+disabled>仅观察/, "提前预警不能直接买入");
 assert.ok(preHost.innerHTML.includes("炸板回封") && preHost.innerHTML.includes("板块助攻×2"), "should render re-seal & sector assist badges");
 assert.ok(preHost.innerHTML.includes("复制条件单") && preHost.innerHTML.includes("10.98"), "should render conditional order bar & copy CTA");
 const condTxt = desk.formatCondOrderText(preCand);

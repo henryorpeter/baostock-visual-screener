@@ -2130,7 +2130,7 @@ class PaperTradingManager:
                             "limit_down": None if sp.get("no_price_limit") else sp.get("limit_down"),
                             "source": "腾讯行情",
                             "quote_ts": sp.get("quote_ts"),
-                            "tradable": sp.get("status") not in ("D", "S") and sp["volume"] > 0,
+                            "tradable": sp.get("status") not in ("D", "S", "U") and sp["volume"] > 0,
                             "suspended": sp.get("status") == "S",
                             "ask_vol": float(sp["ask_vol"]) if _finite(sp.get("ask_vol")) else None,
                             "best_ask": float(sp["best_ask"]) if _finite(sp.get("best_ask")) and float(sp["best_ask"]) > 0 else None,
@@ -2538,6 +2538,8 @@ class PaperTradingManager:
                 return False, "请输入有效的实盘成交价"
             if not _finite(rp) or rp <= 0 or rp > 100000:
                 return False, "实盘成交价超出有效范围"
+            if rp != round(rp, 4):
+                return False, "实盘成交价最多保留四位小数"
             cfg = get_config()
             acct = db.paper_account_get(cfg["initial_cash"])
             positions = db.paper_positions_load()
@@ -2574,7 +2576,7 @@ class PaperTradingManager:
                 new_tp = round(rp * max(1.01, tp_ratio), 2)
             else:
                 new_tp = pos.get("take_profit")
-            note = f"实盘校准 {old_cost:.2f}→{rp:.2f}" + (f" ({old_shares}→{new_shares}股)" if new_shares != old_shares else "")
+            note = f"实盘校准 {old_cost:.4f}→{rp:.4f}" + (f" ({old_shares}→{new_shares}股)" if new_shares != old_shares else "")
             try:
                 db.paper_adjust_position(code, rp, new_shares, new_sl, new_tp, new_cash, note=note, expected_cash=float(acct["cash"]))
             except ValueError as exc:
@@ -2589,7 +2591,7 @@ class PaperTradingManager:
                     self._record_equity_snapshot(new_cash, pairs, acct["initial_cash"], _now_cn().date().isoformat(), q_map)
             except Exception:
                 pass
-            return True, f"已校准 {pos['name']} 实盘成本为 {rp:.2f}（{new_shares}股），止损 {new_sl:.2f}"
+            return True, f"已校准 {pos['name']} 实盘成本为 {rp:.4f}（{new_shares}股），止损 {new_sl:.2f}"
 
     def run_cycle(self, manual=False, allow_buy=True, *, mode="ordinary"):
         """Each mode manages its own holdings, with one lock and a shared cash/position budget."""
@@ -2727,7 +2729,7 @@ class PaperTradingManager:
                         rem_sh = p["shares"] - sell_sh
                         amt = round(sell_sh * exec_px, 2)
                         fee = calc_sell_fee(amt, cfg)
-                        part_buy_fee = round(p["buy_fee"] * (sell_sh / p["shares"]), 2)
+                        part_buy_fee = db.allocated_buy_fee(p["buy_fee"], sell_sh, p["shares"])
                         rem_buy_fee = round(max(0.0, p["buy_fee"] - part_buy_fee), 2)
                         buy_total = round(sell_sh * p["cost_price"] + part_buy_fee, 2)
                         pnl = round(amt - fee - buy_total, 2)
@@ -3548,7 +3550,7 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
                 exec_px = max(_slippage_price(raw_px, -float(c["slippage_bps"])), lower)
                 amt = round(sell_sh * exec_px, 2)
                 fee = calc_sell_fee(amt, c)
-                buy_fee = round(p["buy_fee"] * sell_sh / p["shares"], 2)
+                buy_fee = db.allocated_buy_fee(p["buy_fee"], sell_sh, p["shares"])
                 buy_total = round(sell_sh * p["cost_price"] + buy_fee, 2)
                 pnl = round(amt - fee - buy_total, 2)
                 pnl_pct = round((pnl / buy_total) * 100.0, 2) if buy_total > 0 else 0.0

@@ -330,7 +330,8 @@ def test_board_radar_linkage_prewarn_sector_assist_and_filters(isolated_desk_db,
 
     # 自动巡检推提前预警卡片（带 `002361` 触发飞书同花顺按钮），不虚拟建仓，同股同日不重复推送
     pushed = []
-    monkeypatch.setattr(bt, "_now_cn", lambda: datetime(2026, 12, 22, 10, 15, 0, tzinfo=timezone(timedelta(hours=8))))
+    monkeypatch.setattr(bt, "_now_cn", lambda: datetime(2026, 12, 22, 10, 12, 15, tzinfo=timezone(timedelta(hours=8))))
+    assert not board_mgr.manual_buy("sz.002361", candidate_only=True)[0]
     monkeypatch.setattr(pt, "get_config", lambda: {
         **pt.DEFAULT_CONFIG, "notify_enabled": True, "notify_channel": "feishu",
         "notify_token": "https://open.feishu.cn/open-apis/bot/v2/hook/test",
@@ -376,6 +377,10 @@ def test_board_floating_price_buy_mid_surge_and_on_board_allowed(isolated_desk_d
         "ask_vol": 260.0,
     }
     monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {"sz.002338": q_on_board})
+    # 持仓报价缺失时不能按成本估算新仓额度；补齐后仍允许普通板上成交。
+    assert not mgr.manual_buy("sz.002338", "板上开口", score=85)[0]
+    assert mgr.get_state()['metrics']['total_equity'] is None
+    monkeypatch.setattr(mgr, "_latest_prices_for", lambda codes, live=True: {"sz.003043": q_float, "sz.002338": q_on_board})
     ok2, msg2 = mgr.manual_buy("sz.002338", "板上开口", score=85)
     assert ok2, msg2
     p2 = next(p for p in db.desk_positions_load("board") if p["code"] == "sz.002338")
@@ -385,6 +390,7 @@ def test_board_floating_price_buy_mid_surge_and_on_board_allowed(isolated_desk_d
     monkeypatch.setattr(mgr, "_board_candidates", lambda cfg, **kw: [{
         "code": "sh.600519", "name": "回落股", "tag": "冲板扫货", "stage": "strike",
         "score": 82, "dist_limit": 1.0, "sector_limit_ups": 0, "re_seal": False,
+        "quote_asof": "2026-12-23 09:40:00",
     }])
     q_drop = {
         **q_float, "price": 10.45, "best_ask": 10.46, "low": 10.10, "high": 10.90,
@@ -395,6 +401,7 @@ def test_board_floating_price_buy_mid_surge_and_on_board_allowed(isolated_desk_d
     })
     res = mgr.run_cycle(manual=False)
     assert any("已超出扫板区间" in a for a in res["actions"]), res
+    assert not mgr.manual_buy("sh.600519", candidate_only=True)[0]
     assert all(p["code"] != "sh.600519" for p in db.desk_positions_load("board"))
 
 
@@ -851,6 +858,12 @@ def test_market_wide_leader_memory(isolated_desk_db, monkeypatch):
     memory = sync._leader_memory(isolated_desk_db, 'sample', calendar)
     assert set(memory[0]) == {first, other, rising} and memory[0][other] == [(16, 3, 0)]
     assert set(memory[3]) == {first} and memory[3][first][0] == 14  # 高点早于近10日
+    with db.connect() as conn:
+        conn.execute('DELETE FROM stock_profile WHERE code=?', (rising,))
+    partial = sync._leader_memory(isolated_desk_db, 'partial', calendar)
+    assert other not in partial[0] and first in partial[0]
+    with db.connect() as conn:
+        conn.execute('INSERT INTO stock_profile(code,industries_json) VALUES (?,?)', (rising, '["软件"]'))
     quotes = {c: dict(code=c, name=c, date=calendar[0], quote_ts='20261223150000', close=15., prev_close=14.2,
                       high=15., low=14., open=14.3, amount=30e8, volume=205000000, turn=9. if c == first else 3., limit_up=15.62,
                       pctChg=5.63) for c in codes}
@@ -862,6 +875,7 @@ def test_market_wide_leader_memory(isolated_desk_db, monkeypatch):
     rows = scan()
     assert [r['code'] for r in rows] == [first, other]
     assert rows[0]['roles'] == ['人气龙', '历史龙头', '二波龙', '龙头反包'] and rows[0]['stage'] == '二波'
+    assert rows[0]['trigger'] == 14.4
     assert not any(r['qualified'] for r in rows)
     market['quotes'][first].update(amount=10e8, volume=68000000)
     assert next(r for r in scan() if r['code'] == first)['roles'] == ['历史龙头']
@@ -903,6 +917,8 @@ def test_leader_seal_quality_intraday_trend_pace_and_degraded_feed(leader_market
                 amount=24.8e8, volume=3.4e8, quote_asof="2026-12-24 10:11:00")
     m_am = ls.trend_metrics(q_am, bars, [0.5, 1.0, -0.5])
     assert m_am and m_am["qualified"] is True and m_am["amount_ratio"] > 3.0
+    assert not ls.trend_metrics(q_am, bars, [0.5, 1.0])["qualified"]
+    assert not ls.trend_metrics(q_am, bars[:8] + [(6.55, 0, 0, 6.60)], [0.5, 1.0, -0.5])["qualified"]
     m_pm = ls.trend_metrics({**q_am, "quote_asof": "2026-12-24 15:00:00"}, bars, [0.5, 1.0, -0.5])
     assert m_pm and m_pm["qualified"] is False and m_pm["amount_ratio"] < 1.0
 
@@ -919,12 +935,15 @@ def test_leader_seal_quality_intraday_trend_pace_and_degraded_feed(leader_market
         role_groups=[dict(key="height", candidates=[dict(code="sz.000573", name="粤宏远A", current_lbc=6, amt_yi=8.2, turn=27.8, qualified=False, quote_asof=stamp)])],
         trend_midcaps=[dict(code="sz.002086", name="东方海洋", price=7.08, pctChg=7.08, amt_yi=26.4, cap_yi=118.0, qualified=False, rising=False, breakout=True, quote_asof=stamp)],
         leader_memory=[
-            dict(code="sz.002242", name="九阳股份", sector="小家电", price=16.2, pctChg=5.5, amt_yi=32.0, rank=12, stage="二波", roles=["人气龙", "历史龙头", "二波龙"], quote_asof=stamp),
+            dict(code="sz.002242", name="九阳股份", sector="小家电", price=16.2, pctChg=5.5, amt_yi=32.0, rank=12, stage="二波", trigger=15.90, roles=["人气龙", "历史龙头", "二波龙"], quote_asof=stamp),
             dict(code="sz.002384", name="东山精密", sector="电子", price=67.0, pctChg=-5.0, amt_yi=80.0, rank=3, stage="退潮", roles=["人气龙"], quote_asof=stamp),
         ],
     )
     cands_mem = mgr._leader_candidates(bt.get_config("leader"))
     assert [c["code"] for c in cands_mem] == ["sz.002242"] and cands_mem[0]["tag"] == "二波龙"
+    ctx["now"] += timedelta(seconds=1)
+    dropped = dict(ctx["quote"], quote_ts=ctx["now"].strftime("%Y%m%d%H%M%S"))
+    assert "回落" in mgr._leader_entry(bt.get_config("leader"), ctx["now"], cands_mem[0], dropped)
     watch = mgr.get_state(with_live_quotes=False)["watch_candidates"]
     watch_by_code = {w["code"]: w for w in watch}
     assert "sz.000573" in watch_by_code and "开板 12 次" in watch_by_code["sz.000573"]["buy_block"]
@@ -943,6 +962,8 @@ def test_leader_seal_quality_intraday_trend_pace_and_degraded_feed(leader_market
     assert mgr._leader_candidates(bt.get_config("leader")) == []
     assert "上限2次" in mgr.get_state(with_live_quotes=False)["watch_candidates"][0]["buy_block"]
     mgr.configure({"max_open_times": 5})
+    assert not mgr._leader_candidates(bt.get_config("leader"))  # 不能凭换手和封单猜测其余条件已通过
+    ctx["feed"]["role_groups"][0]["candidates"][0]["opens_only"] = True
     cands_relaxed = mgr._leader_candidates(bt.get_config("leader"))
     assert [c["code"] for c in cands_relaxed] == ["sz.002017"]
     mgr.configure({"max_open_times": 2})
@@ -1018,3 +1039,53 @@ def test_tail_desk_uses_tail_arbitrage_engine(isolated_desk_db, monkeypatch):
     cands2 = mgr.refresh_candidates()
     assert calls[-1] == ("relaxed", True, True)
     assert [c["code"] for c in cands2] == ["sh.601678"] and cands2[0]["tag"] == "尾盘套利·放宽"
+
+
+def test_tail_scan_cannot_trade_old_signals_or_overwrite_equity(isolated_desk_db, monkeypatch):
+    now = datetime(2026, 12, 30, 14, 35, tzinfo=pt._CHINA_TZ)
+    monkeypatch.setattr(bt, '_now_cn', lambda: now)
+    mgr = bt.get_manager('tail')
+    code = 'sz.001234'
+    item = dict(code=code, name='样本', score=90, amt_yi=3, price=10.4, pctChg=4.,
+                quote_date='2026-12-30', quote_time='143500')
+    feed = dict(available=True, trade_date=item['quote_date'], items=[item])
+    monkeypatch.setattr(bt.arbitrage, 'fetch_tail_buy_radar', lambda **kw: feed)
+    quote = dict(price=10.4, pctChg=4., prev_close=10., low=10., high=10.45, amount=3e8, volume=29000000,
+                 limit_up=11., limit_down=9., source='腾讯行情', tradable=True, is_st=False,
+                 date=item['quote_date'], quote_ts='20261230143500')
+    quotes = {code: quote}
+    monkeypatch.setattr(mgr, '_latest_prices_for', lambda *a, **kw: quotes)
+    monkeypatch.setattr(mgr, '_dispatch_notify', lambda *a, **kw: None)
+    assert mgr.refresh_candidates()
+    feed['available'] = False
+    mgr.run_cycle(manual=True)
+    assert not db.desk_trades_load('tail') and not mgr.get_state()['candidates']
+    assert not mgr.manual_buy(code, candidate_only=True)[0]
+    feed['available'] = True
+    for day, stamp in [('2026-12-29', '143500'), ('2026-12-30', '143300'), ('2026-12-30', '143501')]:
+        item.update(quote_date=day, quote_time=stamp)
+        mgr.run_cycle(manual=True)
+        assert not db.desk_trades_load('tail')
+    item.update(quote_time='143500')
+    mgr.run_cycle(manual=True)
+    trade, = db.desk_trades_load('tail')
+    cash = db.desk_account_get('tail')['cash']
+    assert cash == round(50000 - trade['amount'] - trade['fee'], 2)
+    verified = db.desk_equity_load('tail')
+    quotes.clear()
+    mgr.run_cycle(manual=True)
+    assert mgr.get_state()['metrics']['total_equity'] is None
+    assert verified and db.desk_equity_load('tail') == verified
+    assert db.desk_account_get('tail')['cash'] == cash
+
+
+@pytest.mark.parametrize('desk', ['tail', 'board'])
+def test_independent_desk_rejects_balanced_but_wrong_fee(isolated_desk_db, desk):
+    db.desk_account_reset(desk, 50000.)
+    pos = dict(code='sz.001234', name='样本', shares=1000, cost_price=10., buy_fee=5.09, buy_date='2026-12-30')
+    trade = dict(code=pos['code'], name=pos['name'], shares=1000, price=10., amount=10000., fee=5.09,
+                 trade_date=pos['buy_date'], trade_time='14:45:00')
+    with pytest.raises(ValueError, match='费率'):
+        db.desk_execute_buy(desk, pos, trade, 39994.91)
+    assert db.desk_account_get(desk)['cash'] == 50000.
+    assert not db.desk_positions_load(desk) and not db.desk_trades_load(desk)

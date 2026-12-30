@@ -384,7 +384,7 @@
         <div class="sd-form-grid">
           <label class="pt-field">${lbl("独立初始资金(元)", "龙头主线仓的独立本金，与普通交易、打板、爱坤战法完全隔离。空白仓保存立即生效；已有交易需点「重置本仓」生效。", "l")}<input type="number" data-f="initial_cash" min="10000" max="100000000" step="10000" value="${escHtml(cfg.initial_cash)}" /></label>
           <label class="pt-field">${lbl("最大持仓(只)", "龙头主线仓最多同时持有的标的数（建议 2–3 只，兼顾核心龙与趋势股）。")}<input type="number" data-f="max_positions" min="1" max="10" step="1" value="${escHtml(cfg.max_positions)}" /></label>
-          <label class="pt-field">${lbl("单票上限(%)", "这是上限，实际股数还需满足单笔风险预算、整手和卖一挂单量。")}<input type="number" data-f="max_pos_pct" min="10" max="100" step="1" value="${escHtml(cfg.max_pos_pct)}" /></label>
+          <label class="pt-field">${lbl("单票上限(%)", "按总资产限制单票金额，实际股数还受可用现金、手续费、整手和卖一挂单量限制。")}<input type="number" data-f="max_pos_pct" min="10" max="100" step="1" value="${escHtml(cfg.max_pos_pct)}" /></label>
           <label class="pt-field">${lbl("建仓开始时间", "每天允许自动低吸/承接建仓的最早时间（默认 09:40，避开开盘前 10 分钟情绪乱砸）。")}<input type="text" data-f="buy_start_time" maxlength="5" value="${escHtml(cfg.buy_start_time)}" /></label>
           <label class="pt-field">${lbl("建仓截止时间", "每天停止自动新开仓的时间（默认 14:45）。")}<input type="text" data-f="buy_end_time" maxlength="5" value="${escHtml(cfg.buy_end_time)}" /></label>
           <label class="pt-field">${lbl("承接涨幅下限(%)", "允许分歧低吸的当日最低涨跌幅（默认 -3%），防止接飞刀。")}<input type="number" data-f="min_buy_pct" min="-10" max="8" step="0.5" value="${escHtml(cfg.min_buy_pct)}" /></label>
@@ -520,8 +520,8 @@
       ? candidates
           .map((c) => {
             const isPre = isBoard && c.stage === "prewarn";
-            const block = isLeader && (held.has(c.code) ? "已持有" : c.buy_block);
-            const action = isBoard ? "模拟打板" : block ? (held.has(c.code) ? "已持有" : "仅观察")
+            const block = held.has(c.code) ? "已持有" : c.buy_block || (isPre ? "提前预警" : "");
+            const action = block ? (held.has(c.code) ? "已持有" : "仅观察") : isBoard ? "模拟打板"
               : isLeader && c.confirmed ? `复核 ${c.confirmed}/${cfg.confirm_rounds}` : "模拟买入";
             const stageTag = isBoard
               ? (isPre
@@ -549,7 +549,7 @@
                   ${stageTag}${extraTags}
                 </div>
                 <div class="sd-cand-sub">${escHtml(c.summary || "--")}</div>
-                ${isLeader ? `<div class="sd-sub mono">${escHtml((c.quote_asof || "").slice(11))} ${escHtml(block || c.decision || "")}</div>` : ""}
+                ${isLeader || (block && !isPre) ? `<div class="sd-sub mono">${escHtml((c.quote_asof || "").slice(11))} ${escHtml(block || c.decision || "")}</div>` : ""}
                 ${condLine}
               </div>
               <div class="sd-cand-right">
@@ -680,8 +680,8 @@
     } catch (err) {
       const host = mountOf(deskId);
       if (st.loading !== request || st.settingsOpen) return;
-      if (deskId === "leader") st.data = null;
-      if (host && !st.data) host.innerHTML = `<div class="sd-empty">加载失败：${escHtml(err.message)}，正在重试</div>`;
+      st.data = null;
+      if (host) host.innerHTML = `<div class="sd-empty">加载失败：${escHtml(err.message)}，正在重试</div>`;
     } finally {
       if (st.loading === request) st.loading = null;
     }
@@ -734,7 +734,7 @@
     const payload = {};
     host.querySelectorAll(".sd-settings [data-f]").forEach((el) => {
       const key = el.dataset.f;
-      if (deskId === "leader" && el.type === "number" && (!el.value || !el.checkValidity())) {
+      if (el.type === "number" && (!el.value || !el.checkValidity())) {
         const details = el.closest("details");
         if (details) details.open = true;
         el.focus();
@@ -879,11 +879,11 @@
         toast(`${st.data.label}已重置为 ¥${fmtMoney(val)}`);
       }
     } catch (err) {
-      if (deskId === "leader" && !err.state && ["picks", "buy", "sell", "run"].includes(act)) {
+      if (!err.state && ["picks", "buy", "sell", "run"].includes(act)) {
         st.data = null;
         await loadDesk(deskId, true);
       }
-      if (err.state && deskId === "leader") {
+      if (err.state) {
         st.data = err.state;
         renderSubDesk(host, deskId, st, st.data);
       }

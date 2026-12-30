@@ -3,9 +3,8 @@
 2. Convertible Bond Stock-Bond Linkage T+0 & Double-Low Ranking (可转债债股联动 + 双低榜)
 """
 
-from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timedelta
+from datetime import date
 from functools import lru_cache
 import logging
 import math
@@ -18,32 +17,21 @@ import time
 import db
 import sync
 
-_CHINA_TZ = sync._CHINA_TZ
-
-_TAIL_LOCK = threading.Lock()
-_TAIL_CACHE = OrderedDict()  # (mode, exclude_kcb) -> (mono, payload)
 _TAIL_FRAME_LOCK = threading.Lock()
-_TAIL_FRAME_CACHE = (0.0, None)  # (mono, frame_dict)
-_TAIL_BG_LOCK = threading.Lock()
-_TAIL_BG_RUNNING = False
+_TAIL_FRAME_CACHE = (0.0, None, None)  # 采集时刻、交易阶段、全市场快照
 
 _PROF_LOCK = threading.Lock()
 _PROF_CACHE = (0.0, {})  # (mono, dict[code, profile])
 
 _CB_CAT_LOCK = threading.Lock()
-_CB_CAT_CACHE = (0.0, [])  # (mono, list[dict])
-_CB_ACTIVE_LOCK = threading.Lock()
-_CB_ACTIVE_CAT = ("", [])  # (trade_date, active_catalog_subset)
+_CB_CAT_CACHE = (0.0, [], None)
 _CB_LIVE_LOCK = threading.Lock()
-_CB_LIVE_CACHE = (0.0, None)  # (mono, payload)
-_CB_BG_LOCK = threading.Lock()
-_CB_BG_RUNNING = False
+_CB_LIVE_CACHE = (0.0, None, None)
 
 
 def _is_live_session(now=None):
     dt = now or sync._quote_now()
-    hm = dt.strftime("%H:%M")
-    return dt.weekday() < 5 and "09:15" <= hm <= "15:05"
+    return dt.weekday() < 5 and sync._market_phase(dt)[1] in (1, 2, 3, 5)
 
 
 def _ttl(live_sec=15.0, closed_sec=120.0):
@@ -60,11 +48,6 @@ def _finite(val):
         return None
 
 
-def _round_or_none(val, ndigits=2):
-    v = _finite(val)
-    return round(v, ndigits) if v is not None else None
-
-
 def _is_20cm(code):
     return isinstance(code, str) and code.startswith(("sz.30", "sh.68"))
 
@@ -79,20 +62,11 @@ def _board_tag(code):
     return "主板"
 
 
-def _stock_vwap(q):
-    amt = _finite(q.get("amount"))
-    vol = _finite(q.get("volume"))
-    px = _finite(q.get("close"))
-    if amt is None or vol is None or px is None or vol <= 0 or px <= 0:
-        return None
-    vw = amt / vol
-    return vw if (0.5 * px <= vw <= 2.0 * px) else None
-
-
 def _outer_ratio(q):
     out_v = _finite(q.get("outer_vol"))
     in_v = _finite(q.get("inner_vol"))
-    if out_v is None or in_v is None or (out_v + in_v) <= 0:
+    if (out_v is None or in_v is None or out_v < 0 or in_v < 0 or out_v + in_v <= 0
+            or abs(out_v + in_v - q["volume"]) > max(100, q["volume"] * .01)):
         return None
     return (out_v / (out_v + in_v)) * 100.0
 
@@ -110,73 +84,48 @@ def _float_cap_yi(q):
 
 # ==================== 1. 14:30 尾盘精选雷达 ====================
 
-@lru_cache(maxsize=4)
 def _tail_history_stats(db_path, cache_ver, before_day):
-    """一次 SQL 批量计算全市场近 20 日均价、5 日均价、20 日高点与 5 日均量（不含当日）。"""
-    stats = {}
+    # 以独立交易日历为准，全市场漏同步一天也不能拿更早的日线补位。
     try:
-        with db.connect(timeout=3) as conn:
-            dates = [
-                r[0]
-                for r in conn.execute(
-                    "SELECT DISTINCT date FROM daily WHERE date < ? ORDER BY date DESC LIMIT 20",
-                    (before_day,),
-                ).fetchall()
-            ]
-            if not dates:
-                return stats
-            date_rank = {d: idx for idx, d in enumerate(dates)}
-            marks = ",".join("?" for _ in dates)
-            buckets = {}
-            for code, dt_s, cl, vol, hi in conn.execute(
-                f"SELECT code, date, close, volume, high FROM daily WHERE date IN ({marks})",
-                dates,
-            ):
-                rank = date_rank.get(dt_s)
-                if rank is None:
-                    continue
-                cl_f, vol_f, hi_f = _finite(cl), _finite(vol), _finite(hi)
-                if cl_f is None or cl_f <= 0:
-                    continue
-                buckets.setdefault(code, []).append((rank, cl_f, vol_f or 0.0, hi_f or cl_f))
-        for code, rows in buckets.items():
-            rows.sort(key=lambda x: x[0])
-            c5 = [r[1] for r in rows[:5]]
-            v5 = [r[2] for r in rows[:5] if r[2] > 0]
-            c20 = [r[1] for r in rows[:20]]
-            h20 = [r[3] for r in rows[:20]]
-            stats[code] = {
-                "ma5": sum(c5) / len(c5) if c5 else None,
-                "ma20": sum(c20) / len(c20) if c20 else None,
-                "high20": max(h20) if h20 else None,
-                "avg_vol5": sum(v5) / len(v5) if v5 else None,
-                "days": len(rows),
-            }
-    except sqlite3.Error:
-        logging.warning("尾盘历史统计查询失败", exc_info=True)
+        calendar = sync._leader_sessions(22, sync._quote_now())
+        dates = tuple(date.fromisoformat(d).isoformat() for d in calendar if d < before_day.replace("-", ""))[:20]
+        return _tail_stats_for_sessions(db_path, cache_ver, dates)
+    except (sqlite3.Error, OSError, TypeError, ValueError):
+        logging.warning("尾盘交易日历或日线暂不可用", exc_info=True)
+        return {}
+
+
+@lru_cache(maxsize=2)
+def _tail_stats_for_sessions(db_path, cache_ver, dates):
+    history = sync._leader_history(db_path, cache_ver, dates)
+    stats = {}
+    for code, rows in history.items():
+        valid5 = len(rows) >= 5 and all(sync.ls.positive(r[0]) and sync.ls.positive(r[1]) for r in rows[:5])
+        valid20 = valid5 and len(rows) == 20 and all(sync.ls.positive(r[0]) and sync.ls.positive(r[1]) for r in rows[5:])
+        stats[code] = {
+            "ma5": sum(r[0] for r in rows[:5]) / 5 if valid5 else None,
+            "ma20": sum(r[0] for r in rows) / 20 if valid20 else None,
+            "high20": max(r[3] for r in rows) if valid20 and all(sync.ls.positive(r[3]) and r[3] >= r[0] for r in rows) else None,
+            "avg_vol5": sum(r[1] for r in rows[:5]) / 5 if valid5 else None,
+            "days": len(rows),
+        }
     return stats
 
 
-def _cached_hot_sector_map():
-    """非阻塞读取已缓存的主线龙头涨停板块，绝不拖慢尾盘扫描。"""
-    sector_by_code = {}
-    hot_sectors = set()
-    try:
-        with sync._LEADERS_LOCK:
-            cached = sync._LEADERS_CACHE.get(5) or sync._LEADERS_CACHE.get(1)
-        if cached and isinstance(cached[1], dict):
-            res = cached[1]
-            for s in res.get("sectors") or []:
-                if (s.get("zt_cnt") or 0) >= 2 and s.get("sector"):
-                    hot_sectors.add(str(s["sector"]))
-            for it in res.get("items") or []:
-                c = it.get("code")
-                sec = it.get("sector")
-                if c and sec:
-                    sector_by_code[c] = str(sec)
-    except Exception:
-        pass
-    return hot_sectors, sector_by_code
+def _cached_hot_sectors(day):
+    """只引用同一交易日、已核验的板块，扫描不额外请求行情。"""
+    with sync._LEADERS_LOCK:
+        cached = [sync._LEADERS_CACHE.get(k) for k in (5, 1, 10)]
+    now = sync._quote_now()
+    for hit in cached:
+        if not hit or time.monotonic() - hit[0] >= (sync._LEADERS_TTL if _is_live_session(now) else 300):
+            continue
+        payload = hit[1]
+        if payload.get("complete") and payload.get("trade_date") == day and hit[2] == sync._market_phase(now):
+            return {s["sector"] for s in payload.get("sectors") or []
+                    if s.get("quote_verified") and (s.get("verified_latest_count") or 0) >= 2
+                    and s.get("sector") and s["sector"] != "其他"}
+    return set()
 
 
 def _score_tail_candidates(snaps, hist_map, *, mode="standard", exclude_kcb=False, hot_sectors=None, profile_map=None):
@@ -188,7 +137,8 @@ def _score_tail_candidates(snaps, hist_map, *, mode="standard", exclude_kcb=Fals
     scanned = 0
 
     for code, q in (snaps or {}).items():
-        if not isinstance(q, dict):
+        if (not isinstance(q, dict) or q.get("code") != code or q.get("status") in ("D", "S", "U")
+                or not sync.ls.usable_quote(q)):
             continue
         if exclude_kcb and code.startswith("sh.68"):
             continue
@@ -202,14 +152,13 @@ def _score_tail_candidates(snaps, hist_map, *, mode="standard", exclude_kcb=Fals
         prev_c = _finite(q.get("prev_close"))
         hi = _finite(q.get("high"))
         lo = _finite(q.get("low"))
-        op = _finite(q.get("open"))
         pct = _finite(q.get("pctChg"))
         turn = _finite(q.get("turn"))
         amt = _finite(q.get("amount"))
         vol = _finite(q.get("volume"))
-        if None in (px, prev_c, hi, lo, op, pct, turn, amt, vol):
+        if pct is None or turn is None:
             continue
-        if px <= 0 or prev_c <= 0 or vol <= 0 or amt <= 0:
+        if abs((px / prev_c - 1) * 100 - pct) > .06:
             continue
         scanned += 1
 
@@ -230,9 +179,7 @@ def _score_tail_candidates(snaps, hist_map, *, mode="standard", exclude_kcb=Fals
         if not ((2.0 if relaxed else 3.0) <= turn <= (25.0 if relaxed else 20.0)):
             continue
 
-        vw = _stock_vwap(q)
-        if vw is None or vw <= 0:
-            continue
+        vw = amt / vol
         vwap_bias = ((px / vw) - 1.0) * 100.0
         if vwap_bias < (-0.35 if relaxed else 0.0):
             continue
@@ -249,7 +196,7 @@ def _score_tail_candidates(snaps, hist_map, *, mode="standard", exclude_kcb=Fals
         h = hist_map.get(code) or {}
         avg_v5 = h.get("avg_vol5")
         vol_ratio = (vol / avg_v5) if (avg_v5 and avg_v5 > 0) else None
-        if not relaxed and vol_ratio is not None and vol_ratio < 1.05:
+        if not relaxed and (vol_ratio is None or vol_ratio < 1.05):
             continue
 
         ma5, ma20, high20 = h.get("ma5"), h.get("ma20"), h.get("high20")
@@ -261,9 +208,9 @@ def _score_tail_candidates(snaps, hist_map, *, mode="standard", exclude_kcb=Fals
             continue
 
         float_yi, cap_est = _float_cap_yi(q)
-        prof = profile_map.get(code) or {}
-        industry = str(prof.get("industry") or "").strip()
-        hot_theme = bool(industry and any(industry in hs or hs in industry for hs in hot_sectors))
+        industries = profile_map.get(code)
+        industry = industries[0].strip() if isinstance(industries, list) and industries and isinstance(industries[0], str) else ""
+        hot_theme = industry in hot_sectors
 
         # 多维综合评分（满分 100）
         score = 48.0
@@ -349,7 +296,7 @@ def _cached_profile_map(codes):
         if _PROF_CACHE[1] and (now_m - _PROF_CACHE[0]) < 300.0:
             return _PROF_CACHE[1]
     try:
-        pm = db.stock_profiles_get(list(codes), max_age_days=30) or {}
+        pm = db.stock_profile_industries_map(codes) or {}
     except Exception:
         pm = {}
     if pm:
@@ -360,7 +307,6 @@ def _cached_profile_map(codes):
 
 def _refresh_tail_frame(force=False):
     """并发拉取全市场实时快照 + 20 日均线/均量 + 行业档案，供标准/放宽多模式零开销共用。"""
-    global _TAIL_FRAME_CACHE
     now_dt = sync._quote_now()
     today_s = now_dt.date().isoformat()
     codes = sync._leader_universe(today_s)
@@ -381,11 +327,15 @@ def _refresh_tail_frame(force=False):
     if not snaps:
         return None, "暂未获取到全市场实时快照，请稍后重试"
 
-    dates = [q.get("date") for q in snaps.values() if isinstance(q, dict) and q.get("date")]
-    trade_date = max(dates) if dates else today_s
-    day_snaps = {c: q for c, q in snaps.items() if isinstance(q, dict) and q.get("date") == trade_date}
+    now = sync._quote_now()
+    valid = {c: q for c, q in snaps.items() if isinstance(q, dict) and c in codes
+             and sync._leader_evidence_quote(q, c, q.get("date"), now)["quote_status"] in ("live", "snapshot", "auction")}
+    if not valid:
+        return None, "行情时间或价格待核验，请稍后重试"
+    trade_date = max(q["date"] for q in valid.values())
+    day_snaps = {c: q for c, q in valid.items() if q["date"] == trade_date}
     hist_map = hist_today if trade_date == today_s else _tail_history_stats(db_path, cache_ver, trade_date)
-    hot_sectors, _ = _cached_hot_sector_map()
+    hot_sectors = _cached_hot_sectors(trade_date)
 
     frame = {
         "trade_date": trade_date,
@@ -393,78 +343,35 @@ def _refresh_tail_frame(force=False):
         "hist_map": hist_map,
         "profile_map": profile_map,
         "hot_sectors": hot_sectors,
+        "updated_at": now.strftime("%H:%M:%S"),
     }
-    with _TAIL_FRAME_LOCK:
-        _TAIL_FRAME_CACHE = (time.monotonic(), frame)
-    with _TAIL_LOCK:
-        _TAIL_CACHE.clear()
     return frame, ""
 
 
-def _kick_tail_bg_refresh():
-    global _TAIL_BG_RUNNING
-    with _TAIL_BG_LOCK:
-        if _TAIL_BG_RUNNING:
-            return
-        _TAIL_BG_RUNNING = True
-
-    def _run():
-        global _TAIL_BG_RUNNING
-        try:
-            _refresh_tail_frame(force=False)
-        except Exception:
-            logging.warning("尾盘后台 SWR 刷新失败", exc_info=True)
-        finally:
-            with _TAIL_BG_LOCK:
-                _TAIL_BG_RUNNING = False
-
-    threading.Thread(target=_run, daemon=True, name="arb-tail-swr").start()
-
-
 def fetch_tail_buy_radar(mode="standard", exclude_kcb=False, force=False):
-    """14:30 尾盘精选雷达：共享全市场快照帧 + 三路并发 + SWR 秒出。"""
+    """各模式共用同一轮报价，过期或跨交易阶段时等本轮刷新结果。"""
+    global _TAIL_FRAME_CACHE
     mode = "relaxed" if str(mode).strip().lower() == "relaxed" else "standard"
     exclude_kcb = bool(exclude_kcb)
-    cache_key = (mode, exclude_kcb)
-    now_mono = time.monotonic()
-    ttl = _ttl(15.0, 120.0)
-    swr_max = _ttl(60.0, 600.0)
-
-    if not force:
-        with _TAIL_LOCK:
-            hit = _TAIL_CACHE.get(cache_key)
-            if hit is not None:
-                age = now_mono - hit[0]
-                if age < ttl:
-                    _TAIL_CACHE.move_to_end(cache_key)
-                    return hit[1]
-                if age < swr_max:
-                    _TAIL_CACHE.move_to_end(cache_key)
-                    _kick_tail_bg_refresh()
-                    return hit[1]
-
-    frame = None
-    if not force:
-        with _TAIL_FRAME_LOCK:
-            f_ts, f_data = _TAIL_FRAME_CACHE
-            if f_data is not None:
-                f_age = now_mono - f_ts
-                if f_age < ttl:
-                    frame = f_data
-                elif f_age < swr_max:
-                    frame = f_data
-                    _kick_tail_bg_refresh()
-
-    if frame is None:
-        frame, err = _refresh_tail_frame(force=force)
-        if frame is None:
-            return {"available": False, "error": err or "暂未获取到全市场实时快照，请稍后重试", "items": []}
+    with _TAIL_FRAME_LOCK:
+        cached_at, phase, frame = _TAIL_FRAME_CACHE
+        current = sync._market_phase(sync._quote_now())
+        if force or not frame or phase != current or time.monotonic() - cached_at >= _ttl():
+            _TAIL_FRAME_CACHE = (0.0, None, None)
+            frame, err = _refresh_tail_frame(force=force)
+            if frame is None:
+                return {"available": False, "error": err, "items": []}
+            if sync._market_phase(sync._quote_now()) != current:
+                return {"available": False, "error": "交易时段切换，请稍后刷新", "items": []}
+            _TAIL_FRAME_CACHE = (time.monotonic(), current, frame)
 
     now_dt = sync._quote_now()
     today_s = now_dt.date().isoformat()
     hm = now_dt.strftime("%H:%M")
     trade_date = frame["trade_date"]
 
+    if mode == "standard" and not any(row["avg_vol5"] for row in frame["hist_map"].values()):
+        return {"available": False, "error": "近五个交易日数据不全，请同步日线后刷新", "items": []}
     items, scanned = _score_tail_candidates(
         frame["day_snaps"],
         frame["hist_map"],
@@ -474,7 +381,7 @@ def fetch_tail_buy_radar(mode="standard", exclude_kcb=False, force=False):
         profile_map=frame["profile_map"],
     )
 
-    is_golden = now_dt.weekday() < 5 and "14:25" <= hm <= "15:00" and trade_date == today_s
+    is_golden = now_dt.weekday() < 5 and "14:25" <= hm < "15:00" and trade_date == today_s
     is_live = _is_live_session(now_dt) and trade_date == today_s
     if is_golden:
         phase_label = "14:25–15:00 黄金尾盘窗口"
@@ -483,10 +390,10 @@ def fetch_tail_buy_radar(mode="standard", exclude_kcb=False, force=False):
         phase_label = f"盘中实时预演 ({hm}) · 建议 14:25 后锁定"
         phase_tone = "live"
     else:
-        phase_label = f"{trade_date} 盘后尾盘复盘样本"
+        phase_label = f"{trade_date} 午间快照" if trade_date == today_s and hm < "13:00" else f"{trade_date} 收盘快照"
         phase_tone = "closed"
 
-    res = {
+    return {
         "available": True,
         "mode": mode,
         "exclude_kcb": exclude_kcb,
@@ -497,21 +404,17 @@ def fetch_tail_buy_radar(mode="standard", exclude_kcb=False, force=False):
         "phase_tone": phase_tone,
         "scanned_count": scanned,
         "matched_count": len(items),
-        "updated_at": datetime.now(_CHINA_TZ).strftime("%H:%M:%S"),
+        "updated_at": frame["updated_at"],
         "items": items,
     }
-    with _TAIL_LOCK:
-        _TAIL_CACHE[cache_key] = (time.monotonic(), res)
-        _TAIL_CACHE.move_to_end(cache_key)
-        while len(_TAIL_CACHE) > 8:
-            _TAIL_CACHE.popitem(last=False)
-    return res
 
 
 # ==================== 2. 可转债 · 债股联动 T+0 + 双低轮动榜 ====================
 
 def _bond_prefix(bond_code):
     c = str(bond_code or "").strip()
+    if not re.fullmatch(r"[0-9]{6}", c):
+        return ""
     if c.startswith(("11", "13")):
         return f"sh.{c}"
     if c.startswith("12"):
@@ -534,8 +437,9 @@ def _fetch_cbond_catalog(force=False):
     """拉取同花顺全量可转债目录（含最新修正转股价、剩余规模、到期日），缓存 6 小时。"""
     global _CB_CAT_CACHE
     now_m = time.monotonic()
+    today_s = sync._quote_now().date().isoformat()
     with _CB_CAT_LOCK:
-        if not force and _CB_CAT_CACHE[1] and (now_m - _CB_CAT_CACHE[0]) < 21600.0:
+        if not force and _CB_CAT_CACHE[2] == today_s and _CB_CAT_CACHE[1] and (now_m - _CB_CAT_CACHE[0]) < 21600.0:
             return _CB_CAT_CACHE[1]
 
     url = "https://data.10jqka.com.cn/ipo/kzz/"
@@ -549,10 +453,8 @@ def _fetch_cbond_catalog(force=False):
         payload = r.json()
     except Exception:
         logging.warning("同花顺可转债目录拉取失败", exc_info=True)
-        with _CB_CAT_LOCK:
-            return _CB_CAT_CACHE[1]
+        return []
 
-    today_s = sync._quote_now().date().isoformat()
     raw_list = payload.get("list") if isinstance(payload, dict) else []
     catalog = []
     seen = set()
@@ -575,7 +477,6 @@ def _fetch_cbond_catalog(force=False):
         if conv_p is None or conv_p <= 0:
             continue
         remain_yi = _finite(row.get("quota"))
-        issue_yi = _finite(row.get("issue_total"))
         seen.add(b_code)
         catalog.append({
             "bond_code": b_code,
@@ -585,14 +486,14 @@ def _fetch_cbond_catalog(force=False):
             "stock_num": s_num,
             "stock_name": str(row.get("name") or s_num).strip(),
             "convert_price": round(conv_p, 3),
-            "remain_yi": round(remain_yi, 2) if (remain_yi is not None and remain_yi > 0) else (round(issue_yi, 2) if issue_yi else None),
+            "remain_yi": round(remain_yi, 2) if remain_yi is not None and remain_yi > 0 else None,
             "listing_date": list_dt,
             "expire_date": exp_dt,
         })
 
     if catalog:
         with _CB_CAT_LOCK:
-            _CB_CAT_CACHE = (time.monotonic(), catalog)
+            _CB_CAT_CACHE = (time.monotonic(), catalog, today_s)
     return catalog
 
 
@@ -615,10 +516,12 @@ def _fetch_cb_qt_snapshots(bond_codes):
             if len(parts) < 39:
                 continue
             ts = parts[30].strip()
-            if len(ts) < 8 or not ts[:8].isdigit():
+            now = sync._quote_now()
+            stamp = sync._quote_stamp(ts, now)
+            if sync._quote_time_status(stamp, now=now) not in ("live", "snapshot") and not sync._is_auction_quote(stamp, now):
                 continue
             status_flag = parts[40].strip() if len(parts) > 40 else ""
-            if status_flag == "D":
+            if status_flag in ("D", "U", "S"):
                 continue
             px = _finite(parts[3])
             prev_c = _finite(parts[4])
@@ -627,7 +530,8 @@ def _fetch_cb_qt_snapshots(bond_codes):
             lo = _finite(parts[34])
             amt_wan = _finite(parts[37])
             turn = _finite(parts[38])
-            if px is None or px <= 0 or prev_c is None or prev_c <= 0 or pct is None:
+            if (px is None or px <= 0 or prev_c is None or prev_c <= 0 or pct is None
+                    or abs((px / prev_c - 1) * 100 - pct) > .06):
                 continue
             code = f"{sym[:2]}.{sym[2:]}"
             out[code] = {
@@ -660,26 +564,30 @@ def _fetch_cb_qt_snapshots(bond_codes):
 
 def _build_cbond_rankings(catalog, bond_snaps, stock_snaps, today_dt):
     """纯函数：融合转债条款 + 债股双边实时快照，产出债股联动、双低轮动、活跃强债三榜单。"""
-    dates = [b.get("date") for b in bond_snaps.values() if isinstance(b, dict) and b.get("date")]
-    latest_date = max(dates) if dates else today_dt.isoformat()
+    dates = set()
+    for b in bond_snaps.values():
+        try:
+            day = date.fromisoformat(b["date"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if day <= today_dt and day.weekday() < 5:
+            dates.add(day.isoformat())
+    latest_date = max(dates, default="")
     rows = []
 
     for meta in catalog:
         b = bond_snaps.get(meta["bond_code"])
         s = stock_snaps.get(meta["stock_code"])
-        if not b or not s:
+        if (not latest_date or not isinstance(b, dict) or not isinstance(s, dict)
+                or b.get("code") != meta["bond_code"] or s.get("code") != meta["stock_code"]
+                or any(q.get("date") != latest_date or q.get("is_delisted") or q.get("status") in ("S", "D", "U") for q in (b, s))
+                or not sync.ls.positive(b.get("amt_yi")) or not sync.ls.positive(s.get("amount"))):
             continue
-        # 严密过滤已强赎/退市/停牌僵尸债：必须是最新交易日且有实际成交额
-        if b.get("date") != latest_date or (b.get("amt_yi") or 0.0) <= 0:
+        s_px, s_pct = _finite(s.get("close")), _finite(s.get("pctChg"))
+        b_px, b_pct = _finite(b.get("price")), _finite(b.get("pctChg"))
+        conv_p = _finite(meta.get("convert_price"))
+        if s_pct is None or b_pct is None or not all(sync.ls.positive(x) for x in (s_px, b_px, conv_p)):
             continue
-        s_px = _finite(s.get("close"))
-        s_pct = _finite(s.get("pctChg"))
-        if s_px is None or s_px <= 0 or s_pct is None or s.get("is_delisted"):
-            continue
-
-        conv_p = meta["convert_price"]
-        b_px = b["price"]
-        b_pct = b["pctChg"]
         conv_val = (100.0 * s_px) / conv_p
         if conv_val <= 0:
             continue
@@ -717,7 +625,7 @@ def _build_cbond_rankings(catalog, bond_snaps, stock_snaps, today_dt):
         elif s_pct >= 4.0 and lag_pct >= 2.0 and prem_rt <= 40.0:
             signal = "正股领涨·跟涨窗口"
             signal_tone = "up"
-        elif b_px <= 122.0 and prem_rt <= 22.0 and (years_left is None or years_left >= 0.5):
+        elif b_px <= 122.0 and prem_rt <= 22.0 and years_left is not None and years_left >= 0.5:
             signal = "优质双低"
             signal_tone = "calm"
         elif (meta.get("remain_yi") or 99.0) <= 3.0 and (b.get("amt_yi") or 0.0) >= 1.0:
@@ -756,7 +664,7 @@ def _build_cbond_rankings(catalog, bond_snaps, stock_snaps, today_dt):
     # 1. 债股联动 T+0 榜：正股涨停 / 冲板 / 大涨且转债涨幅滞后优先，ST/违约风险债降权排后
     linkage_pool = [r for r in rows if not r["is_distressed"] and (r["stock_sealed"] or r["stock_near_limit"] or r["stock_pct"] >= 2.5 or r["lag_pct"] >= 2.5)]
     if len(linkage_pool) < 15:
-        linkage_pool = [r for r in rows if not r["is_distressed"]] or list(rows)
+        linkage_pool = [r for r in rows if not r["is_distressed"]]
     linkage = sorted(
         linkage_pool,
         key=lambda r: (
@@ -772,7 +680,7 @@ def _build_cbond_rankings(catalog, bond_snaps, stock_snaps, today_dt):
     # 2. 双低轮动榜：剔除 ST/违约低价债与半年内临期债
     dbl_pool = [
         r for r in rows
-        if not r["is_distressed"] and r["bond_price"] >= 85.0 and (r["years_left"] is None or r["years_left"] >= 0.4) and r["bond_amt_yi"] >= 0.03
+        if not r["is_distressed"] and r["bond_price"] >= 85.0 and r["years_left"] is not None and r["years_left"] >= 0.5 and r["bond_amt_yi"] >= 0.03
     ]
     double_low_list = sorted(dbl_pool, key=lambda r: (r["double_low"], r["bond_price"]))[:40]
 
@@ -799,23 +707,16 @@ def _build_cbond_rankings(catalog, bond_snaps, stock_snaps, today_dt):
     }
 
 
-def _refresh_cbond_live(force=False):
-    global _CB_LIVE_CACHE, _CB_ACTIVE_CAT
+def _refresh_cbond_live():
     catalog = _fetch_cbond_catalog(force=False)
     if not catalog:
         return {"available": False, "error": "暂无法获取可转债条款目录，请稍后重试", "linkage": [], "double_low": [], "active": []}
 
     today_dt = sync._quote_now().date()
     today_s = today_dt.isoformat()
-    # 同日已剪枝出活跃转债列表时，跳过 240+ 只已强赎僵尸债，双边查询耗时减半
-    query_cat = catalog
-    if not force:
-        with _CB_ACTIVE_LOCK:
-            if _CB_ACTIVE_CAT[0] == today_s and len(_CB_ACTIVE_CAT[1]) >= 100:
-                query_cat = _CB_ACTIVE_CAT[1]
-
-    bond_codes = [m["bond_code"] for m in query_cat]
-    stock_codes = list(dict.fromkeys(m["stock_code"] for m in query_cat))
+    # 单次漏报或早盘尚未成交的转债，下一轮仍要能恢复。
+    bond_codes = [m["bond_code"] for m in catalog]
+    stock_codes = list(dict.fromkeys(m["stock_code"] for m in catalog))
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_bonds = pool.submit(_fetch_cb_qt_snapshots, bond_codes)
@@ -826,65 +727,35 @@ def _refresh_cbond_live(force=False):
     if not bond_snaps:
         return {"available": False, "error": "暂未获取到可转债实时行情，请稍后重试", "linkage": [], "double_low": [], "active": []}
 
-    built = _build_cbond_rankings(query_cat, bond_snaps, stock_snaps, today_dt)
-    # 首次全量识别当日活跃转债后记入剪枝清单
-    latest_date = built["trade_date"]
-    if query_cat is catalog and latest_date:
-        active_set = {
-            code for code, b in bond_snaps.items()
-            if isinstance(b, dict) and b.get("date") == latest_date and (b.get("amt_yi") or 0.0) > 0
-        }
-        pruned = [m for m in catalog if m["bond_code"] in active_set]
-        if len(pruned) >= 100:
-            with _CB_ACTIVE_LOCK:
-                _CB_ACTIVE_CAT = (today_s, pruned)
-
-    res = {
+    now = sync._quote_now()
+    stock_snaps = {c: s for c, s in stock_snaps.items() if isinstance(s, dict)
+                   and sync._leader_evidence_quote(s, c, s.get("date"), now)["quote_status"] in ("live", "snapshot", "auction")}
+    built = _build_cbond_rankings(catalog, bond_snaps, stock_snaps, today_dt)
+    if not built["summary"]["total_active"]:
+        return {"available": False, "error": "暂无同日有效的转债和正股报价，请稍后重试", **built}
+    return {
         "available": True,
-        "is_live": _is_live_session() and latest_date == today_s,
-        "updated_at": datetime.now(_CHINA_TZ).strftime("%H:%M:%S"),
+        "is_live": _is_live_session(now) and built["trade_date"] == today_s,
+        "is_lunch": built["trade_date"] == today_s and sync._market_phase(now)[1] == 4,
+        "updated_at": now.strftime("%H:%M:%S"),
         **built,
     }
-    with _CB_LIVE_LOCK:
-        _CB_LIVE_CACHE = (time.monotonic(), res)
-    return res
-
-
-def _kick_cbond_bg_refresh():
-    global _CB_BG_RUNNING
-    with _CB_BG_LOCK:
-        if _CB_BG_RUNNING:
-            return
-        _CB_BG_RUNNING = True
-
-    def _run():
-        global _CB_BG_RUNNING
-        try:
-            _refresh_cbond_live(force=False)
-        except Exception:
-            logging.warning("可转债后台 SWR 刷新失败", exc_info=True)
-        finally:
-            with _CB_BG_LOCK:
-                _CB_BG_RUNNING = False
-
-    threading.Thread(target=_run, daemon=True, name="arb-cbond-swr").start()
 
 
 def fetch_cbond_arbitrage(force=False):
-    """可转债债股联动 T+0 + 双低轮动 + 日内活跃三合一实时接口（含 SWR 与僵尸债剪枝）。"""
-    now_m = time.monotonic()
-    ttl = _ttl(10.0, 120.0)
-    swr_max = _ttl(60.0, 600.0)
-    if not force:
-        with _CB_LIVE_LOCK:
-            if _CB_LIVE_CACHE[1] is not None:
-                age = now_m - _CB_LIVE_CACHE[0]
-                if age < ttl:
-                    return _CB_LIVE_CACHE[1]
-                if age < swr_max:
-                    _kick_cbond_bg_refresh()
-                    return _CB_LIVE_CACHE[1]
-    return _refresh_cbond_live(force=force)
+    global _CB_LIVE_CACHE
+    with _CB_LIVE_LOCK:
+        cached_at, phase, result = _CB_LIVE_CACHE
+        current = sync._market_phase(sync._quote_now())
+        if not force and result and phase == current and time.monotonic() - cached_at < _ttl(10.0):
+            return result
+        _CB_LIVE_CACHE = (0.0, None, None)
+        result = _refresh_cbond_live()
+        if current != sync._market_phase(sync._quote_now()):
+            return {"available": False, "error": "交易时段切换，请稍后刷新"}
+        if result.get("available"):
+            _CB_LIVE_CACHE = (time.monotonic(), current, result)
+        return result
 
 
 def warm_caches():

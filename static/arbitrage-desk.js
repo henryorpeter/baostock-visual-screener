@@ -13,18 +13,18 @@
   }
 
   function fmtNum(v, d = 2) {
-    const n = Number(v);
+    const n = v == null || v === "" ? NaN : Number(v);
     return Number.isFinite(n) ? n.toFixed(d) : "--";
   }
 
   function fmtPct(v, d = 2) {
-    const n = Number(v);
+    const n = v == null || v === "" ? NaN : Number(v);
     if (!Number.isFinite(n)) return "--";
     return `${n > 0 ? "+" : ""}${n.toFixed(d)}%`;
   }
 
   function pctCls(v) {
-    const n = Number(v);
+    const n = v == null || v === "" ? NaN : Number(v);
     if (!Number.isFinite(n) || n === 0) return "";
     return n > 0 ? "up" : "down";
   }
@@ -62,14 +62,15 @@
 
   function prefetchSlot(tab, tailMode = state.tailMode) {
     const slot = cacheSlotKey(tab, tailMode);
-    if (document.hidden || state.cache[slot] || state.inflight.has(slot)) return;
-    const p = fetchJson(endpointUrl(tab, tailMode, false))
+    if (document.hidden || state.inflight.has(slot) || (state.activeView && slot === cacheSlotKey())) return;
+    if (Date.now() - state.cache[slot]?.loadedAt < 15000) return;
+    const p = fetchJson(endpointUrl(tab, tailMode))
       .then((data) => {
-        if (data?.available) state.cache[slot] = data;
+        if (state.inflight.get(slot) === p && data?.available) state.cache[slot] = { ...data, loadedAt: Date.now() };
         return data;
       })
       .catch(() => null)
-      .finally(() => state.inflight.delete(slot));
+      .finally(() => { if (state.inflight.get(slot) === p) state.inflight.delete(slot); });
     state.inflight.set(slot, p);
   }
 
@@ -97,14 +98,12 @@
     }
   }
 
-  function ensurePolling(isLive) {
+  function ensurePolling(data) {
     stopPolling();
-    if (!state.activeView || !isLive) return;
+    if (!state.activeView || document.hidden) return;
     state.timer = setInterval(() => {
-      if (state.activeView && !document.hidden && !state.loading) {
-        loadCurrentTab(false, true);
-      }
-    }, 20000);
+      if (state.activeView && !document.hidden && !state.loading) loadCurrentTab(false, true);
+    }, data?.available && !data.is_live ? 60000 : 20000);
   }
 
   function applySort(list) {
@@ -112,8 +111,8 @@
     const key = state.sortKey;
     const mul = state.sortDir === "asc" ? 1 : -1;
     return [...list].sort((a, b) => {
-      const va = Number(a?.[key]);
-      const vb = Number(b?.[key]);
+      const va = Number(a?.[key] ?? NaN);
+      const vb = Number(b?.[key] ?? NaN);
       const fa = Number.isFinite(va);
       const fb = Number.isFinite(vb);
       if (!fa && !fb) return 0;
@@ -268,7 +267,7 @@
     const list = applySort(filtered);
 
     sumEl.innerHTML = `
-      <span class="arb-status-item"><span class="arb-dot ${data.is_live ? "golden" : "closed"}"></span><span>${escHtml(data.trade_date || "")} ${data.is_live ? "实时" : "收盘"}</span></span>
+      <span class="arb-status-item"><span class="arb-dot ${data.is_live ? "golden" : "closed"}"></span><span>${escHtml(data.trade_date || "")} ${data.is_live ? "实时" : data.is_lunch ? "午间" : "收盘"}</span></span>
       <span class="arb-kpi"><span class="arb-kpi-k">活跃</span><span class="arb-kpi-v">${escHtml(s.total_active || 0)}</span></span>
       <span class="arb-kpi"><span class="arb-kpi-k">正股涨停</span><span class="arb-kpi-v up">${escHtml(s.stock_zt_cnt || 0)}</span></span>
       <span class="arb-kpi"><span class="arb-kpi-k">中位价</span><span class="arb-kpi-v">${fmtNum(s.median_price, 1)}</span></span>
@@ -365,37 +364,53 @@
       btn.disabled = true;
       if (!silent) btn.textContent = "更新中…";
     }
-    const hasRenderedRows = Boolean(state.cache[slot] || (tab === "tail" && (state.cache["tail:standard"] || state.cache["tail:relaxed"])));
-    if (!silent) {
-      if (!hasRenderedRows && bodyEl) {
-        const msg = tab === "tail" ? "正在扫描全市场尾盘标的…" : "正在加载可转债双边实时行情…";
-        bodyEl.innerHTML = `<div class="arb-empty">${msg}</div>`;
-      } else {
-        bodyEl?.classList?.toggle("is-refreshing", true);
-      }
+    if (!silent && !state.cache[slot]?.available) {
+      $("arbSummaryBar").innerHTML = "";
+      $("arbUpdatedStamp").textContent = "";
+      const msg = tab === "tail" ? "正在扫描全市场尾盘标的…" : "正在加载可转债行情…";
+      bodyEl.innerHTML = `<div class="arb-empty">${msg}</div>`;
+    } else if (!silent) {
+      bodyEl?.classList?.toggle("is-refreshing", true);
     }
-
+    if (force) state.inflight.delete(slot);
     try {
-      const pending = !force ? state.inflight.get(slot) : null;
-      const data = pending ? await pending : await fetchJson(endpointUrl(tab, tailMode, force));
-      if (!data || seq !== state.reqSeq || state.tab !== tab || (tab === "tail" && state.tailMode !== tailMode)) return;
-      state.cache[slot] = data;
+      const data = await (state.inflight.get(slot) || fetchJson(endpointUrl(tab, tailMode, force)));
+      if (seq !== state.reqSeq) return;
+      if (!data?.available) throw new Error(data?.error || "行情暂不可用");
+      state.cache[slot] = { ...data, loadedAt: Date.now() };
       renderCurrent();
-      ensurePolling(Boolean(data?.is_live));
     } catch (err) {
-      if (seq !== state.reqSeq || state.tab !== tab) return;
-      if (!silent && !state.cache[slot]) {
-        if (bodyEl) bodyEl.innerHTML = `<div class="arb-empty">加载失败：${escHtml(err.message || "网络异常")}</div>`;
-      }
+      if (seq !== state.reqSeq) return;
+      state.cache[slot] = { available: false, error: err.message || "网络异常，请稍后重试" };
+      renderCurrent();
     } finally {
       if (seq === state.reqSeq) {
         state.loading = false;
+        ensurePolling(state.cache[slot]);
         bodyEl?.classList?.toggle("is-refreshing", false);
         if (btn) {
           btn.disabled = false;
           btn.textContent = "刷新";
         }
       }
+    }
+  }
+
+  function showTab() {
+    ++state.reqSeq;
+    state.loading = false;
+    stopPolling();
+    const data = state.cache[cacheSlotKey()];
+    if (data?.available && Date.now() - data.loadedAt < 15000) {
+      $("btnArbRefresh").disabled = false;
+      $("btnArbRefresh").textContent = "刷新";
+      $("arbScroll").classList.toggle("is-refreshing", false);
+      renderCurrent();
+      ensurePolling(data);
+    } else {
+      state.cache[cacheSlotKey()] = null;
+      renderSubcontrols();
+      loadCurrentTab();
     }
   }
 
@@ -416,14 +431,7 @@
         b.classList.toggle("active", on);
         b.setAttribute("aria-selected", on ? "true" : "false");
       });
-      renderSubcontrols();
-      const slotData = state.cache[cacheSlotKey()];
-      if (slotData) {
-        renderCurrent();
-        ensurePolling(Boolean(slotData?.is_live));
-      } else {
-        loadCurrentTab(false, false);
-      }
+      showTab();
     });
 
     $("arbSubcontrols")?.addEventListener("click", (e) => {
@@ -433,12 +441,7 @@
         if (next && next !== state.tailMode) {
           state.tailMode = next;
           state.sortKey = "";
-          renderSubcontrols();
-          if (state.cache[cacheSlotKey("tail", next)]) {
-            renderCurrent();
-          } else {
-            loadCurrentTab(false, false);
-          }
+          showTab();
         }
         return;
       }
@@ -507,18 +510,18 @@
     document.addEventListener("kr-view-change", (e) => {
       const active = e.detail?.view === "arbitrage";
       state.activeView = active;
-      if (!active) {
+      if (active) showTab();
+      else {
+        ++state.reqSeq;
         stopPolling();
-        return;
       }
-      renderSubcontrols();
-      const curData = state.cache[cacheSlotKey()];
-      if (curData) {
-        renderCurrent();
-        ensurePolling(Boolean(curData?.is_live));
-      } else {
-        loadCurrentTab(false, false);
-      }
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!state.activeView) return;
+      if (document.hidden) {
+        ++state.reqSeq;
+        stopPolling();
+      } else showTab();
     });
   }
 

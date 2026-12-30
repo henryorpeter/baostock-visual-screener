@@ -72,13 +72,13 @@ def _intraday_elapsed_ratio(quote_asof):
     return 1.0
 
 
-def seal_quality(row, q, recent=None):
+def seal_quality(row, q, recent=None, *, max_opens=2):
     """封板数据只证明封住过；首封与末封之差不是开板时长。"""
     first, last, opens = row['first_seal'], row['last_seal'], row['open_times']
     resealed = bool(first and last and opens is not None and
                     ((opens == 0 and first == last) or (opens > 0 and last > first)))
     seal_ratio = (row['seal_yi'] / row['amt_yi']) if (positive(row['seal_yi']) and positive(row['amt_yi'])) else 0.0
-    quality = (seal_ratio >= .01 and resealed and opens <= 2)
+    quality = (seal_ratio >= .01 and resealed and 0 <= opens <= max_opens)
     notes = [f"首封 {first} · 末封 {last} · 开板 {opens} 次" if resealed else '开板或回封记录待核验',
              f"封单占成交 {seal_ratio:.1%}" if seal_ratio > 0 else '封单比例待核验']
     outer, inner = q.get('outer_vol'), q.get('inner_vol')
@@ -118,12 +118,12 @@ def trend_metrics(quote, bars, peers):
     relative = quote['pctChg'] - median(peers) if len(peers) >= 3 else None
     live_ma5 = (px + sum(b[0] for b in bars[:4])) / 5
     live_ma10 = ((px + sum(b[0] for b in bars[:9])) / 10 if len(bars) >= 9
-                 and all(positive(b[0]) for b in bars[:9]) else None)
+                 and all(positive(b[0]) and positive(b[1]) for b in bars[:9]) else None)
     rising = (
         (ma10 is not None and ma5 > ma10 and bars[0][0] > bars[5][0] and px > bars[4][0])
         or (live_ma10 is not None and live_ma5 > live_ma10 and px > bars[4][0])
     )
-    rel_ok = True if relative is None else relative > 0
+    rel_ok = relative is not None and relative > 0
     strong = (usable_quote(quote) and rising and breakout and volume_ratio is not None and volume_ratio >= 1 and rel_ok)
     return dict(ma5=ma5, ma10=ma10, rising=rising, breakout=breakout, prior_high=prior_high,
                 amount_ratio=round(volume_ratio, 3) if volume_ratio is not None else None,
@@ -323,7 +323,7 @@ def watchlist(market, calendar, memory, result, dual, single):
             record = f'{height}连板' if height else f'20日涨{gain:g}%'
             reasons.append(f'{calendar[idx]} {record}' + (' · 行业成交领先' if height < 5 else ''))
         bars = market['history'].get(code, ())
-        stage = '待核验'
+        stage, trigger = '待核验', None
         px, pct = q['close'], q['pctChg']
         if (code not in conflicts and len(bars) >= 5 and all(all(map(positive, b[:4])) and b[3] >= b[0] for b in bars[:5])
                 and abs(bars[0][0] - q['prev_close']) < .005 and positive(q.get('limit_up'))
@@ -334,13 +334,15 @@ def watchlist(market, calendar, memory, result, dual, single):
             high = max(b[3] for b in bars[:5])
             if code in pullbacks and px > high and pct >= 5 and ratio >= 1.2:
                 age, peak, trough = pullbacks[code]
+                trigger = high
                 roles.append('二波龙')
                 reasons.append(f'{calendar[age]}入选，{calendar[peak]}高点至{calendar[trough]}收盘回调≥10%，'
-                               f'突破前5日高点{high:.2f}，成交额为5日均值{ratio:.2f}倍')
+                               f'突破前5日高点{high:.2f}，按交易时长折算，成交额为5日均值{ratio:.2f}倍')
             yesterday = bars[0]
             if (any(2 <= r[0] <= 60 for r in previous) and positive(yesterday[4]) and yesterday[4] <= yesterday[3]
                     and yesterday[0] < min(yesterday[4], bars[1][0]) and px > max(yesterday[3], bars[1][0])
                     and pct >= 3 and q['amount'] > yesterday[2] * elapsed):
+                trigger = trigger or max(yesterday[3], bars[1][0])
                 roles.append('龙头反包')
                 reasons.append(f'昨日收阴，今天放量收复前天收盘价并越过昨日高点{yesterday[3]:.2f}')
             if '二波龙' in roles:
@@ -352,11 +354,12 @@ def watchlist(market, calendar, memory, result, dual, single):
             elif pct < 0 or q['high'] > px * 1.03:
                 stage = '分歧'
             elif px > high and pct >= 3:
+                trigger = trigger or high
                 trend = trend_metrics(q, bars, ())
                 stage = '主升' if trend and trend['rising'] and ratio >= 1 else '启动'
             else:
                 stage = '整理'
         out.append(dict(code=code, name=q['name'], sector=q['sector'], price=px, pctChg=pct,
                         amt_yi=round(q['amount'] / 1e8, 2), rank=rank, stage=stage, roles=roles,
-                        quote_asof=q.get('quote_asof', ''), evidence=reasons, qualified=False))
+                        quote_asof=q.get('quote_asof', ''), evidence=reasons, qualified=False, trigger=trigger))
     return out

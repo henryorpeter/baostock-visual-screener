@@ -9896,7 +9896,11 @@
       drawTermFlowLine();
     } catch (err) {
       if (seq === state.tfReqSeq) {
-        $("tfReadout").textContent = `资金流刷新失败 · ${dataNotice(err.message)}`;
+        state.tfData = null;
+        renderTermFlowMeta(null);
+        drawTermFlowPie();
+        drawTermFlowLine();
+        $("tfReadout").textContent = "资金流刷新失败，等待重试";
       }
     } finally {
       if (seq === state.tfReqSeq) state.tfInFlight = false;
@@ -9936,7 +9940,7 @@
 
   function stockFlowStatus(data) {
     if (data?.intraday_status === "last_session") return " · 最近交易日";
-    if (data?.intraday_status === "cached") return " · 本地缓存";
+    if (data?.intraday_status === "cached" || data?.intraday_status === "stale") return " · 待更新";
     return "";
   }
 
@@ -10365,7 +10369,7 @@
       $("tfReadout").textContent = state.currentCode === "sh.000001"
         ? "大盘指数无个股分档资金流向，请点击任意沪深个股查看"
         : isDaily ? "暂无多日资金流向数据" :
-        "分时资金流源暂限流，可切「多日资金趋势」或「同行业资金」查看";
+        "暂无分时资金，可查看多日趋势或同行业资金";
       return;
     }
     if (isDaily) {
@@ -10683,8 +10687,8 @@
       }
       if (state.view === "market") drawMarketFlowChart();
     } catch (err) {
-      if (seq !== state.mfStockFlowSeq || silent) return;
-      state.mfStockFlow = { available: false, code, name, unit: "万", points: [], intraday_error: err.message };
+      if (seq !== state.mfStockFlowSeq) return;
+      state.mfStockFlow = { available: false, code, name, unit: "万", points: [], intraday_error: "资金刷新失败，等待重试" };
       if (state.view === "market") drawMarketFlowChart();
     } finally {
       if (seq === state.mfStockFlowSeq) setMfChartLoading(false);
@@ -11338,7 +11342,7 @@
         period: sf?.period || "intraday",
         dist: sf?.dist,
         status: stockFlowStatus(sf),
-        error: sf?.intraday_error,
+        error: sf?.intraday_error ? "分时资金暂不可用" : "",
         points: sf?.points || [],
       };
     }
@@ -11377,7 +11381,7 @@
     const colRetail = dark ? "#38bdf8" : "#0284c7";
     if (!pts.length && dist) {
       drawFlowDistribution(g, W, H, dist, textCol);
-      $("mfChartReadout").textContent = `${label} · ${flowDistributionLabel(dist)}${error ? ` · ${error}` : ""}`;
+      $("mfChartReadout").textContent = `${label} · ${flowDistributionLabel(dist)}`;
       return;
     }
     if (!pts.length) {

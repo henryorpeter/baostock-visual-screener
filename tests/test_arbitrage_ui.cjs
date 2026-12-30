@@ -39,6 +39,8 @@ function makeEl(id) {
 const dispatched = [];
 const fetchCalls = [];
 let activeIntervals = 0;
+let offline = false;
+let poll;
 
 const mockPayloads = {
   tail: {
@@ -89,11 +91,12 @@ const ctx = vm.createContext({
   CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
   setTimeout,
   clearTimeout,
-  setInterval: () => ++activeIntervals,
+  setInterval: (fn) => { poll = fn; return ++activeIntervals; },
   clearInterval: () => { activeIntervals = Math.max(0, activeIntervals - 1); },
   AbortController,
   fetch: async (url) => {
     fetchCalls.push(url);
+    if (offline) throw new Error("网络异常");
     const data = url.includes("tail-buy") ? mockPayloads.tail : mockPayloads.cbond;
     return { ok: true, status: 200, json: async () => data };
   },
@@ -150,5 +153,27 @@ listeners.get("DOMContentLoaded")();
   listeners.get("kr-view-change")({ detail: { view: "terminal" } });
   assert.equal(activeIntervals, 0, "切离套利雷达必须停止轮询");
   assert.equal(fetchCalls.length, 2);
+
+  listeners.get("kr-view-change")({ detail: { view: "arbitrage" } });
+  makeEl("arbFilterInput")._handlers.input({ target: { value: "" } });
+  offline = true;
+  poll();
+  await new Promise((r) => setImmediate(r));
+  assert.doesNotMatch(makeEl("arbScroll").innerHTML, /风语转债/);
+  assert.match(makeEl("arbScroll").innerHTML, /网络异常/);
+  assert.equal(makeEl("arbUpdatedStamp").textContent, "");
+  assert.equal(activeIntervals, 1, "断网后仍要重试");
+  offline = false;
+  mockPayloads.cbond.summary.median_price = null;
+  poll();
+  await new Promise((r) => setImmediate(r));
+  assert.match(makeEl("arbScroll").innerHTML, /风语转债/);
+  assert.match(makeEl("arbSummaryBar").innerHTML, /中位价<\/span><span class="arb-kpi-v">--/);
+  doc.hidden = true;
+  listeners.get("visibilitychange")();
+  assert.equal(activeIntervals, 0);
+  doc.hidden = false;
+  listeners.get("visibilitychange")();
+  assert.equal(activeIntervals, 1);
   console.log("Arbitrage desk UI, kr-review-stock navigation, XSS and polling checks passed");
 })().catch((err) => { console.error(err); process.exitCode = 1; });

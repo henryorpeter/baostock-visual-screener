@@ -5828,17 +5828,18 @@ def fetch_stock_intraday_flow(code, force=False, detail=False):
     trading = _is_mflow_trading_time(china_now)
     ttl = _SFLOW_TTL_LIVE if trading else _SFLOW_TTL_IDLE
     ckey = (code, bool(detail))
+    phase = _market_phase(china_now)
     prev_good = None
     with _SFLOW_LOCK:
         cached = _SFLOW_CACHE.get(ckey)
-        if cached is not None and cached[2] == today:
+        if cached is not None and cached[2][0] == china_now.date():
             prev_good = cached[1]
-            if not force and (now - cached[0]) < ttl:
+            if not force and cached[2] == phase and (now - cached[0]) < ttl:
                 _SFLOW_CACHE.move_to_end(ckey)
                 return cached[1]
         if not prev_good or not prev_good["points"]:
             alt = _SFLOW_CACHE.get((code, not bool(detail)))
-            if alt is not None and alt[2] == today and alt[1]["points"]:
+            if alt is not None and alt[2][0] == china_now.date() and alt[1]["points"]:
                 prev_good = alt[1]
     if not prev_good or not prev_good.get("points"):
         try:
@@ -5883,6 +5884,10 @@ def fetch_stock_intraday_flow(code, force=False, detail=False):
         status = "cached"
     if parsed["points"] and parsed["latest"]["date"] < today:
         status = "last_session"
+    elif status == "available":
+        stamp = datetime.fromisoformat(today + "T" + parsed["latest"]["t"]).replace(tzinfo=_CHINA_TZ)
+        if _quote_time_status(stamp, today, china_now) not in ("live", "snapshot"):
+            status = "stale"
     dist = None
     if detail or not parsed["points"]:
         dist = _fetch_em_stock_dist(secid, "push2") or _fetch_em_stock_dist(secid, "push2test")
@@ -5918,7 +5923,7 @@ def fetch_stock_intraday_flow(code, force=False, detail=False):
         except (OSError, ValueError, db.sqlite3.Error):
             pass  # 写缓存失败仍返回本次真实数据，不把它伪装成接口失败。
     with _SFLOW_LOCK:
-        _SFLOW_CACHE[ckey] = (time.monotonic(), res, today)
+        _SFLOW_CACHE[ckey] = (time.monotonic(), res, phase)
         _SFLOW_CACHE.move_to_end(ckey)
         while len(_SFLOW_CACHE) > 64:
             _SFLOW_CACHE.popitem(last=False)
@@ -7907,7 +7912,7 @@ def _leader_quotes(codes, day, force):
     return snaps
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=2)
 def _leader_history(db_path, rev, previous):
     # 版本随日线写入变化，收盘回补和除权修正立即失效。缺一个交易日即截断。
     history = {}
@@ -7973,9 +7978,15 @@ def _leader_memory(db_path, rev, calendar):
     with db.connect(timeout=3) as conn:
         conn.execute('BEGIN')
         industries = _leader_industries(conn)
-        total = conn.execute('SELECT COUNT(*) FROM stock_names').fetchone()[0]
-        if not conn.execute('SELECT 1 FROM daily WHERE date=? AND volume>0 LIMIT 1', (calendar[1],)).fetchone():
+        universe = {r[0] for r in conn.execute('SELECT code FROM stock_names')}
+        latest = {r[0] for r in conn.execute('SELECT code FROM daily WHERE date=? AND volume>0', (calendar[1],))}
+        if not latest:
             return None
+        universe = universe or latest
+        total = len(universe)
+        # 少数已有档案的股票不能代表全行业；五连板等独立证据仍可使用。
+        if len(universe.intersection(industries)) < total * .95:
+            industries = {}
         # 顺序读一次，避免按日期反复随机读取百万行。昨收、区间起点按主键取。
         rows = conn.execute(f'''SELECT code,date,close,high,pctChg,isST,{db.DAILY_AMOUNT_SQL} FROM daily NOT INDEXED
             WHERE (pctChg>=9 OR amount>=1500000000) AND date>=? AND date<? AND volume>0''',
@@ -8041,7 +8052,7 @@ def _leader_memory(db_path, rev, calendar):
                 marks = ','.join('?' for _ in members)
                 count, valid = conn.execute(f'''SELECT COUNT(*), COUNT(CASE WHEN ({db.DAILY_AMOUNT_SQL})>0 THEN 1 END)
                     FROM daily WHERE code IN ({marks}) AND date=? AND volume>0''', (*members, calendar[i])).fetchone()
-                if count == valid and count >= len(members) * .95:
+                if count == valid and count >= 2 and count >= len(members) * .95:
                     records.setdefault(code, []).append(event)
         pullbacks = {}
         for code, events in records.items():
@@ -8824,20 +8835,24 @@ def _attach_leader_roles(result, market=None):
     for row in active:
         quote = market['quotes'].get(row['code'], {})
         recent = _leader_recent_flow(row['code'], quote) if row['current_lbc'] >= 2 else None
-        qualified, evidence = ls.seal_quality(row, quote, recent)
+        qualified, evidence = ls.seal_quality(row, quote, recent, max_opens=20)
         promoted = row.get('previous_lbc', 0) == row['current_lbc'] - 1 and row['current_lbc'] >= 2
-        row['board_verified'] = bool(qualified and promoted and result['theme_complete'] and result['complete'] and row['quote_status'] in ('live', 'snapshot'))
+        eligible = qualified and promoted and result['theme_complete'] and row['quote_status'] in ('live', 'snapshot')
+        row['board_verified'] = bool(eligible and row['open_times'] <= 2)
+        row['opens_only'] = bool(eligible and row['open_times'] > 2)
         row['seal_evidence'] = evidence + ['前一交易日晋级已核对' if promoted else '缺少相邻日晋级证据']
         if height >= 2 and row['current_lbc'] == height and row['quote_status'] in ('live', 'snapshot'):
-            add('height', row, '空间龙候选', [f'市场最高 {height} 连板，同高度并列。', *row['seal_evidence']])
+            add('height', row, '空间龙候选', [f'市场最高 {height} 连板，同高度并列。', *row['seal_evidence']],
+                extra={'opens_only': row['opens_only']})
             if row['code'] in cycle.get('candidates', []) and row['board_verified']:
                 add('cycle', row, '周期核心观察', [*cycle['evidence'], '从分歧低点连续晋级，最近两天均为最高板。'],
                     extra={'qualified': False})
     for leader in result['theme_leaders']:
         row = rows[leader['code']]
-        leader['qualified'] = bool(row.get('board_verified') and leader['active_days'] >= 2
-                                   and leader['timing_total'] == leader['timing_known_count']
-                                   and leader['later_sealed_count'] > 0)
+        followed = (leader['active_days'] >= 2 and leader['timing_total'] == leader['timing_known_count']
+                    and leader['later_sealed_count'] > 0)
+        leader['qualified'] = bool(row.get('board_verified') and followed)
+        leader['opens_only'] = bool(row.get('opens_only') and followed)
     if not result.get("theme_complete"):
         for key in ("exchange", "capacity"):
             groups[key].update(status="paused", notice="题材原因或样本未完整核验，暂停该角色认定。")
@@ -8858,7 +8873,8 @@ def _attach_leader_roles(result, market=None):
                     health, label = _turnover_health(row['turn'])
                     add('exchange', row, '换手龙候选', [f"{name} · {row['board_type']}，换手 {row['turn']:.2f}%，最高 {top} 板。",
                         *row['seal_evidence']], name, extra=dict(turn_health=health, turn_health_label=label,
-                        qualified=row['board_verified'] and theme['active_days'] >= 2))
+                        qualified=row['board_verified'] and theme['active_days'] >= 2,
+                        opens_only=row['opens_only'] and theme['active_days'] >= 2))
             if name in market['members']:
                 members = market['members'][name] - market['inactive']
                 winners, reason = ls.capacity(name, members, market['quotes'], market['history'])
@@ -8904,6 +8920,8 @@ def _attach_leader_roles(result, market=None):
             if t_new and t_new not in themes:
                 themes.append(t_new)
                 existing["theme"] = " / ".join(themes)
+            if cand.get("opens_only"):
+                existing["opens_only"] = True
             if cand.get("qualified") and not existing.get("qualified"):
                 existing["qualified"] = True
                 if cand.get("role"):

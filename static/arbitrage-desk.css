@@ -521,4 +521,35 @@
   .arb-table tbody td {
     padding: 6px 8px;
   }
+  .arb-table :is(th, td):first-child {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    background: var(--bg-panel);
+    box-shadow: 1px 0 var(--border);
+  }
+  .arb-table th:first-child {
+    z-index: 3;
+  }
+  .arb-stock-cell {
+    width: clamp(106px, 28vw, 120px);
+    min-width: 106px;
+    white-space: normal;
+  }
+  .arb-stock-main > span, .arb-stock-sub {
+    white-space: nowrap;
+  }
+  .arb-stock-main {
+    flex-wrap: wrap;
+    gap: 2px 4px;
+  }
+  .arb-search {
+    min-width: 0;
+  }
+  .arb-seg-btn, .arb-refresh-btn {
+    min-height: 32px;
+  }
+  .arb-summary-bar {
+    gap: 4px 12px;
+  }
 }

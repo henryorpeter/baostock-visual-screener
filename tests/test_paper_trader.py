@@ -1024,6 +1024,10 @@ def test_atomic_ledger_rejects_duplicate_fills_and_stale_balances(paper_db):
     with pytest.raises(ValueError, match="资金"):
         db.paper_execute_sell(held["code"], sell, 100000.)
     assert db.paper_positions_load() and len(db.paper_trades_load()) == 1
+    with pytest.raises(ValueError, match="费率"):
+        db.paper_execute_sell(held["code"], dict(sell, fee=5.55), 100089.44)
+    with pytest.raises(ValueError, match="净盈亏"):
+        db.paper_execute_sell(held["code"], dict(sell, pnl=89.44), 100089.43)
     db.paper_execute_sell(held["code"], sell, 100089.43)
     with pytest.raises(ValueError, match="不存在"):
         db.paper_execute_sell(held["code"], sell, 101183.87)
@@ -1580,27 +1584,30 @@ def test_advanced_guards_atr_sizing_partial_tp_calibration_and_regimes(paper_db,
     # 6. 分批止盈原子事务 + 实盘成本校准
     db.paper_account_reset(50000.0)
     pos = {
-        "code": "sh.600001", "name": "测试股", "shares": 1000, "cost_price": 10.0, "buy_fee": 5.0,
+        "code": "sh.600001", "name": "测试股", "shares": 1000, "cost_price": 10.0, "buy_fee": 5.10,
         "buy_date": "2026-12-10", "buy_strategy": "趋势拐点", "buy_reason": "测试",
         "stop_loss": 9.5, "take_profit": 11.5, "high_water": 10.0, "score": 80.0, "draw_note": "",
     }
     buy_tr = {"trade_date": "2026-12-10", "trade_time": "10:00:00", "code": "sh.600001", "name": "测试股",
-              "price": 10.0, "shares": 1000, "amount": 10000.0, "fee": 5.0, "strategy": "趋势拐点", "reason": "测试"}
-    db.paper_execute_buy(pos, buy_tr, 39995.0)
+              "price": 10.0, "shares": 1000, "amount": 10000.0, "fee": 5.10, "strategy": "趋势拐点", "reason": "测试"}
+    db.paper_execute_buy(pos, buy_tr, 39994.90)
 
     # 实盘校准成本 10.0 -> 10.20（差额 200 元从现金扣除，止损同步按比例调整）
     mgr = pt.PaperTradingManager()
     ok, msg = mgr.adjust_position_price("sh.600001", 10.20, 1000)
     assert ok and "10.20" in msg
-    assert db.paper_account_get()["cash"] == 39795.0
+    assert db.paper_account_get()["cash"] == 39794.90
     adj_p = db.paper_positions_load()[0]
     assert adj_p["cost_price"] == 10.20 and adj_p["stop_loss"] == 9.69
 
     # 分批卖出 500 股并上移保本止损
     sell_tr = {"trade_date": "2026-12-11", "trade_time": "10:30:00", "code": "sh.600001", "name": "测试股",
-               "price": 11.0, "shares": 500, "amount": 5500.0, "fee": 7.75, "pnl": 389.75, "pnl_pct": 7.64,
+               "price": 11.0, "shares": 500, "amount": 5500.0, "fee": 7.81, "pnl": 389.64, "pnl_pct": 7.64,
                "strategy": "趋势拐点", "reason": "分批止盈"}
-    db.paper_execute_partial_sell("sh.600001", 500, 2.5, 10.23, sell_tr, round(39795.0 + 5500.0 - 7.75, 2))
+    with pytest.raises(ValueError, match="剩余买入费用"):
+        db.paper_execute_partial_sell("sh.600001", 500, 2.54, 10.23, sell_tr, 45287.09)
+    assert db.paper_account_get()["cash"] == 39794.90 and db.paper_positions_load()[0]["shares"] == 1000
+    db.paper_execute_partial_sell("sh.600001", 500, 2.55, 10.23, sell_tr, 45287.09)
     rem_p = db.paper_positions_load()[0]
     assert rem_p["shares"] == 500 and rem_p["partial_sold"] is True and rem_p["stop_loss"] == 10.23
 
@@ -1641,13 +1648,13 @@ def test_advanced_guards_atr_sizing_partial_tp_calibration_and_regimes(paper_db,
         "buy_start_time": "", "confirm_rounds": 1, "slippage_bps": 0.0,
     })
     pos2 = {
-        "code": "sh.600002", "name": "分批测试股", "shares": 1000, "cost_price": 10.0, "buy_fee": 5.0,
+        "code": "sh.600002", "name": "分批测试股", "shares": 1000, "cost_price": 10.0, "buy_fee": 5.10,
         "buy_date": "2026-12-10", "buy_strategy": "多方炮策略", "buy_reason": "测试",
         "stop_loss": 9.5, "take_profit": 12.0, "high_water": 10.0, "score": 80.0, "draw_note": "",
     }
     buy2 = {"trade_date": "2026-12-10", "trade_time": "10:00:00", "code": "sh.600002", "name": "分批测试股",
-            "price": 10.0, "shares": 1000, "amount": 10000.0, "fee": 5.0, "strategy": "多方炮策略", "reason": "测试"}
-    db.paper_execute_buy(pos2, buy2, 39995.0)
+            "price": 10.0, "shares": 1000, "amount": 10000.0, "fee": 5.10, "strategy": "多方炮策略", "reason": "测试"}
+    db.paper_execute_buy(pos2, buy2, 39994.90)
     notices = []
     mgr2 = pt.PaperTradingManager()
     monkeypatch.setattr(pt, "_now_cn", lambda: datetime(2026, 12, 11, 10, 30, 0, tzinfo=pt._CHINA_TZ))
@@ -1866,18 +1873,22 @@ def test_audit_regressions_chan_box_atr_notify_and_adjust(paper_db, monkeypatch)
     # 6. adjust_position_price rejects bool/float shares and lowers partial_sold stop when cost drops.
     db.paper_account_reset(100000.0)
     db.paper_execute_buy(
-        {"code": "sh.600001", "name": "测试股", "shares": 200, "cost_price": 10.0, "buy_fee": 5.0,
+        {"code": "sh.600001", "name": "测试股", "shares": 200, "cost_price": 10.0, "buy_fee": 5.02,
          "buy_date": "2026-12-01", "buy_strategy": "测试", "buy_reason": "测试", "stop_loss": 10.03,
          "take_profit": 12.0, "high_water": 11.0, "score": 80.0, "draw_note": "", "exit_plan": ""},
         {"trade_date": "2026-12-01", "trade_time": "10:00:00", "code": "sh.600001", "name": "测试股",
-         "price": 10.0, "shares": 200, "amount": 2000.0, "fee": 5.0, "strategy": "测试", "reason": "测试"},
-        97995.0,
+         "price": 10.0, "shares": 200, "amount": 2000.0, "fee": 5.02, "strategy": "测试", "reason": "测试"},
+        97994.98,
     )
     with db.connect(timeout=10) as conn:
         conn.execute("UPDATE paper_positions SET partial_sold=1 WHERE code='sh.600001'")
     mgr = pt.get_manager()
     assert not mgr.adjust_position_price("sh.600001", True, 200)[0]
     assert not mgr.adjust_position_price("sh.600001", 8.0, 100.9)[0]
+    assert not mgr.adjust_position_price("sh.600001", 8.12345, 200)[0]
+    assert mgr.adjust_position_price("sh.600001", 8.1234, 200)[0]
+    assert db.paper_positions_load()[0]["cost_price"] == 8.1234
+    assert db.paper_account_get()["cash"] == 98370.30
     ok_adj, _ = mgr.adjust_position_price("sh.600001", 8.0, 200)
     assert ok_adj
     updated = db.paper_positions_load()[0]
@@ -1923,14 +1934,15 @@ def test_paper_hardening_guards_exrights_suspended_concepts_confirm_and_benchmar
     assert not pt._buy_approval(item1, {**q1, "ask_vol": 0.0}, cfg_lim, 100000.0, [])["allowed"]
 
     # 2. Ex-rights gap (>1.5% prev_close vs prior daily close) pauses mechanical stop-loss.
+    entry_fee = pt.calc_buy_fee(round(c1 * 100, 2), pt.get_config())
     db.paper_account_reset(100000.0)
     db.paper_execute_buy(
-        {"code": "sh.600519", "name": "除权股", "shares": 100, "cost_price": c1, "buy_fee": 5.0,
+        {"code": "sh.600519", "name": "除权股", "shares": 100, "cost_price": c1, "buy_fee": entry_fee,
          "buy_date": dates[-2], "buy_strategy": "2560战法", "buy_reason": "测试", "stop_loss": round(c1 * 0.95, 2),
          "take_profit": None, "high_water": c1, "score": 80.0, "draw_note": "", "exit_plan": ""},
         {"trade_date": dates[-2], "trade_time": "10:00:00", "code": "sh.600519", "name": "除权股",
-         "price": c1, "shares": 100, "amount": round(c1 * 100, 2), "fee": 5.0, "strategy": "2560战法", "reason": "买"},
-        round(100000.0 - c1 * 100 - 5.0, 2),
+         "price": c1, "shares": 100, "amount": round(c1 * 100, 2), "fee": entry_fee, "strategy": "2560战法", "reason": "买"},
+        round(100000.0 - c1 * 100 - entry_fee, 2),
     )
     mgr = pt.get_manager()
     ex_prev = round(c1 * 0.7, 2)
@@ -1943,12 +1955,12 @@ def test_paper_hardening_guards_exrights_suspended_concepts_confirm_and_benchmar
     # 3. Suspended holding does not block new entries; max_per_concept & strict_sector_guard enforce limits.
     db.paper_account_reset(100000.0)
     db.paper_execute_buy(
-        {"code": "sh.600519", "name": "停牌股", "shares": 100, "cost_price": c1, "buy_fee": 5.0,
+        {"code": "sh.600519", "name": "停牌股", "shares": 100, "cost_price": c1, "buy_fee": entry_fee,
          "buy_date": dates[-2], "buy_strategy": "2560战法", "buy_reason": "测试", "stop_loss": round(c1 * 0.9, 2),
          "take_profit": None, "high_water": c1, "score": 80.0, "draw_note": "", "exit_plan": ""},
         {"trade_date": dates[-2], "trade_time": "10:00:00", "code": "sh.600519", "name": "停牌股",
-         "price": c1, "shares": 100, "amount": round(c1 * 100, 2), "fee": 5.0, "strategy": "2560战法", "reason": "买"},
-        round(100000.0 - c1 * 100 - 5.0, 2),
+         "price": c1, "shares": 100, "amount": round(c1 * 100, 2), "fee": entry_fee, "strategy": "2560战法", "reason": "买"},
+        round(100000.0 - c1 * 100 - entry_fee, 2),
     )
     db.stock_profile_save("sh.600519", {"industries": ["电子"], "region": "广东", "concepts": ["低空经济"], "themes": []})
     db.stock_profile_save("sz.002361", {"industries": ["机械"], "region": "安徽", "concepts": ["低空经济"], "themes": []})
