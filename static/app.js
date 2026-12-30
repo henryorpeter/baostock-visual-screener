@@ -784,7 +784,7 @@
     }
   }
 
-  function closeAllPopovers() {
+  function closeAllPopovers(opts) {
     clearTimeout(state.searchTimer);
     state.searchSeq++;
     state.searchPending = false;
@@ -792,8 +792,10 @@
     $("moreFilterPopover").classList.add("hidden");
     $("exportDropdown").classList.add("hidden");
     $("globalSearchResults").classList.add("hidden");
-    $("drawPickerPopover")?.classList.add("hidden");
-    $("drawHelpTip")?.classList.add("hidden");
+    if (!opts?.keepDraw) {
+      $("drawPickerPopover")?.classList.add("hidden");
+      $("drawHelpTip")?.classList.add("hidden");
+    }
     $("diagPickerPopover")?.classList.add("hidden");
     $("navMarketMenu").classList.add("hidden");
     $("navMarketButton").setAttribute("aria-expanded", "false");
@@ -1116,7 +1118,7 @@
 
     document.addEventListener("click", (e) => {
       if (!e.target.closest(".popover-anchor") && !e.target.closest("#globalSearchWrap") && !e.target.closest(".flatpickr-calendar")) {
-        closeAllPopovers();
+        closeAllPopovers({ keepDraw: true });
       }
     });
 
@@ -1752,7 +1754,7 @@
           toggleMfFullscreen(false);
           return;
         }
-        const hasPopover = document.querySelector(".popover:not(.hidden), #globalSearchResults:not(.hidden)");
+        const hasPopover = document.querySelector(".popover:not(.hidden), #globalSearchResults:not(.hidden), #drawPickerPopover:not(.hidden)");
         closeAllPopovers();
         if (hasPopover || (!inInput && !document.activeElement?.isContentEditable && backToSource())) e.preventDefault();
       } else if (!inInput && !state.mfFullscreen && state.view === "terminal" && !document.querySelector(".popover:not(.hidden)")) {
@@ -2825,11 +2827,20 @@
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 720;
     const pad = 10;
-    let left = ar.left + ar.width / 2 - tr.width / 2;
-    left = Math.max(pad, Math.min(vw - tr.width - pad, left));
-    let top = ar.top - tr.height - 8;
-    if (top < pad) {
-      top = Math.min(vh - tr.height - pad, ar.bottom + 8);
+    const drawer = $("drawPickerPopover");
+    const dr = drawer ? drawer.getBoundingClientRect() : null;
+    let left;
+    let top;
+    // 桌面右侧抽屉模式：优先在抽屉左侧弹出，不挡抽屉卡片也不出屏
+    if (vw > 960 && dr && dr.left > tr.width + pad * 2) {
+      left = dr.left - tr.width - 10;
+      top = Math.max(54, Math.min(vh - tr.height - pad, ar.top - 16));
+    } else {
+      left = Math.max(pad, Math.min(vw - tr.width - pad, ar.left + ar.width / 2 - tr.width / 2));
+      top = ar.top - tr.height - 8;
+      if (top < pad) {
+        top = Math.min(vh - tr.height - pad, ar.bottom + 8);
+      }
     }
     tip.style.left = `${Math.round(left)}px`;
     tip.style.top = `${Math.round(top)}px`;
