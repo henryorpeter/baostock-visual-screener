@@ -12766,7 +12766,9 @@ body:has(dialog[open], .sm-overlay:not(.hidden)) :is(.topbar, .view, .hot-back-t
     bottom: 0;
     width: 236px !important;
     transform: translateX(-100%);
-    box-shadow: 10px 0 32px rgba(0, 0, 0, 0.55);
+    box-shadow: none;
+    visibility: hidden;
+    pointer-events: none;
     z-index: 80;
   }
 
@@ -12807,6 +12809,13 @@ body:has(dialog[open], .sm-overlay:not(.hidden)) :is(.topbar, .view, .hot-back-t
 
   .app-shell.sidebar-mobile-open .app-sidebar {
     transform: translateX(0);
+    box-shadow: 10px 0 32px rgba(0, 0, 0, 0.42);
+    visibility: visible;
+    pointer-events: auto;
+  }
+
+  [data-theme="light"] .app-shell.sidebar-mobile-open .app-sidebar {
+    box-shadow: 8px 0 24px rgba(15, 23, 42, 0.16);
   }
 
   /* 窄屏抽屉内忽略桌面端折叠态，完整展示图标、文字、折叠箭头与子菜单 */
