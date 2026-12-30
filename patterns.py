@@ -13,6 +13,11 @@ DRAW_LAYERS = [
     {"key": "pattern", "label": "经典形态与ABC", "desc": "双顶底、三重顶底、头肩、杯柄与 ABC 推演"},
     {"key": "gap", "label": "未补跳空缺口", "desc": "追踪未完全回补的向上/向下缺口支撑压力带"},
     {"key": "chan", "label": "缠论(笔/段/走势中枢)", "desc": "严格笔、特征序列线段、双级中枢与 1/2/3 买卖点"},
+    {"key": "avwap", "label": "锚定VWAP主力成本", "desc": "自动锚定波段高低与放量起爆日，追踪主力动态持仓均价"},
+    {"key": "pillar", "label": "涨停/黄金柱攻防线", "desc": "倍量缩守黄金柱与涨停柱，自动画实顶/1/2中轴/实底"},
+    {"key": "smc", "label": "SMC订单块与结构", "desc": "机构 BOS/CHoCH 结构突破、未回踩订单块 OB 与失衡区 FVG"},
+    {"key": "divergence", "label": "顶/底背离自动连线", "desc": "价格与 MACD/量能共振背离，拐点直连预警顶底反转"},
+    {"key": "vp", "label": "成交量分布(POC/价值区)", "desc": "可视区间实时量价分布，标出密集成交 POC 与 70% 价值区"},
 ]
 
 
@@ -2465,6 +2470,558 @@ def diagnose_stock(analysis, fundamentals=None, profile=None, ticker=None, name=
     }
 
 
+def _detect_avwap(high, low, close, vol_arr, vma5_arr, offset, interval):
+    """锚定成交量加权均价（Anchored VWAP）：基于前复权典型价 (H+L+C)/3 与成交量精确计算主力动态成本线。"""
+    n = len(close)
+    if n < 12 or vol_arr is None:
+        return []
+    vol = np.where(np.isfinite(vol_arr) & (vol_arr > 0), vol_arr, 0.0)
+    if float(vol.sum()) <= 0:
+        return []
+
+    tp = (high + low + close) / 3.0
+    last_close = float(close[-1])
+    lb = min(n, 120)
+    win_lo = n - lb
+    max_anchor = n - 4
+    if max_anchor <= win_lo:
+        return []
+
+    candidates = []
+    # 1. 波段低点锚定（主力吸筹/底部持仓成本）
+    low_slice = low[win_lo:]
+    idx_low = win_lo + int(np.argmin(low_slice))
+    if idx_low > max_anchor:
+        idx_low = win_lo + int(np.argmin(low[win_lo:max_anchor + 1]))
+    candidates.append(("low", "低点成本", idx_low))
+
+    # 2. 波段高点锚定（高位套牢/筹码压制成本）
+    high_slice = high[win_lo:]
+    idx_high = win_lo + int(np.argmax(high_slice))
+    if idx_high > max_anchor:
+        idx_high = win_lo + int(np.argmax(high[win_lo:max_anchor + 1]))
+    candidates.append(("high", "高点成本", idx_high))
+
+    # 3. 近期放量起爆/大阳锚定（新进资金成本）
+    brk_start = max(1, n - min(n, 60))
+    pct_thr = 0.068 if interval == "日线" else 0.11
+    idx_brk = None
+    for i in range(max_anchor, brk_start - 1, -1):
+        prev_c = float(close[i - 1])
+        if prev_c <= 1e-6 or vol[i] <= 0:
+            continue
+        if (close[i] / prev_c - 1.0) < pct_thr:
+            continue
+        if vma5_arr is not None and np.isfinite(vma5_arr[i]) and vma5_arr[i] > 0 and vol[i] < 1.55 * vma5_arr[i]:
+            continue
+        idx_brk = i
+        break
+    if idx_brk is not None:
+        candidates.append(("breakout", "起爆成本", idx_brk))
+
+    chosen = []
+    for kind, label, a in candidates:
+        if a < 0 or a > max_anchor:
+            continue
+        if any(abs(a - prev_a) < 6 for _, _, prev_a in chosen):
+            continue
+        chosen.append((kind, label, a))
+
+    out = []
+    for kind, label, a in chosen:
+        v_sl = vol[a:]
+        cv = np.cumsum(v_sl)
+        if float(cv[-1]) <= 0:
+            continue
+        ctpv = np.cumsum(tp[a:] * v_sl)
+        safe_cv = np.where(cv > 0, cv, 1.0)
+        vwap = np.where(cv > 0, ctpv / safe_cv, tp[a:])
+        if not np.isfinite(vwap).all():
+            continue
+        cur_px = float(vwap[-1])
+        dist = round((last_close / cur_px - 1.0) * 100.0, 2) if cur_px > 1e-6 else None
+        pts = [[offset + a + k, round(float(vwap[k]), 2)] for k in range(len(vwap))]
+        out.append({
+            "kind": kind,
+            "label": label,
+            "anchor_idx": offset + a,
+            "end_idx": offset + n - 1,
+            "anchor_px": round(float(vwap[0]), 2),
+            "current_px": round(cur_px, 2),
+            "dist_pct": dist,
+            "points": pts,
+        })
+    return out
+
+
+def _detect_pillars(open_arr, high, low, close, vol_arr, vma5_arr, offset, interval):
+    """涨停柱 / 黄金柱攻防三线：精准提取实顶(收)、1/2中轴、实底(开)强弱分水岭。"""
+    n = len(close)
+    if n < 10 or open_arr is None or vol_arr is None:
+        return []
+    vol = np.where(np.isfinite(vol_arr) & (vol_arr > 0), vol_arr, 0.0)
+    last_close = float(close[-1])
+    start = max(1, n - 90)
+    min_golden_pct = 3.0 if interval == "日线" else 5.0
+    cands = []
+
+    for i in range(n - 1, start - 1, -1):
+        op = float(open_arr[i])
+        cl = float(close[i])
+        prev_c = float(close[i - 1])
+        if not (np.isfinite(op) and op > 1e-6 and cl > op and prev_c > 1e-6):
+            continue
+        pct = (cl / prev_c - 1.0) * 100.0
+        body_pct = (cl / op - 1.0) * 100.0
+        if body_pct < 1.2:
+            continue
+
+        kind = None
+        vr = float(vol[i] / vol[i - 1]) if vol[i - 1] > 0 else 0.0
+        # 1. 黄金柱：倍量阳柱 + 后 3 根收盘守住实底且均价不破中轴 + 后 3 根缩量
+        if (
+            i <= n - 4
+            and pct >= min_golden_pct
+            and body_pct >= 1.8
+            and vol[i] > 0
+            and vr >= 1.85
+            and (vma5_arr is None or not np.isfinite(vma5_arr[i]) or vma5_arr[i] <= 0 or vol[i] >= 1.35 * vma5_arr[i])
+        ):
+            nxt_c = close[i + 1:i + 4]
+            nxt_v = vol[i + 1:i + 4]
+            if (
+                float(np.min(nxt_c)) >= op * 0.995
+                and float(np.mean(nxt_c)) >= (op + cl) * 0.495
+                and float(np.mean(nxt_v)) < vol[i] * 0.92
+            ):
+                kind = "golden"
+
+        # 2. 实体涨停柱（仅日线，剔除无实体的一字板）
+        if kind is None and interval == "日线" and pct >= 9.5:
+            kind = "limit"
+
+        if kind is None:
+            continue
+
+        mid = (op + cl) * 0.5
+        broken = last_close < op * 0.99
+        dist_pen = min(30.0, abs(mid - last_close) / max(last_close, 1e-6) * 100.0)
+        score = (100.0 if not broken else 0.0) + (40.0 if kind == "golden" else 25.0) + (i / float(n)) * 22.0 - dist_pen
+        cands.append((score, i, {
+            "kind": kind,
+            "label": "黄金柱" if kind == "golden" else "涨停柱",
+            "idx": offset + i,
+            "end_idx": offset + n - 1,
+            "top": round(cl, 2),
+            "mid": round(mid, 2),
+            "bottom": round(op, 2),
+            "pct": round(pct, 2),
+            "vol_ratio": round(vr, 2) if vr > 0 else None,
+            "broken": bool(broken),
+        }))
+
+    cands.sort(key=lambda x: x[0], reverse=True)
+    picked = []
+    for _, idx_i, item in cands:
+        if any(abs(idx_i - p_idx) < 5 for p_idx, _ in picked):
+            continue
+        if any(abs(item["mid"] - p["mid"]) / max(abs(item["mid"]), 1e-6) < 0.015 for _, p in picked):
+            continue
+        picked.append((idx_i, item))
+        if len(picked) >= 2:
+            break
+    picked.sort(key=lambda x: x[0], reverse=True)
+    return [p for _, p in picked]
+
+
+def _detect_smc(open_arr, high, low, close, atr_arr, offset):
+    """SMC 聪明钱结构：因果确认 BOS/CHoCH 突破、未失效订单块(OB)与未回补失衡区(FVG)。"""
+    empty_smc = {"structures": [], "order_blocks": [], "fvgs": []}
+    n = len(close)
+    if n < 20 or open_arr is None:
+        return empty_smc
+
+    lr = 4
+    sh_pts, sl_pts = _swing_points(high, low, lr)
+    sh_by_conf = {idx + lr: (idx, px) for idx, px in sh_pts if idx + lr < n}
+    sl_by_conf = {idx + lr: (idx, px) for idx, px in sl_pts if idx + lr < n}
+
+    last_sh = None
+    last_sl = None
+    sh_broken = False
+    sl_broken = False
+    trend = 0
+    raw_structs = []
+    raw_obs = []
+
+    for i in range(n):
+        if i in sh_by_conf:
+            last_sh = sh_by_conf[i]
+            sh_broken = False
+        if i in sl_by_conf:
+            last_sl = sl_by_conf[i]
+            sl_broken = False
+
+        if last_sh is not None and not sh_broken and close[i] > last_sh[1]:
+            kind = "CHoCH" if trend == -1 else "BOS"
+            sh_broken = True
+            trend = 1
+            raw_structs.append({
+                "kind": kind,
+                "dir": "bull",
+                "start_idx": offset + last_sh[0],
+                "end_idx": offset + i,
+                "price": round(float(last_sh[1]), 2),
+                "label": f"多{kind}",
+                "_local_end": i,
+            })
+            # 找启动波段底部附近最后一根阴线作为多头需求订单块(OB)
+            seg_lo = last_sh[0]
+            t_idx = seg_lo + int(np.argmin(low[seg_lo:i + 1]))
+            ob_k = None
+            lo_search = max(0, t_idx - 3)
+            hi_search = min(i - 1, t_idx + 3)
+            for k in range(hi_search, lo_search - 1, -1):
+                if close[k] < open_arr[k] and high[k] > low[k] and low[k] <= low[t_idx] + 1.2 * atr_arr[k]:
+                    ob_k = k
+                    break
+            if ob_k is None and t_idx < i:
+                ob_k = t_idx
+            if ob_k is not None and high[ob_k] > low[ob_k]:
+                raw_obs.append(("bull", ob_k, i, float(high[ob_k]), float(low[ob_k])))
+
+        elif last_sl is not None and not sl_broken and close[i] < last_sl[1]:
+            kind = "CHoCH" if trend == 1 else "BOS"
+            sl_broken = True
+            trend = -1
+            raw_structs.append({
+                "kind": kind,
+                "dir": "bear",
+                "start_idx": offset + last_sl[0],
+                "end_idx": offset + i,
+                "price": round(float(last_sl[1]), 2),
+                "label": f"空{kind}",
+                "_local_end": i,
+            })
+            # 找下跌波段顶部附近最后一根阳线作为空头供给订单块(OB)
+            seg_hi = last_sl[0]
+            p_idx = seg_hi + int(np.argmax(high[seg_hi:i + 1]))
+            ob_k = None
+            lo_search = max(0, p_idx - 3)
+            hi_search = min(i - 1, p_idx + 3)
+            for k in range(hi_search, lo_search - 1, -1):
+                if close[k] > open_arr[k] and high[k] > low[k] and high[k] >= high[p_idx] - 1.2 * atr_arr[k]:
+                    ob_k = k
+                    break
+            if ob_k is None and p_idx < i:
+                ob_k = p_idx
+            if ob_k is not None and high[ob_k] > low[ob_k]:
+                raw_obs.append(("bear", ob_k, i, float(high[ob_k]), float(low[ob_k])))
+
+    # O(N) 后缀极值，精准过滤已破位失效的 OB 与已完全回补的 FVG
+    suf_min_c = np.minimum.accumulate(close[::-1])[::-1]
+    suf_max_c = np.maximum.accumulate(close[::-1])[::-1]
+    suf_min_l = np.minimum.accumulate(low[::-1])[::-1]
+    suf_max_h = np.maximum.accumulate(high[::-1])[::-1]
+
+    min_struct_local = max(0, n - 160)
+    structures = []
+    for st in raw_structs[-6:]:
+        if st["_local_end"] >= min_struct_local:
+            structures.append({k: v for k, v in st.items() if k != "_local_end"})
+    structures = structures[-4:]
+
+    min_ob_local = max(0, n - 180)
+    bull_obs, bear_obs = [], []
+    for d, k, brk_i, ob_h, ob_l in reversed(raw_obs):
+        if k < min_ob_local:
+            continue
+        if brk_i + 1 < n:
+            if d == "bull" and suf_min_c[brk_i + 1] < ob_l:
+                continue
+            if d == "bear" and suf_max_c[brk_i + 1] > ob_h:
+                continue
+        bucket = bull_obs if d == "bull" else bear_obs
+        if len(bucket) >= 2:
+            continue
+        if any(not (ob_h < b["low"] or ob_l > b["high"]) for b in bucket):
+            continue
+        bucket.append({
+            "dir": d,
+            "idx": offset + k,
+            "end_idx": offset + n - 1,
+            "high": round(ob_h, 2),
+            "low": round(ob_l, 2),
+            "label": "需求OB" if d == "bull" else "供给OB",
+        })
+
+    # 3 根 K 线失衡缺口 (FVG) + 剩余未回补区间裁剪
+    fvgs = []
+    fvg_start = max(2, n - 95)
+    for i in range(n - 1, fvg_start - 1, -1):
+        atr_i = float(atr_arr[i])
+        if low[i] > high[i - 2] and (low[i] - high[i - 2]) >= 0.25 * atr_i:
+            bot = float(high[i - 2])
+            top = float(low[i])
+            if i + 1 < n:
+                if suf_min_l[i + 1] <= bot:
+                    continue
+                top = min(top, float(suf_min_l[i + 1]))
+            if top - bot >= 0.12 * atr_i:
+                fvgs.append({
+                    "dir": "bull",
+                    "idx": offset + i - 1,
+                    "end_idx": offset + n - 1,
+                    "high": round(top, 2),
+                    "low": round(bot, 2),
+                })
+        elif high[i] < low[i - 2] and (low[i - 2] - high[i]) >= 0.25 * atr_i:
+            bot = float(high[i])
+            top = float(low[i - 2])
+            if i + 1 < n:
+                if suf_max_h[i + 1] >= top:
+                    continue
+                bot = max(bot, float(suf_max_h[i + 1]))
+            if top - bot >= 0.12 * atr_i:
+                fvgs.append({
+                    "dir": "bear",
+                    "idx": offset + i - 1,
+                    "end_idx": offset + n - 1,
+                    "high": round(top, 2),
+                    "low": round(bot, 2),
+                })
+        if len(fvgs) >= 3:
+            break
+
+    return {
+        "structures": structures,
+        "order_blocks": bull_obs + bear_obs,
+        "fvgs": fvgs,
+    }
+
+
+def _detect_divergences(high, low, dif_arr, hist_arr, vol_arr, offset):
+    """价格与 MACD (+ 量能共振) 顶/底背离拐点自动连线。"""
+    n = len(high)
+    if n < 30 or dif_arr is None or hist_arr is None or len(dif_arr) != n or len(hist_arr) != n:
+        return []
+    dif = np.asarray(dif_arr, dtype=np.float64)
+    hist = np.asarray(hist_arr, dtype=np.float64)
+    vol = np.where(np.isfinite(vol_arr) & (vol_arr > 0), vol_arr, 0.0) if vol_arr is not None else None
+
+    sh, sl = _swing_points(high, low, 4)
+    min_idx = max(0, n - 180)
+    sh = [(i, p) for i, p in sh if i >= min_idx]
+    sl = [(i, p) for i, p in sl if i >= min_idx]
+
+    def _win_ext(arr, idx, is_max):
+        slc = arr[max(0, idx - 2):min(n, idx + 3)]
+        fin = slc[np.isfinite(slc)]
+        if len(fin) == 0:
+            return None
+        return float(np.max(fin) if is_max else np.min(fin))
+
+    def _vol_shrunk(i1, i2):
+        if vol is None:
+            return False
+        v1 = float(np.mean(vol[max(0, i1 - 1):min(n, i1 + 2)]))
+        v2 = float(np.mean(vol[max(0, i2 - 1):min(n, i2 + 2)]))
+        return v1 > 0 and v2 > 0 and v2 < v1 * 0.85
+
+    found = []
+    # 顶背离：价格创新高，MACD DIF/柱状线未创新高且连线不穿刺中间高点
+    for b_idx in range(len(sh) - 1, 0, -1):
+        i2, p2 = sh[b_idx]
+        d2 = _win_ext(dif, i2, True)
+        h2 = _win_ext(hist, i2, True)
+        if d2 is None or h2 is None:
+            continue
+        best_pair = None
+        for a_idx in range(b_idx - 1, -1, -1):
+            i1, p1 = sh[a_idx]
+            gap = i2 - i1
+            if gap < 8:
+                continue
+            if gap > 75:
+                break
+            if not (p2 > p1 * 1.005 if p1 > 0 else p2 > p1):
+                continue
+            d1 = _win_ext(dif, i1, True)
+            h1 = _win_ext(hist, i1, True)
+            if d1 is None or h1 is None or d1 <= 0:
+                continue
+            if not (d2 < d1 * 0.92 and (h1 <= 0 or h2 < h1 * 0.95)):
+                continue
+            # 检查中间 K 线是否大幅穿破顶背离连线
+            if gap > 2:
+                xs = np.arange(1, gap, dtype=np.float64) / float(gap)
+                line_y = p1 + (p2 - p1) * xs
+                if np.any(high[i1 + 1:i2] > line_y * 1.012):
+                    continue
+            vd = _vol_shrunk(i1, i2)
+            best_pair = {
+                "kind": "top",
+                "idx1": offset + i1,
+                "px1": round(float(p1), 2),
+                "idx2": offset + i2,
+                "px2": round(float(p2), 2),
+                "dif1": round(d1, 3),
+                "dif2": round(d2, 3),
+                "vol_div": bool(vd),
+                "label": "量价+MACD顶背离" if vd else "MACD顶背离",
+            }
+            break
+        if best_pair is not None:
+            found.append((i2, best_pair))
+
+    # 底背离：价格创新低，MACD DIF/柱状线底部抬高且连线不穿刺中间低点
+    for b_idx in range(len(sl) - 1, 0, -1):
+        i2, p2 = sl[b_idx]
+        d2 = _win_ext(dif, i2, False)
+        h2 = _win_ext(hist, i2, False)
+        if d2 is None or h2 is None:
+            continue
+        best_pair = None
+        for a_idx in range(b_idx - 1, -1, -1):
+            i1, p1 = sl[a_idx]
+            gap = i2 - i1
+            if gap < 8:
+                continue
+            if gap > 75:
+                break
+            if not (p2 < p1 * 0.995 if p1 > 0 else p2 < p1):
+                continue
+            d1 = _win_ext(dif, i1, False)
+            h1 = _win_ext(hist, i1, False)
+            if d1 is None or h1 is None or d1 >= 0:
+                continue
+            if not (d2 > d1 * 0.92 and (h1 >= 0 or h2 > h1 * 0.95)):
+                continue
+            if gap > 2:
+                xs = np.arange(1, gap, dtype=np.float64) / float(gap)
+                line_y = p1 + (p2 - p1) * xs
+                if np.any(low[i1 + 1:i2] < line_y * 0.988):
+                    continue
+            vd = _vol_shrunk(i1, i2)
+            best_pair = {
+                "kind": "bottom",
+                "idx1": offset + i1,
+                "px1": round(float(p1), 2),
+                "idx2": offset + i2,
+                "px2": round(float(p2), 2),
+                "dif1": round(d1, 3),
+                "dif2": round(d2, 3),
+                "vol_div": bool(vd),
+                "label": "缩量+MACD底背离" if vd else "MACD底背离",
+            }
+            break
+        if best_pair is not None:
+            found.append((i2, best_pair))
+
+    found.sort(key=lambda x: x[0], reverse=True)
+    picked = []
+    for i2, item in found:
+        if any(p["kind"] == item["kind"] and abs(i2 - pi) < 6 for pi, p in picked):
+            continue
+        picked.append((i2, item))
+        if len(picked) >= 3:
+            break
+    return [item for _, item in picked]
+
+
+def _detect_volume_profile(open_arr, high, low, close, vol_arr, offset, n_bins=36):
+    """36 档精确成交量分布（Volume Profile）：重叠区间按比例分摊，输出 POC 控制点与 70% 价值区 VAH/VAL。"""
+    n = len(close)
+    if n < 10 or vol_arr is None:
+        return None
+    lb = min(n, 120)
+    s = n - lb
+    o = open_arr[s:] if open_arr is not None else close[s:]
+    h = high[s:]
+    l = low[s:]
+    c = close[s:]
+    v = np.where(np.isfinite(vol_arr[s:]) & (vol_arr[s:] > 0), vol_arr[s:], 0.0)
+    if float(v.sum()) <= 0:
+        return None
+
+    p_min = float(np.min(l))
+    p_max = float(np.max(h))
+    if not (np.isfinite(p_min) and np.isfinite(p_max) and p_max > p_min + 1e-6):
+        return None
+
+    step = (p_max - p_min) / float(n_bins)
+    up_bins = np.zeros(n_bins, dtype=np.float64)
+    dn_bins = np.zeros(n_bins, dtype=np.float64)
+
+    for k in range(lb):
+        vk = float(v[k])
+        if vk <= 0:
+            continue
+        target = up_bins if c[k] >= o[k] else dn_bins
+        lo_k = float(l[k])
+        hi_k = float(h[k])
+        span = hi_k - lo_k
+        if span <= 1e-9:
+            b = min(n_bins - 1, max(0, int((float(c[k]) - p_min) / step)))
+            target[b] += vk
+            continue
+        b0 = min(n_bins - 1, max(0, int((lo_k - p_min) / step)))
+        b1 = min(n_bins - 1, max(0, int((hi_k - p_min) / step)))
+        if b0 == b1:
+            target[b0] += vk
+        else:
+            inv_span = 1.0 / span
+            for b in range(b0, b1 + 1):
+                b_lo = p_min + b * step
+                b_hi = b_lo + step
+                ov = min(hi_k, b_hi) - max(lo_k, b_lo)
+                if ov > 0:
+                    target[b] += vk * (ov * inv_span)
+
+    tot_bins = up_bins + dn_bins
+    total_vol = float(tot_bins.sum())
+    if total_vol <= 0:
+        return None
+    poc_idx = int(np.argmax(tot_bins))
+    poc = p_min + (poc_idx + 0.5) * step
+
+    # 标准 Market Profile 70% 价值区：由 POC 向两侧贪心扩张
+    va_target = total_vol * 0.70
+    lo_idx = poc_idx
+    hi_idx = poc_idx
+    acc = float(tot_bins[poc_idx])
+    while acc < va_target and (lo_idx > 0 or hi_idx < n_bins - 1):
+        up_v = float(tot_bins[hi_idx + 1]) if hi_idx + 1 < n_bins else -1.0
+        dn_v = float(tot_bins[lo_idx - 1]) if lo_idx - 1 >= 0 else -1.0
+        if up_v >= dn_v and hi_idx + 1 < n_bins:
+            hi_idx += 1
+            acc += up_v
+        elif lo_idx > 0:
+            lo_idx -= 1
+            acc += dn_v
+        else:
+            break
+
+    val = p_min + lo_idx * step
+    vah = p_min + (hi_idx + 1) * step
+    return {
+        "start_idx": offset + s,
+        "end_idx": offset + n - 1,
+        "p_min": round(p_min, 2),
+        "p_max": round(p_max, 2),
+        "step": round(step, 4),
+        "poc": round(poc, 2),
+        "vah": round(vah, 2),
+        "val": round(val, 2),
+        "max_bin_vol": round(float(tot_bins[poc_idx]), 1),
+        "total_vol": round(total_vol, 1),
+        "bins": [
+            [round(p_min + (b + 0.5) * step, 3), round(float(up_bins[b]), 1), round(float(dn_bins[b]), 1)]
+            for b in range(n_bins)
+        ],
+    }
+
+
 def analyze_kline(kdf, interval="日线", for_drawing=False):
     """对 charts._resample_kline 输出的日/周/月 K 线执行全套自动画线与形态/缠论/量能分析。"""
     empty = {
@@ -2478,6 +3035,11 @@ def analyze_kline(kdf, interval="日线", for_drawing=False):
         "gaps": [],
         "abc": None,
         "formations": [],
+        "avwap": [],
+        "pillars": [],
+        "smc": {"structures": [], "order_blocks": [], "fvgs": []},
+        "divergences": [],
+        "vp": None,
         "chan": {"bis": [], "segments": [], "zhongshus": [], "trend_zhongshus": [], "signals": [], "merged_count": 0},
         "volume": {"vol_ratio_5": None, "vol_ratio_20": None, "up_down_vol_ratio": None, "obv_trend": "flat", "divergence": None, "state_label": ""},
         "summary": [],
@@ -2493,6 +3055,9 @@ def analyze_kline(kdf, interval="日线", for_drawing=False):
     close = sub["close"].to_numpy(dtype=np.float64)
     if not (np.isfinite(high).all() and np.isfinite(low).all() and np.isfinite(close).all()) or float(close[-1]) <= 0:
         return empty
+    open_arr = sub["open"].to_numpy(dtype=np.float64) if "open" in sub.columns else close
+    if not np.isfinite(open_arr).all():
+        open_arr = np.where(np.isfinite(open_arr), open_arr, close)
 
     if "atr14" in sub.columns:
         atr_arr = sub["atr14"].to_numpy(dtype=np.float64)
@@ -2507,6 +3072,8 @@ def analyze_kline(kdf, interval="日线", for_drawing=False):
     vma10_arr = sub["vol_ma10"].to_numpy(dtype=np.float64) if "vol_ma10" in sub.columns else None
     obv_arr = sub["obv"].to_numpy(dtype=np.float64) if "obv" in sub.columns else None
     obv_ma30_arr = sub["obv_ma30"].to_numpy(dtype=np.float64) if "obv_ma30" in sub.columns else None
+    sub_dif = sub["dif"].to_numpy(dtype=np.float64) if "dif" in sub.columns else None
+    sub_hist = sub["macd_hist"].to_numpy(dtype=np.float64) if "macd_hist" in sub.columns else None
 
     # 缠论递归支持更长回看窗口（最多 600 根），便于形成完整的线段与高阶走势中枢
     chan_start = max(0, n_all - 600)
@@ -2523,11 +3090,17 @@ def analyze_kline(kdf, interval="日线", for_drawing=False):
     trendlines, channel = _detect_trend_and_channel(high, low, close, atr_arr, atr_now, win_start, interval)
     box = _detect_box(high, low, close, atr_now, win_start, interval)
     fib, triangle, flag, abc, gaps, formations = None, None, None, None, [], []
+    avwap, pillars, smc, divergences, vp = [], [], {"structures": [], "order_blocks": [], "fvgs": []}, [], None
     if not for_drawing:
         fib = _detect_fib(high, low, win_start)
         triangle, flag = _detect_triangle_wedge_flag(high, low, close, atr_arr, atr_now, win_start, interval)
         gaps = _detect_gaps(high, low, close, atr_arr, win_start)
         abc, formations = _detect_patterns_and_abc(high, low, close, atr_arr, win_start)
+        avwap = _detect_avwap(high, low, close, vol_arr, vma5_arr, win_start, interval)
+        pillars = _detect_pillars(open_arr, high, low, close, vol_arr, vma5_arr, win_start, interval)
+        smc = _detect_smc(open_arr, high, low, close, atr_arr, win_start)
+        divergences = _detect_divergences(high, low, sub_dif, sub_hist, vol_arr, win_start)
+        vp = _detect_volume_profile(open_arr, high, low, close, vol_arr, win_start)
     chan = _detect_chanlun(c_high, c_low, c_hist, c_dif, chan_start)
     volume_diag = _analyze_volume(close, high, low, vol_arr, vma5_arr, vma10_arr, obv_arr, obv_ma30_arr)
 
@@ -2561,6 +3134,17 @@ def analyze_kline(kdf, interval="日线", for_drawing=False):
         summary.append(f"{'看涨' if abc['direction'] == 'up' else '看跌'}ABC(1:1={abc['target_100']:.2f})")
     if gaps:
         summary.append(f"{len(gaps)}个未补缺口")
+    if avwap:
+        summary.append(f"AVWAP{avwap[0]['label']}{avwap[0]['current_px']:.2f}")
+    if pillars:
+        summary.append(f"{pillars[0]['label']}[{pillars[0]['bottom']:.2f}-{pillars[0]['top']:.2f}]")
+    if smc["structures"]:
+        ls_smc = smc["structures"][-1]
+        summary.append(f"SMC{ls_smc['label']}@{ls_smc['price']:.2f}")
+    if divergences:
+        summary.append(divergences[0]["label"])
+    if vp:
+        summary.append(f"POC {vp['poc']:.2f}")
     if chan["signals"]:
         ls = chan["signals"][-1]
         summary.append(f"缠论{ls['label']}@{ls['px']:.2f}")
@@ -2582,6 +3166,11 @@ def analyze_kline(kdf, interval="日线", for_drawing=False):
         "gaps": gaps,
         "abc": abc,
         "formations": formations,
+        "avwap": avwap,
+        "pillars": pillars,
+        "smc": smc,
+        "divergences": divergences,
+        "vp": vp,
         "chan": chan,
         "volume": volume_diag,
         "summary": summary,

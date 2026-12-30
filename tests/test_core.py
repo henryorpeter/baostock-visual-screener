@@ -2319,7 +2319,10 @@ def test_kline_api_returns_analysis_across_intervals(isolated_db, monkeypatch):
     st_b, _, raw_b = _asgi_call(web_server.web_app, "GET", "/api/bootstrap")
     assert st_b == 200
     boot = json.loads(raw_b)
-    assert [x["key"] for x in boot["draw_layers"]] == ["sr", "trend", "box", "fib", "triangle", "pattern", "gap", "chan"]
+    assert [x["key"] for x in boot["draw_layers"]] == [
+        "sr", "trend", "box", "fib", "triangle", "pattern", "gap", "chan",
+        "avwap", "pillar", "smc", "divergence", "vp",
+    ]
 
     for iv in ("日线", "周线", "月线"):
         st, _, raw = _asgi_call(web_server.web_app, "GET", "/api/kline/sh.600519", urlencode({"interval": iv}))
@@ -2327,7 +2330,7 @@ def test_kline_api_returns_analysis_across_intervals(isolated_db, monkeypatch):
         body = json.loads(raw)
         ana = body.get("analysis")
         assert isinstance(ana, dict)
-        for k in ("sr", "trendlines", "channel", "box", "fib", "triangle", "flag", "gaps", "abc", "formations", "chan", "volume", "summary"):
+        for k in ("sr", "trendlines", "channel", "box", "fib", "triangle", "flag", "gaps", "abc", "formations", "avwap", "pillars", "smc", "divergences", "vp", "chan", "volume", "summary"):
             assert k in ana
         assert "segments" in ana["chan"] and "trend_zhongshus" in ana["chan"]
 
@@ -2708,3 +2711,158 @@ def test_audit_bug_regressions(isolated_db):
     sync._mflow_save_persisted(("industry", "net"), {"trade_date": today_d, "market_flow": daily_fb}, prev_shared=sh1)
     _, sh2 = sync._mflow_load_persisted(("industry", "net"))
     assert sh2["market_flow"]["period"] == "intraday" and sh2["market_flow"]["latest"]["main"] == -120.5
+
+
+def test_patterns_avwap_pillar_smc_divergence_vp_precision():
+    import math
+    import patterns
+
+    # 1. AVWAP：手算典型价加权均价，验证波段低点锚定误差 < 0.02 且零成交量不产生 NaN
+    n = 40
+    c = np.linspace(12.0, 10.0, 11).tolist() + np.linspace(10.2, 13.0, n - 11).tolist()
+    h = [v + 0.15 for v in c]
+    l = [v - 0.15 for v in c]
+    l[10] = 9.50  # 明确波段最低点在 idx=10
+    v = np.full(n, 1e6, dtype=np.float64)
+    v[10] = 4e6
+    v[15] = 0.0  # 停牌/零量保护
+    df_av = pd.DataFrame({
+        "date": pd.bdate_range("2025-01-02", periods=n),
+        "open": c, "high": h, "low": l, "close": c, "volume": v,
+    })
+    kdf_av = charts._resample_kline(df_av, "日线")
+    ana_av = patterns.analyze_kline(kdf_av, "日线")
+    low_av = next((x for x in ana_av["avwap"] if x["kind"] == "low"), None)
+    assert low_av is not None and low_av["anchor_idx"] == 10
+    tp = (kdf_av["high"].to_numpy() + kdf_av["low"].to_numpy() + kdf_av["close"].to_numpy()) / 3.0
+    vv = kdf_av["volume"].to_numpy()
+    exp_vwap = float(np.sum(tp[10:] * vv[10:]) / np.sum(vv[10:]))
+    assert abs(low_av["current_px"] - exp_vwap) < 0.02
+    assert low_av["points"][0][0] == 10 and low_av["points"][-1][0] == n - 1
+
+    # 2. 黄金柱 & 涨停柱：验证实顶/中轴/实底精确取值，且剔除一字板与未守底的伪倍量阳
+    n2 = 40
+    o2 = np.full(n2, 10.0)
+    c2 = np.full(n2, 10.05)
+    h2 = np.full(n2, 10.15)
+    l2 = np.full(n2, 9.95)
+    v2 = np.full(n2, 1.0e6)
+    # idx=25 构造标准黄金柱（倍量阳 + 后3日缩量守底）
+    o2[25], c2[25], h2[25], l2[25], v2[25] = 10.00, 10.70, 10.75, 9.98, 3.0e6
+    for j, cj in [(26, 10.55), (27, 10.62), (28, 10.72)]:
+        o2[j], c2[j], h2[j], l2[j], v2[j] = cj - 0.05, cj, cj + 0.08, cj - 0.10, 1.2e6
+    for j in range(29, n2):
+        o2[j], c2[j], h2[j], l2[j], v2[j] = 10.68, 10.74, 10.80, 10.60, 1.1e6
+    # idx=12 构造一字涨停（无实体），不应选入涨停攻防柱
+    o2[12], c2[12], h2[12], l2[12], v2[12] = 11.05, 11.05, 11.05, 11.05, 0.4e6
+    df_pl = pd.DataFrame({"date": pd.bdate_range("2025-01-02", periods=n2), "open": o2, "high": h2, "low": l2, "close": c2, "volume": v2})
+    ana_pl = patterns.analyze_kline(charts._resample_kline(df_pl, "日线"), "日线")
+    assert ana_pl["pillars"]
+    g0 = next((x for x in ana_pl["pillars"] if x["kind"] == "golden"), None)
+    assert g0 is not None and g0["idx"] == 25
+    assert g0["top"] == 10.7 and g0["bottom"] == 10.0 and g0["mid"] == 10.35 and g0["broken"] is False
+    assert all(x["idx"] != 12 for x in ana_pl["pillars"])
+
+    # 3. SMC：BOS/CHoCH 因果结构 + 未失效 OB + 未回补 FVG（已回补 FVG 必须剔除）
+    pts = [10.0, 10.3, 10.6, 11.0, 11.4, 11.8, 11.5, 11.2, 10.9, 10.7, 10.5,
+           10.8, 11.2, 11.6, 12.1, 12.5, 12.9, 12.6, 12.3, 12.0, 11.8, 11.5,
+           11.9, 12.4, 13.1, 13.6, 14.0, 13.5, 13.0, 12.4, 11.6, 11.1, 10.6, 10.8, 11.0, 11.2]
+    o3 = [pts[0]] + pts[:-1]
+    c3 = list(pts)
+    h3 = [max(o3[i], c3[i]) + 0.12 for i in range(len(pts))]
+    l3 = [min(o3[i], c3[i]) - 0.12 for i in range(len(pts))]
+    # 在末尾构造一个明确的看涨未回补 FVG：low[35] > high[33]
+    o3[33], c3[33], h3[33], l3[33] = 10.7, 10.8, 10.85, 10.65
+    o3[34], c3[34], h3[34], l3[34] = 10.9, 11.7, 11.75, 10.88
+    o3[35], c3[35], h3[35], l3[35] = 11.7, 11.95, 12.05, 11.55
+    df_smc = pd.DataFrame({
+        "date": pd.bdate_range("2025-01-02", periods=len(pts)),
+        "open": o3, "high": h3, "low": l3, "close": c3, "volume": np.full(len(pts), 1e6),
+    })
+    smc = patterns.analyze_kline(charts._resample_kline(df_smc, "日线"), "日线")["smc"]
+    assert any(st["kind"] == "BOS" and st["dir"] == "bull" for st in smc["structures"])
+    assert any(st["kind"] == "CHoCH" and st["dir"] == "bear" for st in smc["structures"])
+    assert any(fv["dir"] == "bull" and abs(fv["low"] - 10.85) < 0.02 and abs(fv["high"] - 11.55) < 0.02 for fv in smc["fvgs"])
+    # 若后续 K 线回踩跌破 FVG 下沿 10.85，则该 FVG 必须被判定已完全回补并剔除
+    df_smc_filled = pd.concat([df_smc, pd.DataFrame([{
+        "date": pd.Timestamp("2025-02-26"), "open": 11.5, "high": 11.6, "low": 10.75, "close": 10.9, "volume": 1e6,
+    }])], ignore_index=True)
+    smc_filled = patterns.analyze_kline(charts._resample_kline(df_smc_filled, "日线"), "日线")["smc"]
+    assert not any(fv["dir"] == "bull" and abs(fv["low"] - 10.85) < 0.02 for fv in smc_filled["fvgs"])
+
+    # 4. 顶/底背离连线：价格新高 + MACD 走低 + 缩量 => 量价+MACD顶背离；底背离与同向走高不误报
+    n4 = 60
+    c4 = np.full(n4, 10.0)
+    for i in range(10, 27):
+        c4[i] = 10.0 + 2.0 * (1.0 - abs(i - 18) / 8.0)
+    for i in range(34, 51):
+        c4[i] = 10.0 + 2.8 * (1.0 - abs(i - 42) / 8.0)
+    dif4 = np.zeros(n4)
+    hist4 = np.zeros(n4)
+    dif4[16:21], hist4[16:21] = 0.65, 0.42
+    dif4[40:45], hist4[40:45] = 0.30, 0.14
+    kdf_div = _make_series_df(c4, c4 + 0.05, c4 - 0.05, macd_hist=hist4, dif=dif4)
+    kdf_div.loc[17:19, "volume"] = 3.0e6
+    kdf_div.loc[41:43, "volume"] = 1.4e6
+    divs = patterns.analyze_kline(kdf_div, "日线")["divergences"]
+    assert any(d["kind"] == "top" and d["idx1"] == 18 and d["idx2"] == 42 and d["vol_div"] is True for d in divs)
+
+    # 底背离：价格创新低但负值 DIF/柱状线显著抬高
+    c4b = np.full(n4, 15.0)
+    for i in range(10, 27):
+        c4b[i] = 15.0 - 2.0 * (1.0 - abs(i - 18) / 8.0)
+    for i in range(34, 51):
+        c4b[i] = 15.0 - 2.8 * (1.0 - abs(i - 42) / 8.0)
+    dif4b = np.zeros(n4)
+    hist4b = np.zeros(n4)
+    dif4b[16:21], hist4b[16:21] = -0.68, -0.45
+    dif4b[40:45], hist4b[40:45] = -0.26, -0.14
+    kdf_bdiv = _make_series_df(c4b, c4b + 0.05, c4b - 0.05, macd_hist=hist4b, dif=dif4b)
+    bdivs = patterns.analyze_kline(kdf_bdiv, "日线")["divergences"]
+    assert any(d["kind"] == "bottom" and d["idx1"] == 18 and d["idx2"] == 42 for d in bdivs)
+
+    # 非背离（DIF 同步创新高）不得误判顶背离
+    dif_no = dif4.copy()
+    hist_no = hist4.copy()
+    dif_no[40:45], hist_no[40:45] = 0.90, 0.60
+    kdf_nodiv = _make_series_df(c4, c4 + 0.05, c4 - 0.05, macd_hist=hist_no, dif=dif_no)
+    assert not any(d["kind"] == "top" for d in patterns.analyze_kline(kdf_nodiv, "日线")["divergences"])
+
+    # 5. Volume Profile (POC / 70% VAH-VAL)：80% 成交量集中在 [10.5, 10.7]
+    n5 = 30
+    c5 = np.linspace(9.2, 12.8, n5)
+    h5 = c5 + 0.10
+    l5 = c5 - 0.10
+    v5 = np.full(n5, 1.0e5)
+    for j in range(10, 16):
+        c5[j], h5[j], l5[j], v5[j] = 10.60, 10.70, 10.50, 5.0e6
+    df_vp = pd.DataFrame({"date": pd.bdate_range("2025-01-02", periods=n5), "open": c5 - 0.02, "high": h5, "low": l5, "close": c5, "volume": v5})
+    vp = patterns.analyze_kline(charts._resample_kline(df_vp, "日线"), "日线")["vp"]
+    assert vp is not None and len(vp["bins"]) == 36
+    assert 10.45 <= vp["poc"] <= 10.75
+    assert vp["p_min"] <= vp["val"] <= vp["poc"] <= vp["vah"] <= vp["p_max"]
+    assert abs(sum(b[1] + b[2] for b in vp["bins"]) - vp["total_vol"]) / vp["total_vol"] < 0.01
+
+    # 6. 500 根长序列（win_start > 0）全局索引越界与 NaN/Inf 递归巡检
+    kdf_long = charts._resample_kline(_make_ohlcv(n=500, seed=77, trend=0.0015), "日线")
+    ana_long = patterns.analyze_kline(kdf_long, "日线")
+    idx_keys = {"idx", "idx1", "idx2", "anchor_idx", "start_idx", "end_idx"}
+
+    def _walk(obj):
+        if isinstance(obj, dict):
+            for k, val in obj.items():
+                if k in idx_keys and val is not None:
+                    assert isinstance(val, int) and 0 <= val < len(kdf_long), f"{k}={val} out of [0, {len(kdf_long)})"
+                elif k == "points" and isinstance(val, list):
+                    for pt in val:
+                        assert 0 <= pt[0] < len(kdf_long) and math.isfinite(pt[1])
+                else:
+                    _walk(val)
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item)
+        elif isinstance(obj, float):
+            assert math.isfinite(obj), f"Non-finite float {obj}"
+
+    for layer_key in ("avwap", "pillars", "smc", "divergences", "vp"):
+        _walk(ana_long[layer_key])

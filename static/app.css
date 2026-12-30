@@ -2284,37 +2284,208 @@ button.watch-preview > span:last-child { color: var(--text-secondary); font-size
   line-height: 1;
 }
 
-.draw-popover {
-  left: auto;
-  right: 0;
-  width: 404px;
-  max-width: calc(100vw - 20px);
+@keyframes drawModalIn {
+  from { opacity: 0; transform: translateY(6px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.draw-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: clamp(10px, 2.2vw, 24px);
+  background: rgba(6, 9, 14, 0.62);
+  backdrop-filter: blur(4px);
+  white-space: normal;
+}
+
+[data-theme="light"] .draw-modal-backdrop {
+  background: rgba(15, 23, 42, 0.36);
+}
+
+.draw-modal-backdrop.hidden {
+  display: none;
+}
+
+.draw-modal-dialog {
+  width: min(940px, 100%);
+  max-height: min(86vh, 760px);
+  max-height: min(86dvh, 760px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  box-shadow: 0 24px 68px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  animation: drawModalIn 0.14s ease-out;
+}
+
+[data-theme="light"] .draw-modal-dialog {
+  box-shadow: 0 20px 56px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.04);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .draw-modal-dialog { animation: none; }
+}
+
+.draw-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+  flex-shrink: 0;
+}
+
+.draw-modal-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.draw-modal-title {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.draw-modal-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.draw-modal-pill.is-active {
+  border-color: var(--up-border);
+  background: var(--up-soft);
+  color: var(--up);
+}
+
+.draw-modal-pill.hidden {
+  display: none;
+}
+
+.draw-modal-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.draw-modal-close:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
 }
 
 .draw-layer-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px 18px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   flex: 1 1 auto;
   min-height: 0;
 }
 
-.draw-layer-item {
+.draw-section {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 7px 9px;
-  border-radius: 5px;
+  gap: 9px;
+}
+
+.draw-section-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.draw-section-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.draw-section.is-inst .draw-section-dot {
+  background: var(--gold);
+}
+
+.draw-section-count {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.draw-section-rule {
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--border);
+}
+
+.draw-section-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.draw-layer-item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 13px 12px 15px;
+  border-radius: 9px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   cursor: pointer;
   text-align: left;
-  transition: all 0.12s;
+  overflow: hidden;
+  transition: border-color 0.14s, background-color 0.14s, box-shadow 0.14s;
+}
+
+.draw-layer-item::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: transparent;
+  transition: background-color 0.14s;
 }
 
 .draw-layer-item:hover {
@@ -2322,57 +2493,354 @@ button.watch-preview > span:last-child { color: var(--text-secondary); font-size
   background: var(--bg-hover);
 }
 
+.draw-layer-item:hover::before {
+  background: var(--border-strong);
+}
+
 .draw-layer-item.active {
   border-color: var(--up-border);
-  background: var(--up-soft);
+  background: linear-gradient(135deg, var(--up-soft), rgba(224, 82, 99, 0.04));
+  box-shadow: inset 0 0 0 1px rgba(224, 82, 99, 0.08);
+}
+
+.draw-layer-item.active::before {
+  background: var(--up);
 }
 
 .draw-layer-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
-  font-size: 12px;
+  gap: 8px;
+  font-size: 13.5px;
   font-weight: 600;
+  letter-spacing: -0.01em;
   color: var(--text-primary);
 }
 
+.draw-layer-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.draw-layer-name {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.draw-layer-help {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  flex-shrink: 0;
+  cursor: help;
+  transition: color 0.12s, border-color 0.12s, background-color 0.12s;
+}
+
+.draw-layer-help:hover,
+.draw-layer-help:focus-visible {
+  color: var(--up);
+  border-color: var(--up-border);
+  background: var(--up-soft);
+  outline: none;
+}
+
+.draw-help-tip {
+  position: fixed;
+  z-index: 1350;
+  width: min(360px, calc(100vw - 24px));
+  padding: 13px 15px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+[data-theme="light"] .draw-help-tip {
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16);
+}
+
+.draw-help-tip.hidden {
+  display: none;
+}
+
+.draw-help-tip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid var(--border);
+}
+
+.draw-help-tip-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.draw-help-tip-cat {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.12);
+  color: var(--accent);
+}
+
+.draw-help-tip-cat.is-inst {
+  background: rgba(217, 155, 38, 0.15);
+  color: var(--gold);
+}
+
+.draw-help-tip-row {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.draw-help-tip-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  margin-top: 1px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(56, 189, 248, 0.12);
+  color: var(--accent);
+}
+
+.draw-help-tip-tag.is-how {
+  background: rgba(217, 155, 38, 0.15);
+  color: var(--gold);
+}
+
+.draw-help-tip-tag.is-use {
+  background: var(--up-soft);
+  color: var(--up);
+}
+
 .draw-layer-item.active .draw-layer-top {
+  color: var(--text-primary);
+}
+
+.draw-layer-item.active .draw-layer-name {
   color: var(--up);
 }
 
 .draw-layer-meta {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   flex-shrink: 0;
 }
 
 .draw-layer-status {
-  font-size: 10px;
-  font-weight: 500;
-  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(217, 155, 38, 0.14);
+  color: #f0b443;
+  white-space: nowrap;
+}
+
+[data-theme="light"] .draw-layer-status {
+  background: rgba(180, 116, 9, 0.10);
+  color: #9c6207;
 }
 
 .draw-layer-status.is-empty {
+  background: transparent;
+  padding: 0;
+  font-weight: 400;
   color: var(--text-muted);
-  opacity: 0.72;
+  opacity: 0.56;
+}
+
+.draw-layer-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  color: transparent;
+  transition: background-color 0.14s, border-color 0.14s, color 0.14s;
+}
+
+.draw-layer-item.active .draw-layer-check {
+  border-color: var(--up);
+  background: var(--up);
+  color: #fff;
 }
 
 .draw-layer-desc {
-  font-size: 10.5px;
-  color: var(--text-muted);
-  line-height: 1.35;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.52;
+  opacity: 0.88;
+}
+
+.draw-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 11px 18px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+  flex-shrink: 0;
 }
 
 .draw-summary-bar {
-  padding: 7px 12px;
-  border-top: 1px solid var(--border);
-  background: var(--bg-elevated);
-  font-size: 11px;
+  flex: 1 1 0;
+  min-width: 0;
+  max-height: 62px;
+  overflow-y: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: 11.5px;
   color: var(--text-secondary);
   line-height: 1.45;
-  border-radius: 0 0 6px 6px;
+}
+
+.draw-sum-lead {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-right: 2px;
+}
+
+.draw-sum-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.draw-clear-btn {
+  flex-shrink: 0;
+  padding: 6px 13px;
+  border-radius: 7px;
+  border: 1px solid var(--up-border);
+  background: var(--up-soft);
+  color: var(--up);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s, border-color 0.12s;
+}
+
+.draw-clear-btn:hover {
+  background: rgba(224, 82, 99, 0.20);
+  border-color: var(--up);
+}
+
+.draw-clear-btn.hidden {
+  display: none;
+}
+
+@media (max-width: 920px) {
+  .draw-section-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 580px) {
+  .draw-modal-backdrop {
+    padding: 8px;
+  }
+  .draw-modal-dialog {
+    max-height: 90vh;
+    max-height: 90dvh;
+    border-radius: 10px;
+  }
+  .draw-modal-head {
+    padding: 10px 13px;
+  }
+  .draw-modal-title {
+    font-size: 14px;
+  }
+  .draw-layer-grid {
+    padding: 11px 12px;
+    gap: 12px;
+  }
+  .draw-section-grid {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  .draw-layer-item {
+    padding: 10px 12px 10px 13px;
+  }
+  .draw-modal-foot {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px 12px;
+  }
+  .draw-summary-bar {
+    max-height: 54px;
+  }
+  .draw-clear-btn {
+    width: 100%;
+    text-align: center;
+  }
+}
+
+@media (max-height: 680px) {
+  .draw-modal-head {
+    padding: 9px 15px;
+  }
+  .draw-layer-grid {
+    padding: 10px 15px;
+    gap: 11px;
+  }
+  .draw-layer-item {
+    padding: 9px 11px 9px 13px;
+    gap: 4px;
+  }
+  .draw-modal-foot {
+    padding: 8px 15px;
+  }
 }
 
 /* Three-Dimension Diagnosis Popover & Header Pill */
@@ -2485,9 +2953,7 @@ button.watch-preview > span:last-child { color: var(--text-secondary); font-size
   color: var(--text-muted);
 }
 
-.diag-popover .popover-head,
-.draw-popover .popover-head,
-.draw-summary-bar {
+.diag-popover .popover-head {
   flex-shrink: 0;
 }
 
@@ -7156,8 +7622,7 @@ html:has(#mobileDockDialog[open]), body:has(#mobileDockDialog[open]) { overflow:
     overflow-y: auto;
   }
 
-  .strat-popover-body,
-  .draw-layer-grid {
+  .strat-popover-body {
     grid-template-columns: 1fr;
   }
 

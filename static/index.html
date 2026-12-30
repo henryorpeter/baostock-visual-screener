@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>KLineRadar · 沪深A股选股与看盘终端</title>
-  <link rel="stylesheet" href="/static/app.css?v=274" />
+  <link rel="stylesheet" href="/static/app.css?v=280" />
   <link rel="stylesheet" href="/static/review-toolbox.css?v=182" />
   <link rel="stylesheet" href="/static/system-health.css?v=3" />
   <link rel="stylesheet" href="/static/board-desk.css?v=9" />
@@ -15,7 +15,7 @@
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/vendor/picker-1.2.1.min.js" defer></script>
   <script src="/static/time-wheel.js?v=150" defer></script>
-  <script src="/static/app.js?v=269" defer></script>
+  <script src="/static/app.js?v=274" defer></script>
   <script src="/static/review-toolbox.js?v=176" defer></script>
   <script src="/static/market-live.js?v=7" defer></script>
   <script src="/static/system-health.js?v=6" defer></script>
@@ -420,15 +420,22 @@
                 <button class="ind-chip toolbar-action draw-picker-btn" id="drawPickerBtn" type="button" title="自动画线、形态识别、支撑阻力与缠论">
                   <span>画线</span><span class="draw-cnt hidden" id="drawCountBadge">0</span><span class="caret" aria-hidden="true">▾</span>
                 </button>
-                <div class="popover draw-popover hidden" id="drawPickerPopover">
-                  <div class="popover-head">
-                    <span class="popover-title">自动画线与形态识别（日/周/月）</span>
-                    <div class="popover-actions">
-                      <button class="link-btn" id="drawClearAllBtn" type="button">清空全部</button>
+                <div class="draw-modal-backdrop hidden" id="drawPickerPopover" role="dialog" aria-modal="true" aria-label="自动画线与形态识别">
+                  <div class="draw-modal-dialog">
+                    <div class="draw-modal-head">
+                      <div class="draw-modal-head-left">
+                        <span class="draw-modal-title">自动画线与形态识别</span>
+                        <span class="draw-modal-pill" id="drawModalInterval">日线</span>
+                        <span class="draw-modal-pill is-active hidden" id="drawModalActiveCnt"></span>
+                      </div>
+                      <button class="draw-modal-close" id="drawCloseBtn" type="button" title="关闭 (Esc)" aria-label="关闭">✕</button>
+                    </div>
+                    <div class="draw-layer-grid" id="drawLayerGrid"></div>
+                    <div class="draw-modal-foot">
+                      <div class="draw-summary-bar" id="drawSummaryBar">开启任意画线层即可即时叠加显示</div>
+                      <button class="draw-clear-btn hidden" id="drawClearAllBtn" type="button">清空全部</button>
                     </div>
                   </div>
-                  <div class="draw-layer-grid" id="drawLayerGrid"></div>
-                  <div class="draw-summary-bar" id="drawSummaryBar">开启任意画线层即可即时叠加显示</div>
                 </div>
               </div>
 

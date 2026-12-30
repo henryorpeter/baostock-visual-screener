@@ -793,6 +793,7 @@
     $("exportDropdown").classList.add("hidden");
     $("globalSearchResults").classList.add("hidden");
     $("drawPickerPopover")?.classList.add("hidden");
+    $("drawHelpTip")?.classList.add("hidden");
     $("diagPickerPopover")?.classList.add("hidden");
     $("navMarketMenu").classList.add("hidden");
     $("navMarketButton").setAttribute("aria-expanded", "false");
@@ -1046,8 +1047,18 @@
       if (open) {
         updateDrawSummary();
         pop.classList.remove("hidden");
-        positionPopoverInViewport(pop, $("drawPickerBtn"), 404);
       }
+    });
+    $("drawPickerPopover")?.addEventListener("click", (e) => {
+      if (e.target === $("drawPickerPopover")) {
+        $("drawPickerPopover").classList.add("hidden");
+        hideDrawHelpTip();
+      }
+    });
+    $("drawCloseBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      $("drawPickerPopover")?.classList.add("hidden");
+      hideDrawHelpTip();
     });
     $("drawClearAllBtn")?.addEventListener("click", () => {
       state.draws.clear();
@@ -1072,7 +1083,6 @@
     window.addEventListener("resize", () => {
       $("navMarketMenu").classList.add("hidden");
       $("navMarketButton").setAttribute("aria-expanded", "false");
-      positionPopoverInViewport($("drawPickerPopover"), $("drawPickerBtn"), 404);
       positionPopoverInViewport($("stratPickerPopover"), $("stratPickerBtn"), 620);
       positionPopoverInViewport($("moreFilterPopover"), $("moreFilterBtn"), 320);
     });
@@ -2678,26 +2688,201 @@
       if (!nBi) return { has: false, text: "当前无" };
       return { has: true, text: nTz ? `${nBi}笔/${nSeg}段/${nTz}大枢` : `${nBi}笔/${nSeg}段` };
     }
+    if (key === "avwap") {
+      const n = a.avwap?.length || 0;
+      return n ? { has: true, text: `${n}条成本线` } : { has: false, text: "当前无" };
+    }
+    if (key === "pillar") {
+      const p = a.pillars;
+      return p?.length ? { has: true, text: p.length > 1 ? `${p[0].label}等${p.length}柱` : p[0].label } : { has: false, text: "当前无" };
+    }
+    if (key === "smc") {
+      const nSt = a.smc?.structures?.length || 0;
+      const nOb = a.smc?.order_blocks?.length || 0;
+      const nFv = a.smc?.fvgs?.length || 0;
+      if (!(nSt + nOb + nFv)) return { has: false, text: "当前无" };
+      return { has: true, text: `${nOb}OB/${nFv}FVG` };
+    }
+    if (key === "divergence") {
+      const dv = a.divergences;
+      return dv?.length ? { has: true, text: dv[0].label } : { has: false, text: "当前无" };
+    }
+    if (key === "vp") {
+      return a.vp ? { has: true, text: `POC ${a.vp.poc.toFixed(2)}` } : { has: false, text: "当前无" };
+    }
     return { has: true, text: "" };
+  }
+
+  const DRAW_LAYER_GUIDES = {
+    sr: {
+      what: "历史上多次跌不下去的地板价（支撑）和涨不上去的天花板价（阻力）。",
+      how: "聚类近期波段高低拐点，按触碰次数与近期权重自动画出关键水平线及距现价空间。",
+      use: "回踩支撑企稳可低吸、靠近阻力注意减仓；放量有效突破阻力后会转化为新支撑。",
+    },
+    trend: {
+      what: "顺着波段低点/高点拉出的斜向趋势线，以及上下平行的运行轨道通道。",
+      how: "自动筛选防刺穿的波段拐点连线并向右虚线延伸，满足平行条件时同步画出通道上下轨。",
+      use: "上升通道回踩下轨不破偏多、上轨遇阻留意高抛；有效跌破趋势线警惕趋势转弱。",
+    },
+    box: {
+      what: "股价在固定上下沿之间来回横盘震荡形成的矩形平台区间。",
+      how: "识别多轮触顶触底的横盘收敛箱体，突破后按箱体高度自动推算等幅目标位。",
+      use: "未突破前按上下沿高抛低吸；放量站稳上沿看多至目标位，破下沿注意止损防守。",
+    },
+    fib: {
+      what: "黄金分割比例回调位与扩展位，用来预判涨后回踩到哪止跌、突破后看多高。",
+      how: "取主波段最高价与最低价，自动画出 23.6%~78.6% 回撤档及 127.2%/161.8% 扩展目标。",
+      use: "强势回踩常在 38.2%~50% 止跌，深度洗盘重点盯 61.8% 黄金分割强支撑。",
+    },
+    triangle: {
+      what: "趋势中途的蓄势整理形态（上下沿收窄的三角形/楔形，或急涨后小幅回踩的牛熊旗）。",
+      how: "自动拟合收敛上下边界与旗杆高度，并在方向选择后标出量度目标位与放缩量确认。",
+      use: "形态越接近末端越易变盘，放量突破上沿往往启动加速段，跌破下沿果断回避。",
+    },
+    pattern: {
+      what: "最经典的反转与中继形态：双底(W底)/双顶(M头)、头肩顶底、三重顶底、杯柄与 ABC 波段。",
+      how: "自动定位形态拐点与颈线位，按头部/杯身高度等幅测算突破目标位。",
+      use: "重点看放量站稳颈线的确认信号；突破后回踩颈线不破是二买机会，破颈线则失效。",
+    },
+    gap: {
+      what: "开盘直接跳过前一根 K 线价格区间留下的空白缺口（向上跳空/向下跳空）。",
+      how: "追踪所有跳空区间，已完全回补的自动隐藏，仅保留至今未补完（含部分未补）的区间带。",
+      use: "向上未补缺口常形成强支撑，向下未补缺口常是重压区；缺口留存越久信号越强。",
+    },
+    chan: {
+      what: "缠论结构分析：把杂乱 K 线归并为“笔 → 线段 → 走势中枢”，并标出 1/2/3 类买卖点。",
+      how: "先做 K 线包含处理，再按严格顶底分型画笔、特征序列画段、三笔重叠框出中枢并结合 MACD 背驰出信号。",
+      use: "1买看下跌背驰抄底，2买看回踩不创新低，3买看突破中枢后回踩不进中枢。",
+    },
+    avwap: {
+      what: "锚定成交量加权均价，代表从某个关键起点至今进场资金的真实平均持仓成本线。",
+      how: "基于前复权典型价 (高+低+收)/3 按量加权，自动锚定近 120 日波段高低点及放量起爆日。",
+      use: "股价在低点/起爆成本线上方代表主力浮盈控盘，回踩线附近常有承接；高点成本线附近易遇解套压制。",
+    },
+    pillar: {
+      what: "A 股量学核心战法：把主力真金白银拉出的大阳/涨停柱当攻防堡垒，画实顶、中轴、实底三线。",
+      how: "自动筛选倍量阳且后 3 日缩量守底的“黄金柱”，以及实体涨停柱（自动剔除无实体一字板）。",
+      use: "回踩实顶或 1/2 中轴止跌偏强；实底是最后防守线，收盘跌破实底则转弱（标“破”）。",
+    },
+    smc: {
+      what: "机构“聪明钱”结构分析：追踪结构突破(BOS/CHoCH)、大资金订单块(OB)与失衡缺口(FVG)。",
+      how: "仅用已确认拐点标出顺势 BOS / 反转 CHoCH，回溯启动前反向 K 线画 OB，并自动剔除已跌破或已回补区域。",
+      use: "回踩未失效的“需求OB”或“多FVG”看机构承接，反弹至“供给OB”或出现“空CHoCH”谨防转跌。",
+    },
+    divergence: {
+      what: "价格和动能“唱反调”的拐点预警：创新高但动能变弱为顶背离，创新低但跌不动为底背离。",
+      how: "直连两个波段高点/低点，同步校验 MACD(DIF/柱状线) 与量能是否背离，并过滤中间穿刺噪点。",
+      use: "出现“量价+MACD顶背离”谨防见顶回落，“缩量+MACD底背离”留意止跌企稳机会。",
+    },
+    vp: {
+      what: "横向成交量分布图，一眼看清当前画面里哪个价位成交最密集、筹码峰堆在哪里。",
+      how: "把当前可视 K 线等分 36 档实时重算（拖动缩放同步更新），标出最大成交价 POC 与 70% 价值区 VAH/VAL。",
+      use: "POC 是最强筹码磁吸/多空分水岭；跌回 VAL 附近易获支撑，冲近 VAH 附近易遇筹码压制。",
+    },
+  };
+
+  function getDrawHelpTipEl() {
+    let tip = $("drawHelpTip");
+    if (!tip) {
+      tip = document.createElement("div");
+      tip.id = "drawHelpTip";
+      tip.className = "draw-help-tip hidden";
+      tip.setAttribute("role", "tooltip");
+      document.body.appendChild(tip);
+    }
+    return tip;
+  }
+
+  function hideDrawHelpTip() {
+    const tip = $("drawHelpTip");
+    if (tip) {
+      tip.classList.add("hidden");
+      tip.dataset.activeKey = "";
+    }
+  }
+
+  const DRAW_INST_KEYS = new Set(["avwap", "pillar", "smc", "divergence", "vp"]);
+
+  function showDrawHelpTip(anchorEl, key, label) {
+    const info = DRAW_LAYER_GUIDES[key];
+    if (!info || !anchorEl) return;
+    const isInst = DRAW_INST_KEYS.has(key);
+    const tip = getDrawHelpTipEl();
+    tip.innerHTML =
+      `<div class="draw-help-tip-head">` +
+      `<span class="draw-help-tip-title">${escHtml(label || key)}</span>` +
+      `<span class="draw-help-tip-cat${isInst ? " is-inst" : ""}">${isInst ? "主力机构" : "经典结构"}</span>` +
+      `</div>` +
+      `<div class="draw-help-tip-row"><span class="draw-help-tip-tag">是什么</span><span>${escHtml(info.what)}</span></div>` +
+      `<div class="draw-help-tip-row"><span class="draw-help-tip-tag is-how">怎么画</span><span>${escHtml(info.how)}</span></div>` +
+      `<div class="draw-help-tip-row"><span class="draw-help-tip-tag is-use">怎么看</span><span>${escHtml(info.use)}</span></div>`;
+    tip.dataset.activeKey = key;
+    tip.style.visibility = "hidden";
+    tip.classList.remove("hidden");
+
+    const ar = anchorEl.getBoundingClientRect();
+    const tr = tip.getBoundingClientRect();
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const pad = 10;
+    let left = ar.left + ar.width / 2 - tr.width / 2;
+    left = Math.max(pad, Math.min(vw - tr.width - pad, left));
+    let top = ar.top - tr.height - 8;
+    if (top < pad) {
+      top = Math.min(vh - tr.height - pad, ar.bottom + 8);
+    }
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(top)}px`;
+    tip.style.visibility = "visible";
   }
 
   function renderDrawPicker() {
     const layers = state.bootstrap?.draw_layers || [];
     const host = $("drawLayerGrid");
     if (!host) return;
-    host.innerHTML = layers
-      .map(
-        (lv) => `
+    const renderCard = (lv) => `
         <button class="draw-layer-item${state.draws.has(lv.key) ? " active" : ""}" data-draw-key="${escHtml(lv.key)}" type="button">
           <span class="draw-layer-top">
-            <span>${escHtml(lv.label)}</span>
+            <span class="draw-layer-title-wrap">
+              <span class="draw-layer-name">${escHtml(lv.label)}</span>
+              <span class="draw-layer-help" data-help-key="${escHtml(lv.key)}" data-help-label="${escHtml(lv.label)}" role="button" tabindex="0" aria-label="查看${escHtml(lv.label)}画线说明">?</span>
+            </span>
             <span class="draw-layer-meta"><span class="draw-layer-status"></span><span class="draw-layer-check">${state.draws.has(lv.key) ? "✓" : ""}</span></span>
           </span>
           <span class="draw-layer-desc">${escHtml(lv.desc)}</span>
-        </button>`
-      )
-      .join("");
+        </button>`;
+    const classic = layers.filter((lv) => !DRAW_INST_KEYS.has(lv.key));
+    const inst = layers.filter((lv) => DRAW_INST_KEYS.has(lv.key));
+    const sections = [];
+    if (classic.length) {
+      sections.push(
+        `<section class="draw-section">` +
+        `<div class="draw-section-head"><span class="draw-section-dot"></span><span>经典结构与形态</span><span class="draw-section-count">${classic.length}</span><span class="draw-section-rule"></span></div>` +
+        `<div class="draw-section-grid">${classic.map(renderCard).join("")}</div>` +
+        `</section>`
+      );
+    }
+    if (inst.length) {
+      sections.push(
+        `<section class="draw-section is-inst">` +
+        `<div class="draw-section-head"><span class="draw-section-dot"></span><span>主力成本与机构量价</span><span class="draw-section-count">${inst.length}</span><span class="draw-section-rule"></span></div>` +
+        `<div class="draw-section-grid">${inst.map(renderCard).join("")}</div>` +
+        `</section>`
+      );
+    }
+    host.innerHTML = sections.join("");
     host.onclick = (e) => {
+      const help = e.target.closest(".draw-layer-help");
+      if (help) {
+        e.stopPropagation();
+        e.preventDefault();
+        const k = help.dataset.helpKey;
+        const tip = $("drawHelpTip");
+        if (tip && !tip.classList.contains("hidden") && tip.dataset.activeKey === k) hideDrawHelpTip();
+        else showDrawHelpTip(help, k, help.dataset.helpLabel);
+        return;
+      }
+      hideDrawHelpTip();
       const btn = e.target.closest(".draw-layer-item");
       if (!btn) return;
       const k = btn.dataset.drawKey;
@@ -2708,6 +2893,23 @@
       syncDrawUI();
       refreshChartDrawings();
     };
+    host.onmouseover = (e) => {
+      const help = e.target.closest(".draw-layer-help");
+      if (help) showDrawHelpTip(help, help.dataset.helpKey, help.dataset.helpLabel);
+    };
+    host.onmouseout = (e) => {
+      const help = e.target.closest(".draw-layer-help");
+      if (help && !help.contains(e.relatedTarget)) hideDrawHelpTip();
+    };
+    host.onfocusin = (e) => {
+      const help = e.target.closest(".draw-layer-help");
+      if (help) showDrawHelpTip(help, help.dataset.helpKey, help.dataset.helpLabel);
+    };
+    host.onfocusout = (e) => {
+      const help = e.target.closest(".draw-layer-help");
+      if (help) hideDrawHelpTip();
+    };
+    host.onscroll = () => hideDrawHelpTip();
     syncDrawUI();
   }
 
@@ -2720,6 +2922,14 @@
       badge.textContent = String(n);
       badge.classList.toggle("hidden", n === 0);
     }
+    $("drawClearAllBtn")?.classList.toggle("hidden", n === 0);
+    const activePill = $("drawModalActiveCnt");
+    if (activePill) {
+      activePill.textContent = `已开 ${n} 项`;
+      activePill.classList.toggle("hidden", n === 0);
+    }
+    const ivPill = $("drawModalInterval");
+    if (ivPill) ivPill.textContent = state.interval || "日线";
     $("drawLayerGrid")?.querySelectorAll(".draw-layer-item").forEach((el) => {
       const k = el.dataset.drawKey;
       const on = state.draws.has(k);
@@ -2739,9 +2949,13 @@
   function updateDrawSummary() {
     const bar = $("drawSummaryBar");
     if (!bar) return;
+    const ivPill = $("drawModalInterval");
+    if (ivPill) ivPill.textContent = state.interval || "日线";
     const summary = state.klineData?.analysis?.summary;
     if (summary && summary.length) {
-      bar.textContent = `${state.interval}已识别：${summary.join(" · ")}`;
+      bar.innerHTML =
+        `<span class="draw-sum-lead">${escHtml(state.interval)}已识别</span>` +
+        summary.map((s) => `<span class="draw-sum-chip">${escHtml(s)}</span>`).join("");
     } else if (state.klineData) {
       bar.textContent = `当前${state.interval}样本较少或走势平稳，开启任意层可叠加显示`;
     } else {
@@ -2755,7 +2969,8 @@
       state.draws.has("box") ||
       state.draws.has("triangle") ||
       state.draws.has("pattern") ||
-      state.draws.has("fib")
+      state.draws.has("fib") ||
+      state.draws.has("vp")
     );
   }
 
@@ -2775,6 +2990,114 @@
 
   function createAnalysisPrimitive(chart, series) {
     let requestUpdateCb = null;
+    const VP_BINS = 36;
+    const vpUpBuf = new Float64Array(VP_BINS);
+    const vpDnBuf = new Float64Array(VP_BINS);
+    let vpCache = { key: "", data: null };
+
+    const computeVisibleVP = (bars, ts, fallbackVp) => {
+      if (!Array.isArray(bars) || bars.length < 10) return fallbackVp || null;
+      const lr = ts.getVisibleLogicalRange();
+      if (!lr || !Number.isFinite(lr.from) || !Number.isFinite(lr.to)) return fallbackVp || null;
+      const from = Math.max(0, Math.floor(lr.from));
+      const to = Math.min(bars.length - 1, Math.ceil(lr.to));
+      if (to - from + 1 < 10) return fallbackVp || null;
+      const bFirst = bars[from];
+      const bLast = bars[to];
+      const key = `${state.selectedCode || ""}:${state.interval || ""}:${bars.length}:${from}:${to}:${bFirst?.time}:${bLast?.time}:${bLast?.close}:${bLast?.volume}`;
+      if (vpCache.key === key) return vpCache.data;
+
+      let pMin = Infinity;
+      let pMax = -Infinity;
+      let totalV = 0;
+      for (let i = from; i <= to; i++) {
+        const b = bars[i];
+        if (!b) continue;
+        const hi = Number(b.high), lo = Number(b.low), v = Number(b.volume);
+        if (!Number.isFinite(hi) || !Number.isFinite(lo)) continue;
+        if (lo < pMin) pMin = lo;
+        if (hi > pMax) pMax = hi;
+        if (Number.isFinite(v) && v > 0) totalV += v;
+      }
+      if (!(totalV > 0) || !(pMax > pMin + 1e-6)) {
+        vpCache = { key, data: fallbackVp || null };
+        return vpCache.data;
+      }
+
+      const step = (pMax - pMin) / VP_BINS;
+      vpUpBuf.fill(0);
+      vpDnBuf.fill(0);
+      for (let i = from; i <= to; i++) {
+        const b = bars[i];
+        if (!b) continue;
+        const v = Number(b.volume);
+        if (!(v > 0)) continue;
+        const hi = Number(b.high), lo = Number(b.low), cl = Number(b.close);
+        const op = Number.isFinite(Number(b.open)) ? Number(b.open) : cl;
+        if (!Number.isFinite(hi) || !Number.isFinite(lo) || !Number.isFinite(cl)) continue;
+        const target = cl >= op ? vpUpBuf : vpDnBuf;
+        const span = hi - lo;
+        if (span <= 1e-9) {
+          const bi = Math.min(VP_BINS - 1, Math.max(0, Math.floor((cl - pMin) / step)));
+          target[bi] += v;
+        } else {
+          const b0 = Math.min(VP_BINS - 1, Math.max(0, Math.floor((lo - pMin) / step)));
+          const b1 = Math.min(VP_BINS - 1, Math.max(0, Math.floor((hi - pMin) / step)));
+          if (b0 === b1) {
+            target[b0] += v;
+          } else {
+            const invSpan = 1 / span;
+            for (let k = b0; k <= b1; k++) {
+              const bLo = pMin + k * step;
+              const ov = Math.min(hi, bLo + step) - Math.max(lo, bLo);
+              if (ov > 0) target[k] += v * (ov * invSpan);
+            }
+          }
+        }
+      }
+
+      let pocIdx = 0;
+      let maxBinVol = 0;
+      let sumVol = 0;
+      for (let k = 0; k < VP_BINS; k++) {
+        const tv = vpUpBuf[k] + vpDnBuf[k];
+        sumVol += tv;
+        if (tv > maxBinVol) { maxBinVol = tv; pocIdx = k; }
+      }
+      if (!(maxBinVol > 0)) {
+        vpCache = { key, data: fallbackVp || null };
+        return vpCache.data;
+      }
+
+      const vaTarget = sumVol * 0.70;
+      let loIdx = pocIdx;
+      let hiIdx = pocIdx;
+      let acc = maxBinVol;
+      while (acc < vaTarget && (loIdx > 0 || hiIdx < VP_BINS - 1)) {
+        const upV = hiIdx + 1 < VP_BINS ? (vpUpBuf[hiIdx + 1] + vpDnBuf[hiIdx + 1]) : -1;
+        const dnV = loIdx - 1 >= 0 ? (vpUpBuf[loIdx - 1] + vpDnBuf[loIdx - 1]) : -1;
+        if (upV >= dnV && hiIdx + 1 < VP_BINS) { hiIdx++; acc += upV; }
+        else if (loIdx > 0) { loIdx--; acc += dnV; }
+        else break;
+      }
+
+      const bins = new Array(VP_BINS);
+      for (let k = 0; k < VP_BINS; k++) {
+        bins[k] = [pMin + (k + 0.5) * step, vpUpBuf[k], vpDnBuf[k]];
+      }
+      const data = {
+        p_min: pMin,
+        p_max: pMax,
+        step,
+        poc: pMin + (pocIdx + 0.5) * step,
+        vah: pMin + (hiIdx + 1) * step,
+        val: pMin + loIdx * step,
+        max_bin_vol: maxBinVol,
+        bins,
+      };
+      vpCache = { key, data };
+      return data;
+    };
 
     const drawTag = (g, text, x, y, bg, fg, align = "left") => {
       if (!text) return;
@@ -2865,6 +3188,61 @@
             const pfx = y < 6 ? "↑" : y > H - 6 ? "↓" : "";
             drawTag(g, pfx + text, Math.min(W - 4, x), placeRightY(y), bg, fg, "right");
           };
+
+          // -1. 可视区间成交量分布 (vp: VRVP 实时柱状图 + POC + 70% VAH/VAL)
+          if (state.draws.has("vp")) {
+            const vpData = computeVisibleVP(state.klineData?.bars, ts, analysis.vp);
+            if (vpData && vpData.bins?.length && vpData.max_bin_vol > 0 && vpData.step > 0) {
+              const maxBarW = Math.min(112, Math.max(48, W * 0.17));
+              const rightEdge = W - 2;
+              const halfStep = vpData.step * 0.45;
+              const upVaCol = dark ? "rgba(232, 93, 112, 0.34)" : "rgba(207, 58, 82, 0.28)";
+              const dnVaCol = dark ? "rgba(38, 194, 129, 0.34)" : "rgba(21, 153, 103, 0.28)";
+              const upOutCol = dark ? "rgba(232, 93, 112, 0.14)" : "rgba(207, 58, 82, 0.12)";
+              const dnOutCol = dark ? "rgba(38, 194, 129, 0.14)" : "rgba(21, 153, 103, 0.12)";
+              for (const bin of vpData.bins) {
+                const midPx = bin[0], upV = bin[1], dnV = bin[2];
+                const totV = upV + dnV;
+                if (!(totV > 0)) continue;
+                const y1 = yOf(midPx + halfStep);
+                const y2 = yOf(midPx - halfStep);
+                if (y1 === null || y2 === null) continue;
+                const ry = Math.min(y1, y2);
+                const rh = Math.max(1.5, Math.abs(y2 - y1));
+                if (ry + rh < 0 || ry > H) continue;
+                const inVA = midPx >= vpData.val && midPx <= vpData.vah;
+                const upW = (upV / vpData.max_bin_vol) * maxBarW;
+                const dnW = (dnV / vpData.max_bin_vol) * maxBarW;
+                if (upW >= 0.5) {
+                  g.fillStyle = inVA ? upVaCol : upOutCol;
+                  g.fillRect(rightEdge - upW, ry, upW, rh);
+                }
+                if (dnW >= 0.5) {
+                  g.fillStyle = inVA ? dnVaCol : dnOutCol;
+                  g.fillRect(rightEdge - upW - dnW, ry, dnW, rh);
+                }
+              }
+              const yPoc = yOf(vpData.poc);
+              const yVah = yOf(vpData.vah);
+              const yVal = yOf(vpData.val);
+              if (yVah !== null && yVal !== null) {
+                const vy = Math.min(yVah, yVal);
+                const vh = Math.abs(yVal - yVah);
+                if (vh > 1) {
+                  g.fillStyle = dark ? "rgba(56, 189, 248, 0.045)" : "rgba(2, 132, 199, 0.045)";
+                  g.fillRect(0, vy, W, vh);
+                }
+                drawLineSeg(g, 0, yVah, W, yVah, dark ? "rgba(56,189,248,0.58)" : "rgba(2,132,199,0.58)", 1.0, [4, 4]);
+                drawLineSeg(g, 0, yVal, W, yVal, dark ? "rgba(56,189,248,0.58)" : "rgba(2,132,199,0.58)", 1.0, [4, 4]);
+                drawRightTag(`VAH ${vpData.vah.toFixed(2)}`, W - 4, yVah, dark ? "rgba(18,21,27,0.82)" : "rgba(255,255,255,0.88)", cSky);
+                drawRightTag(`VAL ${vpData.val.toFixed(2)}`, W - 4, yVal, dark ? "rgba(18,21,27,0.82)" : "rgba(255,255,255,0.88)", cSky);
+              }
+              if (yPoc !== null) {
+                drawLineSeg(g, 0, yPoc, W, yPoc, cGold, 1.65, [6, 3]);
+                drawRightTag(`POC ${vpData.poc.toFixed(2)}`, W - 4, yPoc, dark ? "rgba(180,83,9,0.88)" : "rgba(180,83,9,0.92)", "#fff");
+              }
+            }
+          }
 
           // 0. 未回补跳空缺口带 (gap)
           if (state.draws.has("gap") && analysis.gaps?.length) {
@@ -3300,6 +3678,191 @@
               const ty = isBuy ? Math.min(H - 10, sy + 16 + extraDy) : Math.max(10, sy - 16 - extraDy);
               drawLineSeg(g, sx, sy, sx, isBuy ? ty - 7 : ty + 7, bg, isL2 ? 1.4 : 1.1);
               drawTag(g, sig.label, sx, ty, bg, "#fff", "center");
+            }
+          }
+
+          // 7. SMC 聪明钱结构 (OB订单块 + FVG失衡区 + BOS/CHoCH)
+          if (state.draws.has("smc") && analysis.smc) {
+            const smc = analysis.smc;
+            // 7a. 未回补失衡区 (FVG)
+            for (const fv of smc.fvgs || []) {
+              const x1 = xOf(fv.idx);
+              const x2 = xOf(fv.end_idx);
+              const yt = yOf(fv.high);
+              const yb = yOf(fv.low);
+              if (x1 === null || x2 === null || yt === null || yb === null) continue;
+              const rx = Math.max(0, Math.min(x1, x2));
+              const rw = Math.max(6, Math.min(W - 4, Math.max(x1, x2)) - rx);
+              const ry = Math.min(yt, yb);
+              const rh = Math.max(2, Math.abs(yb - yt));
+              if (rx > W || rx + rw < 0) continue;
+              const isBull = fv.dir === "bull";
+              g.save();
+              g.fillStyle = isBull
+                ? (dark ? "rgba(56, 189, 248, 0.10)" : "rgba(2, 132, 199, 0.09)")
+                : (dark ? "rgba(167, 139, 250, 0.11)" : "rgba(124, 58, 237, 0.09)");
+              g.fillRect(rx, ry, rw, rh);
+              g.strokeStyle = isBull ? (dark ? "rgba(56,189,248,0.45)" : "rgba(2,132,199,0.48)") : (dark ? "rgba(167,139,250,0.45)" : "rgba(124,58,237,0.48)");
+              g.lineWidth = 0.9;
+              g.setLineDash([3, 3]);
+              g.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1);
+              g.restore();
+              if (rh >= 12 && rw >= 34) {
+                drawTag(g, `${isBull ? "多FVG" : "空FVG"} ${fv.low.toFixed(2)}-${fv.high.toFixed(2)}`, Math.max(4, rx + 3), ry + rh / 2, dark ? "rgba(18,21,27,0.78)" : "rgba(255,255,255,0.86)", isBull ? cSky : cPurple, "left");
+              }
+            }
+            // 7b. 未失效订单块 (Order Blocks)
+            for (const ob of smc.order_blocks || []) {
+              const x1 = xOf(ob.idx);
+              const x2 = xOf(ob.end_idx);
+              const yt = yOf(ob.high);
+              const yb = yOf(ob.low);
+              if (x1 === null || x2 === null || yt === null || yb === null) continue;
+              const rx = Math.max(0, Math.min(x1, x2));
+              const rw = Math.max(8, Math.min(W - 4, Math.max(x1, x2)) - rx);
+              const ry = Math.min(yt, yb);
+              const rh = Math.max(3, Math.abs(yb - yt));
+              if (rx > W || rx + rw < 0) continue;
+              const isBull = ob.dir === "bull";
+              const col = isBull ? cUp : cDn;
+              g.fillStyle = isBull
+                ? (dark ? "rgba(232, 93, 112, 0.14)" : "rgba(207, 58, 82, 0.11)")
+                : (dark ? "rgba(38, 194, 129, 0.14)" : "rgba(21, 153, 103, 0.11)");
+              g.fillRect(rx, ry, rw, rh);
+              g.fillStyle = col;
+              g.fillRect(rx, ry, 2.5, rh);
+              drawLineSeg(g, rx, yt, rx + rw, yt, col, 0.9, []);
+              drawLineSeg(g, rx, yb, rx + rw, yb, col, 0.9, []);
+              drawRightTag(`${ob.label} ${ob.low.toFixed(2)}-${ob.high.toFixed(2)}`, W - 4, ry + rh / 2, isBull ? (dark ? "rgba(224,82,99,0.26)" : "rgba(207,58,82,0.16)") : (dark ? "rgba(34,184,126,0.26)" : "rgba(21,153,103,0.16)"), col);
+            }
+            // 7c. BOS / CHoCH 结构突破线
+            for (const st of smc.structures || []) {
+              const x1 = xOf(st.start_idx);
+              const x2 = xOf(st.end_idx);
+              const y = yOf(st.price);
+              if (x1 === null || x2 === null || y === null) continue;
+              if (Math.max(x1, x2) < 0 || Math.min(x1, x2) > W) continue;
+              const isChoch = st.kind === "CHoCH";
+              const isBull = st.dir === "bull";
+              const col = isChoch ? cGold : (isBull ? cUp : cDn);
+              drawLineSeg(g, x1, y, x2, y, col, isChoch ? 1.55 : 1.15, isChoch ? [] : [4, 3]);
+              const midX = Math.max(24, Math.min(W - 24, (x1 + x2) / 2));
+              const tagY = isBull ? Math.max(12, y - 10) : Math.min(H - 12, y + 10);
+              drawTag(g, st.label, midX, tagY, isChoch ? (dark ? "rgba(180,83,9,0.88)" : "rgba(180,83,9,0.92)") : (dark ? "rgba(18,21,27,0.86)" : "rgba(255,255,255,0.92)"), isChoch ? "#fff" : col, "center");
+            }
+          }
+
+          // 8. 涨停 / 黄金柱攻防三线 (pillar: 实顶 / 1/2中轴 / 实底)
+          if (state.draws.has("pillar") && analysis.pillars?.length) {
+            for (const pl of analysis.pillars) {
+              const x1 = xOf(pl.idx);
+              const x2 = xOf(pl.end_idx);
+              const yTop = yOf(pl.top);
+              const yMid = yOf(pl.mid);
+              const yBot = yOf(pl.bottom);
+              if (x1 === null || x2 === null || yTop === null || yMid === null || yBot === null) continue;
+              const rx = Math.max(0, x1);
+              const rx2 = Math.min(W - 4, Math.max(x2, x1 + 18));
+              if (rx2 <= rx) continue;
+              const isGold = pl.kind === "golden";
+              const baseCol = isGold ? cGold : cUp;
+              const alpha = pl.broken ? 0.45 : 1.0;
+              g.save();
+              g.globalAlpha = alpha;
+              // 高亮实体攻防带与原柱标记
+              const bandY = Math.min(yTop, yBot);
+              const bandH = Math.max(2, Math.abs(yBot - yTop));
+              g.fillStyle = isGold
+                ? (dark ? "rgba(240, 180, 67, 0.08)" : "rgba(184, 116, 9, 0.08)")
+                : (dark ? "rgba(232, 93, 112, 0.08)" : "rgba(207, 58, 82, 0.08)");
+              g.fillRect(rx, bandY, rx2 - rx, bandH);
+              if (x1 >= 0 && x1 <= W) {
+                g.strokeStyle = baseCol;
+                g.lineWidth = 1.6;
+                g.strokeRect(x1 - 3.5, bandY, 7, bandH);
+                drawTag(g, pl.label, x1, Math.max(12, bandY - 10), isGold ? (dark ? "rgba(180,83,9,0.9)" : "rgba(180,83,9,0.92)") : cUp, "#fff", "center");
+              }
+              drawLineSeg(g, rx, yTop, rx2, yTop, baseCol, 1.35, []);
+              drawLineSeg(g, rx, yMid, rx2, yMid, cGold, 1.15, [5, 3]);
+              drawLineSeg(g, rx, yBot, rx2, yBot, cDn, 1.45, pl.broken ? [3, 3] : []);
+              g.restore();
+              const pfx = isGold ? "黄金" : "涨停";
+              const brk = pl.broken ? "(破)" : "";
+              drawRightTag(`${pfx}实顶 ${pl.top.toFixed(2)}`, W - 4, yTop, dark ? "rgba(18,21,27,0.84)" : "rgba(255,255,255,0.90)", baseCol);
+              drawRightTag(`${pfx}中轴 ${pl.mid.toFixed(2)}`, W - 4, yMid, dark ? "rgba(18,21,27,0.82)" : "rgba(255,255,255,0.88)", cGold);
+              drawRightTag(`${pfx}实底${brk} ${pl.bottom.toFixed(2)}`, W - 4, yBot, dark ? "rgba(18,21,27,0.84)" : "rgba(255,255,255,0.90)", cDn);
+            }
+          }
+
+          // 9. 锚定 VWAP 主力成本线 (avwap)
+          if (state.draws.has("avwap") && analysis.avwap?.length) {
+            const cPink = dark ? "#f472b6" : "#db2777";
+            for (const av of analysis.avwap) {
+              const pts = av.points;
+              if (!pts || pts.length < 2) continue;
+              const col = av.kind === "low" ? cGold : av.kind === "high" ? cSky : cPink;
+              const dash = av.kind === "high" ? [5, 3] : [];
+              g.save();
+              g.strokeStyle = col;
+              g.lineWidth = av.kind === "breakout" ? 1.9 : 1.7;
+              g.setLineDash(dash);
+              g.beginPath();
+              let started = false;
+              let lastX = null, lastY = null;
+              for (const [idx, px] of pts) {
+                const x = xOf(idx);
+                const y = yOf(px);
+                if (x === null || y === null) continue;
+                if (!started) { g.moveTo(x, y); started = true; }
+                else g.lineTo(x, y);
+                lastX = x; lastY = y;
+              }
+              if (started) g.stroke();
+              g.restore();
+
+              const ax = xOf(av.anchor_idx);
+              const ay = yOf(av.anchor_px);
+              if (ax !== null && ay !== null && ax >= -6 && ax <= W + 6) {
+                g.save();
+                g.fillStyle = col;
+                g.beginPath();
+                g.arc(ax, ay, 3.6, 0, Math.PI * 2);
+                g.fill();
+                g.strokeStyle = dark ? "#0f172a" : "#ffffff";
+                g.lineWidth = 1.2;
+                g.stroke();
+                g.restore();
+              }
+              if (lastX !== null && lastY !== null) {
+                const distStr = Number.isFinite(av.dist_pct) ? ` (${av.dist_pct >= 0 ? "+" : ""}${av.dist_pct.toFixed(1)}%)` : "";
+                drawRightTag(`${av.label} ${av.current_px.toFixed(2)}${distStr}`, W - 4, lastY, dark ? "rgba(18,21,27,0.88)" : "rgba(255,255,255,0.92)", col);
+              }
+            }
+          }
+
+          // 10. 顶 / 底背离自动连线 (divergence)
+          if (state.draws.has("divergence") && analysis.divergences?.length) {
+            const cTopDiv = dark ? "#fb7185" : "#e11d48";
+            const cBotDiv = dark ? "#2dd4bf" : "#0d9488";
+            for (const dv of analysis.divergences) {
+              const x1 = xOf(dv.idx1), y1 = yOf(dv.px1);
+              const x2 = xOf(dv.idx2), y2 = yOf(dv.px2);
+              if (x1 === null || y1 === null || x2 === null || y2 === null) continue;
+              if (Math.max(x1, x2) < 0 || Math.min(x1, x2) > W) continue;
+              const isTop = dv.kind === "top";
+              const col = isTop ? cTopDiv : cBotDiv;
+              drawLineSeg(g, x1, y1, x2, y2, col, 2.0, dv.vol_div ? [] : [6, 3]);
+              g.save();
+              g.fillStyle = col;
+              for (const [pxX, pxY] of [[x1, y1], [x2, y2]]) {
+                g.beginPath();
+                g.arc(pxX, pxY, 3.5, 0, Math.PI * 2);
+                g.fill();
+              }
+              g.restore();
+              const tagX = Math.max(46, Math.min(W - 46, x2));
+              const tagY = isTop ? Math.max(12, y2 - 14) : Math.min(H - 12, y2 + 14);
+              drawTag(g, dv.label, tagX, tagY, col, "#fff", "center");
             }
           }
 
