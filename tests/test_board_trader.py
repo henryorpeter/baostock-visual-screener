@@ -971,3 +971,50 @@ def test_leader_seal_quality_intraday_trend_pace_and_degraded_feed(leader_market
         deadline = bt.time.monotonic() + 2.0
         while mgr._leader_refreshing and bt.time.monotonic() < deadline:
             bt.time.sleep(0.01)
+
+
+def test_tail_desk_uses_tail_arbitrage_engine(isolated_desk_db, monkeypatch):
+    """尾盘套利独立仓（desk_id='tail'）必须使用 arbitrage.fetch_tail_buy_radar 引擎并支持模式/评分/双创过滤。"""
+    import arbitrage
+
+    calls = []
+
+    def fake_radar(*, mode="standard", exclude_kcb=False, force=False):
+        calls.append((mode, exclude_kcb, force))
+        return {
+            "available": True,
+            "trade_date": "2026-12-30",
+            "items": [
+                {
+                    "code": "sz.300389", "name": "艾比森", "board": "创业20cm", "price": 12.78, "pctChg": 7.3,
+                    "vwap_bias_pct": 2.52, "close_pos_pct": 93.0, "turn": 3.58, "vol_ratio": 2.6, "amt_yi": 1.24,
+                    "outer_ratio": 55.0, "score": 96.0, "tags": ["站稳均价", "光头强势"], "quote_date": "2026-12-30", "quote_time": "143500",
+                },
+                {
+                    "code": "sh.601678", "name": "滨化股份", "board": "主板", "price": 4.49, "pctChg": 3.46,
+                    "vwap_bias_pct": 0.19, "close_pos_pct": 76.0, "turn": 3.50, "vol_ratio": 1.65, "amt_yi": 3.23,
+                    "outer_ratio": 62.0, "score": 87.0, "tags": ["放量1.6x", "外盘抢筹"], "quote_date": "2026-12-30", "quote_time": "143500",
+                },
+                {
+                    "code": "sz.002221", "name": "低分样本", "board": "主板", "price": 2.84, "pctChg": 2.1,
+                    "vwap_bias_pct": 0.1, "close_pos_pct": 71.0, "turn": 3.1, "vol_ratio": 1.1, "amt_yi": 0.9,
+                    "outer_ratio": 51.0, "score": 68.0, "tags": ["站稳均价"], "quote_date": "2026-12-30", "quote_time": "143500",
+                },
+            ],
+        }
+
+    monkeypatch.setattr(arbitrage, "fetch_tail_buy_radar", fake_radar)
+    mgr = bt.get_manager("tail")
+    assert mgr.label == "尾盘套利独立仓"
+
+    # 1. 默认标准模式 + min_score=75 + min_amount_yi=1.2 -> 命中艾比森与滨化股份，过滤低分样本
+    cands = mgr.refresh_candidates()
+    assert calls[-1] == ("standard", False, True)
+    assert [c["code"] for c in cands] == ["sz.300389", "sh.601678"]
+    assert cands[0]["tag"] == "尾盘套利·标准" and "距均价 +2.52%" in cands[0]["summary"] and "收位 93%" in cands[0]["summary"]
+
+    # 2. 开启排除双创 + 放宽模式 + 最低分 80 -> 仅剩主板滨化股份，且传递 exclude_kcb=True
+    mgr.configure({"tail_mode": "relaxed", "exclude_gem_star": True, "min_score": 80})
+    cands2 = mgr.refresh_candidates()
+    assert calls[-1] == ("relaxed", True, True)
+    assert [c["code"] for c in cands2] == ["sh.601678"] and cands2[0]["tag"] == "尾盘套利·放宽"

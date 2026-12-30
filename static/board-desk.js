@@ -338,7 +338,7 @@
       ? "独立资金打板仓：对接 1 秒异动雷达冲板信号；次日连板继续格局，断板触发止损 / 冲高回落 / 尾盘兑现。模拟记录不代表实盘排队成交结果。"
       : isLeader
         ? "独立资金龙头主线仓：直连「主线龙头」核验池（核心龙头 / 容量中军 / 趋势大票），联动情绪温度控仓，连板格局、跌破 5 日线或回撤止盈。"
-        : "独立资金爱坤战法仓：与普通交易、打板完全隔离；尾盘按专属策略布局，次日冲高回落或到点退出。";
+        : "独立资金尾盘套利仓：与普通交易、打板完全隔离；尾盘按站稳均价/日内收高/放量标准布局，次日冲高回落或到点退出。";
 
     const sentPhase = sent && sent.phase ? String(sent.phase) : "";
     const sentTone = sent && sent.phase_tone ? String(sent.phase_tone) : "flat";
@@ -411,25 +411,24 @@
         </div>`
       : `
         <div class="sd-form-grid">
-          <label class="pt-field">${lbl("独立初始资金(元)", "爱坤战法独立本金，与普通交易和打板仓完全隔离。空白仓保存立即生效；已有交易需点「重置本仓」生效。", "l")}<input type="number" data-f="initial_cash" min="10000" max="100000000" step="10000" value="${escHtml(cfg.initial_cash)}" /></label>
-          <label class="pt-field">${lbl("最大持仓(只)", "爱坤独立仓最多同时持有的尾盘标的数，满仓后不再新买。")}<input type="number" data-f="max_positions" min="1" max="10" step="1" value="${escHtml(cfg.max_positions)}" /></label>
-          <label class="pt-field">${lbl("单票上限(%)", "单只股票最多使用爱坤独立仓总资产的比例。")}<input type="number" data-f="max_pos_pct" min="10" max="100" step="5" value="${escHtml(cfg.max_pos_pct)}" /></label>
-          <label class="pt-field">${lbl("尾盘开始买入", "尾盘开始自动选股建仓的时间（14:30–14:55，默认 14:45）。")}<input type="text" data-f="buy_start_time" maxlength="5" value="${escHtml(cfg.buy_start_time)}" /></label>
+          <label class="pt-field">${lbl("独立初始资金(元)", "尾盘套利独立本金，与普通交易和打板仓完全隔离。空白仓保存立即生效；已有交易需点「重置本仓」生效。", "l")}<input type="number" data-f="initial_cash" min="10000" max="100000000" step="10000" value="${escHtml(cfg.initial_cash)}" /></label>
+          <label class="pt-field">${lbl("选股模式", "与套利雷达一致：「标准」严格要求站稳均价、收位≥70%、量比≥1.05、外盘≥50%；「放宽」适度扩大候选池。")}<select data-f="tail_mode"><option value="standard" ${cfg.tail_mode !== "relaxed" ? "selected" : ""}>标准严格</option><option value="relaxed" ${cfg.tail_mode === "relaxed" ? "selected" : ""}>放宽观察</option></select></label>
+          <label class="pt-field">${lbl("最低尾盘分", "仅买入尾盘套利综合评分达到该分值的标的（0–100，默认 75）。")}<input type="number" data-f="min_score" min="0" max="100" step="1" value="${escHtml(cfg.min_score ?? 75)}" /></label>
+          <label class="pt-field">${lbl("最大持仓(只)", "尾盘套利独立仓最多同时持有的标的数，满仓后不再新买。")}<input type="number" data-f="max_positions" min="1" max="10" step="1" value="${escHtml(cfg.max_positions)}" /></label>
+          <label class="pt-field">${lbl("单票上限(%)", "单只股票最多使用尾盘套利独立仓总资产的比例。")}<input type="number" data-f="max_pos_pct" min="10" max="100" step="5" value="${escHtml(cfg.max_pos_pct)}" /></label>
+          <label class="pt-field">${lbl("尾盘开始买入", "尾盘开始自动选股建仓的时间（14:25–14:55，默认 14:30）。")}<input type="text" data-f="buy_start_time" maxlength="5" value="${escHtml(cfg.buy_start_time)}" /></label>
           <label class="pt-field">${lbl("尾盘停止买入", "尾盘截止买入的时间（默认 14:55，避开收盘集合竞价）。")}<input type="text" data-f="buy_end_time" maxlength="5" value="${escHtml(cfg.buy_end_time)}" /></label>
           <label class="pt-field">${lbl("次日最晚退出", "下一交易日若未触发止损或冲高回落，到了该时间（默认 14:50）自动清仓退出，严格执行 T+1 隔日纪律。")}<input type="text" data-f="exit_time" maxlength="5" value="${escHtml(cfg.exit_time)}" /></label>
           <label class="pt-field">${lbl("浮盈触发(%)", "次日未扣费浮盈达到该比例（默认 2%）后开始跟踪最高点，准备冲高回落止盈。")}<input type="number" data-f="profit_activate_pct" min="0.1" max="30" step="0.1" value="${escHtml(cfg.profit_activate_pct)}" /></label>
           <label class="pt-field">${lbl("峰值回落(%)", "达到浮盈触发线后，从已观察高点回落超该比例（默认 1%）立即止盈卖出。")}<input type="number" data-f="profit_drawdown_pct" min="0.1" max="15" step="0.1" value="${escHtml(cfg.profit_drawdown_pct)}" /></label>
           <label class="pt-field">${lbl("兜底止损(%)", "次日跌破成本下方该比例无条件止损，控制单笔最大回撤。")}<input type="number" data-f="stop_loss_pct" min="1" max="20" step="0.5" value="${escHtml(cfg.stop_loss_pct)}" /></label>
-          <label class="pt-field">${lbl("最低成交额(亿)", "过滤冷门小票，当日成交额低于该值的标的直接跳过。", "r")}<input type="number" data-f="min_amount_yi" min="0" max="200" step="0.5" value="${escHtml(cfg.min_amount_yi)}" /></label>
+          <label class="pt-field">${lbl("最低成交额(亿)", "过滤冷门小票，当日成交额低于该值的标的直接跳过。", "r")}<input type="number" data-f="min_amount_yi" min="0" max="200" step="0.2" value="${escHtml(cfg.min_amount_yi)}" /></label>
         </div>
         <div class="sd-checks">
-          <label class="switch-row"><input type="checkbox" data-f="use_drawing_filter" ${cfg.use_drawing_filter ? "checked" : ""} /><span>画线把关${helpIcon("自动运行 K 线画线过滤上方强阻力、下降通道压制与顶背离标的。", "l")}</span></label>
-          <label class="switch-row"><input type="checkbox" data-f="exclude_st" ${cfg.exclude_st ? "checked" : ""} /><span>排除 ST${helpIcon("自动跳过 ST / *ST 及退市整理标的。")}</span></label>
+          <label class="switch-row"><input type="checkbox" data-f="exclude_st" ${cfg.exclude_st ? "checked" : ""} /><span>排除 ST${helpIcon("自动跳过 ST / *ST 及退市整理标的。", "l")}</span></label>
+          <label class="switch-row"><input type="checkbox" data-f="exclude_kcb" ${cfg.exclude_kcb ? "checked" : ""} /><span>排除科创(688)${helpIcon("勾选后跳过 688 科创板标的，保留主板与创业板。")}</span></label>
           <label class="switch-row"><input type="checkbox" data-f="exclude_gem_star" ${cfg.exclude_gem_star ? "checked" : ""} /><span>排除双创(300/688)${helpIcon("勾选后仅做 10% 主板，不买创业板与科创板。")}</span></label>
-        </div>
-        <div class="sd-strats">${(data.all_strategies || [])
-          .map((s) => `<button type="button" class="sd-strat-chip${stateObj.selectedStrats.has(s) ? " active" : ""}" data-strat="${escHtml(s)}">${escHtml(s)}</button>`)
-          .join("")}</div>`;
+        </div>`;
 
     const settingsHtml = stateObj.settingsOpen
       ? `<section class="sd-settings">
@@ -535,7 +534,7 @@
               ? `${isPre ? `<span class="sd-tag is-muted">${escHtml(c.score)}分</span>` : ""}${c.re_seal ? `<span class="sd-tag is-reseal">炸板回封</span>` : ""}${Number(c.sector_limit_ups || 0) > 0 ? `<span class="sd-tag is-assist">板块助攻×${escHtml(c.sector_limit_ups)}</span>` : (c.sector ? `<span class="sd-tag is-muted">${escHtml(c.sector)}·独狼</span>` : "")}`
               : isLeader
                 ? `${c.bucket === "trend" && c.mainline_match ? `<span class="sd-tag is-assist">主线共振</span>` : ""}${Number(c.lbc || 0) >= 2 ? `<span class="sd-tag is-warn">${escHtml(c.lbc)}连板</span>` : ""}`
-                : "";
+                : `${c.board && c.board !== "主板" ? `<span class="sd-tag is-trend">${escHtml(c.board)}</span>` : ""}${(c.tags || []).slice(0, 2).map((t) => `<span class="sd-tag is-muted">${escHtml(t)}</span>`).join("")}`;
             const condLine = isBoard && c.limit_up != null
               ? `<div class="sd-cond-line mono">浮动打板：现价 ≥ <strong>${fmtMoney(c.trigger_price ?? c.limit_up)}</strong> 随盘口浮动买${Number(c.suggested_shares || 0) > 0 ? ` <strong>${c.suggested_shares}股</strong>` : ""}（封顶涨停 <strong>${fmtMoney(c.limit_up)}</strong>）</div>`
               : "";
@@ -566,7 +565,7 @@
             </div>`;
           })
           .join("")
-      : `<div class="sd-empty">${isBoard ? "当前暂无符合冲板或提前预警阈值的实时信号（开启自动打板将自动联动 1 秒全市场异动雷达）" : isLeader ? escHtml(data.leader_loading && !watchCandidates.length ? "正在同步全市场龙头与实时行情，请稍候…" : (data.leader_issue || (watchCandidates.length ? "当前暂无满足买入条件的达标标的，下方展示主线观察及拦截原因" : "暂无符合条件的龙头候选"))) : "暂无尾盘候选，点击右上角「刷新候选」按专属策略扫描"}</div>`;
+      : `<div class="sd-empty">${isBoard ? "当前暂无符合冲板或提前预警阈值的实时信号（开启自动打板将自动联动 1 秒全市场异动雷达）" : isLeader ? escHtml(data.leader_loading && !watchCandidates.length ? "正在同步全市场龙头与实时行情，请稍候…" : (data.leader_issue || (watchCandidates.length ? "当前暂无满足买入条件的达标标的，下方展示主线观察及拦截原因" : "暂无符合条件的龙头候选"))) : "暂无尾盘套利候选，点击右上角「刷新候选」实时扫描全市场"}</div>`;
 
     const watchHtml = isLeader && watchCandidates.length
       ? `<div class="sd-watch-sep">主线观察 · 未达买入条件（${watchCandidates.length}）</div>${watchCandidates
@@ -640,7 +639,7 @@
         </div>
         <div class="sd-panel">
           <div class="sd-panel-head">
-            <span class="sd-panel-title">${isBoard ? "实时冲板候选" : isLeader ? "龙头 / 中军 / 趋势候选" : "尾盘专属候选"} (${candidates.length})</span>
+            <span class="sd-panel-title">${isBoard ? "实时冲板候选" : isLeader ? "龙头 / 中军 / 趋势候选" : "尾盘套利候选"} (${candidates.length})</span>
             <span class="sd-sub mono">${escHtml(cfg.buy_start_time)}–${escHtml(cfg.buy_end_time)} 买入</span>
           </div>
           <div class="sd-cand-list">${candHtml}${watchHtml}</div>
@@ -746,11 +745,6 @@
       else if (el.type === "number") payload[key] = Number(el.value);
       else payload[key] = String(el.value || "").trim();
     });
-    if (deskId === "tail") {
-      const arr = Array.from(uiState.desks.tail.selectedStrats);
-      if (!arr.length) throw new Error("请至少选择一项爱坤战法策略");
-      payload.strategies = arr;
-    }
     return payload;
   }
 

@@ -1,8 +1,9 @@
-/* ==================== 套利雷达全屏自适应工作台 (#view-arbitrage) ==================== */
+/* ==================== 套利雷达极简扁平工作台 (#view-arbitrage) ==================== */
 #view-arbitrage {
   height: calc(100vh - var(--topbar-h, 46px));
   overflow: hidden;
   padding: 0;
+  background: var(--bg-base);
 }
 
 .arb-shell {
@@ -10,157 +11,258 @@
   width: 100%;
   display: flex;
   flex-direction: column;
-  padding: 14px 20px 16px;
-  gap: 12px;
   min-height: 0;
 }
 
-.arb-topbar {
+/* 顶栏：扁平底线式主导航 + 极简搜索/刷新 */
+.arb-header {
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 10px 16px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
+  gap: 16px;
+  padding: 0 20px;
+  height: 46px;
+  border-bottom: 1px solid var(--border);
   background: var(--bg-panel);
 }
 
-.arb-topbar-left,
-.arb-topbar-right {
+.arb-tabs {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 24px;
+  height: 100%;
+}
+
+.arb-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.14s ease;
+}
+
+.arb-tab:hover {
+  color: var(--text-primary);
+}
+
+.arb-tab.active {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.arb-tab.active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--up);
+}
+
+.arb-header-right {
   display: flex;
   align-items: center;
   gap: 10px;
-  flex-wrap: wrap;
-}
-
-.arb-mode-tabs {
-  display: inline-flex;
-  padding: 3px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--bg-input);
-  gap: 3px;
-}
-
-.arb-mode-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 14px;
-  border-radius: 6px;
-  border: 0;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease;
-}
-
-.arb-mode-btn:hover {
-  color: var(--text-primary);
-}
-
-.arb-mode-btn.active {
-  background: var(--bg-panel);
-  color: var(--text-primary);
-  font-weight: 600;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
-}
-
-.arb-tab-idx {
-  font-size: 10.5px;
-  font-family: var(--font-mono);
-  color: var(--text-muted);
-  opacity: 0.85;
-}
-
-.arb-mode-btn.active .arb-tab-idx {
-  color: var(--up);
-  opacity: 1;
-}
-
-.arb-subcontrols {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.arb-chip {
-  padding: 5px 11px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--bg-input);
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
-}
-
-.arb-chip:hover {
-  border-color: var(--border-strong);
-  color: var(--text-primary);
-}
-
-.arb-chip.active {
-  border-color: var(--up-border, rgba(244, 63, 94, 0.45));
-  background: var(--up-soft);
-  color: var(--up);
-  font-weight: 600;
 }
 
 .arb-search {
-  width: 190px;
-  height: 30px;
+  width: 184px;
+  height: 28px;
   padding: 0 10px;
-  border-radius: 7px;
+  border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--bg-input);
   color: var(--text-primary);
   font-size: 12px;
+  transition: border-color 0.14s ease, width 0.16s ease;
+}
+
+.arb-search::placeholder {
+  color: var(--text-muted);
 }
 
 .arb-search:focus {
   outline: none;
   border-color: var(--border-strong);
+  width: 216px;
 }
 
 .arb-stamp {
   font-size: 11.5px;
   color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
-/* 顶部指标概览条 */
-.arb-summary-bar {
+.arb-refresh-btn {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+
+.arb-refresh-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.arb-refresh-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* 第二条：单行轻控制带（左筛选 + 右关键状态） */
+.arb-toolbar {
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px 18px;
+  gap: 12px 20px;
   flex-wrap: wrap;
-  padding: 8px 14px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
-  background: var(--bg-elevated, var(--bg-panel));
-  font-size: 12px;
+  padding: 9px 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-base);
 }
 
-.arb-kpi-row {
+.arb-subcontrols {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.arb-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  gap: 2px;
+}
+
+.arb-seg-btn {
+  height: 24px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.arb-seg-btn:hover {
+  color: var(--text-primary);
+}
+
+.arb-seg-btn.active {
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+}
+
+.arb-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.12s ease, background 0.12s ease;
+}
+
+.arb-check:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.arb-check-box {
+  width: 14px;
+  height: 14px;
+  border-radius: 3.5px;
+  border: 1.5px solid var(--border-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  line-height: 1;
+  color: transparent;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.arb-check.active {
+  color: var(--text-primary);
+}
+
+.arb-check.active .arb-check-box {
+  border-color: var(--up);
+  background: var(--up);
+  color: #ffffff;
+}
+
+/* 右侧精简状态指标 */
+.arb-summary-bar {
   display: flex;
   align-items: center;
   gap: 16px;
   flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.arb-status-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.arb-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.arb-dot.golden {
+  background: var(--up);
+  box-shadow: 0 0 0 3px var(--up-soft);
+}
+
+.arb-dot.live {
+  background: #f59e0b;
 }
 
 .arb-kpi {
   display: inline-flex;
   align-items: baseline;
-  gap: 6px;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
 }
 
 .arb-kpi-k {
@@ -173,44 +275,12 @@
   color: var(--text-primary);
 }
 
-.arb-phase-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 9px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 600;
-  border: 1px solid var(--border);
-  background: var(--bg-input);
-  color: var(--text-secondary);
-}
-
-.arb-phase-pill.golden {
-  border-color: rgba(244, 63, 94, 0.5);
-  background: var(--up-soft);
-  color: var(--up);
-}
-
-.arb-phase-pill.live {
-  border-color: rgba(245, 158, 11, 0.45);
-  background: rgba(245, 158, 11, 0.12);
-  color: #f59e0b;
-}
-
-.arb-tip {
-  color: var(--text-muted);
-  font-size: 11.5px;
-}
-
-/* 主体滚动面板 */
+/* 表格区域：全铺展开，无多余外框 */
 .arb-body {
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  border-radius: 10px;
-  border: 1px solid var(--border);
   background: var(--bg-panel);
   overflow: hidden;
 }
@@ -219,42 +289,66 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
+  transition: opacity 0.12s ease;
+}
+
+.arb-scroll.is-refreshing {
+  opacity: 0.62;
 }
 
 .arb-empty {
-  padding: 48px 20px;
+  padding: 56px 20px;
   text-align: center;
   color: var(--text-muted);
   font-size: 13px;
 }
 
-/* 通用数据表（尾盘 + 可转债） */
 .arb-table {
   width: 100%;
   border-collapse: collapse;
   font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
 }
 
 .arb-table thead th {
   position: sticky;
   top: 0;
   z-index: 2;
-  padding: 9px 10px;
+  padding: 9px 12px;
   text-align: right;
   font-size: 11.5px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text-muted);
-  background: var(--bg-elevated, var(--bg-panel));
+  background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
+  user-select: none;
 }
 
 .arb-table thead th.col-left {
   text-align: left;
 }
 
+.arb-table thead th.is-sortable {
+  cursor: pointer;
+  transition: color 0.12s ease;
+}
+
+.arb-table thead th.is-sortable:hover,
+.arb-table thead th.is-sorted {
+  color: var(--text-primary);
+}
+
+.arb-sort-ico {
+  display: inline-block;
+  margin-left: 3px;
+  font-size: 9px;
+  opacity: 0.75;
+}
+
 .arb-table tbody tr {
-  border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+  height: 46px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.07);
   transition: background 0.1s ease;
 }
 
@@ -267,7 +361,7 @@
 }
 
 .arb-table tbody td {
-  padding: 9px 10px;
+  padding: 6px 12px;
   text-align: right;
   vertical-align: middle;
   white-space: nowrap;
@@ -280,14 +374,15 @@
 .arb-stock-cell {
   display: inline-flex;
   flex-direction: column;
-  gap: 2px;
-  min-width: 108px;
+  gap: 1px;
+  min-width: 112px;
 }
 
 .arb-stock-main {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -298,40 +393,34 @@
 }
 
 .arb-board-badge {
-  padding: 1px 5px;
-  border-radius: 4px;
+  padding: 0 5px;
+  height: 16px;
+  line-height: 16px;
+  border-radius: 3px;
   font-size: 10px;
   font-weight: 600;
-  border: 1px solid rgba(56, 189, 248, 0.35);
   background: rgba(56, 189, 248, 0.12);
   color: #38bdf8;
 }
 
 .arb-zt-badge {
-  padding: 1px 5px;
-  border-radius: 4px;
+  padding: 0 5px;
+  height: 16px;
+  line-height: 16px;
+  border-radius: 3px;
   font-size: 10px;
   font-weight: 700;
   background: var(--up-soft);
   color: var(--up);
-  border: 1px solid rgba(244, 63, 94, 0.4);
 }
 
-.arb-score-pill {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 38px;
-  padding: 2px 6px;
-  border-radius: 6px;
+.arb-score {
   font-weight: 700;
-  font-size: 12px;
-  background: var(--up-soft);
+  font-size: 13px;
   color: var(--up);
 }
 
-.arb-score-pill.mid {
-  background: rgba(245, 158, 11, 0.14);
+.arb-score.mid {
   color: #f59e0b;
 }
 
@@ -342,8 +431,8 @@
 }
 
 .arb-pos-track {
-  width: 48px;
-  height: 5px;
+  width: 44px;
+  height: 4px;
   border-radius: 999px;
   background: rgba(148, 163, 184, 0.18);
   overflow: hidden;
@@ -358,27 +447,23 @@
 .arb-tags-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
-  max-width: 240px;
-  white-space: normal;
+  gap: 5px;
+  white-space: nowrap;
 }
 
 .arb-tag {
-  padding: 1px 6px;
+  padding: 2px 6px;
   border-radius: 4px;
-  font-size: 10.5px;
+  font-size: 11px;
   background: var(--bg-input);
-  border: 1px solid var(--border);
   color: var(--text-secondary);
-  white-space: nowrap;
 }
 
 .arb-sig-pill {
   display: inline-flex;
   align-items: center;
-  padding: 2px 7px;
-  border-radius: 999px;
+  padding: 2px 8px;
+  border-radius: 4px;
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
@@ -387,183 +472,19 @@
 .arb-sig-pill.hot {
   background: var(--up-soft);
   color: var(--up);
-  border: 1px solid rgba(244, 63, 94, 0.45);
 }
 
 .arb-sig-pill.up {
   background: rgba(245, 158, 11, 0.14);
   color: #f59e0b;
-  border: 1px solid rgba(245, 158, 11, 0.35);
 }
 
 .arb-sig-pill.calm {
   background: rgba(16, 185, 129, 0.13);
   color: var(--down);
-  border: 1px solid rgba(16, 185, 129, 0.35);
 }
 
-.arb-link-btn {
-  padding: 2px 6px;
-  border: 1px solid transparent;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--text-primary);
-  font-size: 12.5px;
-  font-weight: 600;
-  cursor: pointer;
-  text-align: left;
-}
-
-.arb-link-btn:hover {
-  border-color: var(--border-strong);
-  background: var(--bg-input);
-}
-
-/* ==================== 02 涨停补涨：题材过滤 + 自适应卡片网格 ==================== */
-.arb-catchup-wrap {
-  padding: 14px 16px 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.arb-theme-pills {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.arb-theme-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(460px, 1fr));
-  gap: 14px;
-  align-items: start;
-}
-
-.arb-theme-card {
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--bg-elevated, var(--bg-panel));
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
-
-.arb-theme-head {
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--border);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.arb-theme-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--text-primary);
-}
-
-.arb-mainline-tag {
-  padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 10.5px;
-  font-weight: 600;
-  background: var(--up-soft);
-  color: var(--up);
-}
-
-.arb-theme-stat {
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
-
-.arb-leaders-strip {
-  padding: 8px 14px;
-  border-bottom: 1px dashed var(--border);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  background: rgba(244, 63, 94, 0.03);
-}
-
-.arb-strip-lbl {
-  font-size: 11px;
-  color: var(--text-muted);
-  margin-right: 2px;
-}
-
-.arb-leader-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 8px;
-  border-radius: 6px;
-  border: 1px solid rgba(244, 63, 94, 0.32);
-  background: var(--bg-panel);
-  color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: border-color 0.12s ease, background 0.12s ease;
-}
-
-.arb-leader-pill:hover {
-  border-color: var(--up);
-  background: var(--up-soft);
-}
-
-.arb-leader-lbc {
-  font-size: 10.5px;
-  color: var(--up);
-  font-weight: 700;
-}
-
-.arb-catchup-list {
-  display: flex;
-  flex-direction: column;
-}
-
-.arb-catchup-row {
-  display: grid;
-  grid-template-columns: minmax(120px, 1.3fr) 76px 72px 72px minmax(96px, 1fr);
-  align-items: center;
-  gap: 8px;
-  padding: 8px 14px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.08);
-  cursor: pointer;
-  transition: background 0.1s ease;
-  font-size: 12px;
-}
-
-.arb-catchup-row:last-child {
-  border-bottom: 0;
-}
-
-.arb-catchup-row:hover {
-  background: var(--bg-hover);
-}
-
-.arb-cu-metric {
-  text-align: right;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.arb-cu-sub {
-  font-size: 10.5px;
-  color: var(--text-muted);
-}
-
-.arb-cu-empty {
-  padding: 16px 14px;
-  font-size: 12px;
+.arb-muted {
   color: var(--text-muted);
 }
 
@@ -574,23 +495,30 @@
     min-height: calc(100vh - var(--topbar-h, 46px));
     overflow: visible;
   }
-  .arb-shell {
-    padding: 10px 10px 24px;
-    gap: 10px;
+  .arb-header {
+    height: auto;
+    padding: 8px 12px;
+    flex-wrap: wrap;
+    gap: 8px;
   }
-  .arb-topbar {
-    padding: 10px 12px;
+  .arb-tabs {
+    gap: 18px;
+    height: 36px;
   }
-  .arb-search {
+  .arb-header-right {
     width: 100%;
   }
-  .arb-theme-grid {
-    grid-template-columns: minmax(0, 1fr);
+  .arb-search,
+  .arb-search:focus {
+    flex: 1;
+    width: auto;
   }
-  .arb-catchup-row {
-    grid-template-columns: minmax(100px, 1.2fr) 68px 64px 1fr;
+  .arb-toolbar {
+    padding: 8px 12px;
+    gap: 8px;
   }
-  .arb-catchup-row > :nth-child(4) {
-    display: none;
+  .arb-table thead th,
+  .arb-table tbody td {
+    padding: 6px 8px;
   }
 }

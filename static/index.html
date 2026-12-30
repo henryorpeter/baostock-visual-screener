@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/static/system-health.css?v=3" />
   <link rel="stylesheet" href="/static/board-desk.css?v=7" />
   <link rel="stylesheet" href="/static/news-desk.css?v=4" />
-  <link rel="stylesheet" href="/static/arbitrage-desk.css?v=1" />
+  <link rel="stylesheet" href="/static/arbitrage-desk.css?v=4" />
   <link rel="stylesheet" href="/static/chip-peak.css?v=5" />
   <script src="/static/access.js?v=1" defer></script>
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
@@ -19,9 +19,9 @@
   <script src="/static/review-toolbox.js?v=176" defer></script>
   <script src="/static/market-live.js?v=7" defer></script>
   <script src="/static/system-health.js?v=6" defer></script>
-  <script src="/static/board-desk.js?v=13" defer></script>
+  <script src="/static/board-desk.js?v=14" defer></script>
   <script src="/static/news-desk.js?v=6" defer></script>
-  <script src="/static/arbitrage-desk.js?v=2" defer></script>
+  <script src="/static/arbitrage-desk.js?v=5" defer></script>
   <script src="/static/chip-peak.js?v=7" defer></script>
 </head>
 <body>
@@ -132,11 +132,11 @@
           <svg class="nav-ico" viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><circle cx="9" cy="9.5" r="6" stroke="currentColor" stroke-width="1.5"/><path d="M9 6.5v3.2l2.2 1.3M7 2.5h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
           <span class="nav-label">竞价选股</span>
         </button>
-        <button class="nav-tab" data-view="arbitrage" type="button" title="套利雷达：14:30尾盘套利、龙头涨停同题材补涨、可转债债股联动与双低榜">
+        <button class="nav-tab" data-view="arbitrage" type="button" title="套利雷达：14:30尾盘套利、可转债债股联动与双低榜">
           <svg class="nav-ico" viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="6.2" stroke="currentColor" stroke-width="1.45"/><circle cx="9" cy="9" r="2.7" stroke="currentColor" stroke-width="1.35"/><path d="M9 9l4.2-4.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
           <span class="nav-label">套利雷达</span>
         </button>
-        <button class="nav-tab" data-view="paper" type="button" title="实盘交易：模拟持仓、打板、爱坤战法与龙头主线">
+        <button class="nav-tab" data-view="paper" type="button" title="实盘交易：模拟持仓、打板、尾盘套利与龙头主线">
           <svg class="nav-ico" viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><rect x="2.5" y="4" width="13" height="10.5" rx="1.8" stroke="currentColor" stroke-width="1.5"/><path d="M2.5 7.5h13M11.5 11h2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
           <span class="nav-label">实盘交易</span>
         </button>
@@ -1087,7 +1087,7 @@
         <div class="pt-desk-tabs" id="ptDeskTabs" role="tablist" aria-label="交易模式切换">
           <button class="pt-desk-tab active" data-desk="ordinary" type="button" role="tab" aria-selected="true">普通交易</button>
           <button class="pt-desk-tab" data-desk="board" type="button" role="tab" aria-selected="false">打板</button>
-          <button class="pt-desk-tab" data-desk="tail" type="button" role="tab" aria-selected="false">爱坤战法</button>
+          <button class="pt-desk-tab" data-desk="tail" type="button" role="tab" aria-selected="false">尾盘套利</button>
           <button class="pt-desk-tab" data-desk="leader" type="button" role="tab" aria-selected="false">龙头主线</button>
         </div>
       </header>
@@ -1378,29 +1378,26 @@
   <!-- ==================== VIEW: ARBITRAGE RADAR ==================== -->
   <main class="view" id="view-arbitrage">
     <div class="arb-shell">
-      <div class="arb-topbar">
-        <div class="arb-topbar-left">
-          <div class="arb-mode-tabs" id="arbModeTabs" role="tablist" aria-label="套利雷达模块">
-            <button class="arb-mode-btn active" type="button" role="tab" aria-selected="true" data-arb-tab="tail"><span class="arb-tab-idx">01</span><span>尾盘套利 (14:30)</span></button>
-            <button class="arb-mode-btn" type="button" role="tab" aria-selected="false" data-arb-tab="catchup"><span class="arb-tab-idx">02</span><span>涨停补涨</span></button>
-            <button class="arb-mode-btn" type="button" role="tab" aria-selected="false" data-arb-tab="cbond"><span class="arb-tab-idx">03</span><span>可转债 T+0</span></button>
-          </div>
-          <div class="arb-subcontrols" id="arbSubcontrols"></div>
+      <header class="arb-header">
+        <div class="arb-tabs" id="arbModeTabs" role="tablist" aria-label="套利雷达模块">
+          <button class="arb-tab active" type="button" role="tab" aria-selected="true" data-arb-tab="tail">尾盘套利</button>
+          <button class="arb-tab" type="button" role="tab" aria-selected="false" data-arb-tab="cbond">可转债 T+0</button>
         </div>
-        <div class="arb-topbar-right">
-          <input type="search" id="arbFilterInput" class="arb-search" placeholder="筛选代码 / 简称 / 行业…" aria-label="筛选标的" />
+        <div class="arb-header-right">
+          <input type="search" id="arbFilterInput" class="arb-search" placeholder="搜索代码 / 名称 / 行业" aria-label="筛选标的" />
           <span class="arb-stamp mono" id="arbUpdatedStamp"></span>
-          <button class="btn-ghost" id="btnArbRefresh" type="button">刷新</button>
+          <button class="arb-refresh-btn" id="btnArbRefresh" type="button">刷新</button>
         </div>
-      </div>
+      </header>
 
-      <div class="arb-summary-bar" id="arbSummaryBar">
-        <span class="arb-tip">正在初始化套利雷达…</span>
+      <div class="arb-toolbar">
+        <div class="arb-subcontrols" id="arbSubcontrols"></div>
+        <div class="arb-summary-bar" id="arbSummaryBar"></div>
       </div>
 
       <section class="arb-body" aria-label="套利候选列表">
         <div class="arb-scroll" id="arbScroll">
-          <div class="arb-empty">正在加载套利数据…</div>
+          <div class="arb-empty">正在加载数据…</div>
         </div>
       </section>
     </div>

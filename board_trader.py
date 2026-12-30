@@ -7,6 +7,7 @@ import re
 import threading
 import time
 
+import arbitrage
 import db
 import engine
 import paper_trader as pt
@@ -46,17 +47,17 @@ DEFAULT_DESK_CONFIGS = {
         "initial_cash": 50000.0,
         "max_positions": 2,
         "max_pos_pct": 45.0,
-        "strategies": list(pt.DEFAULT_STRATEGIES),
-        "min_score": 55,
-        "min_amount_yi": 1.0,
-        "use_drawing_filter": True,
-        "buy_start_time": "14:45",
+        "tail_mode": "standard",
+        "min_score": 75,
+        "min_amount_yi": 1.2,
+        "buy_start_time": "14:30",
         "buy_end_time": "14:55",
         "stop_loss_pct": 5.0,
         "profit_activate_pct": 2.0,
         "profit_drawdown_pct": 1.0,
         "exit_time": "14:50",
         "exclude_st": True,
+        "exclude_kcb": False,
         "exclude_gem_star": False,
         "commission_rate": 0.00025,
         "stamp_duty_rate": 0.0005,
@@ -99,7 +100,7 @@ DEFAULT_DESK_CONFIGS = {
     },
 }
 
-_DESK_LABEL = {"board": "打板专用仓", "tail": "爱坤战法独立仓", "leader": "龙头主线独立仓"}
+_DESK_LABEL = {"board": "打板专用仓", "tail": "尾盘套利独立仓", "leader": "龙头主线独立仓"}
 _TIME_RE = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
 
 
@@ -126,8 +127,8 @@ def _normalize_config(desk_id, raw):
     if not isinstance(raw, dict):
         return cfg
     for bk in (
-        "enabled", "skip_one_word", "exclude_st", "exclude_gem_star",
-        "use_drawing_filter", "require_sector_assist", "prewarn_enabled",
+        "enabled", "skip_one_word", "exclude_st", "exclude_kcb", "exclude_gem_star",
+        "require_sector_assist", "prewarn_enabled",
         "ma5_exit_enabled", "use_core_leaders", "use_capacity_leaders",
         "use_trend_midcaps", "use_memory_leaders", "only_mainline_trend", "pause_on_ice_phase",
         "trend_only_on_divergence", "require_vwap_above",
@@ -167,15 +168,12 @@ def _normalize_config(desk_id, raw):
         cfg["buy_start_time"] = _normalize_time(raw.get("buy_start_time"), cfg["buy_start_time"], "09:30", "14:50")
         cfg["buy_end_time"] = _normalize_time(raw.get("buy_end_time"), cfg["buy_end_time"], "09:35", "14:55")
     else:
-        cfg["min_score"] = pt._clamp_int(raw.get("min_score"), cfg["min_score"], 0, 300)
+        cfg["tail_mode"] = "relaxed" if str(raw.get("tail_mode") or "").strip().lower() == "relaxed" else "standard"
+        cfg["min_score"] = pt._clamp_int(raw.get("min_score"), cfg["min_score"], 0, 100)
         cfg["min_amount_yi"] = pt._clamp_float(raw.get("min_amount_yi"), cfg["min_amount_yi"], 0.0, 200.0)
-        cfg["buy_start_time"] = _normalize_time(raw.get("buy_start_time"), cfg["buy_start_time"], "14:30", "14:55")
-        cfg["buy_end_time"] = _normalize_time(raw.get("buy_end_time"), cfg["buy_end_time"], "14:31", "14:56")
+        cfg["buy_start_time"] = _normalize_time(raw.get("buy_start_time"), cfg["buy_start_time"], "14:25", "14:55")
+        cfg["buy_end_time"] = _normalize_time(raw.get("buy_end_time"), cfg["buy_end_time"], "14:26", "14:56")
         cfg["exit_time"] = _normalize_time(raw.get("exit_time"), cfg["exit_time"], "09:30", "14:56")
-        if isinstance(raw.get("strategies"), list):
-            valid = list(dict.fromkeys(s for s in raw["strategies"] if isinstance(s, str) and s in engine.STRATEGIES))
-            if valid:
-                cfg["strategies"] = valid
     if cfg["buy_start_time"] >= cfg["buy_end_time"]:
         cfg["buy_start_time"], cfg["buy_end_time"] = base["buy_start_time"], base["buy_end_time"]
     return cfg
@@ -764,35 +762,60 @@ class IndependentDeskTrader:
     def _tail_candidates(self, cfg, *, refresh=False):
         if not refresh and self._cached_tail_candidates:
             return list(self._cached_tail_candidates)
-        sel_cfg = {
-            **pt.DEFAULT_CONFIG,
-            "strategies": list(cfg.get("strategies") or pt.DEFAULT_STRATEGIES),
-            "min_score": int(cfg.get("min_score", 55)),
-            "min_amount_yi": float(cfg.get("min_amount_yi", 1.0)),
-            "use_drawing_filter": bool(cfg.get("use_drawing_filter", True)),
-            "exclude_st": bool(cfg.get("exclude_st", True)),
-            "exclude_gem_star": bool(cfg.get("exclude_gem_star", False)),
-            "stop_loss_pct": float(cfg.get("stop_loss_pct", 5.0)),
-        }
+        tail_mode = "relaxed" if cfg.get("tail_mode") == "relaxed" else "standard"
+        exclude_gem_star = bool(cfg.get("exclude_gem_star", False))
+        exclude_kcb = bool(cfg.get("exclude_kcb", False)) or exclude_gem_star
+        min_score = float(cfg.get("min_score", 75))
+        min_amt = float(cfg.get("min_amount_yi", 1.2))
         try:
-            res = pt.select_good_stocks(cfg=sel_cfg, live=True, top_n=12)
+            res = arbitrage.fetch_tail_buy_radar(mode=tail_mode, exclude_kcb=exclude_kcb, force=refresh)
         except Exception:
+            logging.warning("尾盘套利候选扫描失败", exc_info=True)
             return list(self._cached_tail_candidates)
+        if not isinstance(res, dict) or not res.get("available"):
+            return list(self._cached_tail_candidates)
+        mode_lbl = "尾盘套利·放宽" if tail_mode == "relaxed" else "尾盘套利·标准"
         items = []
         for it in (res.get("items") or []):
-            if float(it.get("score") or 0) < float(cfg.get("min_score", 55)):
+            code = it.get("code")
+            if not code:
                 continue
+            if exclude_gem_star and _is_gem_star(code):
+                continue
+            sc = float(it.get("score") or 0)
+            amt_yi = float(it.get("amt_yi") or 0)
+            if sc < min_score or amt_yi < min_amt:
+                continue
+            parts = []
+            if it.get("vwap_bias_pct") is not None:
+                vbp = float(it["vwap_bias_pct"])
+                parts.append(f"距均价 {'+' if vbp > 0 else ''}{vbp:.2f}%")
+            if it.get("close_pos_pct") is not None:
+                parts.append(f"收位 {float(it['close_pos_pct']):.0f}%")
+            if it.get("turn") is not None:
+                parts.append(f"换手 {float(it['turn']):.1f}%")
+            if it.get("vol_ratio") is not None:
+                parts.append(f"量比 {float(it['vol_ratio']):.2f}x")
+            parts.append(f"额 {amt_yi:.2f}亿")
+            if it.get("outer_ratio") is not None:
+                parts.append(f"外盘 {float(it['outer_ratio']):.0f}%")
+            qtime = str(it.get("quote_time") or "")
+            qdate = str(it.get("quote_date") or res.get("trade_date") or "")
             items.append({
-                "code": it["code"],
-                "name": it["name"],
-                "tag": it.get("strategy_main") or "尾盘精选",
-                "score": round(float(it.get("score") or 0), 1),
+                "code": code,
+                "name": it.get("name") or code,
+                "tag": mode_lbl,
+                "board": it.get("board") or "主板",
+                "tags": list(it.get("tags") or [])[:3],
+                "score": round(sc, 1),
                 "price": it.get("price"),
                 "pctChg": it.get("pctChg"),
-                "summary": it.get("draw_note") or it.get("reason") or "",
-                "time": str(it.get("quote_ts") or "")[-6:],
-                "quote_asof": str(it.get("quote_ts") or ""),
+                "summary": " · ".join(parts),
+                "time": qtime,
+                "quote_asof": f"{qdate} {qtime}".strip(),
             })
+            if len(items) >= 16:
+                break
         self._cached_tail_candidates = items
         return list(items)
 
@@ -1427,7 +1450,7 @@ class IndependentDeskTrader:
             remaining = [(p, (quotes.get(p["code"]) or {}).get("price") or p["cost_price"]) for p in positions]
             strat = strategy or (
                 "冲板扫货" if self.desk_id == "board"
-                else ("龙头主线" if self.desk_id == "leader" else "爱坤战法")
+                else ("龙头主线" if self.desk_id == "leader" else "尾盘套利")
             )
             rsn = reason or (f"手动模拟{self.label}买入")
             ok, msg, pos = self._buy_one(code, name, score, strat, rsn, cfg, acct, remaining, quotes)
@@ -1735,7 +1758,7 @@ class IndependentDeskTrader:
                         else (
                             f"{cand['tag']} · {cand.get('summary') or '主线龙头信号'}"
                             if self.desk_id == "leader"
-                            else f"爱坤尾盘 · {cand['tag']} · 评分{cand['score']:g}"
+                            else f"尾盘套利 · {cand.get('summary') or cand['tag']} · 评分{cand['score']:g}"
                         )
                     )
                     ok, msg, pos = self._buy_one(
@@ -1888,7 +1911,7 @@ class IndependentDeskTrader:
             "desk_id": self.desk_id,
             "label": self.label,
             "config": cfg,
-            "all_strategies": list(engine.STRATEGIES) if self.desk_id == "tail" else [],
+            "all_strategies": [],
             "sentiment": sentiment,
             "leader_issue": issue,
             "leader_loading": leader_loading,

@@ -1706,18 +1706,6 @@ async def api_arbitrage_tail_buy(request):
     return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 
-async def api_arbitrage_catchup(request):
-    """龙头涨停 → 同题材弹性补涨扫描器。"""
-    force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
-    data = await system_ops.COALESCER.run(
-        ("arb_catchup",),
-        lambda: asyncio.to_thread(arbitrage.fetch_limit_catchup, force=force),
-        ttl_seconds=0.0,
-        bypass=force,
-    )
-    return JSONResponse(data, headers={"Cache-Control": "no-store"})
-
-
 async def api_arbitrage_cbond(request):
     """可转债债股联动 T+0 + 双低轮动榜。"""
     force = str(request.query_params.get("force", "0")).strip().lower() in ("1", "true", "yes")
@@ -2732,7 +2720,6 @@ routes = [
     Route("/api/system/hithink", api_system_hithink_post, methods=["POST"]),
     Route("/api/system/hithink/test", api_system_hithink_test, methods=["POST"]),
     Route("/api/arbitrage/tail-buy", api_arbitrage_tail_buy, methods=["GET"], middleware=_GZIP_FAST),
-    Route("/api/arbitrage/catchup", api_arbitrage_catchup, methods=["GET"], middleware=_GZIP_FAST),
     Route("/api/arbitrage/cbond", api_arbitrage_cbond, methods=["GET"], middleware=_GZIP_FAST),
     Route("/api/news/topics", api_news_topics, methods=["GET"], middleware=_GZIP_FAST),
     Route("/api/news/flash", api_news_flash, methods=["GET"], middleware=_GZIP_FAST),
@@ -2995,6 +2982,10 @@ def run_server(host="127.0.0.1", port=8506, open_browser=False, allowed_hosts=No
             board_trader.get_manager(_did).ensure_background()
         def _startup_warm():
             engine.warm_market_cache()
+            try:
+                arbitrage.warm_caches()
+            except Exception:
+                logging.warning("启动预热套利缓存失败", exc_info=True)
             try:
                 system_ops.auto_backup_personal_data(overwrite_today=False)
             except Exception:

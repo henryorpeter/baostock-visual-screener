@@ -37,15 +37,16 @@ assert.ok(host.innerHTML.includes("模拟打板"), "should render board buy CTA"
 assert.ok(!host.innerHTML.includes("<script>"), "must escape HTML in stock names");
 
 const tailHost = { innerHTML: "" };
-desk.renderSubDesk(tailHost, "tail", { tab: "trades", settingsOpen: true, selectedStrats: new Set(["2560战法"]) }, {
+desk.renderSubDesk(tailHost, "tail", { tab: "trades", settingsOpen: true, selectedStrats: new Set() }, {
   desk_id: "tail",
-  label: "爱坤战法独立仓",
-  all_strategies: ["2560战法", "涨停回马枪策略"],
+  label: "尾盘套利独立仓",
+  all_strategies: [],
   config: {
     enabled: false, initial_cash: 50000, max_positions: 2, max_pos_pct: 45,
-    buy_start_time: "14:45", buy_end_time: "14:55", exit_time: "14:50",
-    profit_activate_pct: 2, profit_drawdown_pct: 1, stop_loss_pct: 5, min_amount_yi: 1,
-    use_drawing_filter: true, exclude_st: true, exclude_gem_star: false, strategies: ["2560战法"],
+    tail_mode: "standard", min_score: 75,
+    buy_start_time: "14:30", buy_end_time: "14:55", exit_time: "14:50",
+    profit_activate_pct: 2, profit_drawdown_pct: 1, stop_loss_pct: 5, min_amount_yi: 1.2,
+    exclude_st: true, exclude_kcb: false, exclude_gem_star: false,
   },
   metrics: {
     initial_cash: 50000, cash: 50000, market_value: 0, total_equity: 50000,
@@ -54,8 +55,8 @@ desk.renderSubDesk(tailHost, "tail", { tab: "trades", settingsOpen: true, select
   },
   positions: [], trades: [], candidates: [], runtime: { running: false, last_run_at: "", last_run_msg: "就绪" },
 });
-assert.ok(tailHost.innerHTML.includes("爱坤战法独立仓"), "should render independent tail desk");
-assert.ok(tailHost.innerHTML.includes("2560战法"), "should render selectable strategies");
+assert.ok(tailHost.innerHTML.includes("尾盘套利独立仓"), "should render independent tail arbitrage desk");
+assert.ok(tailHost.innerHTML.includes('data-f="tail_mode"') && tailHost.innerHTML.includes('data-f="min_score"'), "should render tail arbitrage mode and score controls");
 assert.ok(tailHost.innerHTML.includes("交割单分析"), "should render trade analysis tab");
 
 // Verify 交割单分析 tab, clickable stocks, trade filter, and CSV export helper

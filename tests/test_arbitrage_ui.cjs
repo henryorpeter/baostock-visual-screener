@@ -50,14 +50,11 @@ const mockPayloads = {
       price: 25.1, pctChg: 5.4, vwap_bias_pct: 2.1, close_pos_pct: 93.4,
       turn: 7.2, vol_ratio: 1.31, amt_yi: 3.89, float_cap_yi: 65, outer_ratio: 58.2,
       score: 96, tags: ["站稳均价", "光头强势"],
-    }],
-  },
-  catchup: {
-    available: true, trade_date: "2026-12-29", is_live: false, total_zt: 60, theme_count: 1, updated_at: "14:40:00",
-    groups: [{
-      theme: "网络安全", is_mainline: true, zt_cnt: 13, max_lbc: 4, member_total: 39,
-      leaders: [{ code: "sz.002212", name: "天融信", lbc: 4, board_label: "4板", price: 10.25, amt_yi: 22.7, turn: 19.8 }],
-      catchups: [{ code: "sh.688168", name: "安博通", is_20cm: true, price: 66.1, pctChg: 9.88, dist_limit_pct: 9.2, vwap_bias_pct: 3.1, turn: 8.5, amt_yi: 2.6, float_cap_yi: 30.8, tags: ["20cm弹性", "小盘31亿"] }],
+    }, {
+      code: "sh.688238", name: "和元生物", board: "科创20cm", industry: "医药",
+      price: 11.2, pctChg: 4.5, vwap_bias_pct: 1.8, close_pos_pct: 90.0,
+      turn: 3.9, vol_ratio: 1.26, amt_yi: 1.68, float_cap_yi: 55, outer_ratio: 56.0,
+      score: 92, tags: ["近20日突破"],
     }],
   },
   cbond: {
@@ -97,7 +94,7 @@ const ctx = vm.createContext({
   AbortController,
   fetch: async (url) => {
     fetchCalls.push(url);
-    const data = url.includes("tail-buy") ? mockPayloads.tail : url.includes("catchup") ? mockPayloads.catchup : mockPayloads.cbond;
+    const data = url.includes("tail-buy") ? mockPayloads.tail : mockPayloads.cbond;
     return { ok: true, status: 200, json: async () => data };
   },
 });
@@ -111,9 +108,21 @@ listeners.get("DOMContentLoaded")();
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
   assert.match(makeEl("arbScroll").innerHTML, /银河&lt;磁体&gt;/);
+  assert.match(makeEl("arbScroll").innerHTML, /和元生物/);
   assert.equal(activeIntervals, 1, "盘中实时应启动轮询");
 
-  // 2. Click stock row -> dispatches kr-review-stock event to jump to terminal
+  // 1b. Toggle 排除科创 -> instant client-side filter, ZERO extra network request!
+  const beforeKcbFetches = fetchCalls.length;
+  makeEl("arbSubcontrols")._handlers.click({ target: { closest: (sel) => (sel === "[data-toggle-kcb]" ? {} : null) } });
+  assert.equal(fetchCalls.length, beforeKcbFetches, "排除科创必须在前端 0ms 瞬切，不得发起网络重扫");
+  assert.doesNotMatch(makeEl("arbScroll").innerHTML, /和元生物/);
+  assert.match(makeEl("arbScroll").innerHTML, /银河&lt;磁体&gt;/);
+
+  // 2. Click sortable column header -> sorts cleanly; click row -> dispatches kr-review-stock
+  makeEl("arbScroll")._handlers.click({
+    target: { closest: (sel) => (sel === "th[data-sort]" ? { dataset: { sort: "pctChg" } } : null) },
+  });
+  assert.match(makeEl("arbScroll").innerHTML, /is-sorted/);
   makeEl("arbScroll")._handlers.click({
     target: { closest: (sel) => (sel === "[data-open-code]" ? { dataset: { openCode: "sz.300127", openName: "银河磁体" } } : null) },
   });
@@ -122,15 +131,8 @@ listeners.get("DOMContentLoaded")();
   assert.equal(dispatched[0].detail.code, "sz.300127");
   assert.equal(dispatched[0].detail.name, "银河磁体");
 
-  // 3. Switch to catchup tab
-  makeEl("arbModeTabs")._handlers.click({ target: { closest: () => ({ dataset: { arbTab: "catchup" } }) } });
-  await new Promise((r) => setImmediate(r));
-  await new Promise((r) => setImmediate(r));
-  assert.match(makeEl("arbScroll").innerHTML, /网络安全/);
-  assert.match(makeEl("arbScroll").innerHTML, /安博通/);
-
-  // 4. Switch to cbond tab & double_low sub-tab
-  makeEl("arbModeTabs")._handlers.click({ target: { closest: () => ({ dataset: { arbTab: "cbond" } }) } });
+  // 3. Switch to cbond tab & double_low sub-tab
+  makeEl("arbModeTabs")._handlers.click({ target: { closest: (sel) => (sel === ".arb-tab" ? { dataset: { arbTab: "cbond" } } : null) } });
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
   assert.match(makeEl("arbScroll").innerHTML, /金帝转债/);
@@ -140,13 +142,13 @@ listeners.get("DOMContentLoaded")();
   assert.match(makeEl("arbScroll").innerHTML, /风语转债/);
   assert.match(makeEl("arbScroll").innerHTML, /104\.6/);
 
-  // 5. Filter input
+  // 4. Filter input
   makeEl("arbFilterInput")._handlers.input({ target: { value: "不存在的标的" } });
   assert.match(makeEl("arbScroll").innerHTML, /暂无匹配的可转债标的/);
 
-  // 6. Leave view -> stops polling cleanly
+  // 5. Leave view -> stops polling cleanly
   listeners.get("kr-view-change")({ detail: { view: "terminal" } });
   assert.equal(activeIntervals, 0, "切离套利雷达必须停止轮询");
-  assert.equal(fetchCalls.length, 3);
+  assert.equal(fetchCalls.length, 2);
   console.log("Arbitrage desk UI, kr-review-stock navigation, XSS and polling checks passed");
 })().catch((err) => { console.error(err); process.exitCode = 1; });

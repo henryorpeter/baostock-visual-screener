@@ -1,7 +1,6 @@
 """A-share practical arbitrage & high-edge opportunity engines:
 1. 14:30 Tail-Buy Overnight Arbitrage Radar (尾盘精选雷达)
-2. Limit-Up Leader -> Same-Theme Elastic Catch-Up Scanner (龙头涨停同题材补涨)
-3. Convertible Bond Stock-Bond Linkage T+0 & Double-Low Ranking (可转债债股联动 + 双低榜)
+2. Convertible Bond Stock-Bond Linkage T+0 & Double-Low Ranking (可转债债股联动 + 双低榜)
 """
 
 from collections import OrderedDict
@@ -23,16 +22,22 @@ _CHINA_TZ = sync._CHINA_TZ
 
 _TAIL_LOCK = threading.Lock()
 _TAIL_CACHE = OrderedDict()  # (mode, exclude_kcb) -> (mono, payload)
+_TAIL_FRAME_LOCK = threading.Lock()
+_TAIL_FRAME_CACHE = (0.0, None)  # (mono, frame_dict)
+_TAIL_BG_LOCK = threading.Lock()
+_TAIL_BG_RUNNING = False
 
-_CATCHUP_LOCK = threading.Lock()
-_CATCHUP_CACHE = {}  # "default" -> (mono, payload)
-_THEME_MEM_LOCK = threading.Lock()
-_THEME_MEM_CACHE = OrderedDict()  # theme -> (mono, set[str])
+_PROF_LOCK = threading.Lock()
+_PROF_CACHE = (0.0, {})  # (mono, dict[code, profile])
 
 _CB_CAT_LOCK = threading.Lock()
 _CB_CAT_CACHE = (0.0, [])  # (mono, list[dict])
+_CB_ACTIVE_LOCK = threading.Lock()
+_CB_ACTIVE_CAT = ("", [])  # (trade_date, active_catalog_subset)
 _CB_LIVE_LOCK = threading.Lock()
 _CB_LIVE_CACHE = (0.0, None)  # (mono, payload)
+_CB_BG_LOCK = threading.Lock()
+_CB_BG_RUNNING = False
 
 
 def _is_live_session(now=None):
@@ -333,53 +338,140 @@ def _score_tail_candidates(snaps, hist_map, *, mode="standard", exclude_kcb=Fals
         })
 
     items.sort(key=lambda x: (-x["score"], -x["amt_yi"], x["code"]))
-    return items[:40], scanned
+    return items[:60], scanned
+
+
+def _cached_profile_map(codes):
+    """5 分钟内存缓存全市场行业档案，避免每次 15 秒扫描重复读 5,000+ 行 SQLite。"""
+    global _PROF_CACHE
+    now_m = time.monotonic()
+    with _PROF_LOCK:
+        if _PROF_CACHE[1] and (now_m - _PROF_CACHE[0]) < 300.0:
+            return _PROF_CACHE[1]
+    try:
+        pm = db.stock_profiles_get(list(codes), max_age_days=30) or {}
+    except Exception:
+        pm = {}
+    if pm:
+        with _PROF_LOCK:
+            _PROF_CACHE = (time.monotonic(), pm)
+    return pm
+
+
+def _refresh_tail_frame(force=False):
+    """并发拉取全市场实时快照 + 20 日均线/均量 + 行业档案，供标准/放宽多模式零开销共用。"""
+    global _TAIL_FRAME_CACHE
+    now_dt = sync._quote_now()
+    today_s = now_dt.date().isoformat()
+    codes = sync._leader_universe(today_s)
+    if not codes:
+        return None, "股票池尚未初始化，请先同步基础行情"
+
+    cache_ver = db._cache_version()
+    db_path = str(db.CACHE_DB)
+    # 三路并发：全市场行情(~850ms) 与 20 日历史 SQL(~280ms) + 行业档案(内存 0ms) 重叠执行
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_snaps = pool.submit(sync._leader_quotes, codes, today_s, force)
+        f_hist = pool.submit(_tail_history_stats, db_path, cache_ver, today_s)
+        f_prof = pool.submit(_cached_profile_map, codes)
+        snaps = f_snaps.result() or {}
+        hist_today = f_hist.result() or {}
+        profile_map = f_prof.result() or {}
+
+    if not snaps:
+        return None, "暂未获取到全市场实时快照，请稍后重试"
+
+    dates = [q.get("date") for q in snaps.values() if isinstance(q, dict) and q.get("date")]
+    trade_date = max(dates) if dates else today_s
+    day_snaps = {c: q for c, q in snaps.items() if isinstance(q, dict) and q.get("date") == trade_date}
+    hist_map = hist_today if trade_date == today_s else _tail_history_stats(db_path, cache_ver, trade_date)
+    hot_sectors, _ = _cached_hot_sector_map()
+
+    frame = {
+        "trade_date": trade_date,
+        "day_snaps": day_snaps,
+        "hist_map": hist_map,
+        "profile_map": profile_map,
+        "hot_sectors": hot_sectors,
+    }
+    with _TAIL_FRAME_LOCK:
+        _TAIL_FRAME_CACHE = (time.monotonic(), frame)
+    with _TAIL_LOCK:
+        _TAIL_CACHE.clear()
+    return frame, ""
+
+
+def _kick_tail_bg_refresh():
+    global _TAIL_BG_RUNNING
+    with _TAIL_BG_LOCK:
+        if _TAIL_BG_RUNNING:
+            return
+        _TAIL_BG_RUNNING = True
+
+    def _run():
+        global _TAIL_BG_RUNNING
+        try:
+            _refresh_tail_frame(force=False)
+        except Exception:
+            logging.warning("尾盘后台 SWR 刷新失败", exc_info=True)
+        finally:
+            with _TAIL_BG_LOCK:
+                _TAIL_BG_RUNNING = False
+
+    threading.Thread(target=_run, daemon=True, name="arb-tail-swr").start()
 
 
 def fetch_tail_buy_radar(mode="standard", exclude_kcb=False, force=False):
-    """14:30 尾盘精选雷达：全市场实时扫描隔夜套利高胜率候选池。"""
+    """14:30 尾盘精选雷达：共享全市场快照帧 + 三路并发 + SWR 秒出。"""
     mode = "relaxed" if str(mode).strip().lower() == "relaxed" else "standard"
     exclude_kcb = bool(exclude_kcb)
     cache_key = (mode, exclude_kcb)
     now_mono = time.monotonic()
     ttl = _ttl(15.0, 120.0)
+    swr_max = _ttl(60.0, 600.0)
+
     if not force:
         with _TAIL_LOCK:
             hit = _TAIL_CACHE.get(cache_key)
-            if hit is not None and (now_mono - hit[0]) < ttl:
-                _TAIL_CACHE.move_to_end(cache_key)
-                return hit[1]
+            if hit is not None:
+                age = now_mono - hit[0]
+                if age < ttl:
+                    _TAIL_CACHE.move_to_end(cache_key)
+                    return hit[1]
+                if age < swr_max:
+                    _TAIL_CACHE.move_to_end(cache_key)
+                    _kick_tail_bg_refresh()
+                    return hit[1]
+
+    frame = None
+    if not force:
+        with _TAIL_FRAME_LOCK:
+            f_ts, f_data = _TAIL_FRAME_CACHE
+            if f_data is not None:
+                f_age = now_mono - f_ts
+                if f_age < ttl:
+                    frame = f_data
+                elif f_age < swr_max:
+                    frame = f_data
+                    _kick_tail_bg_refresh()
+
+    if frame is None:
+        frame, err = _refresh_tail_frame(force=force)
+        if frame is None:
+            return {"available": False, "error": err or "暂未获取到全市场实时快照，请稍后重试", "items": []}
 
     now_dt = sync._quote_now()
     today_s = now_dt.date().isoformat()
     hm = now_dt.strftime("%H:%M")
-    codes = sync._leader_universe(today_s)
-    if not codes:
-        return {"available": False, "error": "股票池尚未初始化，请先同步基础行情", "items": []}
-
-    snaps = sync._leader_quotes(codes, today_s, force=force)
-    if not snaps:
-        return {"available": False, "error": "暂未获取到全市场实时快照，请稍后重试", "items": []}
-
-    # 识别实际有效行情日（周末/盘前自动落到最近交易日）
-    dates = [q.get("date") for q in snaps.values() if isinstance(q, dict) and q.get("date")]
-    trade_date = max(dates) if dates else today_s
-    day_snaps = {c: q for c, q in snaps.items() if isinstance(q, dict) and q.get("date") == trade_date}
-
-    hist_map = _tail_history_stats(str(db.CACHE_DB), db._cache_version(), trade_date)
-    hot_sectors, _ = _cached_hot_sector_map()
-    try:
-        profile_map = db.stock_profiles_get(list(day_snaps.keys()), max_age_days=30) or {}
-    except Exception:
-        profile_map = {}
+    trade_date = frame["trade_date"]
 
     items, scanned = _score_tail_candidates(
-        day_snaps,
-        hist_map,
+        frame["day_snaps"],
+        frame["hist_map"],
         mode=mode,
         exclude_kcb=exclude_kcb,
-        hot_sectors=hot_sectors,
-        profile_map=profile_map,
+        hot_sectors=frame["hot_sectors"],
+        profile_map=frame["profile_map"],
     )
 
     is_golden = now_dt.weekday() < 5 and "14:25" <= hm <= "15:00" and trade_date == today_s
@@ -416,243 +508,7 @@ def fetch_tail_buy_radar(mode="standard", exclude_kcb=False, force=False):
     return res
 
 
-# ==================== 2. 龙头涨停 → 同题材弹性补涨 ====================
-
-def _cached_theme_members(themes):
-    """缓存 15 分钟题材成分股，避免盘中高频刷新重复拉取同花顺题材目录。"""
-    if not themes:
-        return {}
-    now_m = time.monotonic()
-    out = {}
-    missing = []
-    with _THEME_MEM_LOCK:
-        for t in themes:
-            hit = _THEME_MEM_CACHE.get(t)
-            if hit is not None and (now_m - hit[0]) < 900.0:
-                _THEME_MEM_CACHE.move_to_end(t)
-                out[t] = hit[1]
-            else:
-                missing.append(t)
-    if missing:
-        fetched = sync._leader_theme_members(missing) or {}
-        with _THEME_MEM_LOCK:
-            for t in missing:
-                mset = fetched.get(t)
-                if mset:
-                    _THEME_MEM_CACHE[t] = (time.monotonic(), set(mset))
-                    _THEME_MEM_CACHE.move_to_end(t)
-                    out[t] = set(mset)
-            while len(_THEME_MEM_CACHE) > 120:
-                _THEME_MEM_CACHE.popitem(last=False)
-    return out
-
-
-def _score_catchup_group(theme_name, leaders_list, member_codes, snaps, active_zt_codes):
-    """纯函数：为单个涨停题材筛选未涨停、小流通盘、放量启动的补涨弹性股。"""
-    candidates = []
-    for code in member_codes:
-        if code in active_zt_codes:
-            continue
-        q = snaps.get(code)
-        if not isinstance(q, dict) or q.get("is_delisted") or str(q.get("isST") or "0") == "1":
-            continue
-        name = str(q.get("name") or "").strip()
-        if "ST" in name.upper() or "退" in name:
-            continue
-
-        px = _finite(q.get("close"))
-        pct = _finite(q.get("pctChg"))
-        turn = _finite(q.get("turn"))
-        amt = _finite(q.get("amount"))
-        lu = _finite(q.get("limit_up"))
-        if None in (px, pct, turn, amt) or px <= 0 or amt <= 0:
-            continue
-        if lu is not None and lu > 0 and px >= lu - 0.005:
-            continue  # 已经封板，不属于补涨候选
-
-        amt_yi = amt / 1e8
-        is20 = _is_20cm(code)
-        if pct < 0.8 or amt_yi < 0.5 or turn < 2.0:
-            continue
-        # 剔除几乎封板只剩 0.8% 空间没有套利赔率的
-        dist_lu = ((lu / px) - 1.0) * 100.0 if (lu is not None and lu > px) else None
-        if dist_lu is not None and dist_lu < 0.8:
-            continue
-
-        vw = _stock_vwap(q)
-        vwap_bias = ((px / vw) - 1.0) * 100.0 if (vw and vw > 0) else 0.0
-        out_r = _outer_ratio(q)
-        float_yi, cap_est = _float_cap_yi(q)
-
-        # 弹性补涨评分（偏好：小中流通盘 + 20cm弹性 + 站稳均价 + 适中涨幅留有冲板空间 + 主动买盘）
-        score = 45.0
-        if is20:
-            score += 12.0
-        if float_yi is not None:
-            if float_yi <= 60.0:
-                score += 15.0
-            elif float_yi <= 150.0:
-                score += 10.0
-            elif float_yi <= 300.0:
-                score += 4.0
-        sweet_lo, sweet_hi = (3.0, 12.5) if is20 else (2.0, 6.8)
-        if sweet_lo <= pct <= sweet_hi:
-            score += 11.0
-        elif pct > sweet_hi:
-            score += 5.0
-        else:
-            score += 4.0
-        if vwap_bias >= 0.0:
-            score += min(9.0, 3.0 + vwap_bias * 2.5)
-        if out_r is not None and out_r >= 52.0:
-            score += min(9.0, (out_r - 50.0) * 0.45)
-        if amt_yi >= 2.0:
-            score += 4.0
-        score = round(min(99.0, score), 1)
-
-        tags = []
-        if is20:
-            tags.append("20cm弹性")
-        if float_yi is not None and float_yi <= 80.0:
-            tags.append(f"小盘{float_yi:.0f}亿")
-        if vwap_bias >= 0.2:
-            tags.append("站稳均价")
-        if out_r is not None and out_r >= 55.0:
-            tags.append("主动抢筹")
-        if dist_lu is not None and dist_lu >= 3.0:
-            tags.append(f"距板+{dist_lu:.1f}%")
-
-        candidates.append({
-            "code": code,
-            "name": name,
-            "theme": theme_name,
-            "board": _board_tag(code),
-            "is_20cm": is20,
-            "price": round(px, 2),
-            "pctChg": round(pct, 2),
-            "dist_limit_pct": round(dist_lu, 1) if dist_lu is not None else None,
-            "vwap_bias_pct": round(vwap_bias, 2),
-            "turn": round(turn, 2),
-            "amt_yi": round(amt_yi, 2),
-            "float_cap_yi": float_yi,
-            "cap_estimated": cap_est,
-            "outer_ratio": round(out_r, 1) if out_r is not None else None,
-            "score": score,
-            "tags": tags[:4],
-        })
-
-    candidates.sort(key=lambda x: (-x["score"], -x["pctChg"], x["code"]))
-    return candidates[:8]
-
-
-def fetch_limit_catchup(force=False):
-    """龙头涨停 → 同题材弹性补涨扫描器。"""
-    now_mono = time.monotonic()
-    ttl = _ttl(15.0, 120.0)
-    if not force:
-        with _CATCHUP_LOCK:
-            hit = _CATCHUP_CACHE.get("default")
-            if hit is not None and (now_mono - hit[0]) < ttl:
-                return hit[1]
-
-    leaders = sync.fetch_market_leaders(force=force, days=5)
-    if not isinstance(leaders, dict) or not leaders.get("items"):
-        return {"available": False, "error": "暂未获取到当日涨停龙头池，请稍后刷新", "groups": [], "top_picks": []}
-
-    trade_date = leaders.get("trade_date") or sync._quote_now().date().isoformat()
-    items = leaders.get("items") or []
-    active_items = [it for it in items if it.get("latest_zt") or it.get("today_zt")]
-    active_zt_codes = {it["code"] for it in active_items if it.get("code")}
-    by_code = {it["code"]: it for it in active_items if it.get("code")}
-
-    # 选取当日有涨停股的前 10 大活跃题材
-    raw_themes = leaders.get("themes") or []
-    selected_themes = []
-    for t in raw_themes:
-        t_name = str(t.get("theme") or "").strip()
-        if not t_name:
-            continue
-        t_leaders = [by_code[c] for c in (t.get("member_codes") or []) if c in by_code]
-        if not t_leaders:
-            continue
-        t_leaders.sort(key=lambda x: (-int(x.get("current_lbc") or 0), -float(x.get("amt_yi") or 0)))
-        selected_themes.append({
-            "theme": t_name,
-            "is_mainline": bool(t.get("is_mainline")),
-            "zt_cnt": len(t_leaders),
-            "max_lbc": max((int(x.get("current_lbc") or 1) for x in t_leaders), default=1),
-            "leaders": t_leaders[:6],
-        })
-    selected_themes.sort(key=lambda x: (-int(x["is_mainline"]), -x["zt_cnt"], -x["max_lbc"], x["theme"]))
-    selected_themes = selected_themes[:10]
-
-    theme_names = [g["theme"] for g in selected_themes]
-    members_map = _cached_theme_members(theme_names)
-
-    # 合并全部题材未涨停成分股，一次并发拉取实时快照
-    need_codes = set()
-    for t_name in theme_names:
-        for c in members_map.get(t_name) or ():
-            if c not in active_zt_codes and re.fullmatch(r"(?:sh\.(?:60|68)|sz\.(?:00|30))\d{4}", c):
-                need_codes.add(c)
-    snaps = sync._leader_quotes(need_codes, trade_date, force=force) if need_codes else {}
-
-    groups = []
-    top_picks = []
-    seen_top = set()
-    for g in selected_themes:
-        t_name = g["theme"]
-        m_codes = members_map.get(t_name) or set()
-        catchups = _score_catchup_group(t_name, g["leaders"], m_codes, snaps, active_zt_codes)
-        leader_briefs = [
-            {
-                "code": it["code"],
-                "name": it.get("name") or it["code"],
-                "lbc": int(it.get("current_lbc") or 1),
-                "board_label": f"{int(it.get('current_lbc') or 1)}板" if int(it.get("current_lbc") or 1) >= 2 else "首板",
-                "price": _round_or_none(it.get("close"), 2),
-                "amt_yi": _round_or_none(it.get("amt_yi"), 2),
-                "turn": _round_or_none(it.get("turn"), 1),
-                "seal_time": it.get("seal_time") or "",
-            }
-            for it in g["leaders"]
-        ]
-        groups.append({
-            "theme": t_name,
-            "is_mainline": g["is_mainline"],
-            "zt_cnt": g["zt_cnt"],
-            "max_lbc": g["max_lbc"],
-            "member_total": len(m_codes),
-            "leaders": leader_briefs,
-            "catchups": catchups,
-        })
-        for cand in catchups[:2]:
-            if cand["code"] not in seen_top:
-                seen_top.add(cand["code"])
-                top_picks.append({
-                    **cand,
-                    "lead_name": leader_briefs[0]["name"] if leader_briefs else "",
-                    "lead_lbc": leader_briefs[0]["board_label"] if leader_briefs else "",
-                })
-
-    groups.sort(key=lambda g: (-int(bool(g["catchups"])), -int(g["is_mainline"]), -g["zt_cnt"], -g["max_lbc"], g["theme"]))
-    top_picks.sort(key=lambda x: (-x["score"], -x["pctChg"]))
-    res = {
-        "available": True,
-        "trade_date": trade_date,
-        "is_live": _is_live_session() and trade_date == sync._quote_now().date().isoformat(),
-        "total_zt": len(active_zt_codes),
-        "theme_count": len(groups),
-        "updated_at": datetime.now(_CHINA_TZ).strftime("%H:%M:%S"),
-        "top_picks": top_picks[:15],
-        "groups": groups,
-    }
-    with _CATCHUP_LOCK:
-        _CATCHUP_CACHE["default"] = (time.monotonic(), res)
-    return res
-
-
-# ==================== 3. 可转债 · 债股联动 T+0 + 双低轮动榜 ====================
+# ==================== 2. 可转债 · 债股联动 T+0 + 双低轮动榜 ====================
 
 def _bond_prefix(bond_code):
     c = str(bond_code or "").strip()
@@ -943,24 +799,24 @@ def _build_cbond_rankings(catalog, bond_snaps, stock_snaps, today_dt):
     }
 
 
-def fetch_cbond_arbitrage(force=False):
-    """可转债债股联动 T+0 + 双低轮动 + 日内活跃三合一实时接口。"""
-    global _CB_LIVE_CACHE
-    now_m = time.monotonic()
-    ttl = _ttl(10.0, 120.0)
-    if not force:
-        with _CB_LIVE_LOCK:
-            if _CB_LIVE_CACHE[1] is not None and (now_m - _CB_LIVE_CACHE[0]) < ttl:
-                return _CB_LIVE_CACHE[1]
-
+def _refresh_cbond_live(force=False):
+    global _CB_LIVE_CACHE, _CB_ACTIVE_CAT
     catalog = _fetch_cbond_catalog(force=False)
     if not catalog:
         return {"available": False, "error": "暂无法获取可转债条款目录，请稍后重试", "linkage": [], "double_low": [], "active": []}
 
-    bond_codes = [m["bond_code"] for m in catalog]
-    stock_codes = list(dict.fromkeys(m["stock_code"] for m in catalog))
+    today_dt = sync._quote_now().date()
+    today_s = today_dt.isoformat()
+    # 同日已剪枝出活跃转债列表时，跳过 240+ 只已强赎僵尸债，双边查询耗时减半
+    query_cat = catalog
+    if not force:
+        with _CB_ACTIVE_LOCK:
+            if _CB_ACTIVE_CAT[0] == today_s and len(_CB_ACTIVE_CAT[1]) >= 100:
+                query_cat = _CB_ACTIVE_CAT[1]
 
-    # 债 + 正股双通道并发拉取，全市场总耗时 ~200-350ms
+    bond_codes = [m["bond_code"] for m in query_cat]
+    stock_codes = list(dict.fromkeys(m["stock_code"] for m in query_cat))
+
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_bonds = pool.submit(_fetch_cb_qt_snapshots, bond_codes)
         f_stocks = pool.submit(sync._fetch_tencent_snapshots, stock_codes, None, (0.0, 1.0), timeout=5, attempts=1, max_pending=6)
@@ -970,14 +826,84 @@ def fetch_cbond_arbitrage(force=False):
     if not bond_snaps:
         return {"available": False, "error": "暂未获取到可转债实时行情，请稍后重试", "linkage": [], "double_low": [], "active": []}
 
-    today_dt = sync._quote_now().date()
-    built = _build_cbond_rankings(catalog, bond_snaps, stock_snaps, today_dt)
+    built = _build_cbond_rankings(query_cat, bond_snaps, stock_snaps, today_dt)
+    # 首次全量识别当日活跃转债后记入剪枝清单
+    latest_date = built["trade_date"]
+    if query_cat is catalog and latest_date:
+        active_set = {
+            code for code, b in bond_snaps.items()
+            if isinstance(b, dict) and b.get("date") == latest_date and (b.get("amt_yi") or 0.0) > 0
+        }
+        pruned = [m for m in catalog if m["bond_code"] in active_set]
+        if len(pruned) >= 100:
+            with _CB_ACTIVE_LOCK:
+                _CB_ACTIVE_CAT = (today_s, pruned)
+
     res = {
         "available": True,
-        "is_live": _is_live_session() and built["trade_date"] == today_dt.isoformat(),
+        "is_live": _is_live_session() and latest_date == today_s,
         "updated_at": datetime.now(_CHINA_TZ).strftime("%H:%M:%S"),
         **built,
     }
     with _CB_LIVE_LOCK:
         _CB_LIVE_CACHE = (time.monotonic(), res)
     return res
+
+
+def _kick_cbond_bg_refresh():
+    global _CB_BG_RUNNING
+    with _CB_BG_LOCK:
+        if _CB_BG_RUNNING:
+            return
+        _CB_BG_RUNNING = True
+
+    def _run():
+        global _CB_BG_RUNNING
+        try:
+            _refresh_cbond_live(force=False)
+        except Exception:
+            logging.warning("可转债后台 SWR 刷新失败", exc_info=True)
+        finally:
+            with _CB_BG_LOCK:
+                _CB_BG_RUNNING = False
+
+    threading.Thread(target=_run, daemon=True, name="arb-cbond-swr").start()
+
+
+def fetch_cbond_arbitrage(force=False):
+    """可转债债股联动 T+0 + 双低轮动 + 日内活跃三合一实时接口（含 SWR 与僵尸债剪枝）。"""
+    now_m = time.monotonic()
+    ttl = _ttl(10.0, 120.0)
+    swr_max = _ttl(60.0, 600.0)
+    if not force:
+        with _CB_LIVE_LOCK:
+            if _CB_LIVE_CACHE[1] is not None:
+                age = now_m - _CB_LIVE_CACHE[0]
+                if age < ttl:
+                    return _CB_LIVE_CACHE[1]
+                if age < swr_max:
+                    _kick_cbond_bg_refresh()
+                    return _CB_LIVE_CACHE[1]
+    return _refresh_cbond_live(force=force)
+
+
+def warm_caches():
+    """启动后后台静默预热可转债目录与尾盘 20 日历史，不阻塞服务启动。"""
+    def _warm_tail_hist():
+        try:
+            today_s = sync._quote_now().date().isoformat()
+            codes = sync._leader_universe(today_s)
+            _tail_history_stats(str(db.CACHE_DB), db._cache_version(), today_s)
+            if codes:
+                _cached_profile_map(codes)
+        except Exception:
+            pass
+
+    def _warm_cb():
+        try:
+            _fetch_cbond_catalog(force=False)
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm_tail_hist, daemon=True, name="arb-warm-tail").start()
+    threading.Thread(target=_warm_cb, daemon=True, name="arb-warm-cb").start()

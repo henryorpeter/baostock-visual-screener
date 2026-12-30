@@ -81,33 +81,6 @@ def test_tail_buy_scoring_filters_and_ranks():
     assert top["vol_ratio"] == 1.5 and top["outer_ratio"] == 60.0 and top["score"] >= 75
 
 
-def test_limit_catchup_group_prioritizes_elastic_unsealed():
-    snaps = {
-        # 已涨停龙头 -> 不得出现在补涨列表
-        "sz.002212": {
-            "close": 11.00, "pctChg": 10.0, "turn": 12.0, "amount": 8e8, "volume": 7.5e7,
-            "limit_up": 11.00, "isST": "0", "is_delisted": False, "name": "龙头股",
-        },
-        # 20cm 小盘补涨弹性股 -> 应排第一
-        "sz.300888": {
-            "close": 21.60, "pctChg": 8.0, "turn": 9.2, "amount": 4.2e8, "volume": 2.0e7,
-            "limit_up": 24.00, "isST": "0", "is_delisted": False, "name": "弹性20cm",
-            "outer_vol": 1.2e7, "inner_vol": 0.8e7, "float_market_cap": 45e8,
-        },
-        # 主板低位跟随股
-        "sh.600500": {
-            "close": 10.30, "pctChg": 3.0, "turn": 4.0, "amount": 2.1e8, "volume": 2.05e7,
-            "limit_up": 11.00, "isST": "0", "is_delisted": False, "name": "主板跟涨",
-            "outer_vol": 1.1e7, "inner_vol": 0.95e7, "float_market_cap": 110e8,
-        },
-    }
-    res = arbitrage._score_catchup_group(
-        "AI安全", [{"code": "sz.002212"}], {"sz.002212", "sz.300888", "sh.600500"}, snaps, {"sz.002212"}
-    )
-    assert [r["code"] for r in res] == ["sz.300888", "sh.600500"]
-    assert res[0]["is_20cm"] is True and res[0]["dist_limit_pct"] > 10.0
-
-
 def test_cbond_rankings_exact_math_and_zombie_filter():
     catalog = [
         {
@@ -161,13 +134,10 @@ def test_cbond_rankings_exact_math_and_zombie_filter():
 
 def test_arbitrage_api_routes(monkeypatch):
     monkeypatch.setattr(arbitrage, "fetch_tail_buy_radar", lambda **kw: {"available": True, "mode": kw["mode"], "items": []})
-    monkeypatch.setattr(arbitrage, "fetch_limit_catchup", lambda **kw: {"available": True, "groups": [], "top_picks": []})
     monkeypatch.setattr(arbitrage, "fetch_cbond_arbitrage", lambda **kw: {"available": True, "linkage": [], "double_low": [], "active": []})
     monkeypatch.setattr(web_server, "_REMOTE_AUTH_DIGEST", None)
 
     st1, d1 = _asgi_get("/api/arbitrage/tail-buy?mode=relaxed&exclude_kcb=1")
-    st2, d2 = _asgi_get("/api/arbitrage/catchup")
     st3, d3 = _asgi_get("/api/arbitrage/cbond")
     assert st1 == 200 and d1["available"] is True and d1["mode"] == "relaxed"
-    assert st2 == 200 and d2["available"] is True
     assert st3 == 200 and d3["available"] is True
