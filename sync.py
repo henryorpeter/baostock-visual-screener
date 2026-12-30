@@ -5851,23 +5851,26 @@ def fetch_stock_intraday_flow(code, force=False, detail=False):
     error = None
     def _get_intraday():
         nonlocal error
-        try:
-            p = _https_json(
-                "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get",
-                {"lmt": 0, "klt": 1, "secid": secid, "fields1": "f1,f2,f3,f7", "fields2": "f51,f52,f53,f54,f55,f56", "ut": "b2884a393a59ad64002292a3e90d46a5"},
-                "https://data.eastmoney.com/", timeout=2.5, retries=1,
-            )
-            d = (p or {}).get("data") or {}
-            if str(d.get("code")) != num or (d.get("market") is not None and str(d["market"]) != secid[0]):
-                error = "东财返回的股票代码不匹配"
-                return "", {"latest": None, "points": []}
-            parsed = _parse_fflow_klines(d.get("klines"), unit_div=1e4)
-            trade_day = (parsed["latest"] or {}).get("date")
-            if trade_day and trade_day <= today and (not trading or trade_day == today):
-                return str(d.get("name") or "").strip(), parsed
-            error = "东财未返回当前交易时段的有效分时点"
-        except Exception as exc:
-            error = f"东财分时接口连接失败（{type(exc).__name__}）"
+        params = {"lmt": 0, "klt": 1, "secid": secid, "fields1": "f1,f2,f3,f7", "fields2": "f51,f52,f53,f54,f55,f56", "ut": "b2884a393a59ad64002292a3e90d46a5"}
+        for host in ("push2", "push2test"):
+            try:
+                p = _https_json(
+                    f"https://{host}.eastmoney.com/api/qt/stock/fflow/kline/get",
+                    params,
+                    "https://data.eastmoney.com/", timeout=2.5, retries=1,
+                )
+                d = (p or {}).get("data") or {}
+                if str(d.get("code")) != num or (d.get("market") is not None and str(d["market"]) != secid[0]):
+                    error = "东财返回的股票代码不匹配"
+                    continue
+                parsed = _parse_fflow_klines(d.get("klines"), unit_div=1e4)
+                trade_day = (parsed["latest"] or {}).get("date")
+                if trade_day and trade_day <= today and (not trading or trade_day == today):
+                    error = None
+                    return str(d.get("name") or "").strip(), parsed
+                error = "东财未返回当前交易时段的有效分时点"
+            except Exception as exc:
+                error = f"东财分时接口连接失败（{type(exc).__name__}）"
         return "", {"latest": None, "points": []}
 
     f_day = _LIVE_POOL.submit(_fetch_em_day_flow, secid, None, 1e4) if detail else None

@@ -9961,7 +9961,7 @@
     const colsEl = $("tfDistCols");
     if (colsEl) {
       let rows = [];
-      let totalIn = null, totalOut = null;
+      let hdr = "";
       if (dist) {
         rows = [
           ["超大", dist.super_in, dist.super_out, "#b91c1c", "#15803d"],
@@ -9969,10 +9969,15 @@
           ["中单", dist.mid_in, dist.mid_out, "#f87171", "#4ade80"],
           ["小单", dist.retail_in, dist.retail_out, "#fca5a5", "#86efac"],
         ];
-        const ins = rows.map((r) => finiteNumber(r[1])).filter((v) => v !== null);
-        const outs = rows.map((r) => finiteNumber(r[2])).filter((v) => v !== null);
-        if (ins.length) totalIn = ins.reduce((a, b) => a + b, 0);
-        if (outs.length) totalOut = outs.reduce((a, b) => a + b, 0);
+        const supIn = finiteNumber(dist.super_in), bigIn = finiteNumber(dist.big_in);
+        const supOut = finiteNumber(dist.super_out), bigOut = finiteNumber(dist.big_out);
+        const mainIn = supIn !== null && bigIn !== null ? supIn + bigIn : null;
+        const mainOut = supOut !== null && bigOut !== null ? supOut + bigOut : null;
+        const mainNet = finiteNumber(dist.main_net) ?? (mainIn !== null && mainOut !== null ? mainIn - mainOut : null);
+        const netCls = mainNet === null ? "" : mainNet >= 0 ? "up" : "down";
+        const netPct = finiteNumber(dist.main_pct) !== null ? ` (${fmtPct(dist.main_pct)})` : "";
+        // 东财四档全量流入恒等于流出（等于总成交额），顶部改示真实分歧的「主力流入 / 主力流出 / 主力净」
+        hdr = `<div class="tf-bidir-totals mono"><span>主力入 <strong class="up">${fmtWanAuto(mainIn)}</strong></span><span>主力净 <strong class="${netCls}">${fmtWanAuto(mainNet, true)}${netPct}</strong></span><span>主力出 <strong class="down">${fmtWanAuto(mainOut)}</strong></span></div>`;
       } else if (ths?.tiers) {
         const t = ths.tiers;
         rows = [
@@ -9980,14 +9985,14 @@
           ["中单", t.mid_in, t.mid_out, "#f87171", "#4ade80"],
           ["小单", t.retail_in, t.retail_out, "#fca5a5", "#86efac"],
         ];
-        totalIn = finiteNumber(ths.total_in);
-        totalOut = finiteNumber(ths.total_out);
+        const totalIn = finiteNumber(ths.total_in);
+        const totalOut = finiteNumber(ths.total_out);
+        hdr = `<div class="tf-bidir-totals mono"><span>流入 <strong class="up">${fmtWanAuto(totalIn)}</strong></span><span>流出 <strong class="down">${fmtWanAuto(totalOut)}</strong></span></div>`;
       }
       if (!rows.length) {
         colsEl.innerHTML = `<div class="tf-sub">暂无成交分布数据</div>`;
       } else {
         const maxVal = Math.max(1, ...rows.flatMap((r) => [Math.abs(finiteNumber(r[1]) || 0), Math.abs(finiteNumber(r[2]) || 0)]));
-        const hdr = `<div class="tf-bidir-totals mono"><span>流入 <strong class="up">${fmtWanAuto(totalIn)}</strong></span><span>流出 <strong class="down">${fmtWanAuto(totalOut)}</strong></span></div>`;
         const body = rows.map(([k, vin, vout, cin, cout]) => {
           const pin = Math.min(100, Math.round((Math.max(0, finiteNumber(vin) || 0) / maxVal) * 100));
           const pout = Math.min(100, Math.round((Math.max(0, finiteNumber(vout) || 0) / maxVal) * 100));
