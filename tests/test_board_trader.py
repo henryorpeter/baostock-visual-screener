@@ -1005,7 +1005,7 @@ def test_tail_desk_uses_tail_arbitrage_engine(isolated_desk_db, monkeypatch):
 
     monkeypatch.setattr(arbitrage, "fetch_tail_buy_radar", fake_radar)
     mgr = bt.get_manager("tail")
-    assert mgr.label == "尾盘套利独立仓"
+    assert mgr.label == "IKUN战法独立仓"
 
     # 1. 默认标准模式 + min_score=75 + min_amount_yi=1.2 -> 命中艾比森与滨化股份，过滤低分样本
     cands = mgr.refresh_candidates()

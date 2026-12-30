@@ -338,7 +338,7 @@
       ? "独立资金打板仓：对接 1 秒异动雷达冲板信号；次日连板继续格局，断板触发止损 / 冲高回落 / 尾盘兑现。模拟记录不代表实盘排队成交结果。"
       : isLeader
         ? "独立资金龙头主线仓：直连「主线龙头」核验池（核心龙头 / 容量中军 / 趋势大票），联动情绪温度控仓，连板格局、跌破 5 日线或回撤止盈。"
-        : "独立资金尾盘套利仓：与普通交易、打板完全隔离；尾盘按站稳均价/日内收高/放量标准布局，次日冲高回落或到点退出。";
+        : "独立资金IKUN战法仓：与普通交易、打板完全隔离；尾盘按站稳均价/日内收高/放量标准布局，次日冲高回落或到点退出。";
 
     const sentPhase = sent && sent.phase ? String(sent.phase) : "";
     const sentTone = sent && sent.phase_tone ? String(sent.phase_tone) : "flat";
@@ -411,11 +411,11 @@
         </div>`
       : `
         <div class="sd-form-grid">
-          <label class="pt-field">${lbl("独立初始资金(元)", "尾盘套利独立本金，与普通交易和打板仓完全隔离。空白仓保存立即生效；已有交易需点「重置本仓」生效。", "l")}<input type="number" data-f="initial_cash" min="10000" max="100000000" step="10000" value="${escHtml(cfg.initial_cash)}" /></label>
+          <label class="pt-field">${lbl("独立初始资金(元)", "IKUN战法独立本金，与普通交易和打板仓完全隔离。空白仓保存立即生效；已有交易需点「重置本仓」生效。", "l")}<input type="number" data-f="initial_cash" min="10000" max="100000000" step="10000" value="${escHtml(cfg.initial_cash)}" /></label>
           <label class="pt-field">${lbl("选股模式", "与套利雷达一致：「标准」严格要求站稳均价、收位≥70%、量比≥1.05、外盘≥50%；「放宽」适度扩大候选池。")}<select data-f="tail_mode"><option value="standard" ${cfg.tail_mode !== "relaxed" ? "selected" : ""}>标准严格</option><option value="relaxed" ${cfg.tail_mode === "relaxed" ? "selected" : ""}>放宽观察</option></select></label>
           <label class="pt-field">${lbl("最低尾盘分", "仅买入尾盘套利综合评分达到该分值的标的（0–100，默认 75）。")}<input type="number" data-f="min_score" min="0" max="100" step="1" value="${escHtml(cfg.min_score ?? 75)}" /></label>
-          <label class="pt-field">${lbl("最大持仓(只)", "尾盘套利独立仓最多同时持有的标的数，满仓后不再新买。")}<input type="number" data-f="max_positions" min="1" max="10" step="1" value="${escHtml(cfg.max_positions)}" /></label>
-          <label class="pt-field">${lbl("单票上限(%)", "单只股票最多使用尾盘套利独立仓总资产的比例。")}<input type="number" data-f="max_pos_pct" min="10" max="100" step="5" value="${escHtml(cfg.max_pos_pct)}" /></label>
+          <label class="pt-field">${lbl("最大持仓(只)", "IKUN战法独立仓最多同时持有的标的数，满仓后不再新买。")}<input type="number" data-f="max_positions" min="1" max="10" step="1" value="${escHtml(cfg.max_positions)}" /></label>
+          <label class="pt-field">${lbl("单票上限(%)", "单只股票最多使用IKUN战法独立仓总资产的比例。")}<input type="number" data-f="max_pos_pct" min="10" max="100" step="5" value="${escHtml(cfg.max_pos_pct)}" /></label>
           <label class="pt-field">${lbl("尾盘开始买入", "尾盘开始自动选股建仓的时间（14:25–14:55，默认 14:30）。")}<input type="text" data-f="buy_start_time" maxlength="5" value="${escHtml(cfg.buy_start_time)}" /></label>
           <label class="pt-field">${lbl("尾盘停止买入", "尾盘截止买入的时间（默认 14:55，避开收盘集合竞价）。")}<input type="text" data-f="buy_end_time" maxlength="5" value="${escHtml(cfg.buy_end_time)}" /></label>
           <label class="pt-field">${lbl("次日最晚退出", "下一交易日若未触发止损或冲高回落，到了该时间（默认 14:50）自动清仓退出，严格执行 T+1 隔日纪律。")}<input type="text" data-f="exit_time" maxlength="5" value="${escHtml(cfg.exit_time)}" /></label>

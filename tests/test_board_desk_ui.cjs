@@ -39,7 +39,7 @@ assert.ok(!host.innerHTML.includes("<script>"), "must escape HTML in stock names
 const tailHost = { innerHTML: "" };
 desk.renderSubDesk(tailHost, "tail", { tab: "trades", settingsOpen: true, selectedStrats: new Set() }, {
   desk_id: "tail",
-  label: "尾盘套利独立仓",
+  label: "IKUN战法独立仓",
   all_strategies: [],
   config: {
     enabled: false, initial_cash: 50000, max_positions: 2, max_pos_pct: 45,
@@ -55,7 +55,7 @@ desk.renderSubDesk(tailHost, "tail", { tab: "trades", settingsOpen: true, select
   },
   positions: [], trades: [], candidates: [], runtime: { running: false, last_run_at: "", last_run_msg: "就绪" },
 });
-assert.ok(tailHost.innerHTML.includes("尾盘套利独立仓"), "should render independent tail arbitrage desk");
+assert.ok(tailHost.innerHTML.includes("IKUN战法独立仓"), "should render independent tail arbitrage desk");
 assert.ok(tailHost.innerHTML.includes('data-f="tail_mode"') && tailHost.innerHTML.includes('data-f="min_score"'), "should render tail arbitrage mode and score controls");
 assert.ok(tailHost.innerHTML.includes("交割单分析"), "should render trade analysis tab");
 

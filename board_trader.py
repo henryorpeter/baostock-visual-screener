@@ -100,7 +100,7 @@ DEFAULT_DESK_CONFIGS = {
     },
 }
 
-_DESK_LABEL = {"board": "打板专用仓", "tail": "尾盘套利独立仓", "leader": "龙头主线独立仓"}
+_DESK_LABEL = {"board": "打板专用仓", "tail": "IKUN战法独立仓", "leader": "龙头主线独立仓"}
 _TIME_RE = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
 
 
