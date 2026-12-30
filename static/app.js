@@ -1115,7 +1115,7 @@
     });
 
     document.addEventListener("click", (e) => {
-      if (!e.target.closest(".popover-anchor") && !e.target.closest("#globalSearchWrap")) {
+      if (!e.target.closest(".popover-anchor") && !e.target.closest("#globalSearchWrap") && !e.target.closest(".flatpickr-calendar")) {
         closeAllPopovers();
       }
     });
