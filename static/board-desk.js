@@ -455,7 +455,7 @@
     const posRows = positions.length
       ? positions
           .map(
-            (p) => `<tr>
+            (p) => `<tr class="sd-data-row">
               <td><strong class="sd-cand-name" data-open-code="${escHtml(p.code)}" data-open-name="${escHtml(p.name)}">${escHtml(p.name)}</strong><div class="sd-sub mono">${escHtml(p.code)} · ${escHtml(p.buy_date)}</div></td>
               <td class="num mono">${escHtml(p.shares)}股<div class="sd-sub">${fmtMoney(p.cost_price)}</div></td>
               <td class="num mono">${fmtMoney(p.current_price)}<div class="sd-sub ${pctCls(p.day_pct)}">${fmtPct(p.day_pct)}</div></td>
@@ -478,7 +478,7 @@
     const tradeRows = filteredTrades.length
       ? filteredTrades
           .map(
-            (t) => `<tr>
+            (t) => `<tr class="sd-data-row">
               <td class="mono">${escHtml(t.trade_date)} ${escHtml(t.trade_time)}</td>
               <td><span class="${t.action === "BUY" ? "up" : "down"}">${t.action === "BUY" ? "买" : "卖"}</span></td>
               <td><strong class="sd-cand-name" data-open-code="${escHtml(t.code)}" data-open-name="${escHtml(t.name)}">${escHtml(t.name)}</strong> <span class="sd-sub mono">${escHtml(t.code)}</span></td>
@@ -511,9 +511,9 @@
       </div>`;
 
     const ledgerHtml = stateObj.tab === "positions"
-      ? `<table class="hot-table pt-table"><thead><tr><th>标的 / 建仓日</th><th class="num">持仓 / 成本</th><th class="num">现价 / 涨跌</th><th class="num">浮动盈亏</th><th>状态 / 依据</th><th class="num">操作</th></tr></thead><tbody>${posRows}</tbody></table>`
+      ? `<table class="hot-table pt-table sd-pos-table"><thead><tr><th>标的 / 建仓日</th><th class="num">持仓 / 成本</th><th class="num">现价 / 涨跌</th><th class="num">浮动盈亏</th><th>状态 / 依据</th><th class="num">操作</th></tr></thead><tbody>${posRows}</tbody></table>`
       : stateObj.tab === "trades"
-        ? `${tradesToolbar}<table class="hot-table pt-table"><thead><tr><th>时间</th><th>方向</th><th>标的</th><th class="num">成交价 / 股数</th><th class="num">金额 / 费用</th><th class="num">净盈亏</th><th>触发原因</th></tr></thead><tbody>${tradeRows}</tbody></table>`
+        ? `${tradesToolbar}<table class="hot-table pt-table sd-trade-table"><thead><tr><th>时间</th><th>方向</th><th>标的</th><th class="num">成交价 / 股数</th><th class="num">金额 / 费用</th><th class="num">净盈亏</th><th>触发原因</th></tr></thead><tbody>${tradeRows}</tbody></table>`
         : renderAnalysisView(data);
 
     const candHtml = candidates.length
