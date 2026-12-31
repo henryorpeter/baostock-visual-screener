@@ -13118,7 +13118,7 @@
               <td class="num mono ${dCls}">
                 <div><strong>${fmtTradePrice(p.current_price)}</strong></div>
                 <div class="pt-cell-sub ${dCls}">${fmtPct(p.day_pct)}</div>
-                <div class="pt-quote-meta${quoteBad ? " is-stale" : ""}" title="${escHtml(quoteTitle)}">${escHtml(quoteLabel)}${quoteTime ? `<br><time datetime="${escHtml(quoteTime.includes(" ") ? quoteTime.replace(" ", "T") + "+08:00" : quoteTime)}">${escHtml(displayTime)}</time>` : ""}</div>
+                <div class="pt-quote-meta${quoteBad ? " is-stale" : ""}" title="${escHtml(quoteTitle)}">${escHtml(quoteLabel)}${quoteTime ? ` <time datetime="${escHtml(quoteTime.includes(" ") ? quoteTime.replace(" ", "T") + "+08:00" : quoteTime)}">${escHtml(displayTime)}</time>` : ""}</div>
               </td>
               <td class="num mono ${uCls}">
                 <div><strong>${fmtYuan(p.unrealized_pnl, true)}</strong></div>
