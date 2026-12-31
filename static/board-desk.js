@@ -65,7 +65,7 @@
       lines.push([
         t.trade_date || "",
         t.trade_time || "",
-        t.action === "BUY" ? "买入" : t.action === "SELL" ? "卖出" : (t.action || ""),
+        ({ BUY: "买入", SELL: "卖出", DIVIDEND: "除权", ADJUST: "校准" })[t.action] || t.action || "",
         t.code || "",
         t.name || "",
         t.price ?? "",
@@ -480,7 +480,7 @@
           .map(
             (t) => `<tr class="sd-data-row">
               <td class="mono">${escHtml(t.trade_date)} ${escHtml(t.trade_time)}</td>
-              <td><span class="${t.action === "BUY" ? "up" : "down"}">${t.action === "BUY" ? "买" : "卖"}</span></td>
+              <td><span class="${t.action === "BUY" ? "up" : "down"}">${({ BUY: "买", SELL: "卖", DIVIDEND: "除权" })[t.action] || escHtml(t.action)}</span></td>
               <td><strong class="sd-cand-name" data-open-code="${escHtml(t.code)}" data-open-name="${escHtml(t.name)}">${escHtml(t.name)}</strong> <span class="sd-sub mono">${escHtml(t.code)}</span></td>
               <td class="num mono">${fmtMoney(t.price)} / ${escHtml(t.shares)}</td>
               <td class="num mono">${fmtMoney(t.amount)}<div class="sd-sub">费 ${fmtMoney(t.fee)}</div></td>

@@ -271,6 +271,7 @@ def test_distribution_uses_one_closed_session_and_no_future_or_weekend_rows(dist
         conn.execute("INSERT INTO stock_names VALUES ('sz.000001', 'test')")
         conn.executemany("INSERT INTO daily(date,code,close,volume,pctChg) VALUES (?, 'sz.000001', 10, 100, ?)",
                          [("2026-12-10", -7), ("2026-12-11", 7), ("2026-12-12", 0), ("2026-12-14", 0)])
+    web.db._setting_set("cache_rev", "2")
     assert status()["distribution"] == {"trade_date": "2026-12-10", "bins": [1] + [0] * 10}
     now = pd.Timestamp("2026-12-12 16:00", tz=web.sync._CHINA_TZ)
     assert status()["distribution"] == {"trade_date": "2026-12-11", "bins": [0] * 10 + [1]}

@@ -477,7 +477,7 @@ def restore_user_backup(payload):
             raise ValueError("交割单记录格式无效")
         code = str(item.get("code") or "").strip()
         action = str(item.get("action") or "").strip().upper()
-        if not _CODE_RE.fullmatch(code) or action not in ("BUY", "SELL"):
+        if not _CODE_RE.fullmatch(code) or action not in ("BUY", "SELL", "DIVIDEND", "ADJUST"):
             raise ValueError(f"交割单代码或方向无效：{code}/{action}")
         trades.append((
             str(item.get("trade_date") or "")[:16],
@@ -488,7 +488,7 @@ def restore_user_backup(payload):
             _finite_num(item.get("price")),
             int(_finite_num(item.get("shares"))),
             _finite_num(item.get("amount")),
-            max(0.0, _finite_num(item.get("fee", 0.0))),
+            _finite_num(item.get("fee", 0.0)) if action == "ADJUST" else max(0.0, _finite_num(item.get("fee", 0.0))),
             _finite_num(item.get("pnl"), allow_none=True),
             _finite_num(item.get("pnl_pct"), allow_none=True),
             str(item.get("strategy") or "")[:120],
@@ -555,7 +555,7 @@ def restore_user_backup(payload):
                 raise ValueError("独立交易台交割单格式无效")
             code = str(item.get("code") or "").strip()
             act = str(item.get("action") or "").upper()
-            if not _CODE_RE.fullmatch(code) or act not in ("BUY", "SELL"):
+            if not _CODE_RE.fullmatch(code) or act not in ("BUY", "SELL", "DIVIDEND"):
                 raise ValueError("独立交易台交割单代码或方向无效")
             desk_trades.append((
                 item["desk_id"], str(item.get("trade_date") or "")[:16], str(item.get("trade_time") or "")[:16],
@@ -683,7 +683,7 @@ def prune_expired_cache(*, keep_days=30, vacuum=True):
         for table, col in prune_specs:
             if table not in existing:
                 continue
-            cur = conn.execute(f"DELETE FROM {table} WHERE {col} < ?", (cutoff_day,))
+            cur = conn.execute(f"DELETE FROM {table} WHERE {col} < ? AND {col} <> ''", (cutoff_day,))
             deleted[table] = int(cur.rowcount or 0)
         try:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")

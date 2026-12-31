@@ -1,7 +1,7 @@
 """SQLite 持久化存储层：日线缓存、股票池字典、自选观察池与应用配置。"""
 from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 import json
 import math
 from pathlib import Path
@@ -398,12 +398,11 @@ def cache_status(force=False):
         cached_rev = _STATUS_CACHE.get("rev")
         snap_gen = _STATUS_CACHE["gen"]
     _init_cache()
-    db_mtime_ns = CACHE_DB.stat().st_mtime_ns if CACHE_DB.exists() else 0
     with connect(timeout=30) as conn:
         conn.execute("BEGIN")
         rev_row = conn.execute("SELECT value FROM app_settings WHERE key='cache_rev'").fetchone()
         named = conn.execute("SELECT COUNT(*) FROM stock_names").fetchone()[0]
-        cur_rev = (CACHE_DB, rev_row[0] if rev_row else "0", int(named or 0), db_mtime_ns)
+        cur_rev = (CACHE_DB, rev_row[0] if rev_row else "0", int(named or 0))
         if not force and cached_data is not None and cached_rev == cur_rev:
             return dict(cached_data)
         rows = conn.execute("SELECT COUNT(*) FROM daily").fetchone()[0]
@@ -489,12 +488,11 @@ def _cache_version():
         cached_key = _STATUS_CACHE.get("ver_key")
         snap_gen = _STATUS_CACHE["gen"]
     _init_cache()
-    db_mtime_ns = CACHE_DB.stat().st_mtime_ns if CACHE_DB.exists() else 0
     with connect(timeout=30) as conn:
         conn.execute("BEGIN")
         rev_row = conn.execute("SELECT value FROM app_settings WHERE key='cache_rev'").fetchone()
         rev_val = rev_row[0] if rev_row else "0"
-        cur_key = (str(CACHE_DB.resolve()), rev_val, db_mtime_ns)
+        cur_key = (str(CACHE_DB.resolve()), rev_val)  # 日线写入都会更新 cache_rev；设置、雷达等写入与行情版本无关
         if cached_ver is not None and cached_key == cur_key:
             with _STATUS_LOCK:
                 if _STATUS_CACHE["gen"] == snap_gen:
@@ -708,6 +706,20 @@ def stock_fundamentals_save(code, financial):
             "INSERT OR REPLACE INTO stock_fundamentals (code, payload_json, updated_at) VALUES (?,?,?)",
             (code, json.dumps(financial or {}, ensure_ascii=False), today_str),
         )
+
+
+def stock_profile_fill_industries(industries):
+    """补齐缺少档案的个股一级行业。updated_at 留空：概念、地域仍按需拉取，不被视为完整档案。"""
+    _init_cache()
+    with connect(timeout=30) as conn:
+        added = conn.executemany(
+            "INSERT INTO stock_profile(code,industries_json,region,concepts_json,themes_json,updated_at) VALUES (?,?,'','[]','[]','') "
+            "ON CONFLICT(code) DO UPDATE SET industries_json=excluded.industries_json "
+            "WHERE stock_profile.updated_at='' AND stock_profile.industries_json<>excluded.industries_json",
+            [(code, json.dumps([name], ensure_ascii=False)) for code, name in industries.items()]).rowcount
+        if added > 0:
+            conn.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES ('cache_rev', ?)", (str(time.time_ns()),))
+    return added
 
 
 def stock_profile_industries_map(codes):
@@ -1188,24 +1200,85 @@ def paper_execute_partial_sell(code, remain_shares, remain_buy_fee, new_stop_los
         )
 
 
-def paper_adjust_position(code, new_cost_price, new_shares, new_stop_loss, new_take_profit, new_cash, note="", expected_cash=None):
-    """单事务校准持仓实盘成交价/股数，同步更新可用现金（带并发乐观锁）与止盈止损位。"""
+def apply_dividend(code, ex_date, cash_per_share, share_ratio, *, desk_id=None):
+    """除权除息日一次性调整持仓：派息入账并冲减成本，送转增加股数，止损/目标/最高价同比例换算。
+
+    总成本按分守恒（除不尽的零头并入买入费用），因此现金、成本与已实现盈亏仍可逐分核对。
+    返回处理说明；同一除权日已处理或持仓不符合登记条件时返回空字符串。"""
+    if not (math.isfinite(cash_per_share) and math.isfinite(share_ratio) and cash_per_share >= 0 and share_ratio >= 0
+            and cash_per_share + share_ratio > 0):
+        raise ValueError("分红送转数据无效")
+    _init_cache()
+    now = datetime.now(_CHINA_TZ)
+    now_s = now.strftime("%Y-%m-%d %H:%M:%S")
+    prefix, scope, args = ("desk", " AND desk_id=?", (desk_id,)) if desk_id else ("paper", "", ())
+    extra = "NULL,''" if desk_id else "take_profit,exit_plan"
+    places = 2 if desk_id else 4
+    with connect(timeout=30) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        pos = conn.execute(f"SELECT name,shares,cost_price,buy_fee,buy_date,buy_strategy,stop_loss,high_water,{extra} "
+                           f"FROM {prefix}_positions WHERE code=?{scope}", (code, *args)).fetchone()
+        if not pos or pos[4] >= ex_date or conn.execute(
+                f"SELECT 1 FROM {prefix}_trades WHERE code=? AND trade_date=? AND action='DIVIDEND'{scope}",
+                (code, ex_date, *args)).fetchone():
+            return ""
+        name, shares, cost, fee, _, strategy, stop, high, target, plan = pos
+        dividend = int((Decimal(str(cash_per_share)) * shares * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+        new_shares = shares + int(Decimal(str(share_ratio)) * shares)
+        basis = _cents(round(cost * shares, 2)) - dividend
+        if basis <= 0:
+            raise ValueError("派息金额超过持仓成本，请人工核对")
+        unit = Decimal(1).scaleb(-places)
+        new_cost = (Decimal(basis) / 100 / new_shares).quantize(unit, rounding=ROUND_DOWN)
+        remainder = basis - _cents(round(float(new_cost) * new_shares, 2))
+
+        def scaled(price, digits=2):
+            return round((price - cash_per_share) / (1 + share_ratio), digits) if price and price > cash_per_share else price
+
+        if plan:
+            data = json.loads(plan)
+            data.update({key: scaled(data[key], 4) for key in ("peak", "last_price") if data.get(key)})
+            plan = json.dumps(data, ensure_ascii=False, sort_keys=True)
+        fields = [new_shares, float(new_cost), (_cents(fee) + remainder) / 100, scaled(stop), scaled(high, 4)]
+        sets = "shares=?,cost_price=?,buy_fee=?,stop_loss=?,high_water=?"
+        if not desk_id:
+            sets += ",take_profit=?,exit_plan=?"
+            fields += [scaled(target), plan]
+        conn.execute(f"UPDATE {prefix}_positions SET {sets} WHERE code=?{scope}", (*fields, code, *args))
+        where = "desk_id=?" if desk_id else "id=1"
+        cash = conn.execute(f"SELECT cash FROM {prefix}_account WHERE {where}", args).fetchone()
+        conn.execute(f"UPDATE {prefix}_account SET cash=?, updated_at=? WHERE {where}",
+                     ((_cents(cash[0]) + dividend) / 100, now_s, *args))
+        parts = ([f"每股派息 {cash_per_share:g} 元，入账 {dividend / 100:.2f} 元（未扣红利税）"] if dividend else []) + (
+            [f"每股送转 {share_ratio:g} 股，{shares}→{new_shares} 股"] if new_shares != shares else [])
+        note = f"{ex_date} 除权除息：" + "；".join(parts) + f"；成本 {cost:g}→{float(new_cost):g}"
+        conn.execute(f"INSERT INTO {prefix}_trades ({'desk_id,' if desk_id else ''}trade_date,trade_time,action,code,name,price,"
+                     f"shares,amount,fee,pnl,pnl_pct,strategy,reason) VALUES ({'?,' if desk_id else ''}?,?,'DIVIDEND',?,?,?,?,?,0,NULL,NULL,?,?)",
+                     (*args, ex_date, now.strftime("%H:%M:%S"), code, name, cash_per_share, new_shares, dividend / 100, strategy, note))
+    return f"{name} {note}"
+
+
+def paper_adjust_position(code, new_cost_price, new_shares, new_stop_loss, new_take_profit, new_cash, note="", expected_cash=None,
+                          new_buy_fee=None):
+    """单事务校准持仓实盘成交价/股数，同步更新费用、可用现金（带并发乐观锁）与止盈止损位，并留下校准记录。"""
     _init_cache()
     now_s = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
     cost_f, cash_f = float(new_cost_price), float(new_cash)
     if (not math.isfinite(cost_f) or cost_f <= 0 or not math.isfinite(cash_f) or cash_f < 0
-            or isinstance(new_shares, bool) or not isinstance(new_shares, int) or new_shares < 100 or new_shares % 100 != 0):
+            or isinstance(new_shares, bool) or not isinstance(new_shares, int) or new_shares < 100):
         raise ValueError("实盘校准的成交价、股数或现金无效")
     with connect(timeout=30) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT buy_reason, high_water, cost_price, shares FROM paper_positions WHERE code=?", (code,)).fetchone()
+        row = conn.execute("SELECT buy_reason, high_water, cost_price, shares, buy_fee, name, buy_strategy FROM paper_positions WHERE code=?", (code,)).fetchone()
         if not row:
             raise ValueError("未找到该持仓，无法校准实盘成本")
         current = conn.execute("SELECT cash FROM paper_account WHERE id=1").fetchone()
         if not current or (expected_cash is not None and _cents(current[0]) != _cents(expected_cash)):
             raise ValueError("账户资金已改变，请刷新后重试")
-        if (round(cost_f, 4) != cost_f or _cents(current[0]) + _cents(round(row[2] * row[3], 2))
-                != _cents(cash_f) + _cents(round(cost_f * new_shares, 2))):
+        fee_f = row[4] if new_buy_fee is None else float(new_buy_fee)
+        old_total, new_total = _cents(round(row[2] * row[3], 2)), _cents(round(cost_f * new_shares, 2))
+        if (round(cost_f, 4) != cost_f or fee_f < 0 or _cents(current[0]) + old_total + _cents(row[4])
+                != _cents(cash_f) + new_total + _cents(fee_f)):
             raise ValueError("校准金额与持仓成本不符，已取消")
         conn.execute("UPDATE paper_account SET cash=?, updated_at=? WHERE id=1", (cash_f, now_s))
         reason = row[0] or ""
@@ -1225,13 +1298,18 @@ def paper_adjust_position(code, new_cost_price, new_shares, new_stop_loss, new_t
             tp_val = round(tp_val, 2)
         hw = max(float(row[1] or cost_f), cost_f)
         conn.execute(
-            "UPDATE paper_positions SET cost_price=?, shares=?, stop_loss=?, take_profit=?, high_water=?, buy_reason=? WHERE code=?",
+            "UPDATE paper_positions SET cost_price=?, shares=?, buy_fee=?, stop_loss=?, take_profit=?, high_water=?, buy_reason=? WHERE code=?",
             (
-                cost_f, int(new_shares),
+                cost_f, int(new_shares), fee_f,
                 sl_val, tp_val,
                 round(hw, 4), reason[:1200], code,
             ),
         )
+        # 金额、费用均为相对原记录的差额：现金变动 = amount - fee。
+        conn.execute("INSERT INTO paper_trades (trade_date,trade_time,action,code,name,price,shares,amount,fee,strategy,reason) "
+                     "VALUES (?,?,'ADJUST',?,?,?,?,?,?,?,?)",
+                     (now_s[:10], now_s[11:], code, row[5], cost_f, int(new_shares), (old_total - new_total) / 100,
+                      (_cents(fee_f) - _cents(row[4])) / 100, row[6], note or "实盘校准"))
 
 
 def paper_update_high_waters(updates):

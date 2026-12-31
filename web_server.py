@@ -83,7 +83,7 @@ _REMOTE_AUTH_FILE = DATA_DIR / ".runtime" / "remote-auth.json"
 _REMOTE_AUTH_DIGEST = None
 _REMOTE_HTTPS_AUTHORITY = None
 _REMOTE_SESSION_SECONDS = 12 * 60 * 60
-_SESSION_EPOCH = 0
+_SESSION_EPOCH = None  # 首次使用时读取已保存值
 _LOGIN_LOCK = threading.Lock()
 _LOGIN_FAILS = {}  # ip -> list[monotonic timestamps]
 _LOGIN_WINDOW_SECONDS = 60.0
@@ -266,7 +266,7 @@ async def api_index(_request):
 def _remote_session_signature(expires, hostname, port):
     # Domain-separate session signing from the raw credential digest and bind to logout epoch.
     signing_key = hmac.new(_REMOTE_AUTH_DIGEST, b"kline-session-key-v1", hashlib.sha256).digest()
-    message = f"kline-login-v2:{_SESSION_EPOCH}:{hostname}:{port}:{expires}".encode("utf-8")
+    message = f"kline-login-v2:{_session_epoch()}:{hostname}:{port}:{expires}".encode("utf-8")
     return hmac.new(signing_key, message, hashlib.sha256).hexdigest()
 
 
@@ -342,9 +342,21 @@ async def api_access_session(_request):
     return JSONResponse({"ok": True})
 
 
+def _session_epoch():
+    """退出登录后旧凭证永久失效，重启服务也不会恢复。"""
+    global _SESSION_EPOCH
+    if _SESSION_EPOCH is None:
+        try:
+            _SESSION_EPOCH = int(db._setting_get("web_session_epoch", "0") or 0)
+        except (ValueError, sqlite3.Error):
+            _SESSION_EPOCH = 0
+    return _SESSION_EPOCH
+
+
 async def api_access_logout(request):
     global _SESSION_EPOCH
-    _SESSION_EPOCH += 1
+    _SESSION_EPOCH = _session_epoch() + 1
+    await asyncio.to_thread(db._setting_set, "web_session_epoch", str(_SESSION_EPOCH))
     secure = request.url.scheme == "https"
     response = JSONResponse({"ok": True})
     response.delete_cookie("kline_access", path="/", secure=secure, httponly=True, samesite="strict")
@@ -516,8 +528,8 @@ def _run_screen_core(body, emit=None):
         return None, ("本地还没有股票列表，请先点击「同步行情」", 400)
 
     limit = min(max_stocks, len(universe))
-    stride = max(1, len(universe) // limit)
-    selected = universe[::stride][:limit]
+    # 等距覆盖整个股票池：整数步长会漏掉代码靠后的股票。
+    selected = [universe[i * len(universe) // limit] for i in range(limit)]
 
     start_dt = pd.Timestamp(start_str).date()
     end_dt = pd.Timestamp(end_str).date()
@@ -591,6 +603,7 @@ def _run_screen_core(body, emit=None):
         window_start=analysis.get("date") or start_str, st_by_code=st_by_code,
         exclude_st=exclude_st, exclude_gem_star=exclude_gem_star, min_amount=min_amount,
         last_bar_complete=analysis.get("mode") != "intraday",
+        volume_fraction=analysis.get("volume_fraction", 1.0), cache_features=not need_live_snaps,
     )
     sparks = scan_stats.pop("sparks", {})
     elapsed = round(time.perf_counter() - started, 3)
@@ -893,33 +906,42 @@ def _cache_analysis_get(code, interval, end_str):
     return None
 
 
+def _pillar_limits(code, name, kdf, base_kline, interval):
+    """逐日涨停判定阈值（比板块涨跌幅限制低 0.5 个百分点），ST 状态优先取当日记录。"""
+    if interval != "日线" or not code or code == "sh.000001":
+        return None
+    flags = {}
+    if "isST" in base_kline.columns:
+        flags = {str(d)[:10]: str(f) for d, f in zip(base_kline["date"], base_kline["isST"])}
+    fallback = "1" if "ST" in str(name).upper() else "0"
+    return np.array([engine._limit_pct_threshold(code, "ST" if flags.get(str(d)[:10], fallback) == "1" else "", str(d)[:10])
+                     for d in kdf["time"]])
+
+
 _KLINE_BUILD_CACHE = OrderedDict()
 _KLINE_BUILD_LOCK = threading.Lock()
 _KLINE_BUILD_MAX = 64
 
 
-def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info, bar_limit=None):
+def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info, bar_limit=None, *, code="", name=""):
     if use_live_ticker and live_info is not None:
         base_kline = _merge_live_bar_into_kline(base_kline, live_info["quote"], interval, already_resampled=use_ext)
+    incomplete = bool(use_live_ticker and live_info is not None and paper_trader._now_cn().strftime("%H:%M") < "15:00")
     # 按输入 DataFrame 指纹做确定性 LRU 缓存，切周期/切股复用 14 项指标与缠论形态计算（绝不返回脏数据）
     cache_key = None
     if base_kline is not None and not base_kline.empty:
-        n_in = len(base_kline)
-        first_row = base_kline.iloc[0]
-        last_row = base_kline.iloc[-1]
+        # 指纹覆盖每一根 K 线：复权只改动中间历史时，首尾相同也不能复用旧图。
+        digest = hashlib.blake2b(digest_size=16)
+        for col in ("open", "high", "low", "close", "volume", "amount", "turn"):
+            if col in base_kline.columns:
+                digest.update(base_kline[col].to_numpy(dtype=np.float64).tobytes())
+        digest.update("|".join(map(str, base_kline["date"])).encode() if "date" in base_kline.columns else b"")
         cache_key = (
             interval,
             bool(use_ext),
             bar_limit,
-            n_in,
-            str(first_row.get("date", "")),
-            str(last_row.get("date", "")),
-            _clean_num(first_row.get("close"), 4),
-            _clean_num(last_row.get("open"), 4),
-            _clean_num(last_row.get("high"), 4),
-            _clean_num(last_row.get("low"), 4),
-            _clean_num(last_row.get("close"), 4),
-            _clean_num(last_row.get("volume"), 0),
+            code, name, incomplete,
+            digest.digest(),
         )
         with _KLINE_BUILD_LOCK:
             hit = _KLINE_BUILD_CACHE.get(cache_key)
@@ -932,7 +954,8 @@ def _build_kline_bars(base_kline, interval, use_ext, use_live_ticker, live_info,
     # 先在全量历史完成 14 项指标预热，再按 bar_limit 裁剪后执行形态与缠论分析，保证画线索引与 bars 严格 1:1 对齐
     if bar_limit is not None and total_count > bar_limit:
         kdf = kdf.iloc[-bar_limit:].reset_index(drop=True)
-    analysis = {} if interval in charts.MINUTE_INTERVALS else patterns.analyze_kline(kdf, interval=interval)
+    analysis = {} if interval in charts.MINUTE_INTERVALS else patterns.analyze_kline(
+        kdf, interval=interval, limit_pcts=_pillar_limits(code, name, kdf, base_kline, interval), last_bar_complete=not incomplete)
     times = kdf["time"].tolist()
     time_labels = kdf["time_label"].tolist() if "time_label" in kdf.columns else None
     n = len(times)
@@ -996,16 +1019,19 @@ async def api_kline(request):
             name = "上证指数"
         q = live_info.get("quote") if isinstance(live_info, dict) else None
         last_b = bars[-1]
-        prev_b = bars[-2] if len(bars) > 1 else None
-        t_open = _clean_num(q["open"], 2) if q else last_b["open"]
-        t_high = _clean_num(q["high"], 2) if q else last_b["high"]
-        t_low = _clean_num(q["low"], 2) if q else last_b["low"]
+        # 没有实时报价时，按最后一个交易日的全部分钟线汇总，昨收取前一交易日最后一根，不能用上一根分钟线。
+        session = str(last_b.get("time_label") or "")[:10]
+        day_bars = [b for b in bars if str(b.get("time_label") or "")[:10] == session]
+        prev_b = bars[-len(day_bars) - 1] if len(day_bars) < len(bars) else None
+        t_open = _clean_num(q["open"], 2) if q else day_bars[0]["open"] if prev_b else None
+        t_high = _clean_num(q["high"], 2) if q else max(b["high"] for b in day_bars)
+        t_low = _clean_num(q["low"], 2) if q else min(b["low"] for b in day_bars)
         t_close = _clean_num(q["close"], 2) if q else last_b["close"]
         t_chg = _clean_num(q["pctChg"], 2) if q else (round((last_b["close"] / prev_b["close"] - 1) * 100, 2) if prev_b and prev_b["close"] else None)
         t_amp = _clean_num(q["amp"], 2) if q else None
         t_turn = _clean_num(q["turn"], 2) if q else None
         t_amt = _clean_num(q["amount"], 0) if q else None
-        t_vol = _clean_num(q["volume"], 0) if q else last_b["volume"]
+        t_vol = _clean_num(q["volume"], 0) if q else sum(b["volume"] or 0 for b in day_bars) if prev_b else None
         wl_codes = {r[0] for r in wl_rows}
         return JSONResponse({
             "code": code,
@@ -1121,7 +1147,9 @@ async def api_kline(request):
         elif aligned and interval == "日线":
             tail = local_frame.loc[local_frame.date > ext_frame.date.iloc[-1], ext_frame.columns]
             if not tail.empty:
+                ext_source = ext_frame.attrs.get("source")
                 ext_frame = pd.concat([ext_frame, tail], ignore_index=True)
+                ext_frame.attrs["source"] = ext_source
                 appended_local = True
         elif not aligned:
             use_ext = False
@@ -1220,7 +1248,8 @@ async def api_kline(request):
     # 全套 14 项指标（不按 180 天截断，保留完整多年历史供左拖/缩放与长周期均线/布林带计算）
     base_kline = ext_frame if use_ext else local_frame
     history_source = "extended+local" if appended_local else ("extended" if use_ext else "local")
-    history_source_label = "腾讯前复权历史 + 本地日线" if appended_local else ("腾讯前复权历史" if use_ext else "本地日线")
+    ext_label = f"{ext_frame.attrs.get('source') or '腾讯'}前复权" if use_ext else ""
+    history_source_label = f"{ext_label}历史 + 本地日线" if appended_local else (f"{ext_label}历史" if use_ext else "本地日线")
     volumes = dict(zip(base_kline.date.dt.strftime("%Y-%m-%d"), base_kline.volume)) if interval == "日线" else {}
     volumes[ticker_date] = _clean_num(latest_vol)
     def _same_cyq_vol(a, b):
@@ -1286,7 +1315,7 @@ async def api_kline(request):
             if turn_days else asyncio.sleep(0, result={})
         )
     (bars, analysis, total_bar_count), wl_rows, daily_stats = await asyncio.gather(
-        asyncio.to_thread(_build_kline_bars, base_kline, interval, use_ext and interval != "年K", use_live_ticker, live_info, bar_limit),
+        asyncio.to_thread(_build_kline_bars, base_kline, interval, use_ext and interval != "年K", use_live_ticker, live_info, bar_limit, code=code, name=name),
         asyncio.to_thread(db.watchlist_load),
         stats_task,
     )
@@ -1366,7 +1395,8 @@ async def api_kline(request):
     ticker_payload = {
         "date": ticker_date,
         "quote_source": "腾讯行情" if use_live_ticker or close_quote else (
-            f"腾讯前复权{interval}快照" if use_ext_ticker and interval != "日线" else ("腾讯前复权历史" if use_ext_ticker else "本地日线")),
+            f"{ext_label or '腾讯前复权'}{interval}快照" if use_ext_ticker and interval != "日线"
+            else (f"{ext_label or '腾讯前复权'}历史" if use_ext_ticker else "本地日线")),
         "change_basis": "quote" if use_live_ticker or close_quote or code == "sh.000001" else "adjusted",
         "no_price_limit": no_price_limit,
         "limits_estimated": bool(t_limit_up and not (use_live_ticker or close_quote)),
@@ -1455,7 +1485,7 @@ async def api_diagnosis(request):
             kdf = charts._resample_kline(local_df, interval, already_resampled=False)
             if kdf is None or kdf.empty:
                 return nm, {}, None
-            ana = patterns.analyze_kline(kdf, interval=interval)
+            ana = patterns.analyze_kline(kdf, interval=interval, limit_pcts=_pillar_limits(code, nm, kdf, local_df, interval))
             last = kdf.iloc[-1]
             prev_c = _clean_num(kdf.iloc[-2]["close"]) if len(kdf) > 1 else None
             pct = (float(last["close"]) / prev_c - 1.0) * 100.0 if prev_c and prev_c > 0 else None
@@ -1515,6 +1545,7 @@ async def api_fiveday(request):
     q = live.get("quote") if isinstance(live, dict) else None
     last_pt = fd["points"][-1]
     prev_close = fd["prev_close"]
+    day_prev = fd["days"][-1].get("prev_close") if fd.get("days") else None  # 当日涨跌幅只能用最后一日的昨收。
     wl_codes = {r[0] for r in wl_rows}
     return JSONResponse({
         "code": code,
@@ -1531,7 +1562,7 @@ async def api_fiveday(request):
             "high": _clean_num(q["high"], 2) if q else None,
             "low": _clean_num(q["low"], 2) if q else None,
             "close": _clean_num(q["close"], 2) if q else last_pt["price"],
-            "pctChg": _clean_num(q["pctChg"], 2) if q else (round((last_pt["price"] / prev_close - 1) * 100, 2) if prev_close else None),
+            "pctChg": _clean_num(q["pctChg"], 2) if q else (round((last_pt["price"] / day_prev - 1) * 100, 2) if day_prev else None),
             "amp": _clean_num(q["amp"], 2) if q else None,
             "turn": _clean_num(q["turn"], 2) if q else None,
             "turn_source": "腾讯行情" if (q and _clean_num(q["turn"]) is not None) else None,

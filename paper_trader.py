@@ -360,6 +360,83 @@ def _execution_quote_error(quote, now, *, max_age_seconds=15):
     return ""
 
 
+def _partial_sell_shares(code, shares, ratio):
+    """分批卖出股数，0 表示不能拆分：主板/创业板按 100 股；科创板每笔至少 200 股、可逐股递增，余股同样保留可单独卖出的数量。"""
+    star = code.startswith(("sh.688", "sh.689"))
+    minimum, step = (200, 1) if star else (100, 100)
+    if shares < minimum * 2:
+        return 0
+    return max(minimum, min((shares - minimum) // step * step, int(shares * float(ratio) / 100 // step) * step))
+
+
+_CORPORATE_ACTIONS = {}  # code -> (查询日期, 事件列表或 None, 失败后重试时刻)
+
+
+def _load_corporate_actions(codes, today):
+    """每只持仓每日查询一次分红送转；失败 5 分钟后重试。须在交易锁外调用。"""
+    due = []
+    for code in codes:
+        day, events, retry_at = _CORPORATE_ACTIONS.get(code, ("", None, 0.))
+        if day != today or events is None and time.monotonic() >= retry_at:
+            due.append(code)
+
+    def load(code):
+        try:
+            return code, sync.fetch_ex_dividends(code)
+        except Exception:
+            return code, None
+    for code, events in (_PROFILE_IO_POOL.map(load, due) if len(due) > 1 else map(load, due)):
+        _CORPORATE_ACTIONS[code] = (today, events, time.monotonic() + 300)
+
+
+def _apply_corporate_actions(positions, today, *, desk_id=None):
+    """返回说明列表；有变动时调用方需重新读取账户与持仓。"""
+    notes = []
+    for p in positions:
+        day, events, _ = _CORPORATE_ACTIONS.get(p["code"], ("", None, 0.))
+        for ex_date, cash, ratio in (events or []) if day == today else []:
+            if p["buy_date"] < ex_date <= today:
+                try:
+                    note = db.apply_dividend(p["code"], ex_date, cash, ratio, desk_id=desk_id)
+                except ValueError as exc:
+                    note = f"{p['name']} 除权调整未完成：{exc}"
+                if note:
+                    notes.append(note)
+    return notes
+
+
+def _suspected_ex_gap(code, quote):
+    """昨收与本地前收不一致且没有查到分红时，返回暂缓卖出的说明。"""
+    reference, today = quote.get("prev_close"), quote["date"]
+    if not _finite(reference) or reference <= 0:
+        return ""
+    day, events, _ = _CORPORATE_ACTIONS.get(code, ("", None, 0.))
+    known = day == today and events is not None
+    if known and any(event[0] == today for event in events):
+        return ""  # 当日除权已查明，成本与止损位已同步换算。
+    with db.connect() as conn:
+        row = conn.execute("SELECT date,close FROM daily WHERE code=? AND date<? AND volume>0 ORDER BY date DESC LIMIT 1",
+                           (code, today)).fetchone()
+    if not row or not _finite(row[1]) or row[1] <= 0 or abs(reference - row[1]) / row[1] <= 0.015:
+        return ""
+    # 本地日线没有更新到前一交易日时，价差只说明数据陈旧，不能据此压住真实止损。
+    if known and len(pd.bdate_range(row[0], today)) != 2:
+        return ""
+    return f"疑似除权除息（昨收 {reference:.2f} ≠ 前日收盘 {row[1]:.2f}），请核实复权"
+
+
+def _held_quote_error(quote, now, check=None):
+    """持仓估值可用性：盘中须为有效实时价，收盘后须为当日收盘价；停牌股按交易所确认的前收估值。"""
+    if quote and quote.get("suspended") and quote.get("date") == now.date().isoformat() and _finite(quote.get("price")) and quote["price"] > 0:
+        return ""
+    if not _paper_session_error(now):
+        return (check or _execution_quote_error)(quote, now)
+    if now.strftime("%H:%M") >= "15:00" and quote and _finite(quote.get("price")) and quote["price"] > 0 \
+            and _valuation_quote_status(quote, now)["quote_status"] == "closed":
+        return ""
+    return "缺少当日收盘报价"
+
+
 def _valuation_quote_status(quote, now):
     """Describe the actual quote time; market breaks do not make an old tick live."""
     meta = {"quote_source": (quote or {}).get("source") or "持仓成本",
@@ -1356,6 +1433,7 @@ def _select_same_session(cfg, as_of_date, live, top_n, version):
         exclude_gem_star=bool(c.get("exclude_gem_star", False)),
         min_amount=float(c.get("min_amount_yi", 1.0)),
         last_bar_complete=analysis.get("mode") != "intraday",
+        volume_fraction=analysis.get("volume_fraction", 1.0), cache_features=not live,
     )
     if raw_df is None or raw_df.empty:
         _cancel_live_futures()
@@ -1914,6 +1992,10 @@ class PaperTradingManager:
 
     def __init__(self):
         # ponytail: serialize the shared account; separate locks only with separate cash ledgers.
+        self._closing_equity_day = ""
+        self._bench_base = ("", None)
+        self._bench_retry_at = 0.0
+        self._buy_cycles = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -2002,6 +2084,7 @@ class PaperTradingManager:
             capital = get_config()["initial_cash"] if initial_cash is None else initial_cash
             capital = save_config({"initial_cash": capital})["initial_cash"]
             db.paper_account_reset(capital)
+            self._closing_equity_day = ""
             db._setting_set("paper_picks_display", "")
             db._setting_set("paper_confirm_streaks", "")
             self._last_picks = self._picks_key = None
@@ -2036,6 +2119,17 @@ class PaperTradingManager:
         except Exception:
             pass
 
+    def _buy_cycle(self, mode):
+        try:
+            self.run_cycle(manual=False, allow_buy=True, mode=mode)
+        except Exception as exc:
+            with self._lock:
+                if mode == "tail":
+                    self._tail_runtime = {"last_run_at": _now_cn().strftime("%H:%M:%S"), "last_run_msg": f"爱坤巡检异常：{exc}"}
+                else:
+                    self._last_run_msg = f"普通巡检异常：{exc}"
+            logging.exception("%s 选股建仓失败，将在下一轮重试", mode)
+
     def _loop(self):
         while not self._stop.is_set():
             interval = 60.
@@ -2048,7 +2142,9 @@ class PaperTradingManager:
                     now_dt = _now_cn()
                     hm = now_dt.strftime("%H:%M")
                     in_session = not _paper_session_error(now_dt)
-                    if in_session:
+                    if not in_session:
+                        self.record_closing_equity()
+                    else:
                         held = db.paper_positions_load()
                         has_ord_pos = any(not p.get("exit_plan") for p in held)
                         # 有持仓时 2 秒极速盯盘止盈止损（仅拉持仓股轻量报价），空仓维持原节奏省资源
@@ -2088,7 +2184,14 @@ class PaperTradingManager:
                                 else:
                                     continue
                             try:
-                                self.run_cycle(manual=False, allow_buy=allow_buy, mode=mode)
+                                scanning = self._buy_cycles.get(mode)
+                                if allow_buy and held and not (scanning and scanning.is_alive()):
+                                    # 有持仓时选股在独立线程进行，本线程继续按 2 秒节奏盯止盈止损。
+                                    self._buy_cycles[mode] = threading.Thread(
+                                        target=self._buy_cycle, args=(mode,), name=f"paper-buy-{mode}", daemon=True)
+                                    self._buy_cycles[mode].start()
+                                else:
+                                    self.run_cycle(manual=False, allow_buy=allow_buy and not held, mode=mode)
                             except Exception as exc:
                                 with self._lock:
                                     if mode == "tail":
@@ -2349,10 +2452,32 @@ class PaperTradingManager:
                 self._picks_at = time.monotonic()
             return res
 
+    def record_closing_equity(self):
+        """收盘后用当日收盘价覆盖盘中净值，每日成功一次。"""
+        now = _now_cn()
+        today = now.date().isoformat()
+        if self._closing_equity_day == today or now.weekday() >= 5 or now.strftime("%H:%M") < "15:01":
+            return False
+        index = sync.fetch_index_quote("sh.000001") or {}
+        if index.get("date") != today:
+            return False  # 工作日休市不新增净值。
+        codes = [p["code"] for p in db.paper_positions_load()]
+        _load_corporate_actions(codes, today)
+        with self._lock:
+            initial = get_config()["initial_cash"]
+            _apply_corporate_actions(db.paper_positions_load(), today)
+            acct, positions = db.paper_account_get(initial), db.paper_positions_load()
+            quotes = self._latest_prices_for([p["code"] for p in positions], live=True)
+            pairs = [(p, (quotes.get(p["code"]) or {}).get("price")) for p in positions]
+            if self._record_equity_snapshot(acct["cash"], pairs, acct["initial_cash"], today, quotes):
+                self._closing_equity_day = today
+                return True
+        return False
+
     def _record_equity_snapshot(self, cash, pos_px_pairs, initial_cash, eq_day, quotes):
         now = _now_cn()
         if eq_day != now.date().isoformat() or any(
-                _execution_quote_error(quotes.get(p["code"]), now)
+                _held_quote_error(quotes.get(p["code"]), now)
                 or not _finite(px) or px != quotes[p["code"]]["price"] for p, px in pos_px_pairs):
             return False
         mv = round(sum(p["shares"] * px for p, px in pos_px_pairs), 2)
@@ -2556,10 +2681,16 @@ class PaperTradingManager:
                     new_shares = int(real_shares)
                 except (TypeError, ValueError, OverflowError):
                     return False, "实盘股数必须为整数"
-            if new_shares < 100 or new_shares % 100 != 0:
+            if code.startswith(("sh.688", "sh.689")):
+                if new_shares < 200 and new_shares != old_shares:
+                    return False, "科创板实盘股数至少 200 股"
+            elif new_shares != old_shares and (new_shares < 100 or new_shares % 100 != 0):
                 return False, "实盘股数需为 100 股整数倍"
             old_cost = float(pos["cost_price"])
-            delta = round(new_shares * rp - old_shares * old_cost, 2)
+            old_total, new_total, old_fee = round(old_shares * old_cost, 2), round(new_shares * rp, 2), float(pos["buy_fee"])
+            # 减仓后的买入费用已按股数分摊，只随股数缩放；完整持仓按校准后的成交额重新计费。
+            new_fee = round(old_fee * new_shares / old_shares, 2) if pos.get("partial_sold") else calc_buy_fee(new_total, cfg)
+            delta = round(new_total + new_fee - old_total - old_fee, 2)
             new_cash = round(float(acct["cash"]) - delta, 2)
             if new_cash < 0:
                 return False, f"校准后所需资金增加 ¥{delta:,.2f}，超过当前可用现金 ¥{acct['cash']:,.2f}"
@@ -2578,7 +2709,7 @@ class PaperTradingManager:
                 new_tp = pos.get("take_profit")
             note = f"实盘校准 {old_cost:.4f}→{rp:.4f}" + (f" ({old_shares}→{new_shares}股)" if new_shares != old_shares else "")
             try:
-                db.paper_adjust_position(code, rp, new_shares, new_sl, new_tp, new_cash, note=note, expected_cash=float(acct["cash"]))
+                db.paper_adjust_position(code, rp, new_shares, new_sl, new_tp, new_cash, note=note, expected_cash=float(acct["cash"]), new_buy_fee=new_fee)
             except ValueError as exc:
                 return False, str(exc)
             with self._valuation_lock:
@@ -2597,6 +2728,8 @@ class PaperTradingManager:
         """Each mode manages its own holdings, with one lock and a shared cash/position budget."""
         if mode not in ("ordinary", "tail"):
             raise ValueError("无效执行模式")
+        if not _paper_session_error(_now_cn()):
+            _load_corporate_actions([p["code"] for p in db.paper_positions_load()], _now_cn().date().isoformat())
         with self._lock:
             cfg = get_config()
             tail_enabled = bool(cfg.get("tail_nextday_enabled"))
@@ -2624,7 +2757,9 @@ class PaperTradingManager:
             positions = db.paper_positions_load()
             now_dt = _now_cn()
             today_s = now_dt.strftime("%Y-%m-%d")
-            actions = []
+            actions = _apply_corporate_actions(positions, today_s)
+            if actions:
+                acct, positions = db.paper_account_get(cfg["initial_cash"]), db.paper_positions_load()
             sold_events = []
             bought_events = []
 
@@ -2674,26 +2809,7 @@ class PaperTradingManager:
                 sell_reason = ""
                 partial_sell = False
                 if p["stop_loss"] and cur_px <= p["stop_loss"]:
-                    ex_gap = False
-                    q_prev = q.get("prev_close") if q else None
-                    if _finite(q_prev) and float(q_prev) > 0:
-                        try:
-                            with db.connect() as conn:
-                                prev_row = conn.execute(
-                                    "SELECT close FROM daily WHERE code=? AND date<? ORDER BY date DESC LIMIT 1",
-                                    (p["code"], trade_day),
-                                ).fetchone()
-                            if prev_row and _finite(prev_row[0]) and float(prev_row[0]) > 0:
-                                last_close = float(prev_row[0])
-                                if abs(float(q_prev) - last_close) / last_close > 0.015:
-                                    ex_gap = True
-                                    actions.append(
-                                        f"跳过{p['name']}止损：疑似除权除息（昨收 {float(q_prev):.2f} ≠ 前日收盘 {last_close:.2f}），请核实复权"
-                                    )
-                        except Exception:
-                            pass
-                    if not ex_gap:
-                        sell_reason = f"触发止损位 {p['stop_loss']:.2f}"
+                    sell_reason = f"触发止损位 {p['stop_loss']:.2f}"
                 elif p.get("exit_plan"):
                     sell_reason = tail_reason
                 else:
@@ -2701,7 +2817,8 @@ class PaperTradingManager:
                     trail_px = _pct_price(p["high_water"], -cfg["trailing_drop_pct"])
                     if p["high_water"] >= act_px and cur_px <= trail_px:
                         sell_reason = f"触发移动止盈（最高 {p['high_water']:.2f} 回撤 {cfg['trailing_drop_pct']:.1f}%）"
-                    elif (cfg.get("partial_tp_enabled") and not p.get("partial_sold") and p["shares"] >= 200
+                    elif (cfg.get("partial_tp_enabled") and not p.get("partial_sold")
+                          and _partial_sell_shares(p["code"], p["shares"], cfg["partial_tp_ratio"])
                           and cur_px >= _pct_price(p["cost_price"], cfg["partial_tp_pct"])):
                         partial_sell = True
                         sell_reason = f"分批止盈（浮盈达 {cfg['partial_tp_pct']:g}%，减仓 {cfg['partial_tp_ratio']:g}% 并上移保本损）"
@@ -2709,6 +2826,12 @@ class PaperTradingManager:
                         sell_reason = f"触及画线目标阻力位 {p['take_profit']:.2f} 止盈"
                     elif int(cfg["max_hold_days"]) > 0 and _count_trade_days_between(p["buy_date"], trade_day, current_session=True) >= int(cfg["max_hold_days"]):
                         sell_reason = f"持仓满 {cfg['max_hold_days']} 个交易日轮动离场"
+
+                # 除权未查明时，下跌类退出可能只是价格口径变化；到点、到期退出不受影响。
+                gap = _suspected_ex_gap(p["code"], q) if sell_reason.startswith(("触发止损位", "触发移动止盈", "尾盘隔日：已观察峰值")) else ""
+                if gap:
+                    actions.append(f"跳过{p['name']}止损：{gap}")
+                    sell_reason = ""
 
                 if sell_reason and q and is_limit_down(p["code"], p["name"], q["pctChg"], price=cur_px,
                                                        limit_down_px=q.get("limit_down"), trade_date=q.get("date"),
@@ -2725,7 +2848,7 @@ class PaperTradingManager:
                         continue
                     exec_px = max(_slippage_price(cur_px, -float(cfg["slippage_bps"])), q["limit_down"])
                     if partial_sell:
-                        sell_sh = max(100, min(p["shares"] - 100, int((p["shares"] * float(cfg["partial_tp_ratio"]) / 100.0) // 100) * 100))
+                        sell_sh = _partial_sell_shares(p["code"], p["shares"], cfg["partial_tp_ratio"])
                         rem_sh = p["shares"] - sell_sh
                         amt = round(sell_sh * exec_px, 2)
                         fee = calc_sell_fee(amt, cfg)
@@ -2823,7 +2946,23 @@ class PaperTradingManager:
                     self._confirm_streaks = self._load_confirm_streaks(today_s)
                 previous_streaks, self._confirm_streaks = self._confirm_streaks, {}
             if allow_buy and slots_free > 0:
-                picks_res = select_good_stocks(cfg=cfg, live=True, top_n=12)
+                # 全市场扫描需数秒：期间释放交易锁，让止盈止损巡检与手动卖出照常执行。
+                revision = self._configuration_revision
+                self._lock.release()
+                try:
+                    picks_res = select_good_stocks(cfg=cfg, live=True, top_n=12)
+                finally:
+                    self._lock.acquire()
+                if revision != self._configuration_revision:
+                    picks_res = {**picks_res, "stale": True, "summary": "精选期间交易设置或账户已改变，本轮不建仓"}
+                # 扫描期间可能已有卖出或校准，预算与名额一律按最新账本计算。
+                marks = {p["code"]: px for p, px in remaining}
+                acct = db.paper_account_get(cfg["initial_cash"])
+                cash = acct["cash"]
+                remaining = [(p, marks.get(p["code"], p["cost_price"])) for p in db.paper_positions_load()]
+                held_codes = {p["code"] for p, _ in remaining}
+                slots_free = _mode_quota(cfg, cash, remaining, mode=mode, tail_enabled=tail_enabled)["slots_free"]
+                valuation_quotes = {}
                 if picks_res.get("stale"):
                     actions.append(picks_res["summary"])
                 elif tail:
@@ -3065,6 +3204,30 @@ class PaperTradingManager:
                 self._last_run_at, self._last_run_msg = done_at, done_msg
             return {"actions": actions, "message": done_msg, "updated_at": done_at}
 
+    def _benchmark_base(self, first_day):
+        """账户首日前一交易日的上证收盘；后台取得后永久保存，未就绪时沿用首日收盘。"""
+        if self._bench_base[0] == first_day:
+            return self._bench_base[1]
+        try:
+            saved = json.loads(db._setting_get("paper_benchmark_base", "") or "{}")
+        except ValueError:
+            saved = {}
+        if saved.get("day") == first_day and _finite(saved.get("close")) and saved["close"] > 0:
+            self._bench_base = (first_day, float(saved["close"]))
+            return self._bench_base[1]
+        if time.monotonic() >= self._bench_retry_at:
+            self._bench_retry_at = time.monotonic() + 600
+
+            def load():
+                try:
+                    frame = sync.fetch_kline_history("sh.000001")
+                    prior = frame.loc[pd.to_datetime(frame["date"]) < pd.Timestamp(first_day), "close"]
+                    db._setting_set("paper_benchmark_base", json.dumps({"day": first_day, "close": float(prior.iloc[-1])}))
+                except Exception:
+                    logging.warning("上证基准起点暂不可用，稍后重试", exc_info=True)
+            _PROFILE_IO_POOL.submit(load)
+        return None
+
     def get_state(self, with_live_quotes=True):
         cfg = get_config()
         db.paper_account_get(cfg["initial_cash"])
@@ -3171,8 +3334,8 @@ class PaperTradingManager:
                 bc = row.get("benchmark_close")
                 if row["day"] not in idx_map and _finite(bc) and float(bc) > 0:
                     idx_map[row["day"]] = float(bc)
-            base_idx = None
-            last_idx = None
+            # 首日收益从期初资金算起，基准也须从首日前一交易日收盘算起。
+            base_idx = last_idx = self._benchmark_base(days[0])
             for row in equity:
                 v = idx_map.get(row["day"])
                 if v is not None:
@@ -3236,7 +3399,8 @@ def _replay_exit_signal(p, c, op_px, hi_px, lo_px, cl_px, held_days, *, opening=
     trail_active = confirmed_hw >= _pct_price(p["cost_price"], c["trailing_activate_pct"])
     trail_reason = f"移动止盈（最高 {confirmed_hw:.2f} 回撤 {c['trailing_drop_pct']:.1f}%）"
     part_px = _pct_price(p["cost_price"], c.get("partial_tp_pct", 6.0))
-    can_partial = c.get("partial_tp_enabled") and not p.get("partial_sold") and p["shares"] >= 200
+    can_partial = (c.get("partial_tp_enabled") and not p.get("partial_sold")
+                   and _partial_sell_shares(p.get("code", ""), p["shares"], c["partial_tp_ratio"]) > 0)
     part_reason = f"分批止盈（浮盈达 {c['partial_tp_pct']:g}%，减仓 {c['partial_tp_ratio']:g}% 并上移保本损）"
     target_px = p["take_profit"] if p["take_profit"] else None
     target_reason = f"触及画线目标阻力位 {p['take_profit']:.2f}" if target_px else ""
@@ -3484,6 +3648,9 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
                 if _board_entry_error(op_px, upper, lower):
                     rejections["涨跌停价格缺失或越界"] += 1
                     continue
+                if c.get("block_limit_up_buy") and op_px >= upper - .00501:
+                    rejections["开盘涨停，按设置不买入"] += 1
+                    continue
                 frame = frames[code]
                 if str(frame[0][idx-1]) != cand["signal_date"]:
                     continue
@@ -3545,8 +3712,7 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
                     break
                 if is_limit_down(code, rule_name, None, price=raw_px, limit_down_px=lower, trade_date=day_s):
                     break
-                sell_sh = (max(100, min(p["shares"] - 100, int((p["shares"] * float(c["partial_tp_ratio"]) / 100.0) // 100) * 100))
-                           if is_partial else p["shares"])
+                sell_sh = _partial_sell_shares(code, p["shares"], c["partial_tp_ratio"]) if is_partial else p["shares"]
                 exec_px = max(_slippage_price(raw_px, -float(c["slippage_bps"])), lower)
                 amt = round(sell_sh * exec_px, 2)
                 fee = calc_sell_fee(amt, c)
@@ -3825,7 +3991,7 @@ def _run_backtest_cached(days, config_json, db_path, version, newest):
         "rejections": dict(rejections),
         "data_warnings": ["日线近似回放：收盘选股，次日09:30模拟买入；未还原自动交易的盘中买入时段。",
                           "按当前可用股票范围回放，未包含完整历史退市股票；使用前复权日线模拟成交。",
-                          "按所选策略积分排序，使用配置的单股仓位、费用与整手预算；盘中人气、资金、强势板块、分时均价、冲高回落和多轮确认未参与回放。",
+                          "按所选策略积分排序，使用配置的单股仓位、费用与整手预算；盘中人气、资金、强势板块、同概念持仓上限、分时均价、冲高回落和多轮确认未参与回放。",
                           "日线无法确认高低价出现的先后，盘中同时满足止盈止损时优先保护退出；盘中减仓后，仅按可确认的后续价格检查余仓，可能遗漏当日回撤。",
                           "胜率按每笔卖出统计，包含分批减仓；盈亏比为平均盈利金额除以平均亏损金额，不代表买入赚钱的概率。",
                           "参考价为触发价按分取整；模拟价已计入滑点，可能超出当日价格范围。滑点成本不重复扣款，日线无法确认排队成交或盘中触发时刻。"]

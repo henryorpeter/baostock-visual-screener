@@ -235,7 +235,7 @@ def _board_limit_ratio(code, name="", trade_date=None):
     """沪深主板风险警示股自2026-07-06从5%改为10%；历史按交易日适用。"""
     if str(code).startswith("bj."):
         return 0.30
-    if str(code).startswith(("sh.688", "sh.689", "sz.300", "sz.301")):
+    if str(code).startswith(("sh.688", "sh.689", "sz.300", "sz.301", "sz.302")):
         return 0.20
     day = str(trade_date)[:10] if trade_date is not None else datetime.now(_CHINA_TZ).date().isoformat()
     if "ST" in str(name or "").upper() and day < "2026-07-06":
@@ -477,7 +477,7 @@ def _tonghuashun_stock_list():
             response.text, re.S,
         ):
             name = unescape(re.sub(r"<.*?>", "", name)).strip()
-            if code.startswith(("000", "001", "002", "003", "300", "301")):
+            if code.startswith(("000", "001", "002", "003", "300", "301", "302")):
                 market = "sz"
             elif code.startswith(("600", "601", "603", "605", "688", "689")):
                 market = "sh"
@@ -498,7 +498,7 @@ def _tencent_stock_list():
     """用腾讯批量实时报价并发核验候选代码并极速构建全市场股票列表。"""
     ranges = [(600000, 600999), (601000, 601999), (603000, 603999),
               (605000, 605999), (688000, 689999), (0, 3999),
-              (300000, 301999)]
+              (300000, 302999)]
     codes = []
     for first, last in ranges:
         codes.extend(f"{n:06d}" for n in range(first, last + 1))
@@ -575,7 +575,7 @@ def _fetch_stock_list(day):
 
     if frame.empty:
         return frame, actual_day, source
-    frame = frame[frame.code.str.match(r"^(sh\.(600|601|603|605|688|689)|sz\.(000|001|002|003|300|301))\d{3}$")].copy()
+    frame = frame[frame.code.str.match(r"^(sh\.(600|601|603|605|688|689)|sz\.(000|001|002|003|300|301|302))\d{3}$")].copy()
     return frame, actual_day, source
 
 
@@ -816,6 +816,7 @@ def fetch_kline_history(code, interval="日线", end_str=None, max_bars=None):
                     ht_df = ht_df.sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
                     if not ht_df.empty:
                         base_df = ht_df
+                        base_df.attrs["source"] = "同花顺"
                         if want_bars is not None and len(ht_df) >= want_bars:
                             cache_key = fast_key
             except Exception:
@@ -886,10 +887,13 @@ def fetch_kline_history(code, interval="日线", end_str=None, max_bars=None):
             if df.empty:
                 return None
             base_df = df
+            base_df.attrs["source"] = "腾讯"
         except Exception:
             base_df = None
         if base_df is None:
             base_df = _fetch_eastmoney_kline_history(code, interval, end_str)
+            if base_df is not None:
+                base_df.attrs["source"] = "东方财富"
         if base_df is None:
             with _KLINE_EXT_LOCK:
                 _KLINE_EXT_OFFLINE_UNTIL = time.monotonic() + 15.0
@@ -1449,7 +1453,8 @@ def _auction_intraday(code, include_auction, now_dt):
     cutoff = min(now_dt, now_dt.replace(hour=9, minute=29, second=59))
     if not _is_auction_quote(stamp, cutoff) or (snapshot or {}).get("code") != code:
         snapshot = None
-    auction = fetch_intraday_auction_curve(code, today) if include_auction else []
+    # 逐笔接口不带日期：没有当日报价佐证时（如工作日休市），不能把上一交易日曲线当成今日竞价。
+    auction = fetch_intraday_auction_curve(code, today) if include_auction and (snapshot or _probe_snapshot_date() == today) else []
     price = (snapshot or {}).get("price")
     previous = (snapshot or {}).get("prev_close") or (auction[-1].get("prev_close") if auction else None)
     quote_time = (snapshot or {}).get("quote_time", "")
@@ -1555,7 +1560,7 @@ def fetch_minute_kline(code, interval="60分", count=320):
                     "high": hi,
                     "low": lo,
                     "close": cl,
-                    "volume": vol_lots * 100.0,
+                    "volume": vol_lots * _tx_vol_mult(symbol),
                 })
             if recs:
                 df = pd.DataFrame(recs).drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
@@ -1671,7 +1676,7 @@ def fetch_fiveday_minute(code):
                 continue
             if price <= 0:
                 continue
-            cum_shares = cum_lots * 100.0
+            cum_shares = cum_lots * _tx_vol_mult(symbol)
             delta_shares = max(0.0, cum_shares - prev_cum_vol)
             prev_cum_vol = max(prev_cum_vol, cum_shares)
             if cum_amt is not None and cum_amt > 0 and cum_shares > 0 and code != "sh.000001":
@@ -2191,6 +2196,30 @@ def _fetch_sina_index_quote(code="sh.000001"):
     }
 
 
+def fetch_ex_dividends(code):
+    """已实施分红送转：[(除权除息日, 每股派息, 每股送转)]，按日期升序；请求失败抛出异常，不当作没有分红。"""
+    market, symbol = code.split(".")
+    payload = _https_json("https://datacenter.eastmoney.com/securities/api/data/v1/get", {
+        "reportName": "RPT_SHAREBONUS_DET", "columns": "SECUCODE,EX_DIVIDEND_DATE,PRETAX_BONUS_RMB,BONUS_RATIO,IT_RATIO",
+        "filter": f'(SECUCODE="{symbol}.{market.upper()}")', "sortColumns": "EX_DIVIDEND_DATE", "sortTypes": "-1",
+        "pageNumber": 1, "pageSize": 20, "source": "HSF10", "client": "PC",
+    }, "https://emweb.securities.eastmoney.com/", timeout=4, retries=1)
+    result = payload.get("result")
+    if result is None:
+        if payload.get("code") == 9201:  # 数据中心明确返回“数据为空”：从未分红。
+            return []
+        raise RuntimeError("分红送转接口未返回有效数据")
+    events = []
+    for row in result["data"]:
+        day = str(row.get("EX_DIVIDEND_DATE") or "")[:10]
+        if row.get("SECUCODE") != f"{symbol}.{market.upper()}" or not _valid_market_date(day, "2100-12-31"):
+            continue
+        cash, bonus, transfer = (float(row.get(k) or 0) / 10 for k in ("PRETAX_BONUS_RMB", "BONUS_RATIO", "IT_RATIO"))
+        if cash + bonus + transfer > 0:
+            events.append((day, round(cash, 6), round(bonus + transfer, 6)))
+    return sorted(events)
+
+
 def fetch_index_quote(code="sh.000001"):
     """按需拉取大盘指数（默认上证指数 sh.000001）实时快照，3 秒内存缓存，失败返回 None。"""
     global _INDEX_OFFLINE_UNTIL
@@ -2557,6 +2586,35 @@ def fetch_kline_daily_stats(code, days, latest_volume=None):
     return result
 
 
+def _fill_public_turnover(code, frame, end):
+    """同花顺历史线的 turnover 是成交额而非换手率：按成交量独立核验后，用东财/同花顺公开日线补齐缺失的换手率。"""
+    if frame is None or frame.empty or "turn" not in frame.columns or "volume" not in frame.columns:
+        return frame
+    dates = pd.to_datetime(frame["date"]).dt.strftime("%Y-%m-%d")
+    missing = frame["turn"].isna() & dates.le(str(end)[:10])
+    if not missing.any():
+        return frame
+    expected = {d: float(v) for d, v, flag in zip(dates, frame["volume"], missing) if flag and pd.notna(v) and v > 0}
+    if not expected:
+        return frame
+    try:
+        stats = fetch_kline_daily_stats(code, set(expected), latest_volume=expected)
+    except Exception:
+        return frame
+    if not stats:
+        return frame
+    out = frame.copy()
+    turn = pd.to_numeric(dates.map(lambda d: stats[d][0] if d in stats else None), errors="coerce")
+    source = dates.map(lambda d: stats[d][1] if d in stats else None)
+    amount = pd.to_numeric(dates.map(lambda d: stats[d][2] if d in stats else None), errors="coerce")
+    out.loc[missing, "turn"] = turn[missing]
+    out.loc[missing, "turn_source"] = source[missing]
+    if "amount" in out.columns:
+        fill_amt = missing & out["amount"].isna() & amount.notna()
+        out.loc[fill_amt, "amount"] = amount[fill_amt]
+    return out
+
+
 def _history_sina(code, start, end, name=""):
     """新浪财经前复权日线备用源（独立于东财/腾讯，成交量单位为股，叠加 qfq.js 前复权因子）。"""
     market, symbol = code.split(".")
@@ -2659,10 +2717,102 @@ def _history_sina(code, start, end, name=""):
         frame = _sanitize_ohlcv(frame.dropna(subset=["close"])).sort_values("date")
     return frame
 
+def _history_frames_agree(left, right):
+    """两个独立历史源是否逐日一致：交易日集合相同，成交量（允许腾讯按手取整的差异）与收盘价吻合。"""
+    if left is None or right is None or left.empty or right.empty:
+        return False
+    cols = ("date", "close", "volume")
+    if any(c not in left.columns or c not in right.columns for c in cols):
+        return False
+    a = left.loc[pd.to_numeric(left["volume"], errors="coerce") > 0, list(cols)].copy()
+    b = right.loc[pd.to_numeric(right["volume"], errors="coerce") > 0, list(cols)].copy()
+    if len(a) < 2 or len(a) != len(b):
+        return False
+    a["date"] = pd.to_datetime(a["date"]).dt.strftime("%Y-%m-%d")
+    b["date"] = pd.to_datetime(b["date"]).dt.strftime("%Y-%m-%d")
+    a = a.sort_values("date").reset_index(drop=True)
+    b = b.sort_values("date").reset_index(drop=True)
+    if not a["date"].equals(b["date"]):
+        return False
+    va = pd.to_numeric(a["volume"], errors="coerce").to_numpy(float)
+    vb = pd.to_numeric(b["volume"], errors="coerce").to_numpy(float)
+    ca = pd.to_numeric(a["close"], errors="coerce").to_numpy(float)
+    cb = pd.to_numeric(b["close"], errors="coerce").to_numpy(float)
+    if not (np.isfinite(va).all() and np.isfinite(vb).all() and np.isfinite(ca).all() and np.isfinite(cb).all()):
+        return False
+    if not np.all((np.abs(va - vb) <= 50) | (np.abs(va - vb) <= np.maximum(va, vb) * 0.001)):
+        return False
+    # 前复权基准与舍入位数不同时绝对价会有微小差异（腾讯两位小数），相对误差不得超过 1%。
+    return bool(np.all(np.abs(ca - cb) <= np.maximum(0.00501, np.minimum(np.abs(ca), np.abs(cb)) * 0.01)))
+
+
+def _consensus_history(code, name, start, end):
+    """旧缓存与单一历史源冲突时的独立核验：Baostock 与新浪（均精确到分）优先，
+    两者不可用时由腾讯作为第二票；只有两个来源逐日一致才返回共识行情，否则返回 None。"""
+    frames = {}
+    if _baostock_allowed():
+        try:
+            frames["baostock"] = _query(lambda: _history(code, start, end))
+        except Exception:
+            _mark_baostock_down()
+    try:
+        frames["sina"] = _history_sina(code, start, end, name=name)
+    except Exception:
+        pass
+    pair = None
+    if "baostock" in frames and "sina" in frames:
+        if _history_frames_agree(frames["baostock"], frames["sina"]):
+            pair = ("baostock", "sina")
+    elif len(frames) == 1:
+        try:
+            frames["tencent"] = _history_http(code, start, end, name=name)
+        except Exception:
+            pass
+    if pair is None:
+        for a, b in (("baostock", "tencent"), ("sina", "tencent")):
+            if a in frames and b in frames and _history_frames_agree(frames[a], frames[b]):
+                pair = (a, b)
+                break
+    if pair is None:
+        return None
+    frame = frames[pair[0]].copy()
+    frame["date"] = pd.to_datetime(frame["date"])
+    frame = frame.loc[pd.to_numeric(frame["volume"], errors="coerce") > 0].sort_values("date")
+    return None if frame.empty else frame
+
+
+def _dated_st_map(code, start, end):
+    """Baostock 官方逐日风险警示状态（仅取日期与 isST 两列）。"""
+    result = bs.query_history_k_data_plus(code, "date,isST", start_date=start, end_date=end, frequency="d", adjustflag="2")
+    frame = _rows(result)
+    if frame.empty:
+        return {}
+    return {str(d)[:10]: ("1" if str(v) == "1" else "0") for d, v in zip(frame["date"], frame["isST"]) if str(v) in ("0", "1")}
+
+
+def _correct_constant_st(code, frame):
+    """非 Baostock 历史源只带“今日是否 ST”，不能把今日状态套用到整个回补区间：
+    在 ST 涨跌幅限制更窄的交易日，涨跌幅明显超出该限制即可证明当日并非 ST。"""
+    if frame is None or frame.empty or "isST" not in frame.columns or "pctChg" not in frame.columns:
+        return frame
+    mask = frame["isST"].astype(str).eq("1")
+    if not mask.any():
+        return frame
+    dates = pd.to_datetime(frame["date"]).dt.strftime("%Y-%m-%d")
+    st_ratio = dates.map(lambda d: _board_limit_ratio(code, "ST", d)).astype(float)
+    norm_ratio = dates.map(lambda d: _board_limit_ratio(code, "", d)).astype(float)
+    pct = pd.to_numeric(frame["pctChg"], errors="coerce").abs()
+    flip = mask & st_ratio.lt(norm_ratio) & pct.gt(st_ratio * 100 + 0.6)
+    if flip.any():
+        frame = frame.copy()
+        frame.loc[flip, "isST"] = "0"
+    return frame
+
+
 
 
 # 旧版股票池按 -1/-1 排除了正常交易的新股。升级后仅在首次同步刷新，后续复用七天缓存。
-_UNIVERSE_RULE_VERSION = "qt-status-v2"
+_UNIVERSE_RULE_VERSION = "qt-status-v3-302"
 _UNIVERSE_REFRESH_LOCK = threading.Lock()
 
 
@@ -2723,6 +2873,22 @@ def _index_days(rows, through, *, require_volume=False):
     return days
 
 
+def _sina_index_days(end_str):
+    """新浪上证指数日线：腾讯行情节点全部不可用时，独立核验交易日历的备用来源。"""
+    try:
+        resp = _http_session().get(
+            "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData",
+            params={"symbol": "sh000001", "scale": "240", "ma": "no", "datalen": "40"},
+            headers={"Referer": "https://finance.sina.com.cn/"}, timeout=6,
+        )
+        resp.raise_for_status()
+        bars = [b for b in resp.json() if isinstance(b, dict)]
+        return sorted(_index_days(
+            [(str(b.get("day"))[:10], None, None, None, None, b.get("volume")) for b in bars], end_str))
+    except Exception:
+        return []
+
+
 def _recent_trade_days(end_str, now=None, require_remote=False):
     """查询截止 end_str 的最近已收盘交易日及前一交易日（未满15:00排除当日盘中未收盘Bar）。"""
     if not _valid_market_date(end_str, "2100-12-31", weekdays=False):
@@ -2739,6 +2905,9 @@ def _recent_trade_days(end_str, now=None, require_remote=False):
         days = sorted(_index_days(rows, end_str))
     except Exception:
         days = []
+
+    if not days:
+        days = _sina_index_days(end_str)
 
     if require_remote and not days:
         raise RuntimeError("未取得独立交易日历，不能确认盘中分析的历史基准日")
@@ -2763,6 +2932,9 @@ def _recent_trade_days(end_str, now=None, require_remote=False):
         except Exception:
             pass
         days = sorted(local_days)
+        # 本地日历可能整日缺失；中间隔着工作日时无法证明两天相邻，不提供“前一日”，改走逐只历史回补。
+        if len(days) >= 2 and len(pd.bdate_range(days[-2], days[-1])) != 2:
+            days = days[-1:]
 
     if not days and _baostock_allowed():
         try:
@@ -2822,6 +2994,11 @@ def _closed_snapshot(snap, day):
     parsed = _quote_stamp(stamp)
     return (parsed is not None and parsed.date().isoformat() == snap.get("date") == day
             and stamp[8:12] >= "1500")
+
+
+def _unlisted_snapshot(code, snap, day):
+    return (bool(snap) and snap.get("code") == code and snap.get("date") == day and snap.get("status") == "U"
+            and snap.get("volume") == 0 and snap.get("amount") == 0)
 
 
 def _inactive_snapshot(code, snap, day):
@@ -3341,7 +3518,9 @@ def update_cache(codes, start, end, progress):
     if probe_tasks:
         probe_snaps = _fetch_tencent_snapshots(probe_tasks, progress=None)
         close_proofs.update({c: probe_snaps[c] for c, _ in probe_tasks if _valid_close(c, probe_snaps.get(c))})
-        inactive_codes = {c for c, _ in probe_tasks if _inactive_snapshot(c, probe_snaps.get(c), effective_end)}
+        # 未上市代码（状态 U、全天零量额）永远不会产生日线：计为跳过而不是同步失败。
+        inactive_codes = {c for c, _ in probe_tasks if _inactive_snapshot(c, probe_snaps.get(c), effective_end)
+                          or (_unlisted_snapshot(c, probe_snaps.get(c), effective_end) and not state.get(c, (None,))[1])}
         if inactive_codes:
             backfill_tasks = [t for t in backfill_tasks if t[0] not in inactive_codes]
             confirmed_halts.update(inactive_codes & continuing_halts)
@@ -3358,6 +3537,12 @@ def update_cache(codes, start, end, progress):
             return
         try:
             db._cache_write(pd.concat(frames, ignore_index=True))
+            stale = [(c, d) for fr in frames for c in fr["code"].unique() for d in stale_days.pop(c, ())]
+            if stale:
+                with db.connect(timeout=30) as conn:
+                    conn.executemany("DELETE FROM daily WHERE code=? AND date=?", stale)
+                    conn.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES ('cache_rev', ?)", (str(time.time_ns()),))
+                db._invalidate_status_cache()
         except ValueError:
             for fr in frames:
                 try:
@@ -3369,6 +3554,7 @@ def update_cache(codes, start, end, progress):
                         successful.discard(c_val)
                         changed.discard(c_val)
 
+    st_check, stale_days, repair_quota = [], {}, [40]
     # 2. 连接池并发历史回补：东方财富 -> 腾讯 fqkline -> 新浪前复权 三级 HTTP 容灾，每 100 只批量写库
     if backfill_tasks:
         em_lock = threading.Lock()
@@ -3452,6 +3638,7 @@ def update_cache(codes, start, end, progress):
                 try:
                     raw_ht = hithink.fetch_daily_history_df(code, fetch_start, effective_end, name=name)
                     if raw_ht is not None and not raw_ht.empty:
+                        raw_ht = _fill_public_turnover(code, raw_ht, effective_end)
                         return _checked_history(code, fetch_start, raw_ht)
                 except Exception:
                     pass
@@ -3531,8 +3718,73 @@ def update_cache(codes, start, end, progress):
                 with em_lock:
                     ex_div_count += 1
 
+        def _consensus_repair(task):
+            """本地缓存与各历史源冲突时，须两个独立来源逐日一致才整段替换；原有行在新行写入成功后才清理。"""
+            code, name, _ = task
+            first = state[code][0]
+            with em_lock:
+                if not first or first > effective_end or repair_quota[0] <= 0:
+                    return None
+                repair_quota[0] -= 1
+            full_start = min(start, first)
+            frame = _consensus_history(code, name, full_start, effective_end)
+            if frame is None or frame["date"].min() > pd.Timestamp(first):
+                return None
+            with db.connect(timeout=30) as conn:
+                old = {day: (volume, pct, st) for day, volume, pct, st in conn.execute(
+                    "SELECT date,volume,pctChg,isST FROM daily WHERE code=? AND volume>0 AND date BETWEEN ? AND ?",
+                    (code, full_start, effective_end))}
+            days = frame["date"].dt.strftime("%Y-%m-%d")
+            ratios = [volume / old[day][0] for day, volume in zip(days, frame["volume"]) if day in old]
+            if all(abs(r - 1) <= .005 for r in ratios):
+                # 旧成交量只差盘后定价等零头：仍须通过与单一来源相同的收盘、断点和完整性核验。
+                frame, _ = _checked_history(code, full_start, frame)
+            elif sum(not .1 < r < 10 for r in ratios) >= 3:
+                # 多日成交量相差十倍以上，说明旧行来自异常行情源，其日期和断点都不能作为依据。
+                if frame["date"].max() == pd.Timestamp(effective_end):
+                    proof = close_proofs.get(code)
+                    bar = frame.iloc[-1]
+                    if proof and (abs(bar["close"] - proof["close"]) > .00501
+                                  or not _same_daily_volume(float(bar["volume"]), proof["volume"])):
+                        return None
+                else:
+                    snap = _fetch_tencent_snapshots([(code, name)], timeout=6, attempts=1).get(code) or {}
+                    if snap.get("code") != code or snap.get("status") not in ("S", "D"):
+                        return None
+                stale_days[code] = sorted(set(old).difference(days))
+            else:
+                return None
+            if not frame.get("turn_source", pd.Series(dtype=object)).eq("Baostock").all():
+                # 只有 Baostock 带逐日 ST 和官方涨跌幅；其他来源不得覆盖已有记录。
+                frame = frame.copy()
+                keep = days.isin(old)
+                frame.loc[keep, "isST"] = days[keep].map(lambda d: old[d][2])
+                if code not in stale_days:
+                    frame.loc[keep, "pctChg"] = days[keep].map(lambda d: old[d][1]).fillna(frame.loc[keep, "pctChg"])
+            return frame
+
+        def _st_dates_to_verify(code, frame):
+            """历史源只给出今日是否 ST。新增历史较长或涉及 ST 时，按日核验。"""
+            if frame.empty or frame.get("turn_source", pd.Series(dtype=object)).eq("Baostock").all():
+                return []
+            first, last = state[code][:2]
+            days = [d for d in frame["date"].dt.strftime("%Y-%m-%d")
+                    if d < effective_end and not (first and first <= d <= last)]
+            return days if len(days) > 10 or days and frame["isST"].astype(str).eq("1").any() else []
+
         def _fetch_one_backfill(task):
-            return _check_adjustment(task, _fetch_history(task), _fetch_history)
+            code = task[0]
+            try:
+                frame = _check_adjustment(task, _fetch_history(task), _fetch_history)
+            except Exception:
+                frame = _consensus_repair(task)
+                if frame is None:
+                    raise
+            pending = _st_dates_to_verify(code, frame)
+            if pending:
+                st_check.append((code, pending))
+                frame = _correct_constant_st(code, frame)
+            return frame
 
         batch_frames = []
         with ThreadPoolExecutor(max_workers=10) as pool:
@@ -3644,7 +3896,6 @@ def update_cache(codes, start, end, progress):
                     progress.progress(0.96 + 0.04 * (i / max(1, tot_rem)), text=f"补齐残余标的 {i}/{tot_rem}")
             if batch and not timed_out.is_set():
                 _flush_frames(batch)
-
         def _run_bs():
             try:
                 _query(fetch_baostock)
@@ -3665,6 +3916,31 @@ def update_cache(codes, start, end, progress):
             for c_ok in bs_ok:
                 failures.pop(c_ok, None)
             failures.update(bs_fail)
+
+    # 回补的历史行不能沿用“今日是否 ST”，按 Baostock 逐日状态校正；单只约 0.05 秒，超出预算则保留推断值。
+    if st_check and _baostock_allowed():
+        updates = []
+
+        def read_st():
+            deadline = time.monotonic() + min(600., max(25., len(st_check) * .15))
+            for i, (code, days) in enumerate(st_check, 1):
+                if time.monotonic() > deadline:
+                    logging.warning("逐日 ST 状态仅核验 %s/%s 只", i - 1, len(st_check))
+                    break
+                flags = _dated_st_map(code, min(days), max(days))
+                updates.extend((flags[d], code, d) for d in days if d in flags)
+                if progress is not None and i % 100 == 0:
+                    progress.progress(0.99, text=f"核验历史 ST 状态 {i}/{len(st_check)}")
+        try:
+            _query(read_st)
+        except Exception:
+            logging.warning("逐日 ST 状态核验中断", exc_info=True)
+            _mark_baostock_down()
+        if updates:
+            with db.connect(timeout=30) as conn:
+                conn.executemany("UPDATE daily SET isST=? WHERE code=? AND date=?", updates)
+                conn.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES ('cache_rev', ?)", (str(time.time_ns()),))
+            db._invalidate_status_cache()
 
     # 5. 若因东财限流降级腾讯/新浪历史线留下 amount=NULL，自动走搜狐批量接口交叉核验成交量后补齐真实成交额；
     #    每次同步顺带巡检近 30 日遗留缺失（如上次搜狐 503 漏补），上限 500 只避免拖慢日常同步。
@@ -3767,15 +4043,19 @@ class AutoSyncManager:
         cfg = cfg if cfg is not None else db.get_auto_sync_config()
         if not cfg["enabled"]:
             return False, "已关闭"
-        if now.weekday() >= 5:
-            return False, "周末休市"
         today_str = now.strftime("%Y-%m-%d")
         if cfg["last_date"] == today_str:
             return False, "今日已自动更新"
         # 单只股票已更新不能代表全市场同步完成，只有 last_date 的完整任务标记才可跳过。
-        if now.strftime("%H:%M") < cfg["sync_time"]:
-            return False, f"等待收盘后 {cfg['sync_time']} 触发"
-        return True, "待自动更新"
+        if now.weekday() < 5 and now.strftime("%H:%M") >= cfg["sync_time"]:
+            return True, "待自动更新"
+        # 上一工作日收盘后没有开机：当天（含周末、盘中）补跑一次，成功后不再重复。
+        previous = (now - timedelta(days=max(1, now.weekday() - 4) if now.weekday() else 3)).strftime("%Y-%m-%d")
+        if cfg["last_date"] and cfg["last_date"] < previous and db._setting_get("auto_sync_catchup_date", "") != today_str:
+            return True, "补齐上一交易日"
+        if now.weekday() >= 5:
+            return False, "周末休市"
+        return False, f"等待收盘后 {cfg['sync_time']} 触发"
 
     def _loop(self):
         # 启动后稍作延迟，让页面完成首次渲染
@@ -3832,6 +4112,10 @@ class AutoSyncManager:
             if not all_codes:
                 raise RuntimeError("未获取到可用股票列表")
             self._set_state(ratio=0.12, text=f"{trigger_label}：已就绪 {len(all_codes):,} 只标的（{list_source}），正在核对并补齐行情…")
+            try:
+                refresh_stock_industries([c for c, _ in all_codes])
+            except Exception:
+                logging.warning("行业目录暂未更新，沿用已有档案", exc_info=True)
             stats = update_cache(all_codes, start_str, today_str, _BgProgress())
             finished_at = datetime.now(_CHINA_TZ).strftime("%Y-%m-%d %H:%M:%S")
             eff_end = stats.get("effective_end", today_str)
@@ -3857,6 +4141,8 @@ class AutoSyncManager:
                 confirmed_holiday = bool(snap_d and snap_d < today_str)
             if not has_fail and (eff_end >= today_str or confirmed_holiday):
                 db._setting_set("auto_sync_last_date", today_str)
+            elif not has_fail and (today_dt.weekday() >= 5 or now_hm < db.get_auto_sync_config()["sync_time"]):
+                db._setting_set("auto_sync_catchup_date", today_str)
             else:
                 self._set_state(retry_after=time.monotonic() + 900)
             db._setting_set("auto_sync_last_info", json.dumps(info, ensure_ascii=False))
@@ -4506,7 +4792,7 @@ class IntradayRadar:
                 abr_1m, net_1m = _active_flow(outer, inner, base_1m, price)
                 abr_3m, net_3m = _active_flow(outer, inner, base_3m, price)
 
-                is_20cm = code.startswith(("sh.688", "sh.689", "sz.300", "sz.301"))
+                is_20cm = code.startswith(("sh.688", "sh.689", "sz.300", "sz.301", "sz.302"))
                 rush_lo = 16.5 if is_20cm else 8.2
                 rush_hi = 19.9 if is_20cm else 9.9
 
@@ -5201,6 +5487,34 @@ def fetch_stock_concept_reasons(code, force=False):
         while len(_CONCEPT_REASON_CACHE) > 512:
             _CONCEPT_REASON_CACHE.popitem(last=False)
     return reasons
+
+
+def refresh_stock_industries(codes):
+    """批量补齐全市场东财一级行业（3 次请求）；覆盖率不足时行业龙头判断会整体停用。"""
+    today = datetime.now(_CHINA_TZ).date()
+    known = db.stock_profile_industries_map(codes)
+    last = db._setting_get("stock_industry_updated", "") or ""
+    if len(known) >= len(codes) * .95 and last >= (today - timedelta(days=7)).isoformat():
+        return 0
+    industries, page, pages = {}, 1, 1
+    while page <= min(pages, 10):
+        payload = _https_json("https://datacenter.eastmoney.com/securities/api/data/v1/get", {
+            "reportName": "RPT_F10_CORETHEME_BOARDTYPE", "columns": "SECUCODE,BOARD_NAME,BOARD_TYPE", "filter": "(BOARD_RANK=1)",
+            "pageNumber": page, "pageSize": 2000, "source": "HSF10", "client": "PC",
+        }, "https://emweb.securities.eastmoney.com/", timeout=10, retries=2)
+        result = payload.get("result") or {}
+        pages = int(result.get("pages") or 0)
+        for row in result.get("data") or []:
+            symbol, _, market = str(row.get("SECUCODE") or "").partition(".")
+            if row.get("BOARD_TYPE") == "行业" and row.get("BOARD_NAME") and market in ("SH", "SZ"):
+                industries[f"{market.lower()}.{symbol}"] = str(row["BOARD_NAME"]).strip()
+        page += 1
+    if len(industries) < 4000 or len(set(industries.values())) < 20:
+        raise RuntimeError("行业目录不完整，未更新")
+    wanted = set(codes)
+    added = db.stock_profile_fill_industries({c: n for c, n in industries.items() if c in wanted})
+    db._setting_set("stock_industry_updated", today.isoformat())
+    return added
 
 
 def fetch_stock_profile(code, force=False):
@@ -6316,7 +6630,9 @@ def _refresh_market_flow(board, sort_by, force):
     source = "eastmoney"
     em_sec_rows = inflow_all + outflow_all
     em_sec_dates = {r.get("trade_date", "") for r in em_sec_rows if r.get("trade_date")}
-    em_sec_stale = bool((not em_sec_rows) or (em_sec_dates != {today}))
+    # 休市日东财返回最近交易日的数据是正常的，不必每次改查新浪。
+    latest_session = today if is_live else (_probe_snapshot_date() or today)
+    em_sec_stale = bool((not em_sec_rows) or (em_sec_dates != {latest_session}))
     if em_sec_stale:
         sina_in, sina_out, sina_meta = _fetch_sina_market_sectors(board, sort_by, today)
         sina_day = sina_meta.get("trade_date", "")
@@ -7616,7 +7932,7 @@ def scan_call_auction(min_amt_wan=1500, min_ratio_pct=5.0, exclude_st=True, excl
         is_st = "ST" in name.upper()
         if exclude_st and is_st:
             continue
-        is_20cm = code.startswith(("sh.688", "sh.689", "sz.300", "sz.301"))
+        is_20cm = code.startswith(("sh.688", "sh.689", "sz.300", "sz.301", "sz.302"))
         if exclude_gem and is_20cm:
             continue
         prev_row = prev_map.get(code)
@@ -8096,6 +8412,14 @@ def _leader_quotes(codes, day, force):
     return snaps
 
 
+def _packed_rows(conn, columns, body, params=()):
+    """由 SQLite 一次打包整批结果。逐行取数每行都要重新争抢 GIL，选股线程忙时几百行就要十余秒。"""
+    names = [f'c{i}' for i in range(len(columns))]
+    fields = ','.join(f'{expr} AS {name}' for expr, name in zip(columns, names))
+    row = conn.execute(f"SELECT json_group_array(json_array({','.join(names)})) FROM (SELECT {fields} {body})", params).fetchone()
+    return json.loads(row[0])
+
+
 @lru_cache(maxsize=2)
 def _leader_history(db_path, rev, previous):
     # 版本随日线写入变化，收盘回补和除权修正立即失效。缺一个交易日即截断。
@@ -8105,9 +8429,9 @@ def _leader_history(db_path, rev, previous):
     dates = {d: i for i, d in enumerate(previous)}
     marks = ','.join('?' for d in dates)
     with db.connect(timeout=3) as conn:
-        for c, d, cl, vol, amt, high, op in conn.execute(
-                f'SELECT code,date,close,volume,{db.DAILY_AMOUNT_SQL},high,open FROM daily '
-                f'WHERE date IN ({marks}) ORDER BY date DESC', list(dates)):
+        rows = _packed_rows(conn, ('code', 'date', 'close', 'volume', db.DAILY_AMOUNT_SQL, 'high', 'open'),
+                            f'FROM daily WHERE date IN ({marks})', list(dates))
+        for c, d, cl, vol, amt, high, op in sorted(rows, key=lambda r: r[1], reverse=True):
             bars = history.setdefault(c, [])
             if len(bars) == dates[d]:
                 bars.append((cl, vol, amt, high, op))
@@ -8128,7 +8452,7 @@ def _leader_universe(day):
 
 def _leader_industries(conn):
     industries = {}
-    for c, raw in conn.execute('SELECT code,industries_json FROM stock_profile'):
+    for c, raw in _packed_rows(conn, ('code', 'industries_json'), 'FROM stock_profile'):
         try:
             inds = json.loads(raw or '[]')
         except (TypeError, ValueError):
@@ -8138,12 +8462,22 @@ def _leader_industries(conn):
     return industries
 
 
-def _leader_sequence(conn, code, calendar, first, last):
+def _leader_series(conn, codes, calendar):
+    """一次取回候选股在日历范围内的非 ST 日线，供连续性核验复用。"""
+    series = {}
+    for code, *row in _packed_rows(conn, ('d.code', 'd.date', 'd.close', 'd.high', 'd.pctChg'),
+                                   '''FROM json_each(?) j CROSS JOIN daily d ON d.code=j.value
+                                      WHERE d.date BETWEEN ? AND ? AND d.volume>0 AND d.isST='0' ''',
+                                   (json.dumps(sorted(codes)), calendar[-1], calendar[1])):
+        series.setdefault(code, {})[row[0]] = row
+    return series
+
+
+def _leader_sequence(bars, calendar, first, last):
     """由近到远，只取日期连续且相邻收盘价与涨跌幅相符的交易日。"""
-    rows = conn.execute('''SELECT date,close,high,pctChg FROM daily WHERE code=? AND date BETWEEN ? AND ?
-                           AND volume>0 AND isST='0' ORDER BY date DESC''', (code, calendar[last], calendar[first]))
     newer = None
-    for i, (day, close, high, pct) in enumerate(rows, first):
+    for i in range(first, last + 1):
+        day, close, high, pct = bars.get(calendar[i]) or (None, None, None, None)
         if (day != calendar[i] or not ls.positive(close) or not ls.positive(high) or high < close
                 or (newer and abs((newer[0] / close - 1) * 100 - newer[1]) > .06)):
             break
@@ -8151,6 +8485,14 @@ def _leader_sequence(conn, code, calendar, first, last):
         if type(pct) not in (float, int) or not math.isfinite(pct):
             break
         newer = close, pct
+
+
+def _leader_closes(conn, pairs):
+    """按 (代码, 日期) 主键批量读取有成交的收盘价。"""
+    rows = _packed_rows(conn, ('d.code', 'd.date', 'd.close'), '''FROM json_each(?) j CROSS JOIN daily d
+        ON d.code=json_extract(j.value,'$[0]') AND d.date=json_extract(j.value,'$[1]') WHERE d.volume>0''',
+                        (json.dumps(sorted(pairs)),))
+    return {(code, day): close for code, day, close in rows}
 
 
 @lru_cache(maxsize=1)
@@ -8162,8 +8504,8 @@ def _leader_memory(db_path, rev, calendar):
     with db.connect(timeout=3) as conn:
         conn.execute('BEGIN')
         industries = _leader_industries(conn)
-        universe = {r[0] for r in conn.execute('SELECT code FROM stock_names')}
-        latest = {r[0] for r in conn.execute('SELECT code FROM daily WHERE date=? AND volume>0', (calendar[1],))}
+        universe = {r[0] for r in _packed_rows(conn, ('code',), 'FROM stock_names')}
+        latest = {r[0] for r in _packed_rows(conn, ('code',), 'FROM daily WHERE date=? AND volume>0', (calendar[1],))}
         if not latest:
             return None
         universe = universe or latest
@@ -8172,9 +8514,10 @@ def _leader_memory(db_path, rev, calendar):
         if len(universe.intersection(industries)) < total * .95:
             industries = {}
         # 顺序读一次，避免按日期反复随机读取百万行。昨收、区间起点按主键取。
-        rows = conn.execute(f'''SELECT code,date,close,high,pctChg,isST,{db.DAILY_AMOUNT_SQL} FROM daily NOT INDEXED
+        rows = _packed_rows(conn, ('code', 'date', 'close', 'high', 'pctChg', 'isST', db.DAILY_AMOUNT_SQL), '''FROM daily NOT INDEXED
             WHERE (pctChg>=9 OR amount>=1500000000) AND date>=? AND date<? AND volume>0''',
             (start, calendar[0]))
+        limit_ups = []
         for code, day, close, high, pct, st, amount in rows:
             i = index.get(day)
             if not i or not ls.positive(close):
@@ -8192,13 +8535,15 @@ def _leader_memory(db_path, rev, calendar):
             ratio = _board_limit_ratio(code, trade_date=day)
             if abs(pct - ratio * 100) > 1:
                 continue
-            prior = conn.execute('SELECT close FROM daily WHERE code=? AND date=? AND volume>0',
-                                 (code, calendar[i + 1])).fetchone()
-            if (prior and ls.positive(prior[0]) and round(prior[0], 2) == prior[0]
-                    and _price_limit(prior[0], ratio) == close and abs((close / prior[0] - 1) * 100 - pct) <= .06):
+            limit_ups.append((code, i, close, pct, ratio))
+        prior_close = _leader_closes(conn, {(code, calendar[i + 1]) for code, i, *_ in limit_ups})
+        for code, i, close, pct, ratio in limit_ups:
+            prior = prior_close.get((code, calendar[i + 1]))
+            if (ls.positive(prior) and round(prior, 2) == prior
+                    and _price_limit(prior, ratio) == close and abs((close / prior - 1) * 100 - pct) <= .06):
                 hits.setdefault(code, set()).add(i)
         for day in calendar[1:6]:
-            top = conn.execute(f'''SELECT code,COUNT(*) OVER () FROM daily WHERE date=? AND volume>0
+            top = _packed_rows(conn, ('code', 'COUNT(*) OVER ()'), f'''FROM daily WHERE date=? AND volume>0
                     AND ({db.DAILY_AMOUNT_SQL})>0 ORDER BY {db.DAILY_AMOUNT_SQL} DESC,code LIMIT 100''', (day,))
             for code, count in top:
                 if count >= total * .95:
@@ -8213,6 +8558,12 @@ def _leader_memory(db_path, rev, calendar):
         peers = {}
         for code, sector in industries.items():
             peers.setdefault(sector, []).append(code)
+        base_close = _leader_closes(conn, {(code, calendar[i + 20]) for (i, _), (_, top) in leaders.items()
+                                           if i + 20 < len(calendar) for code, _, st in top if str(st) == '0'})
+        series = _leader_series(conn, {code for (i, _), (_, top) in leaders.items() for code, close, _ in top
+                                       if ls.positive(base := base_close.get((code, calendar[min(i + 20, len(calendar) - 1)])))
+                                       and close >= 1.6 * base}, calendar)
+        events = []
         for (i, sector), (_, top) in leaders.items():
             for code, close, st in top:
                 if str(st) != '0':
@@ -8223,29 +8574,32 @@ def _leader_memory(db_path, rev, calendar):
                 if all(j in days for j in range(i, i + 3)):
                     event = (i, 4 if i + 3 in days else 3, 0)
                 elif i + 20 < len(calendar):
-                    base = conn.execute('SELECT close FROM daily WHERE code=? AND date=? AND volume>0',
-                                        (code, calendar[i + 20])).fetchone()
-                    if (not base or not ls.positive(base[0]) or close < 1.6 * base[0]
-                            or sum(1 for _ in _leader_sequence(conn, code, calendar, i, i + 20)) != 21):
+                    base = base_close.get((code, calendar[i + 20]))
+                    if (not ls.positive(base) or close < 1.6 * base
+                            or sum(1 for _ in _leader_sequence(series.get(code, {}), calendar, i, i + 20)) != 21):
                         continue
-                    event = (i, 0, round((close / base[0] - 1) * 100, 1))
+                    event = (i, 0, round((close / base - 1) * 100, 1))
                 else:
                     continue
                 # 仅查入围行业。已成交的同业不能缺金额，缺日过多也不认定行业第一。
-                members = peers[sector]
-                marks = ','.join('?' for _ in members)
-                count, valid = conn.execute(f'''SELECT COUNT(*), COUNT(CASE WHEN ({db.DAILY_AMOUNT_SQL})>0 THEN 1 END)
-                    FROM daily WHERE code IN ({marks}) AND date=? AND volume>0''', (*members, calendar[i])).fetchone()
-                if count == valid and count >= 2 and count >= len(members) * .95:
-                    records.setdefault(code, []).append(event)
+                events.append((code, sector, event))
+        pairs = sorted({(code, calendar[e[0]]) for _, sector, e in events for code in peers[sector]})
+        traded = {(code, day): valid for code, day, valid in _packed_rows(
+            conn, ('code', 'date', f'({db.DAILY_AMOUNT_SQL})>0'), '''FROM json_each(?) j CROSS JOIN daily
+            ON code=json_extract(j.value,'$[0]') AND date=json_extract(j.value,'$[1]') WHERE volume>0''', (json.dumps(pairs),))}
+        for code, sector, event in events:
+            seen = [traded[key] for c in peers[sector] if (key := (c, calendar[event[0]])) in traded]
+            if all(seen) and len(seen) >= 2 and len(seen) >= len(peers[sector]) * .95:
+                records.setdefault(code, []).append(event)
         pullbacks = {}
+        series = _leader_series(conn, records, calendar)
         for code, events in records.items():
             ages = {i for i, _, _ in events if 5 <= i <= 60}
             if not ages:
                 continue
             low, low_day = math.inf, None
             peak = None
-            for i, close, high in _leader_sequence(conn, code, calendar, 1, max(ages)):
+            for i, close, high in _leader_sequence(series.get(code, {}), calendar, 1, max(ages)):
                 # 倒序读取：低点必须在高点之后，高点不能早于历史入选日。
                 if low <= high * .9:
                     peak = (i, low_day)
@@ -9407,7 +9761,7 @@ def _build_market_leaders(days, force, *, after_sync=False):
     if memory_job and result['complete']:
         try:
             # 380天热库冷启动全表扫描约需 2~3 秒（后续命中 LRU 缓存毫秒级返回），给足首查余量
-            memory = memory_job.result(timeout=5.0)
+            memory = memory_job.result(timeout=8.0)
             if memory is not None and market['quotes']:
                 result['leader_memory'] = ls.watchlist(market, tuple(map(fmt, calendar)), memory, result,
                                                        *_cached_hot_code_sets(fmt(latest)))

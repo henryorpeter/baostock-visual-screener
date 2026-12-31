@@ -56,6 +56,7 @@ def test_auction_waiting_is_normal_but_never_relabels_wrong_quotes(auction, stam
 
 def test_real_auction_curve_survives_missing_minute_and_snapshot(auction, monkeypatch):
     monkeypatch.setattr(sync, "fetch_live_orderbook", lambda *a: None)
+    monkeypatch.setattr(sync, "_probe_snapshot_date", lambda: "2026-12-18")
     points = [dict(time="09:24:00", sec=540, price=10.2, prev_close=10., vol=200, amt=2040)]
     monkeypatch.setattr(sync, "fetch_intraday_auction_curve", lambda *a: points)
     result = sync.fetch_intraday_minute("sz.000001")

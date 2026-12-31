@@ -231,7 +231,7 @@ def is_one_word_board(quote):
 
 
 def _is_gem_star(code):
-    return str(code or "").startswith(("sz.300", "sz.301", "sh.688", "sh.689"))
+    return str(code or "").startswith(("sz.300", "sz.301", "sz.302", "sh.688", "sh.689"))
 
 
 def _fresh_leader_time(stamp, now, *, display=False):
@@ -375,7 +375,7 @@ def _desk_trade_metrics(trades, equity=None, initial_cash=0.0):
     pf = round(avg_win / avg_loss, 2) if wins and avg_loss > 0 else None
     realized = round(sum(float(t["pnl"]) for t in sells), 2)
     fees = round(sum(float(t.get("fee") or 0.0) for t in trades), 2)
-    turnover = round(sum(float(t.get("amount") or 0.0) for t in trades), 2)
+    turnover = round(sum(float(t.get("amount") or 0.0) for t in trades if t.get("action") in ("BUY", "SELL")), 2)
     avg_pnl_pct = round(sum(float(t.get("pnl_pct") or 0.0) for t in sells) / len(sells), 2) if sells else None
     expectancy = round(realized / len(sells), 2) if sells else None
     fee_to_init = round(100.0 * fees / float(initial_cash), 2) if initial_cash and float(initial_cash) > 0 else 0.0
@@ -565,6 +565,8 @@ class IndependentDeskTrader:
         self._last_tail_scan_at = float("-inf")
         self._last_leader_scan_at = 0.0
         self._last_eq_persist_at = 0.0
+        self._closing_equity_day = ""
+        self._metrics_cache = (None, {})
 
     def ensure_background(self):
         with self._bg_lock:
@@ -614,6 +616,7 @@ class IndependentDeskTrader:
             cap = get_config(self.desk_id)["initial_cash"] if initial_cash is None else initial_cash
             cap = save_config(self.desk_id, {"initial_cash": cap})["initial_cash"]
             db.desk_account_reset(self.desk_id, cap)
+            self._closing_equity_day = ""
             if self.desk_id == "leader":
                 self._clear_leaders()
             self._cached_tail_candidates = []
@@ -1610,15 +1613,35 @@ class IndependentDeskTrader:
     def _record_equity(self, acct, remaining, quotes):
         now_dt = _now_cn()
         today_s = now_dt.date().isoformat()
-        check = _leader_quote_error if self.desk_id == "leader" else pt._execution_quote_error
-        if any(check(quotes.get(p["code"]), now_dt) for p, _ in remaining):
-            return  # 过时报价或成本价不能覆盖已核实的净值记录。
+        check = _leader_quote_error if self.desk_id == "leader" else None
+        if any(pt._held_quote_error(quotes.get(p["code"]), now_dt, check) for p, _ in remaining):
+            return False  # 过时报价或成本价不能覆盖已核实的净值记录。
         mv = round(sum(p["shares"] * quotes[p["code"]]["price"] for p, _ in remaining), 2)
         tot = round(acct["cash"] + mv, 2)
         ret = round((tot / acct["initial_cash"] - 1.0) * 100.0, 2) if acct["initial_cash"] > 0 else 0.0
         db.desk_equity_upsert(self.desk_id, today_s, acct["cash"], mv, tot, ret, len(remaining))
+        return True
+
+    def record_closing_equity(self):
+        """收盘后用当日收盘价覆盖盘中净值，每日成功一次。"""
+        now = _now_cn()
+        today = now.date().isoformat()
+        if (self._closing_equity_day == today or now.weekday() >= 5 or now.strftime("%H:%M") < "15:01"
+                or (sync.fetch_index_quote("sh.000001") or {}).get("date") != today):
+            return False
+        pt._load_corporate_actions([p["code"] for p in db.desk_positions_load(self.desk_id)], today)
+        with self._lock:
+            pt._apply_corporate_actions(db.desk_positions_load(self.desk_id), today, desk_id=self.desk_id)
+            acct = db.desk_account_get(self.desk_id, get_config(self.desk_id)["initial_cash"])
+            positions = db.desk_positions_load(self.desk_id)
+            if self._record_equity(acct, [(p, None) for p in positions], self._latest_prices_for([p["code"] for p in positions])):
+                self._closing_equity_day = today
+                return True
+        return False
 
     def run_cycle(self, manual=False):
+        if not pt._paper_session_error(_now_cn()):
+            pt._load_corporate_actions([p["code"] for p in db.desk_positions_load(self.desk_id)], _now_cn().date().isoformat())
         with self._lock:
             cfg = get_config(self.desk_id)
             acct = db.desk_account_get(self.desk_id, cfg["initial_cash"])
@@ -1634,6 +1657,10 @@ class IndependentDeskTrader:
                 self._last_run_msg = sess_err
                 return {"actions": [sess_err], "message": sess_err, "updated_at": self._last_run_at}
 
+            actions = pt._apply_corporate_actions(positions, now_dt.date().isoformat(), desk_id=self.desk_id)
+            if actions:
+                acct = db.desk_account_get(self.desk_id, cfg["initial_cash"])
+                positions = db.desk_positions_load(self.desk_id)
             in_buy_win = cfg["buy_start_time"] <= hm < cfg["buy_end_time"]
             now_mono = time.monotonic()
             if self.desk_id == "board" and in_buy_win:
@@ -1710,6 +1737,10 @@ class IndependentDeskTrader:
                             if self.desk_id == "board"
                             else f"次日到点退出（{cfg['exit_time']}）"
                         )
+                gap = pt._suspected_ex_gap(p["code"], q) if sell_reason.startswith(("触发止损位", "冲高回落止盈", "尾盘确认跌破")) else ""
+                if gap:
+                    sell_reason = ""
+                    actions.append(f"跳过{p['name']}止损：{gap}")
                 if sell_reason and pt.is_limit_down(
                     p["code"], p["name"], q["pctChg"], price=cur_px,
                     limit_down_px=q.get("limit_down"), trade_date=q.get("date"),
@@ -1878,6 +1909,8 @@ class IndependentDeskTrader:
                         has_pos = bool(db.desk_positions_load(self.desk_id))
                         interval = 2.0 if has_pos else (5.0 if self.desk_id == "board" else 15.0)
                         self.run_cycle(manual=False)
+                    else:
+                        self.record_closing_equity()
             except Exception as exc:
                 self._last_run_msg = f"{self.label}巡检异常：{exc}"
                 logging.exception("%s 自动巡检失败", self.label)
@@ -1892,7 +1925,7 @@ class IndependentDeskTrader:
             acct = db.desk_account_get(self.desk_id, cfg["initial_cash"], connection=conn)
             positions = db.desk_positions_load(self.desk_id, connection=conn)
             all_trades = db.desk_trades_load(self.desk_id, limit=None, connection=conn)
-            equity = db.desk_equity_load(self.desk_id, limit=180, connection=conn)
+            equity = db.desk_equity_load(self.desk_id, limit=None, connection=conn)
         trades = all_trades[:200]
         codes = [p["code"] for p in positions]
         quotes = self._latest_prices_for(codes, live=with_live_quotes) if codes else {}
@@ -1905,7 +1938,7 @@ class IndependentDeskTrader:
         check = _leader_quote_error if self.desk_id == "leader" else pt._execution_quote_error
         for p in positions:
             q = quotes.get(p["code"])
-            verified = (not check(q, now_dt) if not pt._paper_session_error(now_dt)
+            verified = (not pt._held_quote_error(q, now_dt, check) if not pt._paper_session_error(now_dt) or q and q.get("suspended")
                         else pt._valuation_quote_status(q, now_dt)["quote_status"] in ("closed", "paused")
                         and _finite(q.get("price")) and q["price"] > 0)
             if not verified:
@@ -1939,7 +1972,13 @@ class IndependentDeskTrader:
         tot_eq = round(acct["cash"] + mv_total, 2)
         ret_pct = round((tot_eq / acct["initial_cash"] - 1.0) * 100.0, 2) if acct["initial_cash"] > 0 else 0.0
         pos_pct = round((mv_total / tot_eq) * 100.0, 1) if tot_eq > 0 else 0.0
-        tm = _desk_trade_metrics(all_trades, equity=equity, initial_cash=acct["initial_cash"])
+        # 当前净值也参与回撤；估值未核验时只用已保存记录。
+        measured = [r for r in equity if r["day"] < today_s] + [{"day": today_s, "total_equity": tot_eq}] if valuation_ok else equity
+        key = (str(db.CACHE_DB), acct["initial_cash"], len(all_trades), all_trades[0]["id"] if all_trades else 0,
+               len(measured), tot_eq if valuation_ok else None)
+        if self._metrics_cache[0] != key:
+            self._metrics_cache = (key, _desk_trade_metrics(all_trades, equity=measured, initial_cash=acct["initial_cash"]))
+        tm = dict(self._metrics_cache[1])
         analysis = tm.pop("analysis")
         sentiment = None
         issue = ""
@@ -2004,7 +2043,7 @@ class IndependentDeskTrader:
             "analysis": analysis,
             "positions": enriched,
             "trades": trades,
-            "equity": equity,
+            "equity": equity[-180:],
             "candidates": cands,
             "watch_candidates": watch_cands,
             "runtime": {

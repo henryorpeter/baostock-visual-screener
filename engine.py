@@ -142,6 +142,7 @@ def merge_live_market(frames, snapshots, now, history_date):
         "mode": "latest_close" if closed else "intraday", "date": day, "history_date": history_day,
         "source": "腾讯行情", "as_of_start": stamps[0] if stamps else None, "as_of_end": stamps[-1] if stamps else None,
         "generated_at": now.strftime("%Y-%m-%d %H:%M:%S"), "available": bool(merged),
+        "volume_fraction": 1.0 if closed or not stamps else round(session_fraction(stamps[-1]), 4),
         "used": len(merged), "requested": len(frames), "skipped": dict(skipped),
         "notice": ("未取得有效快照，未回退为昨日信号" if not merged else "最新收盘快照分析" if closed
                    else "盘中未收盘信号，随行情变化；使用实际累计成交量额，不推算全天数据"),
@@ -174,6 +175,17 @@ def _find_superset_locked(db_path, start, end, db_rows, db_newest, db_rev):
     return None
 
 
+def _trim_array_cache_locked(key):
+    """行情版本更新后，旧版本整市场数组及其指标不再有用，立即释放。"""
+    stale = [k for k in _ARRAY_CACHE if k[0] != key[0] or k[3:] != key[3:]]
+    if stale:
+        for k in stale:
+            del _ARRAY_CACHE[k]
+        _FEAT_CACHE.clear()
+    while len(_ARRAY_CACHE) > 4:
+        _ARRAY_CACHE.popitem(last=False)
+
+
 def load_market_arrays(start, end, db_rows, db_newest, db_rev="0"):
     """纯 Python 线程安全 LRU 缓存版全市场 NumPy 数组加载（支持超集窗口零拷贝复用）。"""
     db_path = str(db.CACHE_DB.resolve())
@@ -189,8 +201,7 @@ def load_market_arrays(start, end, db_rows, db_newest, db_rev="0"):
         with _ARRAY_CACHE_LOCK:
             _ARRAY_CACHE[key] = data
             _ARRAY_CACHE.move_to_end(key)
-            while len(_ARRAY_CACHE) > 4:
-                _ARRAY_CACHE.popitem(last=False)
+            _trim_array_cache_locked(key)
         return data
     # ponytail: serialize cold loads to bound peak memory; split by key if cold-load contention matters.
     with _ARRAY_LOAD_LOCK:
@@ -204,8 +215,7 @@ def load_market_arrays(start, end, db_rows, db_newest, db_rev="0"):
         with _ARRAY_CACHE_LOCK:
             _ARRAY_CACHE[key] = data
             _ARRAY_CACHE.move_to_end(key)
-            while len(_ARRAY_CACHE) > 4:
-                _ARRAY_CACHE.popitem(last=False)
+            _trim_array_cache_locked(key)
         return data
 
 
@@ -284,14 +294,14 @@ STRATEGIES = {
     "阻力位突破策略": "放量突破 20 日阻力",
     "强势洗盘弱转强": "强势股洗盘后反包",
     "趋势加速拐点": "上升趋势放量加速",
-    "仙人指路策略": "长上影后收复压力位",
-    "W底策略": "双底后颈线突破",
+    "仙人指路策略": "近三日长上影后，收盘收复上影高点",
+    "W底策略": "两个相近低点之间有反弹，收盘首次突破颈线",
     "下降楔形策略": "量能平稳整理并接近上沿，或放量突破后连续两个收盘站稳；过滤破位、过期和涨离过远的形态",
     "趋势起点策略": "短均线向上突破长均线",
-    "2560战法": "突破 MA25 + 均量金叉",
+    "2560战法": "收盘上穿 MA25 + 近三日 5/20 日均量金叉",
     "金三角策略": "均线多头价托初成 + 放量阳线确认",
     "金叉不绿策略": "均线金叉且阳线确认",
-    "海龟突破策略": "突破前 20 日高点、放量并收阳",
+    "海龟突破策略": "突破前 20 日高点、成交量高于前 20 日均量并收阳",
     "高旗形整理策略": "强势上涨后高位收敛并缩量",
     "涨停洗盘策略": "昨日涨停后回踩支撑并放量",
     "上升趋势跌停反包": "多头趋势中放量跌停，观察错杀反弹",
@@ -414,7 +424,7 @@ def _strategy_limit_context(code, name, dates, pct):
 
 
 def _is_gem_or_star(code):
-    return code.startswith(("sh.688", "sh.689", "sz.300", "sz.301"))
+    return code.startswith(("sh.688", "sh.689", "sz.300", "sz.301", "sz.302"))
 
 
 def _rolling_mean_1d(arr, window):
@@ -545,7 +555,37 @@ def _fast_indicators_np(o, h, l, c, v, amt, pct, trim=True):
     return _trim_indicators(full_feat)
 
 
+_WEDGE_CACHE = OrderedDict()
+_WEDGE_LOCK = threading.Lock()
+
+
 def _falling_wedge_reason(high, low, close, volume, *, last_bar_complete=True):
+    """形态识别占全市场扫描的大部分时间：先用必要的量能条件排除，再按行情内容复用结果。"""
+    if len(close) < MIN_SCREEN_BARS or not len(high) == len(low) == len(close) == len(volume):
+        return None
+    high, low, close, volume = high[-360:], low[-360:], close[-360:], volume[-360:]
+    if not np.isfinite(volume).all() or np.any(volume <= 0):
+        return None
+    done = volume if last_bar_complete else volume[:-1]
+    sums = np.concatenate(([0.], np.cumsum(volume)))
+    recent = np.arange(max(20, len(volume) - 5), len(volume))
+    if (np.mean(done[-5:]) > np.mean(done[-25:-5])
+            and not np.any(volume[recent] >= (sums[recent] - sums[recent - 20]) / 20 * 1.2 * (1 - 1e-9))):
+        return None
+    key = (last_bar_complete, hash(high.tobytes()), hash(low.tobytes()), hash(close.tobytes()), hash(volume.tobytes()))
+    with _WEDGE_LOCK:
+        if key in _WEDGE_CACHE:
+            _WEDGE_CACHE.move_to_end(key)
+            return _WEDGE_CACHE[key]
+    reason = _detect_falling_wedge(high, low, close, volume, last_bar_complete=last_bar_complete)
+    with _WEDGE_LOCK:
+        _WEDGE_CACHE[key] = reason
+        while len(_WEDGE_CACHE) > 20000:
+            _WEDGE_CACHE.popitem(last=False)
+    return reason
+
+
+def _detect_falling_wedge(high, low, close, volume, *, last_bar_complete=True):
     """复用图表形态，整理时检查量能，突破后检查放量与收盘确认。"""
     if len(close) < MIN_SCREEN_BARS:
         return None
@@ -586,7 +626,31 @@ def _falling_wedge_reason(high, low, close, volume, *, last_bar_complete=True):
     return None
 
 
-def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None, recent_limit=None, pattern_bars=None, last_bar_complete=True):
+def session_fraction(stamp):
+    """报价时刻（YYYYMMDDHHMMSS）对应的当日连续竞价进度，用于把累计成交量与全天量比较。"""
+    minutes = int(stamp[8:10]) * 60 + int(stamp[10:12])
+    return max(1., min(minutes - 570, 120) + max(0, min(minutes - 780, 120))) / 240
+
+
+def _double_bottom(h, l, c):
+    """40 根内两个相近低点、其间反弹形成颈线、左侧有下跌，且最新收盘首次站上颈线。"""
+    h, l, c = h[-40:], l[-40:], c[-40:]
+    n = len(c)
+    if n < 20 or not (np.isfinite(h).all() and np.isfinite(l).all()):
+        return False
+    second = n - 12 + int(np.argmin(l[n - 12:n - 1]))
+    left = l[5:second - 4]
+    if not len(left):
+        return False
+    first = 5 + int(np.argmin(left))
+    neck = float(np.max(h[first + 1:second]))
+    low, high = sorted((float(l[first]), float(l[second])))
+    return bool(low > 0 and high / low <= 1.04 and neck >= high * 1.05 and np.max(h[:first]) >= l[first] * 1.08
+                and c[-2] <= neck < c[-1])
+
+
+def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None, recent_limit=None, pattern_bars=None, last_bar_complete=True,
+                        volume_fraction=1.0):
     """按需计算所选策略（排除 RPS）；pattern_bars 传入原始高低收与成交量。"""
     o, h, l, c, v, amt, pct, ma5, ma10, ma20, ma25, ma60, rsi, macd, sig, k_arr, d_arr, vol_ma5, vol_ma20 = feat
     matched = []
@@ -595,6 +659,8 @@ def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None
     cross_kdj = None
     lim_up_ratio = 1.0 + (limit_pct if previous_limit_pct is None else previous_limit_pct) / 100.0
     lim_dn_ratio = 1.0 - limit_pct / 100.0
+    # “缩量”须按时间进度折算，否则早盘每只股票都像缩量；“放量”仍要求实际成交量已经达到。
+    paced_volume = v[-1] / min(1.0, max(volume_fraction, 1 / 240))
 
     for name in strategies:
         ok = False
@@ -602,7 +668,7 @@ def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None
         if name == "底部趋势拐点":
             ok = rsi[-1] < 32 and pct[-1] >= 2.0 and c[-1] > o[-1] and macd[-1] > macd[-2] and v[-1] > vol_ma5[-1]
         elif name == "涨停回马枪策略":
-            if c[-1] > o[-1] and c[-1] > ma5[-1] and v[-1] < vol_ma20[-1]:
+            if c[-1] > o[-1] and c[-1] > ma5[-1] and paced_volume < vol_ma20[-1]:
                 if recent_limit is None:
                     recent_limit = bool((pct[-11:-1] >= limit_pct).any())
                 ok = recent_limit
@@ -655,14 +721,16 @@ def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None
         elif name == "趋势加速拐点":
             ok = pct[-1] > 3 and v[-1] > vol_ma20[-1] * 1.3 and ma5[-1] > ma5[-2] > ma5[-3]
         elif name == "仙人指路策略":
-            ok = c[-1] > ma20[-1] and (h[-1] - max(o[-1], c[-1])) > abs(c[-1] - o[-1]) * 1.8
+            # 近三日内出现长上影（不短于收盘价 2%、且超过实体 1.8 倍），最新收盘首次收复上影高点。
+            if len(c) >= 5 and c[-1] > o[-1] and c[-1] > ma20[-1]:
+                for j in (-2, -3, -4):
+                    shadow = h[j] - max(o[j], c[j])
+                    if (shadow >= c[j] * 0.02 and shadow > abs(c[j] - o[j]) * 1.8 and c[j] > ma20[j]
+                            and np.max(c[j:-1]) <= h[j] < c[-1]):
+                        ok = True
+                        break
         elif name == "W底策略":
-            if c[-1] > 0 and h[-10:-1].size > 0 and c[-1] > np.nanmax(h[-10:-1]):
-                ok = (
-                    l[-10:-5].size > 0
-                    and l[-5:-1].size > 0
-                    and abs(np.nanmin(l[-10:-5]) - np.nanmin(l[-5:-1])) / c[-1] < 0.04
-                )
+            ok = c[-1] > c[-2] and _double_bottom(h, l, c)
         elif name == "下降楔形策略":
             # 指标预热/坏值剔除会压缩索引，形态必须使用原始 K 线间距。
             reason = _falling_wedge_reason(*(pattern_bars if pattern_bars is not None else (h, l, c, v)),
@@ -674,7 +742,8 @@ def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None
                     cross_ma = bool(ma5[-2] <= ma10[-2] and ma5[-1] > ma10[-1])
                 ok = cross_ma
         elif name == "2560战法":
-            ok = c[-1] > ma25[-1] and v[-1] > vol_ma5[-1] > vol_ma20[-1]
+            ok = (c[-2] <= ma25[-2] and c[-1] > ma25[-1] and vol_ma5[-1] > vol_ma20[-1]
+                  and bool((vol_ma5[-4:-1] <= vol_ma20[-4:-1]).any()))
         elif name == "金叉不绿策略":
             if c[-1] >= o[-1]:
                 if cross_ma is None:
@@ -688,10 +757,11 @@ def _eval_strategies_np(feat, strategies, limit_pct=9.5, previous_limit_pct=None
                 and c[-1] > c[-2]
                 and h[-21:-1].size > 0
                 and c[-1] > np.nanmax(h[-21:-1])
+                and v[-1] > np.nanmean(v[-21:-1])
             )
         elif name == "高旗形整理策略":
             v20 = v[-21:-1]
-            if v20.size > 0 and np.any(np.isfinite(v20)) and v[-1] < np.nanmean(v20) * 0.6:
+            if v20.size > 0 and np.any(np.isfinite(v20)) and paced_volume < np.nanmean(v20) * 0.6:
                 min_l10 = np.nanmin(l[-10:]) if l[-10:].size > 0 else np.nan
                 if min_l10 > 0 and np.nanmax(h[-10:]) / min_l10 < 1.15:
                     min_l40 = np.nanmin(l[-40:]) if l[-40:].size > 0 else np.nan
@@ -725,7 +795,7 @@ def screen(
     codes, frames, strategies, min_change, min_turn, max_turn,
     on_progress=None, window_start=None,
     exclude_st=True, exclude_gem_star=False, min_amount=0.0, st_by_code=None,
-    last_bar_complete=True,
+    last_bar_complete=True, volume_fraction=1.0, cache_features=True,
 ):
     rows = []
     sparks = {}
@@ -815,11 +885,13 @@ def screen(
                 active_strats = (bull_strats if pct_ok else []) + (pullback_strats if pullback_pct_ok else [])
                 if active_strats and turn_ok and amt_ok:
                     feat = (_fast_indicators_np(o, h, l, c, v, amt, pct) if frame
-                            else _cached_indicators(code, item))
+                            else _cached_indicators(code, item) if cache_features
+                            else _fast_indicators_np(o, h, l, c, v, amt, pct))
                     if feat is not None:
                         limits = _strategy_limit_context(code, "ST" if is_st else "", dates, pct)
                         for strategy, reason in _eval_strategies_np(feat, active_strats, pattern_bars=(h, l, c, v),
-                                                                   last_bar_complete=last_bar_complete, **limits):
+                                                                   last_bar_complete=last_bar_complete,
+                                                                   volume_fraction=volume_fraction, **limits):
                             _record_spark(code, c)
                             _append_row(strategy, code, name, last_close, last_pct, last_turn, last_amt, reason)
 

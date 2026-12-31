@@ -343,6 +343,7 @@ def test_market_flow_only_uses_current_verified_latest_point(market, monkeypatch
 
 def test_calendar_failure_does_not_trust_the_local_last_date(monkeypatch):
     monkeypatch.setattr(sync, "_ifzq_json", lambda *a, **kw: {})
+    monkeypatch.setattr(sync, "_sina_index_days", lambda *a: [])
     monkeypatch.setattr(sync, "_probe_snapshot_date", lambda: pytest.fail("No local fallback in strict mode"))
     assert sync._live_history_day({CODE: snapshot()}, NOW) == ""
 

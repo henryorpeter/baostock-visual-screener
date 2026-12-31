@@ -255,7 +255,7 @@ def test_desk_trade_analysis_full_history_streaks_and_buckets(isolated_desk_db):
     assert a["closed_trades"] == 210  # 统计覆盖全量 210 条
     assert a["wins"] == 4 and a["losses"] == 206
     assert a["max_win_streak"] == 3 and a["max_loss_streak"] == 205
-    assert a["max_drawdown_pct"] == 10.0  # (60000 - 54000) / 60000 = 10%
+    assert a["max_drawdown_pct"] == 16.67  # 含当前净值：(60000 - 50000) / 60000
     assert a["best_trade"]["pnl"] == 500.0 and a["worst_trade"]["pnl"] == -150.0
     exits = {r["exit_type"]: r for r in a["by_exit"]}
     assert exits["冲高回落止盈"]["trades"] == 2 and exits["冲高回落止盈"]["pnl"] == 800.0

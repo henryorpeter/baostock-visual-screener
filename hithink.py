@@ -49,6 +49,7 @@ _LAST_ERROR = ""
 _INDEX_CATALOG_LOCK = threading.Lock()
 _INDEX_CATALOG_CACHE = {"ts": 0.0, "items": None}
 _ABNORMAL_CACHE_LOCK = threading.Lock()
+_AUCTION_RETRY_AT = {}  # (交易日, 同花顺代码) -> 下次重查时刻
 _ABNORMAL_CACHE = {}  # (state, page, size) -> (monotonic, result)
 _ANOMALY_STOCK_CACHE = {}  # tuple(thscodes) -> (monotonic, dict)
 _NEWS_CACHE = {}  # cache_key -> (monotonic, ttl, result)
@@ -288,7 +289,7 @@ def _trip_cooldown(reason, sec, msg):
 
 def request_json(path, params=None, *, timeout=6.0, api_key_override=None):
     """发起同花顺 REST GET 请求，校验 HTTP 200 与业务 code == 0；限额或异常自动熔断并返回 None。"""
-    global _NET_FAIL_STREAK, _OK_COUNT, _ERR_COUNT, _LAST_ERROR
+    global _NET_FAIL_STREAK, _OK_COUNT, _ERR_COUNT, _LAST_ERROR, _COOLDOWN_UNTIL, _COOLDOWN_REASON
     if api_key_override is not None:
         key = str(api_key_override).strip()
         if not key:
@@ -490,6 +491,7 @@ def fetch_index_snapshot(code="sh.000001"):
     auction = stamp.date() == now_dt.date() and "09:15" <= hm < "09:30"
     is_live = now_dt.weekday() < 5 and stamp.date() == now_dt.date() and ("09:15" <= hm <= "15:05")
     return {
+        "available": True,
         "code": code,
         "name": _INDEX_NAMES.get(code, code),
         "price": round(price, 2),
@@ -665,7 +667,7 @@ def fetch_daily_history_df(code, start_str, end_str, name=""):
     rows = []
     prev_c = None
     for d_s, o, h, l, c, v, amt in dedup:
-        pct = round((c / prev_c - 1.0) * 100.0, 4) if (prev_c is not None and prev_c > 0) else 0.0
+        pct = round((c / prev_c - 1.0) * 100.0, 4) if (prev_c is not None and prev_c > 0) else float("nan")
         prev_c = c
         if d_s < start_str:
             continue
@@ -838,7 +840,7 @@ def fetch_auction_amounts_batch(items, trade_date):
     by_ths = {}
     for code, opening, prev_close in items:
         ths = to_thscode(code)
-        if not ths:
+        if not ths or time.monotonic() < _AUCTION_RETRY_AT.get((trade_date, ths), 0.):
             continue
         try:
             op, pc = float(opening), float(prev_close)
@@ -884,6 +886,10 @@ def fetch_auction_amounts_batch(items, trade_date):
             if round(auc_px, 2) != round(op, 2) or round(pre_px, 2) != round(pc, 2):
                 continue
             out[code] = auc_amt
+        # 已就绪的定格数据里没有或对不上的股票，短时间内重查也不会变，避免每次刷新都消耗额度。
+        if len(_AUCTION_RETRY_AT) > 5000:
+            _AUCTION_RETRY_AT.clear()
+        _AUCTION_RETRY_AT.update({(trade_date, ths): time.monotonic() + 1800 for ths in batch if by_ths[ths][0] not in out})
     return out
 
 

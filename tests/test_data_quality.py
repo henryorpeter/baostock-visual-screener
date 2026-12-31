@@ -119,7 +119,7 @@ def test_scan_ignores_suspended_bars_and_unverified_turnover(data_db):
     frame = pd.DataFrame({'code': code, 'date': pd.bdate_range('2026-01-05', periods=121),
                           'open': 10., 'high': 10.1, 'low': 9.9, 'close': 10., 'volume': 1e7,
                           'amount': 1e8, 'pctChg': 0., 'turn': 5., 'turn_source': '核验'})
-    frame.loc[120, ['high', 'close', 'pctChg', 'amount']] = [10.5, 10.5, 5., 2e8]
+    frame.loc[120, ['high', 'close', 'pctChg', 'amount', 'volume']] = [10.5, 10.5, 5., 2e8, 2e7]
     def scan(rows, max_turn=100):
         return engine.screen([(code, '测试')], {code: rows}, ['RPS强势突破', '海龟突破策略'], 0, 0, max_turn)
 
@@ -254,6 +254,7 @@ def test_trading_clock_uses_shanghai_and_partial_sync_still_runs():
 
 def test_unknown_trading_calendar_never_marks_requested_day_complete(data_db, monkeypatch):
     monkeypatch.setattr(sync, "_ifzq_json", lambda *a, **k: {"data": {}})
+    monkeypatch.setattr(sync, "_sina_index_days", lambda *a, **k: [])
     monkeypatch.setattr(sync, "_probe_snapshot_date", lambda: "")
     monkeypatch.setattr(sync, "_baostock_allowed", lambda: False)
     with pytest.raises(RuntimeError, match="无法确认"):

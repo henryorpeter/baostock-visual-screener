@@ -6483,7 +6483,12 @@
   function getKlineMemCache(key) {
     const entry = state.klineMemCache.get(key);
     if (!entry) return null;
-    const ttl = entry.data?.ticker?.is_live ? 15000 : 600000;
+    // 开盘前缓存的 K 线没有实时标记，盘中也必须及时换新。
+    const [weekday, clock] = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Shanghai", weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false })
+      .formatToParts(new Date()).reduce((out, part) => (part.type === "weekday" ? [part.value, out[1]]
+        : part.type === "hour" || part.type === "minute" ? [out[0], out[1] + part.value] : out), ["", ""]);
+    const trading = !["Sat", "Sun"].includes(weekday) && clock >= "0915" && clock <= "1505";
+    const ttl = entry.data?.ticker?.is_live || trading ? 15000 : 600000;
     if (Date.now() - entry.ts > ttl) {
       state.klineMemCache.delete(key);
       return null;
@@ -13163,14 +13168,15 @@
           const reference = {open: "开盘", close: "收盘", intraday_trigger: "触发"}[t.reference_source] || "参考";
           const detail = isBt && t.reference_price != null
             ? `<div class="pt-cell-sub">${reference} ${fmtTradePrice(t.reference_price)} · 滑点 ${fmtYuan(t.slippage_cost)} 元</div>` : "";
-          const pnlHtml = isBuy
+          const actionText = { BUY: "买入", SELL: "卖出", DIVIDEND: "除权", ADJUST: "校准" }[t.action] || t.action;
+          const pnlHtml = t.pnl == null
             ? `<span class="muted">--</span>`
             : `<div class="${pctClass(t.pnl)}"><strong>${fmtYuan(t.pnl, true)}</strong></div>
                <div class="hot-stock-sub ${pctClass(t.pnl_pct)}" style="justify-content:flex-end">${fmtPct(t.pnl_pct)}</div>`;
           return `
             <tr class="hot-row" data-code="${escHtml(t.code)}" data-name="${escHtml(t.name)}" data-day="${escHtml(t.trade_date)}">
               <td class="mono"><div>${escHtml(t.trade_date)}</div><div class="hot-stock-sub">${escHtml(t.trade_time || "")}</div></td>
-              <td><span class="pt-act-badge ${isBuy ? "buy" : "sell"}">${isBuy ? "买入" : "卖出"}</span></td>
+              <td><span class="pt-act-badge ${isBuy ? "buy" : "sell"}">${escHtml(actionText)}</span></td>
               <td><div class="hot-stock-name">${escHtml(t.name)}</div><div class="hot-stock-sub mono">${escHtml(shortCode(t.code))}</div></td>
               <td class="num mono"><div>${fmtTradePrice(t.price)}</div>${detail}<div class="hot-stock-sub" style="justify-content:flex-end">${t.shares}股</div></td>
               <td class="num mono"><div>${fmtYuan(t.amount)}</div><div class="hot-stock-sub" style="justify-content:flex-end">费 ${fmtNum(t.fee, 2)}</div></td>

@@ -313,7 +313,7 @@
             <td class="mono">${fmtPct(r.premium_rt, 1)}</td>
             <td class="mono ${dblCls}"><strong>${fmtNum(r.double_low, 1)}</strong></td>
             <td class="mono">${fmtNum(r.bond_amt_yi, 2)}亿</td>
-            <td class="mono">${r.remain_yi != null ? `${fmtNum(r.remain_yi, 1)}亿` : "--"}</td>
+            <td class="mono" title="${escHtml(r.size_basis || "")}">${r.remain_yi != null ? `${fmtNum(r.remain_yi, 1)}亿` : "--"}</td>
             <td class="mono">${r.years_left != null ? `${fmtNum(r.years_left, 1)}年` : "--"}</td>
             <td class="col-left">${sigHtml}</td>
           </tr>`;

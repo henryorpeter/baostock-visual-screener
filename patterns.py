@@ -2057,6 +2057,23 @@ def _analyze_volume(close, high, low, vol, vol_ma5, vol_ma10, obv, obv_ma30):
     }
 
 
+def _neckline_break(item, close, offset):
+    """形态右侧端点之后，收盘首次越过颈线的位置；找不到时退回最近三根。"""
+    n, neck = len(close), item.get("neckline") or {}
+    fallback = max(0, n - 3)
+    try:
+        i1, p1, i2, p2 = neck["i1"] - offset, neck["p1"], neck["i2"] - offset, neck["p2"]
+        start = max(p["idx"] for p in item["points"]) - offset + 1
+    except (KeyError, TypeError, ValueError):
+        return fallback
+    slope = (p2 - p1) / (i2 - i1) if i2 != i1 else 0.0
+    for i in range(max(0, start), n):
+        level = p1 + slope * (i - i1)
+        if close[i] > level if item.get("direction") == "up" else close[i] < level:
+            return i
+    return fallback
+
+
 def _attach_breakout_volume(item, vol, vol_ma5, vol_ma10, offset, break_local_idx=None):
     """为已突破/破位的箱体、三角、旗形与经典形态附加「放量/平量/缩量」量能确认标签。"""
     if not item or vol is None or len(vol) < 8:
@@ -2096,6 +2113,7 @@ def _attach_breakout_volume(item, vol, vol_ma5, vol_ma10, offset, break_local_id
         return
     ratio = round(brk_v / base, 2)
     item["vol_ratio"] = ratio
+    item["_vol_last"] = e_i - 1
     item["vol_confirm"] = "放量" if ratio >= 1.35 else ("缩量" if ratio <= 0.85 else "平量")
 
 
@@ -2554,7 +2572,7 @@ def _detect_avwap(high, low, close, vol_arr, vma5_arr, offset, interval):
     return out
 
 
-def _detect_pillars(open_arr, high, low, close, vol_arr, vma5_arr, offset, interval):
+def _detect_pillars(open_arr, high, low, close, vol_arr, vma5_arr, offset, interval, limit_pcts=None):
     """涨停柱 / 黄金柱攻防三线：精准提取实顶(收)、1/2中轴、实底(开)强弱分水岭。"""
     n = len(close)
     if n < 10 or open_arr is None or vol_arr is None:
@@ -2597,7 +2615,7 @@ def _detect_pillars(open_arr, high, low, close, vol_arr, vma5_arr, offset, inter
                 kind = "golden"
 
         # 2. 实体涨停柱（仅日线，剔除无实体的一字板）
-        if kind is None and interval == "日线" and pct >= 9.5:
+        if kind is None and interval == "日线" and pct >= (9.5 if limit_pcts is None else limit_pcts[i]):
             kind = "limit"
 
         if kind is None:
@@ -3022,7 +3040,7 @@ def _detect_volume_profile(open_arr, high, low, close, vol_arr, offset, n_bins=3
     }
 
 
-def analyze_kline(kdf, interval="日线", for_drawing=False):
+def analyze_kline(kdf, interval="日线", for_drawing=False, *, limit_pcts=None, last_bar_complete=True):
     """对 charts._resample_kline 输出的日/周/月 K 线执行全套自动画线与形态/缠论/量能分析。"""
     empty = {
         "sr": [],
@@ -3097,19 +3115,34 @@ def analyze_kline(kdf, interval="日线", for_drawing=False):
         gaps = _detect_gaps(high, low, close, atr_arr, win_start)
         abc, formations = _detect_patterns_and_abc(high, low, close, atr_arr, win_start)
         avwap = _detect_avwap(high, low, close, vol_arr, vma5_arr, win_start, interval)
-        pillars = _detect_pillars(open_arr, high, low, close, vol_arr, vma5_arr, win_start, interval)
+        pillars = _detect_pillars(open_arr, high, low, close, vol_arr, vma5_arr, win_start, interval,
+                                  None if limit_pcts is None else limit_pcts[win_start:])
         smc = _detect_smc(open_arr, high, low, close, atr_arr, win_start)
         divergences = _detect_divergences(high, low, sub_dif, sub_hist, vol_arr, win_start)
         vp = _detect_volume_profile(open_arr, high, low, close, vol_arr, win_start)
     chan = _detect_chanlun(c_high, c_low, c_hist, c_dif, chan_start)
-    volume_diag = _analyze_volume(close, high, low, vol_arr, vma5_arr, vma10_arr, obv_arr, obv_ma30_arr)
+    # 盘中累计量不能与全天量比较：量能体检只用已收盘 K 线。
+    full = slice(None) if last_bar_complete else slice(None, -1)
+    volume_diag = _analyze_volume(*(a if a is None else a[full] for a in (
+        close, high, low, vol_arr, vma5_arr, vma10_arr, obv_arr, obv_ma30_arr)))
+    if not last_bar_complete:
+        volume_diag["basis"] = "截至上一根已收盘 K 线"
 
     # 给已突破/破位的箱体、三角、旗形与经典形态直接打上「放量/缩量」量能确认标签
     _attach_breakout_volume(box, vol_arr, vma5_arr, vma10_arr, win_start)
     _attach_breakout_volume(triangle, vol_arr, vma5_arr, vma10_arr, win_start)
     _attach_breakout_volume(flag, vol_arr, vma5_arr, vma10_arr, win_start)
     for fm in formations:
-        _attach_breakout_volume(fm, vol_arr, vma5_arr, vma10_arr, win_start, break_local_idx=max(0, len(close) - 3))
+        _attach_breakout_volume(fm, vol_arr, vma5_arr, vma10_arr, win_start, break_local_idx=_neckline_break(fm, close, win_start))
+    if not last_bar_complete:
+        # 突破发生在未收盘 K 线时，累计量不足以判定缩量；已达到放量标准的仍成立。
+        for item in (box, triangle, flag, *formations):
+            if item and item.get("vol_confirm") in ("缩量", "平量") and item.pop("_vol_last", 0) >= len(close) - 1:
+                item.pop("vol_confirm")
+                item.pop("vol_ratio", None)
+    for item in (box, triangle, flag, *formations):
+        if item:
+            item.pop("_vol_last", None)
 
     summary = []
     n_sup = sum(1 for x in sr if x["kind"] == "support")
@@ -3257,6 +3290,8 @@ def analyze_kline_arrays(open_arr, high_arr, low_arr, close_arr, vol_arr, interv
     chan = _detect_chanlun(h, l, macd_hist, dif, 0)
     volume_diag = _analyze_volume(c, h, l, v, vma5, vma10, obv, obv_ma30)
     _attach_breakout_volume(box, v, vma5, vma10, 0)
+    if box:
+        box.pop("_vol_last", None)
     return {
         "sr": sr,
         "trendlines": trendlines,

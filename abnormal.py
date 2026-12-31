@@ -54,7 +54,7 @@ def stock_code(value):
     prefix, symbol = match.groups()
     if symbol.startswith(("600", "601", "603", "605", "688")):
         market = "sh"
-    elif symbol.startswith(("000", "001", "002", "003", "300", "301")):
+    elif symbol.startswith(("000", "001", "002", "003", "300", "301", "302")):
         market = "sz"
     elif symbol.startswith(("43", "83", "87", "88", "920")):
         market = "bj"
@@ -68,7 +68,7 @@ def stock_code(value):
 def rules(code):
     if code.startswith("sh.688"):
         return dict(board="科创板", benchmark="sh.000688", benchmark_name="科创50", normal=30, upper10=100, lower10=-50, upper30=200, lower30=-70, repeat=3, limit=20)
-    if code.startswith(("sz.300", "sz.301")):
+    if code.startswith(("sz.300", "sz.301", "sz.302")):
         return dict(board="创业板", benchmark="sz.399102", benchmark_name="创业板综", normal=30, upper10=100, lower10=-50, upper30=200, lower30=-70, repeat=3, limit=20)
     if code.startswith("bj."):
         return dict(board="北交所", benchmark="bj.899050", benchmark_name="北证50", normal=40, upper10=150, lower10=-60, upper30=300, lower30=-80, repeat=3, limit=30)

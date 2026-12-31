@@ -434,7 +434,7 @@ def _stock_prefix(stock_code):
 
 
 def _fetch_cbond_catalog(force=False):
-    """拉取同花顺全量可转债目录（含最新修正转股价、剩余规模、到期日），缓存 6 小时。"""
+    """拉取同花顺全量可转债目录（含最新修正转股价、发行规模、到期日），缓存 6 小时。"""
     global _CB_CAT_CACHE
     now_m = time.monotonic()
     today_s = sync._quote_now().date().isoformat()
@@ -476,7 +476,7 @@ def _fetch_cbond_catalog(force=False):
         conv_p = _finite(row.get("price"))
         if conv_p is None or conv_p <= 0:
             continue
-        remain_yi = _finite(row.get("quota"))
+        remain_yi = _finite(row.get("issue_total"))  # quota 是每股配售额，不是规模
         seen.add(b_code)
         catalog.append({
             "bond_code": b_code,
@@ -611,6 +611,14 @@ def _build_cbond_rankings(catalog, bond_snaps, stock_snaps, today_dt):
         s_name = str(s.get("name") or meta["stock_name"]).strip()
         is_distressed = ("ST" in s_name.upper()) or b_px < 75.0
 
+        # 目录只有发行规模；换手足够时由成交额、换手率和价格反推已扣除转股的剩余规模。
+        remain_yi, size_basis = meta.get("remain_yi"), "发行规模"
+        turn = _finite(b.get("turn"))
+        if turn and turn >= .5 and remain_yi:
+            left = b["amt_yi"] / turn * 100 / b_px * 100
+            if 0 < left <= remain_yi * 1.03:
+                remain_yi, size_basis = round(min(left, remain_yi), 2), "剩余规模（按换手率推算）"
+
         signal = ""
         signal_tone = "neutral"
         if is_distressed:
@@ -628,7 +636,7 @@ def _build_cbond_rankings(catalog, bond_snaps, stock_snaps, today_dt):
         elif b_px <= 122.0 and prem_rt <= 22.0 and years_left is not None and years_left >= 0.5:
             signal = "优质双低"
             signal_tone = "calm"
-        elif (meta.get("remain_yi") or 99.0) <= 3.0 and (b.get("amt_yi") or 0.0) >= 1.0:
+        elif (remain_yi or 99.0) <= 3.0 and (b.get("amt_yi") or 0.0) >= 1.0:
             signal = "小盘活跃"
             signal_tone = "up"
 
@@ -654,7 +662,8 @@ def _build_cbond_rankings(catalog, bond_snaps, stock_snaps, today_dt):
             "premium_rt": round(prem_rt, 2),
             "double_low": round(double_low, 2),
             "lag_pct": round(lag_pct, 2),
-            "remain_yi": meta.get("remain_yi"),
+            "remain_yi": remain_yi,
+            "size_basis": size_basis if remain_yi else "",
             "years_left": years_left,
             "expire_date": meta.get("expire_date") or "",
             "signal": signal,
