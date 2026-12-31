@@ -46,6 +46,7 @@ jobs:
       - run: node tests/test_system_ops_ui.cjs
       - run: node --check static/chip-peak.js
       - run: node --check static/news-desk.js
+      - run: node tests/test_news_desk.cjs
       - run: node --check static/login.js
       - run: node --check static/market-live.js
       - run: node --check static/arbitrage-desk.js

@@ -45,10 +45,10 @@
     selectedNoticeSeq: "",
     noticeDetailCache: new Map(),
     // 状态
-    loadingMore: false,
+    revision: 0,
+    loadingList: false,
     unavailableReason: "",
-    updatedAt: "",
-    sourceLabel: "",
+    updatedAt: {},
     // 自动更新
     autoRefresh: true,
     pollTimer: null,
@@ -113,6 +113,8 @@
       sub.innerHTML = `<button type="button" class="news-chip-btn${st.topicsImportantOnly ? " active" : ""}" id="btnNewsImpOnly">仅看重要专题</button>`;
       $("btnNewsImpOnly")?.addEventListener("click", () => {
         st.topicsImportantOnly = !st.topicsImportantOnly;
+        st.topics = [];
+        st.topicsHasMore = false;
         renderSubbar();
         loadTopics(true);
       });
@@ -166,10 +168,7 @@
   function updateStamp() {
     const stamp = $("newsUpdatedStamp");
     if (!stamp) return;
-    const parts = [];
-    if (st.sourceLabel) parts.push(st.sourceLabel);
-    if (st.updatedAt) parts.push(`更新 ${st.updatedAt}`);
-    stamp.textContent = parts.join(" · ");
+    stamp.textContent = st.updatedAt[st.mode] ? `更新 ${st.updatedAt[st.mode]}` : "";
   }
 
   function updateModeButtons() {
@@ -181,8 +180,26 @@
   }
 
   /* ==================== 模式 1：热门深度专题 ==================== */
+  // Columns are shared: only the current tab/filter request may update them.
+  function resetView() {
+    st.revision++;
+    st.loadingList = false;
+    st.polling = false;
+    st.unavailableReason = "";
+    const stamp = $("newsUpdatedStamp");
+    if (stamp) stamp.textContent = "";
+    const count = $("newsLeftCount");
+    if (count) count.textContent = "";
+  }
+
   async function loadTopics(reset = true) {
-    if (!reset && st.loadingMore) return;
+    if (!reset && st.loadingList) return;
+    if (reset) {
+      resetView();
+      renderTopicDetail(null);
+    }
+    const revision = st.revision;
+    st.loadingList = true;
     const left = $("newsLeftList");
     const leftTitle = $("newsLeftTitle");
     const leftCount = $("newsLeftCount");
@@ -190,7 +207,6 @@
     if (reset && left) {
       left.innerHTML = `<div class="news-empty">正在加载同花顺热门深度专题…</div>`;
     } else if (!reset) {
-      st.loadingMore = true;
       const moreEl = $("btnNewsTopicsMore");
       if (moreEl) moreEl.textContent = "正在加载更多专题…";
     }
@@ -203,6 +219,7 @@
         ...(reset ? { force: "1" } : {}),
       });
       const data = await fetchJson(`/api/news/topics?${qs.toString()}`);
+      if (revision !== st.revision) return;
       if (!data.available) {
         st.unavailableReason = data.reason || "同花顺官方数据源未配置或额度已用尽";
         if (reset) st.topics = [];
@@ -213,8 +230,7 @@
         return;
       }
       st.unavailableReason = "";
-      st.sourceLabel = "";
-      st.updatedAt = data.updated_at || "";
+      st.updatedAt[st.mode] = data.updated_at || "";
       st.topicsLoadedAt = Date.now();
       const incoming = Array.isArray(data.items) ? data.items : [];
       const prevTop = !reset && left ? left.scrollTop : 0;
@@ -232,10 +248,12 @@
         st.selectedTopicId = st.topics[0].id;
       }
       // 后台静默拉取一页 A股快讯用于专题证据联动
-      if (!st.flashItems.length) {
+      if (!st.flashItems.length && st.flashTagId === 21103) {
         fetchJson("/api/news/flash?tag_id=21103&seq=0").then((f) => {
-          if (f && f.available && Array.isArray(f.items)) {
+          if (revision === st.revision && st.flashTagId === 21103 && f?.available && Array.isArray(f.items)) {
+            st.updatedAt.flash = f.updated_at || "";
             st.flashItems = f.items;
+            st.selectedFlashSeq = f.items[0]?.seq || f.items[0]?.id || "";
             st.flashNextSeq = f.next_seq || "";
             st.flashLoadedAt = Date.now();
             if (st.mode === "topics") {
@@ -250,9 +268,9 @@
       if (!reset && left) left.scrollTop = prevTop;
       if (reset) renderTopicDetail(st.topics.find((t) => t.id === st.selectedTopicId) || null);
     } catch (err) {
-      if (reset && left) left.innerHTML = `<div class="news-empty">加载热门专题失败：${esc(err.message)}</div>`;
+      if (revision === st.revision && reset && left) left.innerHTML = `<div class="news-empty">加载热门专题失败：${esc(err.message)}</div>`;
     } finally {
-      st.loadingMore = false;
+      if (revision === st.revision) st.loadingList = false;
     }
   }
 
@@ -361,7 +379,13 @@
 
   /* ==================== 模式 2：7×24 实时快讯 ==================== */
   async function loadFlash(reset = true) {
-    if (!reset && st.loadingMore) return;
+    if (!reset && st.loadingList) return;
+    if (reset) {
+      resetView();
+      renderFlashDetail(null);
+    }
+    const revision = st.revision;
+    st.loadingList = true;
     const left = $("newsLeftList");
     const leftTitle = $("newsLeftTitle");
     const tagObj = FLASH_TAGS.find((t) => t.id === st.flashTagId) || FLASH_TAGS[0];
@@ -369,7 +393,6 @@
     if (reset && left) {
       left.innerHTML = `<div class="news-empty">正在加载 ${esc(tagObj.name)} 实时快讯…</div>`;
     } else if (!reset) {
-      st.loadingMore = true;
       const moreEl = $("btnNewsFlashMore");
       if (moreEl) moreEl.textContent = "正在加载更早快讯…";
     }
@@ -381,6 +404,7 @@
         ...(reset ? { force: "1" } : {}),
       });
       const data = await fetchJson(`/api/news/flash?${qs.toString()}`);
+      if (revision !== st.revision) return;
       if (!data.available) {
         st.unavailableReason = data.reason || "同花顺官方数据源未配置或额度已用尽";
         if (reset) st.flashItems = [];
@@ -390,8 +414,7 @@
         return;
       }
       st.unavailableReason = "";
-      st.sourceLabel = data.fallback ? (data.source || "公开快讯 · 兜底") : "";
-      st.updatedAt = data.updated_at || "";
+      st.updatedAt[st.mode] = data.updated_at || "";
       st.flashLoadedAt = Date.now();
       const incoming = Array.isArray(data.items) ? data.items : [];
       const prevTop = !reset && left ? left.scrollTop : 0;
@@ -410,7 +433,7 @@
         });
       }
       st.flashNextSeq = added > 0 ? (data.next_seq || "") : "";
-      if (!st.selectedFlashSeq && st.flashItems.length) {
+      if (st.flashItems.length && !st.flashItems.some(x => (x.seq || x.id) === st.selectedFlashSeq)) {
         st.selectedFlashSeq = st.flashItems[0].seq || st.flashItems[0].id;
       }
       renderSubbar();
@@ -421,9 +444,9 @@
         renderFlashDetail(cur);
       }
     } catch (err) {
-      if (reset && left) left.innerHTML = `<div class="news-empty">加载快讯失败：${esc(err.message)}</div>`;
+      if (revision === st.revision && reset && left) left.innerHTML = `<div class="news-empty">加载快讯失败：${esc(err.message)}</div>`;
     } finally {
-      st.loadingMore = false;
+      if (revision === st.revision) st.loadingList = false;
     }
   }
 
@@ -510,6 +533,7 @@
       });
     };
 
+    const revision = st.revision;
     const encSeq = item.encoded_seq;
     if (!encSeq) {
       const fbArt = (item.mentions && item.mentions.length) || item.source
@@ -527,11 +551,11 @@
       const res = await fetchJson(`/api/news/article?seq=${encodeURIComponent(encSeq)}`);
       const art = res && res.available ? res.item : null;
       st.articleCache.set(encSeq, art);
-      if (st.mode === "flash" && (item.seq || item.id) === st.selectedFlashSeq) {
+      if (revision === st.revision && (item.seq || item.id) === st.selectedFlashSeq) {
         renderBody(art, false);
       }
     } catch (_) {
-      if (st.mode === "flash" && (item.seq || item.id) === st.selectedFlashSeq) {
+      if (revision === st.revision && (item.seq || item.id) === st.selectedFlashSeq) {
         renderBody(null, false);
       }
     }
@@ -543,8 +567,11 @@
       await loadStockBundle(q, q, true);
       return;
     }
+    resetView();
+    const revision = st.revision;
     try {
       const res = await fetchJson(`/api/search?q=${encodeURIComponent(q)}`);
+      if (revision !== st.revision) return;
       const rows = (res.items || []).filter((r) => /^(?:sh|sz|bj)\.\d{6}$/.test(r.code));
       if (!rows.length) {
         const left = $("newsLeftList");
@@ -554,14 +581,25 @@
       const exact = rows.find((r) => r.name === q) || rows[0];
       await loadStockBundle(exact.code, exact.name || exact.code, true);
     } catch (err) {
+      if (revision !== st.revision) return;
       const left = $("newsLeftList");
       if (left) left.innerHTML = `<div class="news-empty">匹配股票失败：${esc(err.message)}</div>`;
     }
   }
 
   async function loadStockBundle(code, name = "", force = false) {
+    resetView();
+    const revision = st.revision;
+    st.loadingList = true;
+    st.stockBundle = null;
     st.stockCode = code;
     st.stockName = name || code;
+    if (st.mode !== "stock") {
+      st.mode = "stock";
+      st.flashFilter = "";
+      updateModeButtons();
+      renderSubbar();
+    }
     st.selectedNoticeSeq = "";
     const left = $("newsLeftList");
     const rightBody = $("newsRightBody");
@@ -578,13 +616,16 @@
         ...(force ? { force: "1" } : {}),
       });
       const data = await fetchJson(`/api/news/stock?${qs.toString()}`);
+      if (revision !== st.revision) return;
       st.stockBundle = data;
-      st.sourceLabel = data.fallback ? (data.source || "公开公告 · 兜底") : "";
-      st.updatedAt = data.updated_at || "";
+      st.updatedAt[st.mode] = data.updated_at || "";
       renderSubbar();
       renderStockColumns();
     } catch (err) {
+      if (revision !== st.revision) return;
       if (left) left.innerHTML = `<div class="news-empty">加载个股资讯失败：${esc(err.message)}</div>`;
+    } finally {
+      if (revision === st.revision) st.loadingList = false;
     }
   }
 
@@ -682,6 +723,7 @@
 
   /* ==================== 模式切换与生命周期 ==================== */
   function switchMode(mode) {
+    resetView();
     st.mode = mode;
     st.flashFilter = "";
     updateModeButtons();
@@ -764,7 +806,8 @@
   }
 
   async function pollLatest() {
-    if (!st.autoRefresh || !isViewVisible() || st.polling || st.loadingMore) return;
+    if (!st.autoRefresh || !isViewVisible() || st.polling || st.loadingList) return;
+    const revision = st.revision;
     st.polling = true;
     try {
       const left = $("newsLeftList");
@@ -772,9 +815,8 @@
       if (st.mode === "flash") {
         const qs = new URLSearchParams({ tag_id: String(st.flashTagId), seq: "0", force: "1" });
         const data = await fetchJson(`/api/news/flash?${qs.toString()}`);
-        if (!data.available) return;
-        st.sourceLabel = data.fallback ? (data.source || "公开快讯 · 兜底") : "";
-        st.updatedAt = data.updated_at || st.updatedAt;
+        if (revision !== st.revision || !data.available) return;
+        st.updatedAt[st.mode] = data.updated_at || st.updatedAt[st.mode];
         st.flashLoadedAt = Date.now();
         updateStamp();
         const incoming = Array.isArray(data.items) ? data.items : [];
@@ -793,8 +835,8 @@
           ...(st.topicsImportantOnly ? { important_only: "1" } : {}),
         });
         const data = await fetchJson(`/api/news/topics?${qs.toString()}`);
-        if (!data.available) return;
-        st.updatedAt = data.updated_at || st.updatedAt;
+        if (revision !== st.revision || !data.available) return;
+        st.updatedAt[st.mode] = data.updated_at || st.updatedAt[st.mode];
         st.topicsLoadedAt = Date.now();
         updateStamp();
         const incoming = Array.isArray(data.items) ? data.items : [];
@@ -819,9 +861,8 @@
       } else if (st.mode === "stock" && st.stockCode) {
         const sqs = new URLSearchParams({ code: st.stockCode, classify: st.noticeClassify || "all", force: "1" });
         const data = await fetchJson(`/api/news/stock?${sqs.toString()}`);
-        if (!data.available) return;
-        st.sourceLabel = data.fallback ? (data.source || "公开公告 · 兜底") : "";
-        st.updatedAt = data.updated_at || st.updatedAt;
+        if (revision !== st.revision || !data.available) return;
+        st.updatedAt[st.mode] = data.updated_at || st.updatedAt[st.mode];
         updateStamp();
         const prevNews = st.stockBundle?.news?.length || 0;
         const prevNotices = st.stockBundle?.notices?.length || 0;
@@ -835,7 +876,7 @@
     } catch (_) {
       // 静默轮询失败不打断用户阅读
     } finally {
-      st.polling = false;
+      if (revision === st.revision) st.polling = false;
     }
   }
 
@@ -895,7 +936,7 @@
     // 左栏触底自动无限滚动续载（热门专题 / 7×24 快讯）
     $("newsLeftList")?.addEventListener("scroll", (e) => {
       const el = e.currentTarget;
-      if (!el || st.loadingMore || st.flashFilter) return;
+      if (!el || st.loadingList || st.flashFilter) return;
       if (el.scrollTop + el.clientHeight < el.scrollHeight - 120) return;
       if (st.mode === "topics" && st.topicsHasMore) loadTopics(false);
       else if (st.mode === "flash" && st.flashNextSeq) loadFlash(false);
