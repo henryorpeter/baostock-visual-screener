@@ -5667,6 +5667,164 @@ def _parse_sector_rows(raw_diff, board):
     return out
 
 
+def _parse_sina_sector_rows(raw_rows, board, quote_meta):
+    """解析新浪财经实时行业/概念板块或个股资金流，字段与东财口径严格对齐，缺失分项保持 None。"""
+    out = []
+    seen = set()
+    if not isinstance(raw_rows, list):
+        return out
+    qmeta = quote_meta if isinstance(quote_meta, dict) else {"trade_date": "", "quote_asof": "", "quote_status": "unavailable"}
+    for r in raw_rows:
+        if not isinstance(r, dict):
+            continue
+        name = str(r.get("name") or "").strip().replace(" ", "")
+        if not name:
+            continue
+        if board == "concept" and any(w in name for w in _CONCEPT_NOISE_WORDS):
+            continue
+        net_raw = _num_or_none(r.get("netamount"), 2)
+        ratio_raw = _num_or_none(r.get("ratioamount"), 6)
+        net_yi = round(net_raw / 1e8, 2) if net_raw is not None else None
+        net_pct = round(ratio_raw * 100.0, 2) if ratio_raw is not None else None
+        if board == "stock":
+            norm_c = _norm_ashare_code(r.get("symbol"))
+            if not norm_c or norm_c in seen:
+                continue
+            seen.add(norm_c)
+            pct_raw = _num_or_none(r.get("changeratio"), 6)
+            pct_chg = round(pct_raw * 100.0, 2) if pct_raw is not None else None
+            turn_raw = _num_or_none(r.get("turnover"), 4)
+            sup_raw = _num_or_none(r.get("r0_net"), 2)
+            out.append({
+                "code": norm_c,
+                "name": name,
+                "price": _num_or_none(r.get("trade"), 2),
+                "pct_chg": pct_chg,
+                "turn": round(turn_raw / 100.0, 2) if turn_raw is not None else None,
+                "net_yi": net_yi,
+                "net_pct": net_pct,
+                "super_yi": round(sup_raw / 1e8, 2) if sup_raw is not None else None,
+                "sector": "",
+                "up_cnt": None,
+                "down_cnt": None,
+                "leader_name": name,
+                "leader_code": norm_c,
+                "leader_pct": pct_chg,
+                **qmeta,
+            })
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        pct_raw = _num_or_none(r.get("avg_changeratio"), 6)
+        pct_chg = round(pct_raw * 100.0, 2) if pct_raw is not None else None
+        l_pct_raw = _num_or_none(r.get("ts_changeratio"), 6)
+        l_code = _norm_ashare_code(r.get("ts_symbol")) if r.get("ts_symbol") else None
+        out.append({
+            "code": str(r.get("category") or "").strip(),
+            "name": name,
+            "pct_chg": pct_chg,
+            "net_yi": net_yi,
+            "net_pct": net_pct,
+            "super_yi": None,
+            "up_cnt": None,
+            "down_cnt": None,
+            "leader_name": str(r.get("ts_name") or "").replace(" ", ""),
+            "leader_code": l_code,
+            "leader_pct": round(l_pct_raw * 100.0, 2) if l_pct_raw is not None else None,
+            **qmeta,
+        })
+    return out
+
+
+def _fetch_sina_market_sectors(board, sort_by, today):
+    """东财 push2 限流或返回过时快照时，拉取新浪财经实时板块/个股资金流并用腾讯指数时间戳核验交易日。"""
+    if board == "stock":
+        url = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_bkzj_ssggzj"
+        sort_field = "changeratio" if sort_by == "pct" else "netamount"
+        base_params = {"page": 1, "num": 80, "sort": sort_field}
+    else:
+        url = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_bkzj_bk"
+        sort_field = "avg_changeratio" if sort_by == "pct" else "netamount"
+        base_params = {"page": 1, "num": 50 if board == "concept" else 45, "sort": sort_field, "fenlei": 1 if board == "concept" else 0}
+
+    def _pull(asc):
+        try:
+            p = _https_json(url, {**base_params, "asc": asc}, "https://vip.stock.finance.sina.com.cn/", timeout=4.0, retries=1)
+            return p if isinstance(p, list) else []
+        except Exception:
+            return []
+
+    f_in = _LIVE_POOL.submit(_pull, 0)
+    f_out = _LIVE_POOL.submit(_pull, 1)
+    try:
+        raw_in = f_in.result(timeout=4.5)
+    except Exception:
+        raw_in = []
+    try:
+        raw_out = f_out.result(timeout=4.5)
+    except Exception:
+        raw_out = []
+    if not raw_in and not raw_out:
+        return [], [], {}
+
+    idx_snap = (_fetch_tencent_snapshots(["sh.000001"], timeout=2.5, attempts=1) or {}).get("sh.000001")
+    raw_meta = _snapshot_quote_metadata(idx_snap, today) if idx_snap else {}
+    q_day = raw_meta.get("quote_date", "")
+    q_status = raw_meta.get("quote_status", "unavailable")
+    if not q_day or q_status not in ("live", "snapshot"):
+        return [], [], {}
+    qmeta = {"trade_date": q_day, "quote_asof": raw_meta.get("quote_asof", ""), "quote_status": q_status}
+    return _parse_sina_sector_rows(raw_in, board, qmeta), _parse_sina_sector_rows(raw_out, board, qmeta), qmeta
+
+
+def _fetch_tencent_live_breadth(today, is_live):
+    """东财两市涨跌家数限流或陈旧时，基于全市场腾讯实时快照统计当日真实涨跌家数。"""
+    try:
+        uni = db.cache_universe_load()
+        if isinstance(uni, list):
+            raw_codes = [
+                str(r[0] if isinstance(r, (tuple, list)) and r else (r.get("code") if isinstance(r, dict) else r) or "")
+                for r in uni
+            ]
+        elif uni is not None and not uni.empty and "code" in uni.columns:
+            raw_codes = uni["code"].astype(str).tolist()
+        else:
+            return None
+        codes = [c for c in raw_codes if _norm_ashare_code(c)]
+        if len(codes) < 1000:
+            return None
+        snaps = _fetch_tencent_snapshots(codes, timeout=4.5, attempts=1, max_pending=8) or {}
+        up = dn = fl = 0
+        for s in snaps.values():
+            if not isinstance(s, dict):
+                continue
+            pct = _num_or_none(s.get("pctChg"), 4)
+            if pct is None:
+                continue
+            meta = _snapshot_quote_metadata(s, today)
+            if meta.get("quote_date") != today or meta.get("quote_status") not in ("live", "snapshot"):
+                continue
+            if pct > 0:
+                up += 1
+            elif pct < 0:
+                dn += 1
+            else:
+                fl += 1
+        if up + dn + fl < 1000:
+            return None
+        return {
+            "up": up,
+            "down": dn,
+            "flat": fl,
+            "trade_date": today,
+            "quote_status": "live" if is_live else "snapshot",
+            "source": "tencent",
+        }
+    except Exception:
+        return None
+
+
 def _parse_fflow_klines(klines, unit_div=1e8, daily=False):
     """每个行情点保留交易日，缺失的分档保留为空。"""
     points = {}
@@ -6151,6 +6309,27 @@ def _refresh_market_flow(board, sort_by, force):
     outflow_all = _wait(f_out, [])
     mflow = cached_mf if cached_mf else _wait(f_flow, {"latest": None, "points": [], "period": "intraday"})
     breadth = cached_br if cached_br else _wait(f_br, None)
+    if breadth and is_live and breadth.get("trade_date") != today:
+        breadth = None
+
+    # 东财 push2 限流断开或回退到测试节点过时快照时，自动无缝切换新浪实时板块/个股资金流 + 腾讯实时涨跌家数
+    source = "eastmoney"
+    em_sec_rows = inflow_all + outflow_all
+    em_sec_dates = {r.get("trade_date", "") for r in em_sec_rows if r.get("trade_date")}
+    em_sec_stale = bool((not em_sec_rows) or (em_sec_dates != {today}))
+    if em_sec_stale:
+        sina_in, sina_out, sina_meta = _fetch_sina_market_sectors(board, sort_by, today)
+        sina_day = sina_meta.get("trade_date", "")
+        if (sina_in or sina_out) and sina_day and ((not is_live) or sina_day == today):
+            if (not em_sec_rows) or (sina_day > max(em_sec_dates, default="")):
+                inflow_all, outflow_all = sina_in, sina_out
+                source = "sina"
+                total_cnt[0] = 0
+                if breadth is None or (breadth.get("trade_date") != sina_day):
+                    br_live = _fetch_tencent_live_breadth(sina_day, is_live)
+                    if br_live:
+                        breadth = br_live
+
     now_done = time.monotonic()
     with _MFLOW_LOCK:
         if (not cached_mf) and mflow.get("points"):
@@ -6165,7 +6344,7 @@ def _refresh_market_flow(board, sort_by, force):
     saved = max((mf for mf in curves if _valid_market_date(_mflow_key(mf)[0], today)),
                 key=_mflow_key, default={})
     trade_day, intraday, _, _ = _mflow_key(saved)
-    if is_live and trade_day != today and (inflow_all or outflow_all):
+    if is_live and trade_day != today and source == "eastmoney" and (inflow_all or outflow_all):
         saved, intraday = {}, False
     if not mflow.get("points") and not intraday:
         em_day = _fetch_em_day_flow("1.000001", secid2="0.399001", unit_div=1e8)
@@ -6211,16 +6390,21 @@ def _refresh_market_flow(board, sort_by, force):
     # A curve date cannot certify unrelated sector quotes, and fetch time cannot certify either.
     trade_date = sector_day if sector_verified else (flow_day if not sector_rows else "")
     dates_conflict = bool(sector_day and flow_day and sector_day != flow_day)
-    stale = (used_prev_sectors or not trade_date or dates_conflict
-             or bool(sector_rows and not sector_verified)
-             or mflow.get("status") in ("cached", "last_session", "stale")
-             or bool(is_live and trade_date != today))
+    if source == "sina":
+        stale = (used_prev_sectors or not sector_verified or bool(is_live and sector_day != today))
+        live_flag = is_live and not stale and sector_day == today
+    else:
+        stale = (used_prev_sectors or not trade_date or dates_conflict
+                 or bool(sector_rows and not sector_verified)
+                 or mflow.get("status") in ("cached", "last_session", "stale")
+                 or bool(is_live and trade_date != today))
+        live_flag = is_live and not stale and flow_day == today and mflow.get("status") == "available"
     res = {
         "available": available,
-        "is_live": is_live and not stale and flow_day == today and mflow.get("status") == "available",
+        "is_live": live_flag,
         "stale": stale,
         "poll_ms": 12000 if is_live else 30000,
-        "source": "eastmoney",
+        "source": source,
         "board": board,
         "sort_by": sort_by,
         "total": total_cnt[0] or len(heatmap),
@@ -6240,8 +6424,8 @@ def _refresh_market_flow(board, sort_by, force):
         with _MFLOW_LOCK:
             _MFLOW_CACHE[ckey] = (now_save, res)
             last_p = _MFLOW_PERSIST_TS.get(ckey, 0.0)
-            # 盘中 3 秒高频轮询时每 30 秒落盘一次 SQLite，避免高频写锁竞争；收盘后或首次立即落盘
-            should_persist = (not is_live) or (last_p == 0.0) or ((now_save - last_p) >= 30.0)
+            # 盘中 3 秒高频轮询时每 30 秒落盘一次 SQLite，避免高频写锁竞争；收盘后或首次立即落盘（新浪兜底不覆盖东财持久化快照）
+            should_persist = (source == "eastmoney") and ((not is_live) or (last_p == 0.0) or ((now_save - last_p) >= 30.0))
             if should_persist:
                 _MFLOW_PERSIST_TS[ckey] = now_save
         if should_persist:

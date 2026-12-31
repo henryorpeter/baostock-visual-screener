@@ -331,3 +331,47 @@ def test_window_radar_does_not_count_repeated_quote_as_new_sample(clock):
     older = {**quote, "quote_ts": "20261211100459"}
     assert radar._process_snapshots({CODE: older}, 125., now) == []
     assert len(radar._history[CODE]) == 1
+
+
+def test_market_flow_fails_over_to_sina_when_eastmoney_stale_or_down(monkeypatch):
+    class LiveClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 11, 10, 2, tzinfo=sync._CHINA_TZ)
+    monkeypatch.setattr(sync, "datetime", LiveClock)
+    monkeypatch.setattr(sync, "_MFLOW_CACHE", {})
+    monkeypatch.setattr(sync, "_MFLOW_SHARED_MEM", {"mflow_ts": 0., "mflow": None, "br_ts": 0., "breadth": None})
+    monkeypatch.setattr(sync, "_MFLOW_PERSIST_TS", {})
+    monkeypatch.setattr(sync, "_mflow_load_persisted", lambda *a: (None, None))
+    monkeypatch.setattr(sync, "_mflow_save_persisted", lambda *a, **k: None)
+    monkeypatch.setattr(sync, "_local_latest_breadth", lambda: None)
+    monkeypatch.setattr(sync, "_fetch_tencent_live_breadth", lambda td, live: {"up": 3100, "down": 1900, "flat": 120, "trade_date": td, "quote_status": "live", "source": "tencent"})
+    monkeypatch.setattr(sync, "_fetch_tencent_snapshots", lambda codes, **k: {"sh.000001": snap(quote_ts="20261211100145")})
+    stale_epoch = int(datetime(2026, 12, 10, 15, tzinfo=sync._CHINA_TZ).timestamp())
+
+    def provider(url, params, *a, **k):
+        if "eastmoney.com" in url and "clist" in url:
+            return {"data": {"total": 1, "diff": [{"f12": "BK1033", "f14": "旧电池", "f3": 1.0, "f62": 1e8, "f124": stale_epoch}]}}
+        if "sina.com.cn" in url and "ssl_bkzj_bk" in url:
+            if params.get("asc") == 0:
+                return [{"category": "new_dzxx", "name": "电子信息", "avg_changeratio": "0.0234", "netamount": "12372000000", "ratioamount": "0.1704", "ts_symbol": "sz300302", "ts_name": "同有科技", "ts_changeratio": "0.1973"}]
+            return [{"category": "new_jrhy", "name": "金融行业", "avg_changeratio": "-0.0115", "netamount": "-1502000000", "ratioamount": "-0.0921", "ts_symbol": "sh600109", "ts_name": "国金证券", "ts_changeratio": "0.0063"}]
+        if "sina.com.cn" in url and "ssl_bkzj_ssggzj" in url:
+            return [
+                {"symbol": "sz000938", "name": "紫光股份", "trade": "27.90", "changeratio": "0.1002", "turnover": "485.52", "netamount": "1848000000", "ratioamount": "0.4864", "r0_net": "1583000000"},
+                {"symbol": "sh511360", "name": "短融ETF", "trade": "114.3", "changeratio": "0.0001", "turnover": "2359", "netamount": "-6114000000", "ratioamount": "-0.294", "r0_net": "-6115000000"},
+            ]
+        return {"data": {}}
+
+    monkeypatch.setattr(sync, "_https_json", provider)
+    res = sync.fetch_market_flow(board="industry", force=True)
+    assert res["source"] == "sina" and res["trade_date"] == DAY
+    assert res["sectors_verified"] is True and res["is_live"] is True and res["stale"] is False
+    assert res["inflow"][0]["name"] == "电子信息" and res["inflow"][0]["net_yi"] == 123.72
+    assert res["inflow"][0]["pct_chg"] == 2.34 and res["inflow"][0]["leader_code"] == "sz.300302"
+    assert res["breadth"]["up"] == 3100 and res["breadth"]["trade_date"] == DAY
+
+    # 个股榜必须过滤 ETF（如 sh511360），换手率由基点正确换算为百分比
+    res_stk = sync.fetch_market_flow(board="stock", force=True)
+    assert res_stk["source"] == "sina" and len(res_stk["inflow"]) == 1
+    assert res_stk["inflow"][0]["code"] == "sz.000938" and res_stk["inflow"][0]["turn"] == 4.86 and res_stk["inflow"][0]["super_yi"] == 15.83
